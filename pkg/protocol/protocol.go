@@ -122,6 +122,36 @@ type GPUDynamicMetric struct {
 	ECCUncorrected uint64  `json:"ecc_uncorrected"`
 }
 
+// RAIDMember describes a single physical disk or partition inside a RAID array.
+type RAIDMember struct {
+	Slot   string `json:"slot,omitempty"`
+	Device string `json:"device"`
+	Role   string `json:"role,omitempty"`
+	State  string `json:"state"`
+}
+
+// RAIDArray captures software (mdadm/ZFS) or hardware RAID array health and member disks.
+type RAIDArray struct {
+	Device       string       `json:"device"`
+	Name         string       `json:"name,omitempty"`
+	Kind         string       `json:"kind"` // "mdadm", "zfs", "hwraid"
+	Level        string       `json:"level"`
+	State        string       `json:"state"`
+	SizeText     string       `json:"size_text,omitempty"`
+	UsedText     string       `json:"used_text,omitempty"`
+	ChunkSize    string       `json:"chunk_size,omitempty"`
+	Layout       string       `json:"layout,omitempty"`
+	UUID         string       `json:"uuid,omitempty"`
+	TotalDisks   int          `json:"total_disks"`
+	ActiveDisks  int          `json:"active_disks"`
+	WorkingDisks int          `json:"working_disks,omitempty"`
+	FailedDisks  int          `json:"failed_disks,omitempty"`
+	SpareDisks   int          `json:"spare_disks,omitempty"`
+	SyncAction   string       `json:"sync_action,omitempty"`
+	SyncProgress float64      `json:"sync_progress,omitempty"`
+	Members      []RAIDMember `json:"members,omitempty"`
+}
+
 // NodeTopologyReport carries a node's hardware/virtualization subgraph, sensors, and ports.
 type NodeTopologyReport struct {
 	NodeID         string              `json:"node_id"`
@@ -132,6 +162,7 @@ type NodeTopologyReport struct {
 	ListeningPorts []PortBinding       `json:"listening_ports,omitempty"`
 	GPUMetrics     []GPUDynamicMetric  `json:"gpu_metrics,omitempty"`
 	KernelAlerts   []string            `json:"kernel_alerts,omitempty"`
+	RAIDArrays     []RAIDArray         `json:"raid_arrays,omitempty"`
 }
 
 // EnrollRequest is sent by an unconfigured agent to register with a one-time or reusable token.
