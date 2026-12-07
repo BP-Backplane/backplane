@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Layers } from "lucide-react";
+import { Activity, Layers, Menu } from "lucide-react";
 import { Toaster } from "sonner";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { HardwareTwinCanvas } from "./components/HardwareTwinCanvas";
+import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
 import type { MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
+
+const SIDEBAR_STORAGE_KEY = "backplane.sidebar.collapsed";
 
 export function App() {
   const [nodes, setNodes] = useState<NodeRecord[]>([]);
@@ -15,7 +18,15 @@ export function App() {
   const [selectedTopo, setSelectedTopo] = useState<NodeTopologyResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [lastEventTime, setLastEventTime] = useState<string | null>(null);
-  const [routeView, setRouteView] = useState<"overview" | "topology" | "bmc">(() => {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [routeView, setRouteView] = useState<RouteView>(() => {
     const p = window.location.pathname;
     if (p === "/bmc") return "bmc";
     if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
@@ -25,7 +36,19 @@ export function App() {
   });
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
 
-  const navigateView = useCallback((view: "overview" | "topology" | "bmc") => {
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const navigateView = useCallback((view: RouteView) => {
     setSelectedNodeId(null);
     setRouteView(view);
     const url = new URL(window.location.href);
@@ -165,100 +188,103 @@ export function App() {
   }, [fetchNodes, fetchNodeTopo]);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
+  const onlineCount = nodes.filter((n) => n.status === "online").length;
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+    <div className="flex min-h-screen bg-zinc-950 text-zinc-100">
       <Toaster theme="dark" position="bottom-right" />
 
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => navigateView("overview")}
-              className="flex items-center gap-2.5 text-left"
-            >
-              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400">
+      <Sidebar
+        activeView={routeView}
+        hasSelectedNode={Boolean(selectedNodeId)}
+        collapsed={sidebarCollapsed}
+        mobileOpen={mobileMenuOpen}
+        onlineCount={onlineCount}
+        totalCount={nodes.length}
+        onToggleCollapse={toggleSidebar}
+        onNavigate={navigateView}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
+          <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="打开菜单"
+                className="bp-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900/80 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 md:hidden"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-blue-600/20 text-blue-400 md:hidden">
                 <Layers className="h-4 w-4" />
               </div>
-              <span className="text-sm font-semibold tracking-tight text-zinc-100">Backplane</span>
-            </button>
 
-            <nav className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => navigateView("overview")}
+              <div className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-zinc-300 sm:text-base">
+                {selectedNodeId ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => selectNode(null)}
+                      className="text-zinc-400 hover:text-zinc-100"
+                    >
+                      集群主机
+                    </button>
+                    <span className="text-zinc-600">/</span>
+                    <span className="truncate font-semibold text-zinc-100">
+                      {selectedNode?.host.hostname || selectedNodeId}
+                    </span>
+                  </>
+                ) : (
+                  <span className="truncate font-semibold text-zinc-100">{VIEW_TITLES[routeView]}</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 text-xs text-zinc-400 sm:text-sm">
+              <span
                 className={
-                  !selectedNodeId && routeView === "overview"
-                    ? "rounded-md bg-zinc-800 px-2.5 py-1 font-medium text-zinc-100"
-                    : "rounded-md px-2.5 py-1 text-zinc-400 hover:text-zinc-200"
+                  wsConnected
+                    ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
+                    : "inline-block h-2 w-2 rounded-full bg-zinc-500"
                 }
-              >
-                集群主机
-              </button>
-              <button
-                type="button"
-                onClick={() => navigateView("topology")}
-                className={
-                  !selectedNodeId && routeView === "topology"
-                    ? "rounded-md bg-zinc-800 px-2.5 py-1 font-medium text-zinc-100"
-                    : "rounded-md px-2.5 py-1 text-zinc-400 hover:text-zinc-200"
-                }
-              >
-                全网拓扑
-              </button>
-              <button
-                type="button"
-                onClick={() => navigateView("bmc")}
-                className={
-                  !selectedNodeId && routeView === "bmc"
-                    ? "rounded-md bg-rose-600/25 px-2.5 py-1 font-medium text-rose-200"
-                    : "rounded-md px-2.5 py-1 text-zinc-400 hover:text-zinc-200"
-                }
-              >
-                BMC 带外管理
-              </button>
-            </nav>
+              />
+              <Activity className={wsConnected ? "h-4 w-4 text-emerald-400" : "h-4 w-4 text-zinc-500"} />
+              <span>
+                {wsConnected
+                  ? lastEventTime
+                    ? `实时流已连接 · ${lastEventTime}`
+                    : "实时流已连接"
+                  : "重连中..."}
+              </span>
+            </div>
           </div>
+        </header>
 
-          <div className="flex items-center gap-2 text-xs text-zinc-400">
-            <span
-              className={
-                wsConnected
-                  ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
-                  : "inline-block h-2 w-2 rounded-full bg-zinc-500"
-              }
-            />
-            <Activity className={wsConnected ? "h-3.5 w-3.5 text-emerald-400" : "h-3.5 w-3.5 text-zinc-500"} />
-            <span>
-              {wsConnected
-                ? lastEventTime
-                  ? `实时流已连接 · ${lastEventTime}`
-                  : "实时流已连接"
-                : "重连中..."}
-            </span>
+        <main className="min-w-0 flex-1">
+          <div className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
+            {selectedNode && selectedTopo ? (
+              <HardwareTwinCanvas
+                node={selectedNode}
+                topo={selectedTopo}
+                onBack={() => selectNode(null)}
+                onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
+                  setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
+                }
+              />
+            ) : routeView === "bmc" ? (
+              <BmcManagerView />
+            ) : routeView === "topology" ? (
+              <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
+            ) : (
+              <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
+            )}
           </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {selectedNode && selectedTopo ? (
-          <HardwareTwinCanvas
-            node={selectedNode}
-            topo={selectedTopo}
-            onBack={() => selectNode(null)}
-            onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
-              setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
-            }
-          />
-        ) : routeView === "bmc" ? (
-          <BmcManagerView />
-        ) : routeView === "topology" ? (
-          <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
-        ) : (
-          <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
-        )}
-      </main>
+        </main>
+      </div>
     </div>
   );
 }
