@@ -277,6 +277,10 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	rec.LastSeen = time.Now().UTC()
 	rec.Host.UptimeSec = hb.UptimeSec
 	rec.Host.MemUsedBytes = hb.MemUsedBytes
+	if hb.StorageTotalBytes > 0 {
+		rec.Host.StorageTotalBytes = hb.StorageTotalBytes
+		rec.Host.StorageUsedBytes = hb.StorageUsedBytes
+	}
 	return s.persistLocked()
 }
 

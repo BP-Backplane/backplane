@@ -191,6 +191,92 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 	}
 }
 
+func TestClusterSummaryAggregation(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub := master.NewHub(store, log.Default())
+	srv := master.NewServer(master.Config{}, store, hub, log.Default())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	saveNode := func(id, host, cpu string, cores int, cpuPct float64, memTot, memUsed, stTot, stUsed uint64, rx, tx float64, sockets, gpus int, gpuModel string) {
+		if err := store.SaveNode(&master.NodeRecord{
+			ID:     id,
+			Status: graph.StatusOnline,
+			Host: protocol.HostSummary{
+				Hostname:      host,
+				CPUModel:      cpu,
+				CPUCores:      cores,
+				MemTotalBytes: memTot,
+				MemUsedBytes:  memUsed,
+			},
+			LastHeartbeat: protocol.HeartbeatPayload{
+				NodeID:            id,
+				CPUUsagePct:       cpuPct,
+				MemUsedBytes:      memUsed,
+				StorageTotalBytes: stTot,
+				StorageUsedBytes:  stUsed,
+				NetRxBps:          rx,
+				NetTxBps:          tx,
+			},
+		}); err != nil {
+			t.Fatalf("SaveNode: %v", err)
+		}
+		var nodes []graph.Node
+		for i := 0; i < sockets; i++ {
+			nodes = append(nodes, graph.Node{ID: id + ":cpu:" + string(rune('0'+i)), Kind: graph.KindCPUSocket, Name: "CPU"})
+		}
+		for i := 0; i < gpus; i++ {
+			nodes = append(nodes, graph.Node{
+				ID:       id + ":gpu:" + string(rune('0'+i)),
+				Kind:     graph.KindGPU,
+				Name:     gpuModel,
+				Metadata: map[string]any{"vendor": "nvidia"},
+			})
+		}
+		if err := store.SaveTopologyReport(id, protocol.NodeTopologyReport{
+			NodeID: id,
+			Graph:  graph.TopologyGraph{Nodes: nodes},
+		}); err != nil {
+			t.Fatalf("SaveTopologyReport: %v", err)
+		}
+	}
+
+	saveNode("n1", "h1", "Xeon 8259CL", 100, 10, 1000, 200, 2000, 500, 1000, 500, 2, 8, "Tesla V100")
+	saveNode("n2", "h2", "Kunpeng 920", 100, 30, 1000, 400, 2000, 1500, 2000, 1000, 4, 5, "MetaX C500")
+
+	resp, err := http.Get(ts.URL + "/api/v1/cluster/summary")
+	if err != nil {
+		t.Fatalf("GET /api/v1/cluster/summary: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var got master.ClusterSummary
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if got.NodesTotal != 2 || got.NodesOnline != 2 || got.CPUCoresTotal != 200 {
+		t.Fatalf("unexpected counts: %+v", got)
+	}
+	if got.CPUUsagePct != 20.0 {
+		t.Fatalf("expected weighted CPUUsagePct 20.0, got %v", got.CPUUsagePct)
+	}
+	if got.StorageTotalBytes != 4000 || got.StorageUsedBytes != 2000 {
+		t.Fatalf("unexpected storage: %+v", got)
+	}
+	if got.NetRxBps != 3000 || got.NetTxBps != 1500 {
+		t.Fatalf("unexpected net throughput: rx=%v tx=%v", got.NetRxBps, got.NetTxBps)
+	}
+	if len(got.CPUModels) != 2 || got.CPUModels[0].Model != "Kunpeng 920" || got.CPUModels[0].Count != 4 {
+		t.Fatalf("expected Kunpeng 920 sorted first with 4 sockets, got %+v", got.CPUModels)
+	}
+	if len(got.GPUModels) != 2 || got.GPUModels[0].Model != "Tesla V100" || got.GPUModels[0].Count != 8 {
+		t.Fatalf("expected Tesla V100 sorted first with 8 cards, got %+v", got.GPUModels)
+	}
+}
+
 func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, timeout time.Duration) string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

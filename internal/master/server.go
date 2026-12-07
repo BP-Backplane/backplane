@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -100,6 +101,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/cluster/summary", s.handleClusterSummary)
 	s.mux.HandleFunc("POST /api/v1/enroll", s.handleEnroll)
 	s.mux.HandleFunc("GET /api/v1/agent/connect", s.handleAgentConnect)
 	s.mux.HandleFunc("GET /api/v1/ws/events", s.handleWSEvents)
@@ -125,6 +127,166 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"active_sessions": s.hub.ActiveCount(),
 		"total_nodes":     len(s.store.ListNodes()),
 	})
+}
+
+// ModelInventoryItem summarizes hardware model counts across the cluster.
+type ModelInventoryItem struct {
+	Model  string `json:"model"`
+	Vendor string `json:"vendor,omitempty"`
+	Count  int    `json:"count"`
+	Nodes  int    `json:"nodes"`
+	Cores  int    `json:"cores,omitempty"`
+}
+
+// ClusterSummary aggregates cluster-wide CPU, memory, storage, network throughput, and CPU/GPU inventory.
+type ClusterSummary struct {
+	NodesTotal        int                  `json:"nodes_total"`
+	NodesOnline       int                  `json:"nodes_online"`
+	CPUCoresTotal     int                  `json:"cpu_cores_total"`
+	CPUUsagePct       float64              `json:"cpu_usage_pct"`
+	MemTotalBytes     uint64               `json:"mem_total_bytes"`
+	MemUsedBytes      uint64               `json:"mem_used_bytes"`
+	StorageTotalBytes uint64               `json:"storage_total_bytes"`
+	StorageUsedBytes  uint64               `json:"storage_used_bytes"`
+	NetRxBps          float64              `json:"net_rx_bps"`
+	NetTxBps          float64              `json:"net_tx_bps"`
+	CPUModels         []ModelInventoryItem `json:"cpu_models"`
+	GPUModels         []ModelInventoryItem `json:"gpu_models"`
+}
+
+func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) {
+	nodes := s.store.ListNodes()
+	summary := ClusterSummary{
+		NodesTotal: len(nodes),
+		CPUModels:  []ModelInventoryItem{},
+		GPUModels:  []ModelInventoryItem{},
+	}
+
+	var onlineCores int
+	var weightedCPUSum float64
+
+	type modelAgg struct {
+		item  ModelInventoryItem
+		nodes map[string]struct{}
+	}
+	cpuAgg := make(map[string]*modelAgg)
+	gpuAgg := make(map[string]*modelAgg)
+
+	for _, n := range nodes {
+		summary.CPUCoresTotal += n.Host.CPUCores
+		summary.MemTotalBytes += n.Host.MemTotalBytes
+
+		stTotal := n.LastHeartbeat.StorageTotalBytes
+		stUsed := n.LastHeartbeat.StorageUsedBytes
+		if stTotal == 0 {
+			stTotal = n.Host.StorageTotalBytes
+			stUsed = n.Host.StorageUsedBytes
+		}
+		summary.StorageTotalBytes += stTotal
+		summary.StorageUsedBytes += stUsed
+
+		if n.Status == graph.StatusOnline {
+			summary.NodesOnline++
+			memUsed := n.LastHeartbeat.MemUsedBytes
+			if memUsed == 0 {
+				memUsed = n.Host.MemUsedBytes
+			}
+			summary.MemUsedBytes += memUsed
+			summary.NetRxBps += n.LastHeartbeat.NetRxBps
+			summary.NetTxBps += n.LastHeartbeat.NetTxBps
+
+			if n.Host.CPUCores > 0 {
+				onlineCores += n.Host.CPUCores
+				weightedCPUSum += n.LastHeartbeat.CPUUsagePct * float64(n.Host.CPUCores)
+			}
+		}
+
+		rep, hasRep := s.store.GetTopologyReport(n.ID)
+		sockets := 0
+		if hasRep {
+			for _, gn := range rep.Graph.Nodes {
+				switch gn.Kind {
+				case graph.KindCPUSocket:
+					sockets++
+				case graph.KindGPU:
+					model := strings.TrimSpace(gn.Name)
+					if model == "" {
+						model = "Unknown GPU"
+					}
+					vendor := ""
+					if gn.Metadata != nil {
+						vendor, _ = gn.Metadata["vendor"].(string)
+					}
+					agg, ok := gpuAgg[model]
+					if !ok {
+						agg = &modelAgg{
+							item:  ModelInventoryItem{Model: model, Vendor: vendor},
+							nodes: make(map[string]struct{}),
+						}
+						gpuAgg[model] = agg
+					}
+					if agg.item.Vendor == "" && vendor != "" {
+						agg.item.Vendor = vendor
+					}
+					agg.item.Count++
+					agg.nodes[n.ID] = struct{}{}
+				}
+			}
+		}
+		if sockets == 0 {
+			sockets = 1
+		}
+
+		cpuModel := strings.TrimSpace(n.Host.CPUModel)
+		if cpuModel == "" {
+			cpuModel = "Unknown CPU"
+		}
+		cAgg, ok := cpuAgg[cpuModel]
+		if !ok {
+			cAgg = &modelAgg{
+				item:  ModelInventoryItem{Model: cpuModel},
+				nodes: make(map[string]struct{}),
+			}
+			cpuAgg[cpuModel] = cAgg
+		}
+		cAgg.item.Count += sockets
+		cAgg.item.Cores += n.Host.CPUCores
+		cAgg.nodes[n.ID] = struct{}{}
+	}
+
+	if onlineCores > 0 {
+		summary.CPUUsagePct = math.Round((weightedCPUSum/float64(onlineCores))*10) / 10
+	}
+
+	for _, agg := range cpuAgg {
+		agg.item.Nodes = len(agg.nodes)
+		summary.CPUModels = append(summary.CPUModels, agg.item)
+	}
+	sort.Slice(summary.CPUModels, func(i, j int) bool {
+		if summary.CPUModels[i].Count != summary.CPUModels[j].Count {
+			return summary.CPUModels[i].Count > summary.CPUModels[j].Count
+		}
+		if summary.CPUModels[i].Cores != summary.CPUModels[j].Cores {
+			return summary.CPUModels[i].Cores > summary.CPUModels[j].Cores
+		}
+		return summary.CPUModels[i].Model < summary.CPUModels[j].Model
+	})
+
+	for _, agg := range gpuAgg {
+		agg.item.Nodes = len(agg.nodes)
+		summary.GPUModels = append(summary.GPUModels, agg.item)
+	}
+	sort.Slice(summary.GPUModels, func(i, j int) bool {
+		if summary.GPUModels[i].Count != summary.GPUModels[j].Count {
+			return summary.GPUModels[i].Count > summary.GPUModels[j].Count
+		}
+		if summary.GPUModels[i].Nodes != summary.GPUModels[j].Nodes {
+			return summary.GPUModels[i].Nodes > summary.GPUModels[j].Nodes
+		}
+		return summary.GPUModels[i].Model < summary.GPUModels[j].Model
+	})
+
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
