@@ -4,28 +4,48 @@ package graph
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // NodeKind identifies the role of a vertex in the unified topology graph.
 type NodeKind string
 
 const (
-	KindSite       NodeKind = "SITE"
-	KindRack       NodeKind = "RACK"
-	KindRouter     NodeKind = "ROUTER"
-	KindSwitch     NodeKind = "SWITCH"
-	KindVirtualHub NodeKind = "VIRTUAL_HUB"
-	KindHost       NodeKind = "HOST"
-	KindHypervisor NodeKind = "HYPERVISOR"
-	KindVM         NodeKind = "VM"
-	KindLXC        NodeKind = "LXC"
-	KindCPUSocket  NodeKind = "CPU_SOCKET"
-	KindPCIeSlot   NodeKind = "PCIE_SLOT"
-	KindGPU        NodeKind = "GPU"
-	KindNIC        NodeKind = "NIC"
-	KindDrive      NodeKind = "DRIVE"
-	KindDIMMSlot   NodeKind = "DIMM_SLOT"
+	KindSite              NodeKind = "SITE"
+	KindRack              NodeKind = "RACK"
+	KindRouter            NodeKind = "ROUTER"
+	KindSwitch            NodeKind = "SWITCH"
+	KindVirtualHub        NodeKind = "VIRTUAL_HUB"
+	KindHost              NodeKind = "HOST"
+	KindHypervisor        NodeKind = "HYPERVISOR"
+	KindVM                NodeKind = "VM"
+	KindLXC               NodeKind = "LXC"
+	KindCPUSocket         NodeKind = "CPU_SOCKET"
+	KindPCIeSlot          NodeKind = "PCIE_SLOT"
+	KindGPU               NodeKind = "GPU"
+	KindNIC               NodeKind = "NIC"
+	KindStorageController NodeKind = "STORAGE_CONTROLLER"
+	KindDrive             NodeKind = "DRIVE"
+	KindDIMMSlot          NodeKind = "DIMM_SLOT"
 )
+
+// NormalizeBDF converts PCI bus-device-function strings (e.g. "00000000:1C:00.0")
+// into canonical lowercase "dddd:bb:dd.f" form ("0000:1c:00.0").
+func NormalizeBDF(bdf string) string {
+	s := strings.ToLower(strings.TrimSpace(bdf))
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) == 3 && len(parts[0]) > 4 {
+		parts[0] = parts[0][len(parts[0])-4:]
+		return strings.Join(parts, ":")
+	}
+	if len(parts) == 2 {
+		return "0000:" + s
+	}
+	return s
+}
 
 // EdgeRelation describes the physical or logical relationship between two nodes.
 type EdgeRelation string

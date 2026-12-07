@@ -66,6 +66,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/agent/connect", s.handleAgentConnect)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
 }
@@ -175,17 +176,52 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rec.PublicView())
 }
 
+func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.store.GetNode(id); !ok {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	rep, ok := s.store.GetTopologyReport(id)
+	if !ok {
+		writeJSON(w, http.StatusOK, protocol.NodeTopologyReport{
+			NodeID: id,
+			Graph:  graph.TopologyGraph{Nodes: []graph.Node{}, Edges: []graph.Edge{}},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
+	includeChildren := r.URL.Query().Get("include") == "children"
 	nodes := s.store.ListNodes()
 	topo := graph.TopologyGraph{
 		Nodes: make([]graph.Node, 0, len(nodes)),
 		Edges: []graph.Edge{},
 	}
+	seenNodeIDs := make(map[string]struct{}, len(nodes))
 	for _, n := range nodes {
+		if includeChildren {
+			if rep, ok := s.store.GetTopologyReport(n.ID); ok {
+				for _, subNode := range rep.Graph.Nodes {
+					if subNode.ID == n.ID {
+						subNode.Status = n.Status
+					}
+					if _, dup := seenNodeIDs[subNode.ID]; !dup {
+						seenNodeIDs[subNode.ID] = struct{}{}
+						topo.Nodes = append(topo.Nodes, subNode)
+					}
+				}
+				topo.Edges = append(topo.Edges, rep.Graph.Edges...)
+				continue
+			}
+		}
 		kind := graph.KindHost
 		if n.Host.Virtualization.Platform == "pve" {
 			kind = graph.KindHypervisor
 		}
+		seenNodeIDs[n.ID] = struct{}{}
 		topo.Nodes = append(topo.Nodes, graph.Node{
 			ID:     n.ID,
 			Kind:   kind,

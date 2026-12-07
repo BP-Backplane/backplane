@@ -1,0 +1,437 @@
+package topology
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+// HardwareSnapshot aggregates raw discovered subsystems before graph projection.
+type HardwareSnapshot struct {
+	Host         protocol.HostSummary
+	CPUSockets   []int
+	NUMAToSocket map[int]int
+	PCIDevices   []PCIDevice
+	PCIeSlots    []PCIeSlot
+	DIMMSlots    []DIMMSlot
+	GPUMetrics   []protocol.GPUDynamicMetric
+	GPULinks     []GPUTopoLink
+	Disks        []DiskDevice
+	NICs         []PhysicalNIC
+	Ports        []protocol.PortBinding
+	Guests       []GuestInstance
+	Sensors      []protocol.SensorReading
+	KernelAlert  []string
+}
+
+// CollectNodeSnapshot gathers full single-node hardware, sensor, port, and virtualization topology.
+func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.NodeTopologyReport {
+	snap := HardwareSnapshot{
+		Host:       host,
+		CPUSockets: []int{0},
+	}
+
+	if runtime.GOOS == "linux" {
+		snap.CPUSockets, snap.NUMAToSocket = CollectCPUTopology()
+		snap.PCIDevices = CollectPCIDevices()
+		snap.PCIeSlots = CollectDMISlots()
+		snap.DIMMSlots = CollectDMIDIMMs()
+		snap.GPUMetrics, snap.GPULinks, snap.KernelAlert = CollectGPUInfo()
+		snap.Disks = CollectDisks()
+		snap.NICs = CollectPhysicalNICs()
+		snap.Ports = CollectListeningPorts()
+		snap.Guests = CollectPVEGuests()
+		snap.Sensors = CollectHwmonSensors()
+	}
+
+	g := BuildNodeGraph(nodeID, snap)
+	return protocol.NodeTopologyReport{
+		NodeID:         nodeID,
+		CollectedAt:    time.Now().UTC().Unix(),
+		TopologyHash:   computeGraphHash(&g),
+		Graph:          g,
+		Sensors:        snap.Sensors,
+		ListeningPorts: snap.Ports,
+		GPUMetrics:     snap.GPUMetrics,
+		KernelAlerts:   snap.KernelAlert,
+	}
+}
+
+// BuildNodeGraph constructs a validated single-node hardware and virtualization TopologyGraph.
+func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
+	hostKind := graph.KindHost
+	if snap.Host.Virtualization.Platform == "pve" {
+		hostKind = graph.KindHypervisor
+	}
+
+	g := graph.TopologyGraph{
+		Nodes: []graph.Node{{
+			ID:     nodeID,
+			Kind:   hostKind,
+			Name:   snap.Host.Hostname,
+			Status: graph.StatusOnline,
+			Metadata: map[string]any{
+				"os":        snap.Host.OSPretty,
+				"arch":      snap.Host.Arch,
+				"cpu_cores": snap.Host.CPUCores,
+				"cpu_model": snap.Host.CPUModel,
+				"dmi":       snap.Host.DMI,
+			},
+		}},
+		Edges: []graph.Edge{},
+	}
+
+	socketNodeID := make(map[int]string, len(snap.CPUSockets))
+	for idx, sockID := range snap.CPUSockets {
+		id := fmt.Sprintf("%s:cpu:%d", nodeID, idx)
+		socketNodeID[sockID] = id
+		g.Nodes = append(g.Nodes, graph.Node{
+			ID:     id,
+			Kind:   graph.KindCPUSocket,
+			Name:   fmt.Sprintf("CPU%d", idx),
+			Status: graph.StatusOnline,
+			Metadata: map[string]any{
+				"socket_index":        idx,
+				"physical_package_id": sockID,
+				"model":               snap.Host.CPUModel,
+			},
+		})
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:%s->%s", nodeID, id),
+			From:     nodeID,
+			To:       id,
+			Relation: graph.RelContains,
+		})
+	}
+
+	parentForNUMA := func(numa int) string {
+		if sockID, ok := snap.NUMAToSocket[numa]; ok {
+			if id, ok2 := socketNodeID[sockID]; ok2 {
+				return id
+			}
+		}
+		if id, ok := socketNodeID[numa]; ok {
+			return id
+		}
+		if len(snap.CPUSockets) > 0 {
+			return socketNodeID[snap.CPUSockets[0]]
+		}
+		return nodeID
+	}
+
+	// Build physical PCIe slot nodes from SMBIOS Type 9.
+	slotNodeByDesignation := make(map[string]string, len(snap.PCIeSlots))
+	pciByBDF := make(map[string]PCIDevice, len(snap.PCIDevices))
+	for _, d := range snap.PCIDevices {
+		pciByBDF[d.BDF] = d
+	}
+
+	for i, slot := range snap.PCIeSlots {
+		slotID := fmt.Sprintf("%s:pcie-slot:%d", nodeID, i)
+		slotNodeByDesignation[slot.Designation] = slotID
+		parentID := nodeID
+		if dev, ok := pciByBDF[slot.BusAddress]; ok && dev.NUMANode >= 0 {
+			parentID = parentForNUMA(dev.NUMANode)
+		}
+		g.Nodes = append(g.Nodes, graph.Node{
+			ID:     slotID,
+			Kind:   graph.KindPCIeSlot,
+			Name:   slot.Designation,
+			Status: graph.StatusOnline,
+			Metadata: map[string]any{
+				"slot_type":      slot.SlotType,
+				"width":          slot.DataBusWidth,
+				"usage":          slot.CurrentUsage,
+				"bus_address":    slot.BusAddress,
+				"smbios_slot_id": slot.ID,
+			},
+		})
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:%s->%s", parentID, slotID),
+			From:     parentID,
+			To:       slotID,
+			Relation: graph.RelContains,
+		})
+	}
+
+	attachToSlotOrCPU := func(dev PCIDevice, childID string) {
+		if matched := MatchSlotForDevice(dev, snap.PCIeSlots); matched != nil {
+			if slotNodeID, ok := slotNodeByDesignation[matched.Designation]; ok {
+				g.Edges = append(g.Edges, graph.Edge{
+					ID:       fmt.Sprintf("e:%s->%s", childID, slotNodeID),
+					From:     childID,
+					To:       slotNodeID,
+					Relation: graph.RelMountedOn,
+					Metadata: map[string]any{
+						"bdf":        dev.BDF,
+						"silkscreen": matched.Designation,
+						"link":       fmt.Sprintf("%s x%d", dev.CurrentSpeed, dev.CurrentWidth),
+						"max_gbps":   CalculatePCIeMaxGBps(dev.CurrentSpeed, dev.CurrentWidth),
+					},
+				})
+				return
+			}
+		}
+		parentID := parentForNUMA(dev.NUMANode)
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:%s->%s", parentID, childID),
+			From:     parentID,
+			To:       childID,
+			Relation: graph.RelContains,
+			Metadata: map[string]any{
+				"bdf":      dev.BDF,
+				"link":     fmt.Sprintf("%s x%d", dev.CurrentSpeed, dev.CurrentWidth),
+				"max_gbps": CalculatePCIeMaxGBps(dev.CurrentSpeed, dev.CurrentWidth),
+			},
+		})
+	}
+
+	// Add DIMM slots.
+	for i, dimm := range snap.DIMMSlots {
+		dimmID := fmt.Sprintf("%s:dimm:%d", nodeID, i)
+		status := graph.StatusOnline
+		if !dimm.Populated {
+			status = graph.StatusUnknown
+		}
+		g.Nodes = append(g.Nodes, graph.Node{
+			ID:     dimmID,
+			Kind:   graph.KindDIMMSlot,
+			Name:   dimm.Locator,
+			Status: status,
+			Metadata: map[string]any{
+				"size":             dimm.Size,
+				"type":             dimm.Type,
+				"speed":            dimm.Speed,
+				"configured_speed": dimm.ConfiguredSpeed,
+				"populated":        dimm.Populated,
+			},
+		})
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:%s->%s", nodeID, dimmID),
+			From:     nodeID,
+			To:       dimmID,
+			Relation: graph.RelContains,
+		})
+	}
+
+	// Index NVIDIA metrics by BDF for enrichment.
+	nvByBDF := make(map[string]protocol.GPUDynamicMetric, len(snap.GPUMetrics))
+	gpuNodeByIndex := make(map[string]string, len(snap.GPUMetrics))
+	for _, gm := range snap.GPUMetrics {
+		nvByBDF[gm.BDF] = gm
+	}
+
+	// Add GPUs / compute accelerators and storage controllers from PCIe bus.
+	storageCtrlNodeByBDF := make(map[string]string)
+	nicNodeByBDF := make(map[string]string)
+
+	for _, dev := range snap.PCIDevices {
+		isAccel, isBMCVGA := IsAcceleratorPCI(dev)
+		if isAccel && !isBMCVGA {
+			gpuID := fmt.Sprintf("%s:gpu:%s", nodeID, dev.BDF)
+			name := strings.TrimSpace(dev.VendorName + " " + dev.DeviceName)
+			if name == "" {
+				name = fmt.Sprintf("Accelerator [%s:%s]", dev.VendorID, dev.DeviceID)
+			}
+			meta := map[string]any{
+				"bdf":           dev.BDF,
+				"vendor_id":     dev.VendorID,
+				"device_id":     dev.DeviceID,
+				"driver":        dev.Driver,
+				"numa_node":     dev.NUMANode,
+				"current_speed": dev.CurrentSpeed,
+				"current_width": dev.CurrentWidth,
+				"max_speed":     dev.MaxSpeed,
+				"max_width":     dev.MaxWidth,
+			}
+			if gm, ok := nvByBDF[dev.BDF]; ok {
+				name = gm.Name
+				meta["vendor"] = gm.Vendor
+				meta["gpu_index"] = gm.Index
+				meta["vbios"] = gm.VBIOS
+				meta["util_gpu_pct"] = gm.UtilGPU
+				meta["util_mem_pct"] = gm.UtilMem
+				meta["mem_used_mb"] = gm.MemUsedMB
+				meta["mem_total_mb"] = gm.MemTotalMB
+				meta["temp_c"] = gm.TempC
+				meta["power_w"] = gm.PowerW
+				meta["power_limit_w"] = gm.PowerLimitW
+				meta["ecc_corrected"] = gm.ECCCorrected
+				meta["ecc_uncorrected"] = gm.ECCUncorrected
+				gpuNodeByIndex[gpuIndexKey(gm.Vendor, gm.Index)] = gpuID
+			}
+			g.Nodes = append(g.Nodes, graph.Node{
+				ID:       gpuID,
+				Kind:     graph.KindGPU,
+				Name:     name,
+				Status:   graph.StatusOnline,
+				Metadata: meta,
+			})
+			attachToSlotOrCPU(dev, gpuID)
+			continue
+		}
+
+		if strings.HasPrefix(strings.ToLower(dev.Class), "0x01") {
+			ctrlID := fmt.Sprintf("%s:storage:%s", nodeID, dev.BDF)
+			name := strings.TrimSpace(dev.DeviceName)
+			if name == "" {
+				name = fmt.Sprintf("Storage Controller %s", dev.BDF)
+			}
+			storageCtrlNodeByBDF[dev.BDF] = ctrlID
+			g.Nodes = append(g.Nodes, graph.Node{
+				ID:     ctrlID,
+				Kind:   graph.KindStorageController,
+				Name:   name,
+				Status: graph.StatusOnline,
+				Metadata: map[string]any{
+					"bdf":       dev.BDF,
+					"class":     dev.ClassName,
+					"driver":    dev.Driver,
+					"numa_node": dev.NUMANode,
+				},
+			})
+			attachToSlotOrCPU(dev, ctrlID)
+		}
+	}
+
+	// Add peer NVLink / MetaXLink / PCIe P2P edges between GPUs of the same vendor.
+	for _, link := range snap.GPULinks {
+		fromID, ok1 := gpuNodeByIndex[gpuIndexKey(link.Vendor, link.FromIndex)]
+		toID, ok2 := gpuNodeByIndex[gpuIndexKey(link.Vendor, link.ToIndex)]
+		if !ok1 || !ok2 {
+			continue
+		}
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:peer:%s<->%s", fromID, toID),
+			From:     fromID,
+			To:       toID,
+			Relation: graph.RelPeerLink,
+			Metadata: map[string]any{"link_type": link.LinkType, "vendor": link.Vendor},
+		})
+	}
+
+	// Add Physical NICs.
+	for _, nic := range snap.NICs {
+		nicID := fmt.Sprintf("%s:nic:%s", nodeID, nic.Name)
+		nicNodeByBDF[nic.PCIBDF] = nicID
+		status := graph.StatusOffline
+		if nic.OperState == "up" {
+			status = graph.StatusOnline
+		}
+		g.Nodes = append(g.Nodes, graph.Node{
+			ID:     nicID,
+			Kind:   graph.KindNIC,
+			Name:   nic.Name,
+			Status: status,
+			Metadata: map[string]any{
+				"mac":        nic.MAC,
+				"speed_mbps": nic.SpeedMbps,
+				"oper_state": nic.OperState,
+				"bridge":     nic.Bridge,
+				"pci_bdf":    nic.PCIBDF,
+			},
+		})
+		if dev, ok := pciByBDF[nic.PCIBDF]; ok {
+			attachToSlotOrCPU(dev, nicID)
+		} else {
+			g.Edges = append(g.Edges, graph.Edge{
+				ID:       fmt.Sprintf("e:%s->%s", nodeID, nicID),
+				From:     nodeID,
+				To:       nicID,
+				Relation: graph.RelContains,
+			})
+		}
+	}
+
+	// Add physical disks linked under their PCIe storage controller.
+	for _, disk := range snap.Disks {
+		diskID := fmt.Sprintf("%s:drive:%s", nodeID, disk.Name)
+		parentID := nodeID
+		if ctrlID, ok := storageCtrlNodeByBDF[disk.ControllerBDF]; ok {
+			parentID = ctrlID
+		}
+		g.Nodes = append(g.Nodes, graph.Node{
+			ID:     diskID,
+			Kind:   graph.KindDrive,
+			Name:   disk.Name,
+			Status: graph.StatusOnline,
+			Metadata: map[string]any{
+				"size":           disk.Size,
+				"model":          disk.Model,
+				"serial":         disk.Serial,
+				"transport":      disk.Transport,
+				"controller_bdf": disk.ControllerBDF,
+			},
+		})
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:%s->%s", parentID, diskID),
+			From:     parentID,
+			To:       diskID,
+			Relation: graph.RelContains,
+		})
+	}
+
+	// Add hypervisor guests (VMs / LXC containers).
+	for _, guest := range snap.Guests {
+		guestID := fmt.Sprintf("%s:%s:%s", nodeID, strings.ToLower(string(guest.Kind)), guest.VMID)
+		status := graph.StatusOffline
+		if guest.Status == "running" {
+			status = graph.StatusOnline
+		}
+		g.Nodes = append(g.Nodes, graph.Node{
+			ID:     guestID,
+			Kind:   guest.Kind,
+			Name:   guest.Name,
+			Status: status,
+			Metadata: map[string]any{
+				"vmid":        guest.VMID,
+				"mem_mb":      guest.MemMB,
+				"bootdisk_gb": guest.BootDiskGB,
+				"pid":         guest.PID,
+			},
+		})
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:%s->%s", nodeID, guestID),
+			From:     nodeID,
+			To:       guestID,
+			Relation: graph.RelContains,
+		})
+	}
+
+	return g
+}
+
+func gpuIndexKey(vendor string, index int) string {
+	return vendor + "#" + strconv.Itoa(index)
+}
+
+func computeGraphHash(g *graph.TopologyGraph) string {
+	type sig struct {
+		Nodes []string `json:"n"`
+		Edges []string `json:"e"`
+	}
+	s := sig{
+		Nodes: make([]string, 0, len(g.Nodes)),
+		Edges: make([]string, 0, len(g.Edges)),
+	}
+	for _, n := range g.Nodes {
+		s.Nodes = append(s.Nodes, fmt.Sprintf("%s|%s|%s|%s", n.ID, n.Kind, n.Name, n.Status))
+	}
+	for _, e := range g.Edges {
+		s.Edges = append(s.Edges, fmt.Sprintf("%s|%s|%s|%s", e.ID, e.From, e.To, e.Relation))
+	}
+	sort.Strings(s.Nodes)
+	sort.Strings(s.Edges)
+	raw, _ := json.Marshal(s)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
+}

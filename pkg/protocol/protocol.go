@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
 )
 
 const (
@@ -23,10 +25,11 @@ const (
 type FrameType string
 
 const (
-	FrameHeartbeat  FrameType = "heartbeat"
-	FrameHostUpdate FrameType = "host_update"
-	FrameAck        FrameType = "ack"
-	FrameError      FrameType = "error"
+	FrameHeartbeat      FrameType = "heartbeat"
+	FrameHostUpdate     FrameType = "host_update"
+	FrameTopologyReport FrameType = "topology_report"
+	FrameAck            FrameType = "ack"
+	FrameError          FrameType = "error"
 )
 
 // DMIInfo captures SMBIOS hardware vendor and board identifiers when available.
@@ -57,6 +60,55 @@ type HostSummary struct {
 	DMI            DMIInfo          `json:"dmi,omitempty"`
 	Virtualization VirtPlatformInfo `json:"virtualization,omitempty"`
 	PrimaryIPs     []string         `json:"primary_ips,omitempty"`
+	TunnelIPs      []string         `json:"tunnel_ips,omitempty"`
+}
+
+// SensorReading represents a single hardware sensor measurement (temperature, fan RPM, or power).
+type SensorReading struct {
+	Name   string  `json:"name"`
+	Kind   string  `json:"kind"` // "temp", "fan", "power"
+	Value  float64 `json:"value"`
+	Unit   string  `json:"unit"`
+	Source string  `json:"source,omitempty"`
+}
+
+// PortBinding records a listening network socket and its owning process.
+type PortBinding struct {
+	Proto   string `json:"proto"`
+	Address string `json:"address"`
+	Port    int    `json:"port"`
+	PID     int    `json:"pid,omitempty"`
+	Process string `json:"process,omitempty"`
+}
+
+// GPUDynamicMetric captures live utilization, thermal, power, and ECC counters for a GPU.
+type GPUDynamicMetric struct {
+	Vendor         string  `json:"vendor,omitempty"` // "nvidia", "huawei", "metax"
+	Index          int     `json:"index"`
+	BDF            string  `json:"bdf"`
+	Name           string  `json:"name"`
+	VBIOS          string  `json:"vbios,omitempty"`
+	UtilGPU        float64 `json:"util_gpu_pct"`
+	UtilMem        float64 `json:"util_mem_pct"`
+	MemUsedMB      uint64  `json:"mem_used_mb"`
+	MemTotalMB     uint64  `json:"mem_total_mb"`
+	TempC          float64 `json:"temp_c"`
+	PowerW         float64 `json:"power_w"`
+	PowerLimitW    float64 `json:"power_limit_w"`
+	ECCCorrected   uint64  `json:"ecc_corrected"`
+	ECCUncorrected uint64  `json:"ecc_uncorrected"`
+}
+
+// NodeTopologyReport carries a node's hardware/virtualization subgraph, sensors, and ports.
+type NodeTopologyReport struct {
+	NodeID         string              `json:"node_id"`
+	CollectedAt    int64               `json:"collected_at_unix"`
+	TopologyHash   string              `json:"topology_hash"`
+	Graph          graph.TopologyGraph `json:"graph"`
+	Sensors        []SensorReading     `json:"sensors,omitempty"`
+	ListeningPorts []PortBinding       `json:"listening_ports,omitempty"`
+	GPUMetrics     []GPUDynamicMetric  `json:"gpu_metrics,omitempty"`
+	KernelAlerts   []string            `json:"kernel_alerts,omitempty"`
 }
 
 // EnrollRequest is sent by an unconfigured agent to register with a one-time or reusable token.

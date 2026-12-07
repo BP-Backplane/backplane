@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"git.itouc.cn/Backplane/backplane/internal/hostinfo"
+	"git.itouc.cn/Backplane/backplane/internal/topology"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
@@ -193,8 +194,12 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 
 	c.logger.Printf("connected to master %s as node_id=%s", c.cfg.MasterURL, creds.NodeID)
 
-	// Send fresh host summary and immediate initial heartbeat upon connect.
-	if err := c.sendHostUpdate(stream); err != nil {
+	// Send fresh host summary, hardware topology snapshot, and initial heartbeat upon connect.
+	summary := hostinfo.CollectSummary()
+	if err := c.sendHostUpdate(stream, summary); err != nil {
+		return err
+	}
+	if err := c.sendTopologyReport(stream, creds.NodeID, summary); err != nil {
 		return err
 	}
 	if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
@@ -214,6 +219,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 	ticker := time.NewTicker(hbInterval)
 	defer ticker.Stop()
 
+	topoTick := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -224,13 +230,28 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 			if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
 				return fmt.Errorf("send heartbeat: %w", err)
 			}
+			topoTick++
+			if topoTick >= 6 {
+				topoTick = 0
+				if err := c.sendTopologyReport(stream, creds.NodeID, hostinfo.CollectSummary()); err != nil {
+					return fmt.Errorf("send topology report: %w", err)
+				}
+			}
 		}
 	}
 }
 
-func (c *Client) sendHostUpdate(w io.Writer) error {
-	summary := hostinfo.CollectSummary()
+func (c *Client) sendHostUpdate(w io.Writer, summary protocol.HostSummary) error {
 	frame, err := protocol.NewFrame(protocol.FrameHostUpdate, c.seq.Add(1), summary)
+	if err != nil {
+		return err
+	}
+	return protocol.WriteFrame(w, frame)
+}
+
+func (c *Client) sendTopologyReport(w io.Writer, nodeID string, summary protocol.HostSummary) error {
+	report := topology.CollectNodeSnapshot(nodeID, summary)
+	frame, err := protocol.NewFrame(protocol.FrameTopologyReport, c.seq.Add(1), report)
 	if err != nil {
 		return err
 	}

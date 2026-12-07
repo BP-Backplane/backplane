@@ -115,6 +115,22 @@ func (h *Hub) handleControlStream(nodeID string, stream io.ReadWriteCloser) {
 			}
 			h.sendAck(stream, frame.Seq)
 
+		case protocol.FrameTopologyReport:
+			var rep protocol.NodeTopologyReport
+			if err := json.Unmarshal(frame.Payload, &rep); err != nil {
+				h.sendError(stream, frame.Seq, "invalid topology_report payload")
+				continue
+			}
+			if err := rep.Graph.Validate(); err != nil {
+				h.sendError(stream, frame.Seq, "invalid topology graph: "+err.Error())
+				continue
+			}
+			if err := h.store.SaveTopologyReport(nodeID, rep); err != nil {
+				h.sendError(stream, frame.Seq, err.Error())
+				continue
+			}
+			h.sendAck(stream, frame.Seq)
+
 		default:
 			h.sendError(stream, frame.Seq, "unsupported frame type")
 		}

@@ -24,12 +24,14 @@ type RuntimeStats struct {
 // CollectSummary gathers static and baseline dynamic host attributes.
 func CollectSummary() protocol.HostSummary {
 	hostname, _ := os.Hostname()
+	primaryIPs, tunnelIPs := collectIPv4s()
 	summary := protocol.HostSummary{
 		Hostname:   hostname,
 		OS:         runtime.GOOS,
 		Arch:       runtime.GOARCH,
 		CPUCores:   runtime.NumCPU(),
-		PrimaryIPs: collectPrimaryIPv4s(),
+		PrimaryIPs: primaryIPs,
+		TunnelIPs:  tunnelIPs,
 	}
 
 	if runtime.GOOS != "linux" {
@@ -46,6 +48,9 @@ func CollectSummary() protocol.HostSummary {
 	}
 	if b, err := os.ReadFile("/proc/cpuinfo"); err == nil {
 		summary.CPUModel = ParseCPUModel(string(b))
+	}
+	if summary.CPUModel == "" {
+		summary.CPUModel = detectCPUModelFallback()
 	}
 	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
 		total, used := ParseMemInfo(string(b))
@@ -93,12 +98,30 @@ func ParseOSReleasePretty(content string) string {
 	return ""
 }
 
-// ParseCPUModel extracts the CPU model name from /proc/cpuinfo content.
+// ParseCPUModel extracts the CPU model name from /proc/cpuinfo or lscpu output.
 func ParseCPUModel(content string) string {
 	for _, line := range strings.Split(content, "\n") {
-		if strings.HasPrefix(line, "model name") || strings.HasPrefix(line, "Model name") {
+		if strings.HasPrefix(line, "model name") || strings.HasPrefix(line, "Model name") || strings.HasPrefix(line, "BIOS Model name") {
 			if _, val, ok := strings.Cut(line, ":"); ok {
-				return strings.TrimSpace(val)
+				if trimmed := strings.TrimSpace(val); trimmed != "" && trimmed != "-" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func detectCPUModelFallback() string {
+	if out, err := exec.Command("lscpu").Output(); err == nil {
+		if m := ParseCPUModel(string(out)); m != "" {
+			return m
+		}
+	}
+	if out, err := exec.Command("dmidecode", "-s", "processor-version").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if s := strings.TrimSpace(line); s != "" && !strings.EqualFold(s, "Not Specified") {
+				return s
 			}
 		}
 	}
@@ -193,13 +216,12 @@ func readTrimmed(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func collectPrimaryIPv4s() []string {
+func collectIPv4s() (primaryIPs, tunnelIPs []string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
-	var ips []string
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -220,10 +242,14 @@ func collectPrimaryIPv4s() []string {
 			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
 				continue
 			}
-			ips = append(ips, v4.String())
+			if isTunnelInterface(iface.Name) || isBenchmarkNet(v4) {
+				tunnelIPs = append(tunnelIPs, v4.String())
+			} else {
+				primaryIPs = append(primaryIPs, v4.String())
+			}
 		}
 	}
-	return ips
+	return primaryIPs, tunnelIPs
 }
 
 func isIgnoredInterface(name string) bool {
@@ -234,4 +260,24 @@ func isIgnoredInterface(name string) bool {
 		}
 	}
 	return false
+}
+
+func isTunnelInterface(name string) bool {
+	lower := strings.ToLower(name)
+	if lower == "meta" {
+		return true
+	}
+	prefixes := []string{"tun", "utun", "wg", "tailscale", "zt", "vp"}
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBenchmarkNet checks RFC 2544 (198.18.0.0/15), commonly used by proxy TUN drivers (e.g. Mihomo/Clash Meta).
+func isBenchmarkNet(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
 }

@@ -56,13 +56,16 @@ type Store interface {
 	ListNodes() []NodeRecord
 	UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) error
 	UpdateHost(nodeID string, host protocol.HostSummary) error
+	SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error
+	GetTopologyReport(nodeID string) (*protocol.NodeTopologyReport, bool)
 	SetNodeStatus(nodeID string, status graph.NodeStatus) error
 	MarkOfflineIfExpired(cutoff time.Time) []string
 }
 
 type persistedState struct {
-	Nodes  map[string]*NodeRecord  `json:"nodes"`
-	Tokens map[string]*TokenRecord `json:"tokens"`
+	Nodes      map[string]*NodeRecord                  `json:"nodes"`
+	Tokens     map[string]*TokenRecord                 `json:"tokens"`
+	Topologies map[string]*protocol.NodeTopologyReport `json:"topologies,omitempty"`
 }
 
 // FileStore implements Store with in-memory locking and atomic JSON file persistence.
@@ -77,8 +80,9 @@ type FileStore struct {
 func NewFileStore(dataDir string) (*FileStore, error) {
 	fs := &FileStore{
 		state: persistedState{
-			Nodes:  make(map[string]*NodeRecord),
-			Tokens: make(map[string]*TokenRecord),
+			Nodes:      make(map[string]*NodeRecord),
+			Tokens:     make(map[string]*TokenRecord),
+			Topologies: make(map[string]*protocol.NodeTopologyReport),
 		},
 	}
 	if dataDir == "" {
@@ -107,6 +111,9 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 	}
 	if fs.state.Tokens == nil {
 		fs.state.Tokens = make(map[string]*TokenRecord)
+	}
+	if fs.state.Topologies == nil {
+		fs.state.Topologies = make(map[string]*protocol.NodeTopologyReport)
 	}
 	return fs, nil
 }
@@ -271,6 +278,35 @@ func (s *FileStore) UpdateHost(nodeID string, host protocol.HostSummary) error {
 	rec.Host = host
 	rec.LastSeen = time.Now().UTC()
 	return s.persistLocked()
+}
+
+// SaveTopologyReport stores the latest hardware and virtualization topology report for nodeID.
+func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.state.Nodes[nodeID]
+	if !ok {
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	report.NodeID = nodeID
+	copyRep := report
+	s.state.Topologies[nodeID] = &copyRep
+	rec.LastSeen = time.Now().UTC()
+	return s.persistLocked()
+}
+
+// GetTopologyReport returns the latest stored NodeTopologyReport for nodeID.
+func (s *FileStore) GetTopologyReport(nodeID string) (*protocol.NodeTopologyReport, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rep, ok := s.state.Topologies[nodeID]
+	if !ok {
+		return nil, false
+	}
+	copyRep := *rep
+	return &copyRep, true
 }
 
 // SetNodeStatus updates the connectivity state of a node.
