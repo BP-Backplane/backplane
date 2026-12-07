@@ -1,0 +1,19 @@
+# Binaries & build outputs
+/bin/
+/dist/
+*.exe
+*.out
+coverage.out
+
+# Runtime data & state
+/data/
+*.db
+*.db-journal
+*.sqlite
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
