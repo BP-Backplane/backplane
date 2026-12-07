@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Lightbulb, RefreshCw, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Cpu, Disc3, Lightbulb, RefreshCw, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
+import { NodeRaidView } from "./NodeRaidView";
 import { NodeSensorsView } from "./NodeSensorsView";
 
-export type NodeTab = "topology" | "sensors" | "kernel";
+export type NodeTab = "topology" | "sensors" | "raid" | "kernel";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -19,7 +20,7 @@ interface NodeWorkspaceProps {
 
 function readTabFromURL(): NodeTab {
   const t = new URLSearchParams(window.location.search).get("tab");
-  if (t === "sensors" || t === "kernel" || t === "topology") {
+  if (t === "sensors" || t === "raid" || t === "kernel" || t === "topology") {
     return t;
   }
   return "topology";
@@ -70,7 +71,10 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
   };
 
   const sensorCount = (topo.sensors?.length ?? 0) + (topo.gpu_metrics?.length ?? 0);
+  const raidArrays = topo.raid_arrays ?? [];
+  const hasRaid = raidArrays.length > 0;
   const kernelAlertCount = topo.kernel_alerts?.length ?? 0;
+  const effectiveTab: NodeTab = activeTab === "raid" && !hasRaid ? "topology" : activeTab;
 
   return (
     <div className="space-y-4">
@@ -142,20 +146,29 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         {/* Sub-view navigation bar */}
         <nav className="-mb-px flex items-center gap-1 overflow-x-auto border-t border-zinc-800/80 pt-1.5" aria-label="主机视图导航">
           <TabButton
-            active={activeTab === "topology"}
+            active={effectiveTab === "topology"}
             icon={<Cpu className="h-3.5 w-3.5" />}
             label="硬件拓扑"
             onClick={() => switchTab("topology")}
           />
           <TabButton
-            active={activeTab === "sensors"}
+            active={effectiveTab === "sensors"}
             icon={<Thermometer className="h-3.5 w-3.5" />}
             label="传感器"
             badge={sensorCount > 0 ? String(sensorCount) : undefined}
             onClick={() => switchTab("sensors")}
           />
+          {hasRaid && (
+            <TabButton
+              active={effectiveTab === "raid"}
+              icon={<Disc3 className="h-3.5 w-3.5" />}
+              label="RAID 阵列"
+              badge={String(raidArrays.length)}
+              onClick={() => switchTab("raid")}
+            />
+          )}
           <TabButton
-            active={activeTab === "kernel"}
+            active={effectiveTab === "kernel"}
             icon={<Terminal className="h-3.5 w-3.5" />}
             label="内核日志"
             badge={kernelAlertCount > 0 ? String(kernelAlertCount) : undefined}
@@ -166,9 +179,11 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       </div>
 
       {/* Active sub-view */}
-      {activeTab === "sensors" ? (
+      {effectiveTab === "sensors" ? (
         <NodeSensorsView topo={topo} />
-      ) : activeTab === "kernel" ? (
+      ) : effectiveTab === "raid" ? (
+        <NodeRaidView arrays={raidArrays} />
+      ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
       ) : (
         <HardwareTwinCanvas

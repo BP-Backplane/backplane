@@ -211,6 +211,34 @@ export interface DmesgEntry {
   message: string;
 }
 
+export interface RAIDMember {
+  slot?: string;
+  device: string;
+  role?: string;
+  state: string;
+}
+
+export interface RAIDArray {
+  device: string;
+  name?: string;
+  kind: string;
+  level: string;
+  state: string;
+  size_text?: string;
+  used_text?: string;
+  chunk_size?: string;
+  layout?: string;
+  uuid?: string;
+  total_disks: number;
+  active_disks: number;
+  working_disks?: number;
+  failed_disks?: number;
+  spare_disks?: number;
+  sync_action?: string;
+  sync_progress?: number;
+  members?: RAIDMember[];
+}
+
 export interface NodeTopologyResponse {
   node_id: string;
   collected_at_unix: number;
@@ -221,6 +249,7 @@ export interface NodeTopologyResponse {
   listening_ports?: PortBinding[];
   gpu_metrics?: GPUDynamicMetric[];
   kernel_alerts?: string[];
+  raid_arrays?: RAIDArray[];
   layout?: Record<string, NodeLayoutOverride>;
 }
 
