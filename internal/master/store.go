@@ -18,6 +18,14 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
+const maxStatusBuckets = 24
+
+// StatusBucket records whether a node was healthy during a 1-minute UTC slot.
+type StatusBucket struct {
+	MinuteUnix int64 `json:"m"`
+	Up         bool  `json:"up"`
+}
+
 // NodeRecord stores persisted node identity, hardware summary, and latest liveness state.
 type NodeRecord struct {
 	ID            string                    `json:"id"`
@@ -26,6 +34,7 @@ type NodeRecord struct {
 	AgentVersion  string                    `json:"agent_version"`
 	Host          protocol.HostSummary      `json:"host"`
 	LastHeartbeat protocol.HeartbeatPayload `json:"last_heartbeat,omitempty"`
+	StatusHistory []StatusBucket            `json:"status_history,omitempty"`
 	LastSeen      time.Time                 `json:"last_seen"`
 	CreatedAt     time.Time                 `json:"created_at"`
 }
@@ -34,6 +43,9 @@ type NodeRecord struct {
 func (n *NodeRecord) PublicView() NodeRecord {
 	copyRec := *n
 	copyRec.Secret = ""
+	if len(n.StatusHistory) > 0 {
+		copyRec.StatusHistory = append([]StatusBucket(nil), n.StatusHistory...)
+	}
 	return copyRec
 }
 
@@ -235,6 +247,9 @@ func (s *FileStore) GetNode(id string) (*NodeRecord, bool) {
 		return nil, false
 	}
 	copyRec := *rec
+	if len(rec.StatusHistory) > 0 {
+		copyRec.StatusHistory = append([]StatusBucket(nil), rec.StatusHistory...)
+	}
 	return &copyRec, true
 }
 
@@ -272,15 +287,20 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	if !ok {
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
+	now := time.Now().UTC()
 	rec.Status = graph.StatusOnline
 	rec.LastHeartbeat = hb
-	rec.LastSeen = time.Now().UTC()
+	rec.LastSeen = now
 	rec.Host.UptimeSec = hb.UptimeSec
 	rec.Host.MemUsedBytes = hb.MemUsedBytes
 	if hb.StorageTotalBytes > 0 {
 		rec.Host.StorageTotalBytes = hb.StorageTotalBytes
 		rec.Host.StorageUsedBytes = hb.StorageUsedBytes
 	}
+	if len(hb.StoragePartitions) > 0 {
+		rec.Host.StoragePartitions = hb.StoragePartitions
+	}
+	recordStatusBucketLocked(rec, now, true)
 	return s.persistLocked()
 }
 
@@ -369,25 +389,63 @@ func (s *FileStore) SetNodeStatus(nodeID string, status graph.NodeStatus) error 
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	rec.Status = status
+	recordStatusBucketLocked(rec, time.Now().UTC(), status == graph.StatusOnline)
 	return s.persistLocked()
 }
 
-// MarkOfflineIfExpired transitions online nodes whose LastSeen precedes cutoff to offline.
+// MarkOfflineIfExpired transitions online nodes whose LastSeen precedes cutoff to offline,
+// and advances minute-level status buckets for offline nodes.
 func (s *FileStore) MarkOfflineIfExpired(cutoff time.Time) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UTC()
 	var expired []string
+	changed := false
 	for id, rec := range s.state.Nodes {
 		if rec.Status == graph.StatusOnline && rec.LastSeen.Before(cutoff) {
 			rec.Status = graph.StatusOffline
 			expired = append(expired, id)
+			if recordStatusBucketLocked(rec, now, false) {
+				changed = true
+			}
+		} else if rec.Status == graph.StatusOffline || rec.Status == graph.StatusUnreachable {
+			if recordStatusBucketLocked(rec, now, false) {
+				changed = true
+			}
 		}
 	}
-	if len(expired) > 0 {
+	if len(expired) > 0 || changed {
 		_ = s.persistLocked()
 	}
 	return expired
+}
+
+func recordStatusBucketLocked(rec *NodeRecord, ts time.Time, up bool) bool {
+	minUnix := ts.UTC().Unix() - (ts.UTC().Unix() % 60)
+	n := len(rec.StatusHistory)
+	if n > 0 {
+		last := &rec.StatusHistory[n-1]
+		if last.MinuteUnix == minUnix {
+			if last.Up != up {
+				last.Up = up
+				return true
+			}
+			return false
+		}
+		if last.MinuteUnix > minUnix {
+			return false
+		}
+	}
+	rec.StatusHistory = append(rec.StatusHistory, StatusBucket{
+		MinuteUnix: minUnix,
+		Up:         up,
+	})
+	if len(rec.StatusHistory) > maxStatusBuckets {
+		start := len(rec.StatusHistory) - maxStatusBuckets
+		rec.StatusHistory = append([]StatusBucket(nil), rec.StatusHistory[start:]...)
+	}
+	return true
 }
 
 func (s *FileStore) persistLocked() error {

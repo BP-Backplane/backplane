@@ -277,6 +277,42 @@ func TestClusterSummaryAggregation(t *testing.T) {
 	}
 }
 
+func TestNodeStatusHistoryRecording(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "n1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now().UTC().Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	if err := store.UpdateHeartbeat("n1", protocol.HeartbeatPayload{NodeID: "n1", LatencyMs: 0.45}); err != nil {
+		t.Fatalf("UpdateHeartbeat: %v", err)
+	}
+	rec, ok := store.GetNode("n1")
+	if !ok || len(rec.StatusHistory) != 1 || !rec.StatusHistory[0].Up {
+		t.Fatalf("expected 1 online bucket, got %+v", rec)
+	}
+
+	if err := store.SetNodeStatus("n1", graph.StatusOffline); err != nil {
+		t.Fatalf("SetNodeStatus: %v", err)
+	}
+	rec2, _ := store.GetNode("n1")
+	if len(rec2.StatusHistory) != 1 || rec2.StatusHistory[0].Up {
+		t.Fatalf("expected offline transition to flip current minute bucket to false, got %+v", rec2.StatusHistory)
+	}
+	if err := store.UpdateHeartbeat("n1", protocol.HeartbeatPayload{NodeID: "n1"}); err != nil {
+		t.Fatalf("UpdateHeartbeat recovery: %v", err)
+	}
+	rec3, _ := store.GetNode("n1")
+	if len(rec3.StatusHistory) != 1 || !rec3.StatusHistory[0].Up {
+		t.Fatalf("expected immediate reconnect heartbeat to recover current minute bucket, got %+v", rec3.StatusHistory)
+	}
+}
+
 func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, timeout time.Duration) string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

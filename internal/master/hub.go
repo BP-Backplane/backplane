@@ -227,6 +227,9 @@ func (h *Hub) StartReaper(ctx context.Context, timeout time.Duration) {
 			expired := h.store.MarkOfflineIfExpired(cutoff)
 			for _, id := range expired {
 				h.logger.Printf("node marked offline (heartbeat timeout): node_id=%s", id)
+				if h.events != nil {
+					h.events.Publish("node_offline", id, nil)
+				}
 			}
 		}
 	}
