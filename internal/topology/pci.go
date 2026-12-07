@@ -44,13 +44,22 @@ type PCIeSlot struct {
 
 // DIMMSlot represents a memory slot (populated or empty) from SMBIOS Type 17.
 type DIMMSlot struct {
-	Locator         string `json:"locator"`
-	BankLocator     string `json:"bank_locator,omitempty"`
-	Size            string `json:"size"`
-	Type            string `json:"type,omitempty"`
-	Speed           string `json:"speed,omitempty"`
-	ConfiguredSpeed string `json:"configured_speed,omitempty"`
-	Populated       bool   `json:"populated"`
+	Locator          string `json:"locator"`
+	BankLocator      string `json:"bank_locator,omitempty"`
+	Size             string `json:"size"`
+	Type             string `json:"type,omitempty"`
+	Speed            string `json:"speed,omitempty"`
+	ConfiguredSpeed  string `json:"configured_speed,omitempty"`
+	Manufacturer     string `json:"manufacturer,omitempty"`
+	PartNumber       string `json:"part_number,omitempty"`
+	SerialNumber     string `json:"serial_number,omitempty"`
+	MemoryTechnology string `json:"memory_technology,omitempty"`
+	NonVolatileSize  string `json:"non_volatile_size,omitempty"`
+	VolatileSize     string `json:"volatile_size,omitempty"`
+	OperatingMode    string `json:"operating_mode,omitempty"`
+	FormFactor       string `json:"form_factor,omitempty"`
+	IsPMem           bool   `json:"is_pmem,omitempty"`
+	Populated        bool   `json:"populated"`
 }
 
 var bdfPattern = regexp.MustCompile(`^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
@@ -242,6 +251,14 @@ func ParseDMIDIMMs(output string) []DIMMSlot {
 		if cur != nil && cur.Locator != "" {
 			lowerSize := strings.ToLower(cur.Size)
 			cur.Populated = cur.Size != "" && !strings.Contains(lowerSize, "no module")
+			lowerType := strings.ToLower(cur.Type)
+			lowerTech := strings.ToLower(cur.MemoryTechnology)
+			lowerNV := strings.ToLower(cur.NonVolatileSize)
+			cur.IsPMem = cur.Populated && (strings.Contains(lowerType, "non-volatile") ||
+				strings.Contains(lowerType, "nvdimm") ||
+				strings.Contains(lowerTech, "persistent") ||
+				strings.Contains(lowerTech, "nvdimm") ||
+				(lowerNV != "" && lowerNV != "none" && lowerNV != "unknown" && !strings.HasPrefix(lowerNV, "0 ")))
 			dimms = append(dimms, *cur)
 		}
 		cur = nil
@@ -275,6 +292,22 @@ func ParseDMIDIMMs(output string) []DIMMSlot {
 			cur.Speed = val
 		case "Configured Memory Speed":
 			cur.ConfiguredSpeed = val
+		case "Manufacturer":
+			cur.Manufacturer = val
+		case "Part Number":
+			cur.PartNumber = val
+		case "Serial Number":
+			cur.SerialNumber = val
+		case "Memory Technology":
+			cur.MemoryTechnology = val
+		case "Non-volatile Size":
+			cur.NonVolatileSize = val
+		case "Volatile Size":
+			cur.VolatileSize = val
+		case "Operating Mode Capability":
+			cur.OperatingMode = val
+		case "Form Factor":
+			cur.FormFactor = val
 		}
 	}
 	flush()

@@ -18,18 +18,24 @@ import (
 // Hub tracks active Yamux agent sessions and processes control stream messages.
 type Hub struct {
 	store    Store
+	events   *EventBroadcaster
 	logger   *log.Logger
 	mu       sync.RWMutex
 	sessions map[string]*yamux.Session
 }
 
-// NewHub creates a Hub backed by store.
-func NewHub(store Store, logger *log.Logger) *Hub {
+// NewHub creates a Hub backed by store and optional EventBroadcaster.
+func NewHub(store Store, logger *log.Logger, events ...*EventBroadcaster) *Hub {
 	if logger == nil {
 		logger = log.Default()
 	}
+	var eb *EventBroadcaster
+	if len(events) > 0 {
+		eb = events[0]
+	}
 	return &Hub{
 		store:    store,
+		events:   eb,
 		logger:   logger,
 		sessions: make(map[string]*yamux.Session),
 	}
@@ -52,6 +58,7 @@ func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
 	h.mu.Unlock()
 
 	_ = h.store.SetNodeStatus(nodeID, graph.StatusOnline)
+	h.events.Publish("node_online", nodeID, nil)
 	h.logger.Printf("agent connected: node_id=%s", nodeID)
 
 	defer func() {
@@ -59,6 +66,7 @@ func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
 		if cur, ok := h.sessions[nodeID]; ok && cur == session {
 			delete(h.sessions, nodeID)
 			_ = h.store.SetNodeStatus(nodeID, graph.StatusOffline)
+			h.events.Publish("node_offline", nodeID, nil)
 		}
 		h.mu.Unlock()
 		_ = session.Close()
@@ -101,6 +109,7 @@ func (h *Hub) handleControlStream(nodeID string, stream io.ReadWriteCloser) {
 				h.sendError(stream, frame.Seq, err.Error())
 				continue
 			}
+			h.events.Publish("heartbeat", nodeID, hb)
 			h.sendAck(stream, frame.Seq)
 
 		case protocol.FrameHostUpdate:
@@ -113,6 +122,7 @@ func (h *Hub) handleControlStream(nodeID string, stream io.ReadWriteCloser) {
 				h.sendError(stream, frame.Seq, err.Error())
 				continue
 			}
+			h.events.Publish("host_updated", nodeID, host)
 			h.sendAck(stream, frame.Seq)
 
 		case protocol.FrameTopologyReport:
@@ -129,6 +139,7 @@ func (h *Hub) handleControlStream(nodeID string, stream io.ReadWriteCloser) {
 				h.sendError(stream, frame.Seq, err.Error())
 				continue
 			}
+			h.events.Publish("topology_updated", nodeID, map[string]any{"topology_hash": rep.TopologyHash})
 			h.sendAck(stream, frame.Seq)
 
 		default:

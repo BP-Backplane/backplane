@@ -45,7 +45,14 @@ type TokenRecord struct {
 	ExpiresAt time.Time `json:"expires_at,omitempty"`
 }
 
-// Store abstracts node and enrollment-token persistence for Master.
+// NodeLayoutOverride stores user-customized canvas coordinates or silkscreen labels for a topology item.
+type NodeLayoutOverride struct {
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Label string  `json:"label,omitempty"`
+}
+
+// Store abstracts node, topology, layout, and enrollment-token persistence for Master.
 type Store interface {
 	EnsureInitialToken(preferred string, reusable bool) (string, error)
 	CreateToken(reusable bool, ttl time.Duration) (string, error)
@@ -58,14 +65,17 @@ type Store interface {
 	UpdateHost(nodeID string, host protocol.HostSummary) error
 	SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error
 	GetTopologyReport(nodeID string) (*protocol.NodeTopologyReport, bool)
+	SaveNodeLayout(nodeID string, layout map[string]NodeLayoutOverride) error
+	GetNodeLayout(nodeID string) map[string]NodeLayoutOverride
 	SetNodeStatus(nodeID string, status graph.NodeStatus) error
 	MarkOfflineIfExpired(cutoff time.Time) []string
 }
 
 type persistedState struct {
-	Nodes      map[string]*NodeRecord                  `json:"nodes"`
-	Tokens     map[string]*TokenRecord                 `json:"tokens"`
-	Topologies map[string]*protocol.NodeTopologyReport `json:"topologies,omitempty"`
+	Nodes      map[string]*NodeRecord                   `json:"nodes"`
+	Tokens     map[string]*TokenRecord                  `json:"tokens"`
+	Topologies map[string]*protocol.NodeTopologyReport    `json:"topologies,omitempty"`
+	Layouts    map[string]map[string]NodeLayoutOverride `json:"layouts,omitempty"`
 }
 
 // FileStore implements Store with in-memory locking and atomic JSON file persistence.
@@ -83,6 +93,7 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 			Nodes:      make(map[string]*NodeRecord),
 			Tokens:     make(map[string]*TokenRecord),
 			Topologies: make(map[string]*protocol.NodeTopologyReport),
+			Layouts:    make(map[string]map[string]NodeLayoutOverride),
 		},
 	}
 	if dataDir == "" {
@@ -114,6 +125,9 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 	}
 	if fs.state.Topologies == nil {
 		fs.state.Topologies = make(map[string]*protocol.NodeTopologyReport)
+	}
+	if fs.state.Layouts == nil {
+		fs.state.Layouts = make(map[string]map[string]NodeLayoutOverride)
 	}
 	return fs, nil
 }
@@ -307,6 +321,38 @@ func (s *FileStore) GetTopologyReport(nodeID string) (*protocol.NodeTopologyRepo
 	}
 	copyRep := *rep
 	return &copyRep, true
+}
+
+// SaveNodeLayout persists user-edited canvas coordinates and silkscreen labels for a node.
+func (s *FileStore) SaveNodeLayout(nodeID string, layout map[string]NodeLayoutOverride) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.state.Nodes[nodeID]; !ok {
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	copyMap := make(map[string]NodeLayoutOverride, len(layout))
+	for k, v := range layout {
+		copyMap[k] = v
+	}
+	s.state.Layouts[nodeID] = copyMap
+	return s.persistLocked()
+}
+
+// GetNodeLayout returns any saved canvas overrides for nodeID.
+func (s *FileStore) GetNodeLayout(nodeID string) map[string]NodeLayoutOverride {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	src := s.state.Layouts[nodeID]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]NodeLayoutOverride, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // SetNodeStatus updates the connectivity state of a node.

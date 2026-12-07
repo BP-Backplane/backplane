@@ -202,18 +202,43 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		if !dimm.Populated {
 			status = graph.StatusUnknown
 		}
+		dimmMeta := map[string]any{
+			"size":             dimm.Size,
+			"type":             dimm.Type,
+			"speed":            dimm.Speed,
+			"configured_speed": dimm.ConfiguredSpeed,
+			"populated":        dimm.Populated,
+		}
+		if dimm.Manufacturer != "" && dimm.Manufacturer != "NO DIMM" {
+			dimmMeta["manufacturer"] = dimm.Manufacturer
+		}
+		if dimm.PartNumber != "" && dimm.PartNumber != "NO DIMM" {
+			dimmMeta["part_number"] = dimm.PartNumber
+		}
+		if dimm.SerialNumber != "" && dimm.SerialNumber != "NO DIMM" {
+			dimmMeta["serial_number"] = dimm.SerialNumber
+		}
+		if dimm.MemoryTechnology != "" {
+			dimmMeta["memory_technology"] = dimm.MemoryTechnology
+		}
+		if dimm.NonVolatileSize != "" && dimm.NonVolatileSize != "None" {
+			dimmMeta["non_volatile_size"] = dimm.NonVolatileSize
+		}
+		if dimm.VolatileSize != "" && dimm.VolatileSize != "None" {
+			dimmMeta["volatile_size"] = dimm.VolatileSize
+		}
+		if dimm.OperatingMode != "" {
+			dimmMeta["operating_mode"] = dimm.OperatingMode
+		}
+		if dimm.IsPMem {
+			dimmMeta["is_pmem"] = true
+		}
 		g.Nodes = append(g.Nodes, graph.Node{
-			ID:     dimmID,
-			Kind:   graph.KindDIMMSlot,
-			Name:   dimm.Locator,
-			Status: status,
-			Metadata: map[string]any{
-				"size":             dimm.Size,
-				"type":             dimm.Type,
-				"speed":            dimm.Speed,
-				"configured_speed": dimm.ConfiguredSpeed,
-				"populated":        dimm.Populated,
-			},
+			ID:       dimmID,
+			Kind:     graph.KindDIMMSlot,
+			Name:     dimm.Locator,
+			Status:   status,
+			Metadata: dimmMeta,
 		})
 		g.Edges = append(g.Edges, graph.Edge{
 			ID:       fmt.Sprintf("e:%s->%s", nodeID, dimmID),
