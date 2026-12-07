@@ -305,6 +305,7 @@ func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
 		StoragePartitions: stats.StoragePartitions,
 		NetRxBps:          stats.NetRxBps,
 		NetTxBps:          stats.NetTxBps,
+		NetInterfaces:     stats.NetInterfaces,
 		LatencyMs:         c.currentLatencyMs(),
 		Load1:             stats.Load1,
 		Load5:             stats.Load5,

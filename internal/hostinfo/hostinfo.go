@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type RuntimeStats struct {
 	StoragePartitions []protocol.StoragePartition
 	NetRxBps          float64
 	NetTxBps          float64
+	NetInterfaces     []protocol.InterfaceThroughput
 	Load1             float64
 	Load5             float64
 	Load15            float64
@@ -39,14 +41,13 @@ type MountEntry struct {
 }
 
 var (
-	sampleMu       sync.Mutex
-	hasPrevCPU     bool
-	prevCPUTotal   uint64
-	prevCPUIdle    uint64
-	hasPrevNet     bool
-	prevNetAt      time.Time
-	prevNetRxBytes uint64
-	prevNetTxBytes uint64
+	sampleMu        sync.Mutex
+	hasPrevCPU      bool
+	prevCPUTotal    uint64
+	prevCPUIdle     uint64
+	hasPrevNet      bool
+	prevNetAt       time.Time
+	prevNetPerIface map[string][2]uint64
 )
 
 // CollectSummary gathers static and baseline dynamic host attributes.
@@ -92,7 +93,7 @@ func CollectSummary() protocol.HostSummary {
 
 	// Warm up CPU and network byte baselines so the next tick produces an accurate delta.
 	_ = sampleCPUUsagePct()
-	_, _ = sampleNetThroughputBps()
+	_, _, _ = sampleNetThroughputBps()
 
 	summary.DMI = collectLinuxDMI()
 	summary.Virtualization = detectVirtualization()
@@ -119,7 +120,7 @@ func CollectRuntimeStats() RuntimeStats {
 	}
 	stats.CPUUsagePct = sampleCPUUsagePct()
 	stats.StorageTotalBytes, stats.StorageUsedBytes, stats.StoragePartitions = collectStorageUsage()
-	stats.NetRxBps, stats.NetTxBps = sampleNetThroughputBps()
+	stats.NetRxBps, stats.NetTxBps, stats.NetInterfaces = sampleNetThroughputBps()
 	return stats
 }
 
@@ -360,49 +361,123 @@ func sampleCPUUsagePct() float64 {
 	return math.Round(pct*10) / 10
 }
 
-func sampleNetThroughputBps() (rxBps, txBps float64) {
+func sampleNetThroughputBps() (rxBps, txBps float64, perIface []protocol.InterfaceThroughput) {
 	raw, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
-		return 0, 0
+		return 0, 0, nil
 	}
 	counters := ParseProcNetDev(string(raw))
 	if len(counters) == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 
 	physIfaces := detectPhysicalNetIfaces()
-	var totalRx, totalTx uint64
+	currCounters := make(map[string][2]uint64)
 	for iface, pair := range counters {
 		if !IsCountedNetInterface(iface, physIfaces) {
 			continue
 		}
-		totalRx += pair[0]
-		totalTx += pair[1]
+		currCounters[iface] = pair
 	}
 
 	now := time.Now()
 	sampleMu.Lock()
-	defer sampleMu.Unlock()
 	if !hasPrevNet {
 		hasPrevNet = true
 		prevNetAt = now
-		prevNetRxBytes = totalRx
-		prevNetTxBytes = totalTx
-		return 0, 0
+		prevNetPerIface = currCounters
+		sampleMu.Unlock()
+		return 0, 0, nil
 	}
 	dt := now.Sub(prevNetAt).Seconds()
-	prevRx := prevNetRxBytes
-	prevTx := prevNetTxBytes
+	prevMap := prevNetPerIface
 	prevNetAt = now
-	prevNetRxBytes = totalRx
-	prevNetTxBytes = totalTx
+	prevNetPerIface = currCounters
+	sampleMu.Unlock()
 
-	if dt <= 0.1 || totalRx < prevRx || totalTx < prevTx {
-		return 0, 0
+	if dt <= 0.1 {
+		return 0, 0, nil
 	}
-	rxBps = math.Round(float64(totalRx-prevRx) / dt)
-	txBps = math.Round(float64(totalTx-prevTx) / dt)
-	return rxBps, txBps
+
+	ifaceIPMap, ifaceUpMap := collectIfaceIPv4Map()
+	for iface, pair := range currCounters {
+		prevPair, ok := prevMap[iface]
+		var ifRx, ifTx float64
+		if ok && pair[0] >= prevPair[0] && pair[1] >= prevPair[1] {
+			ifRx = math.Round(float64(pair[0]-prevPair[0]) / dt)
+			ifTx = math.Round(float64(pair[1]-prevPair[1]) / dt)
+			rxBps += ifRx
+			txBps += ifTx
+		}
+
+		ips := ifaceIPMap[iface]
+		masterName := ""
+		if target, err := os.Readlink(filepath.Join("/sys/class/net", iface, "master")); err == nil {
+			masterName = filepath.Base(target)
+		}
+		if len(ips) == 0 && masterName != "" {
+			ips = ifaceIPMap[masterName]
+		}
+		operState := strings.ToLower(readTrimmed(filepath.Join("/sys/class/net", iface, "operstate")))
+		isLinkUp := operState == "up" || (operState == "" && ifaceUpMap[iface])
+		if !isLinkUp && len(ips) == 0 && ifRx == 0 && ifTx == 0 {
+			continue
+		}
+		perIface = append(perIface, protocol.InterfaceThroughput{
+			Name:   iface,
+			Master: masterName,
+			IPs:    ips,
+			RxBps:  ifRx,
+			TxBps:  ifTx,
+		})
+	}
+
+	sort.Slice(perIface, func(i, j int) bool {
+		hasIPi := len(perIface[i].IPs) > 0
+		hasIPj := len(perIface[j].IPs) > 0
+		if hasIPi != hasIPj {
+			return hasIPi
+		}
+		if hasIPi && perIface[i].IPs[0] != perIface[j].IPs[0] {
+			return perIface[i].IPs[0] < perIface[j].IPs[0]
+		}
+		return perIface[i].Name < perIface[j].Name
+	})
+
+	return rxBps, txBps, perIface
+}
+
+func collectIfaceIPv4Map() (map[string][]string, map[string]bool) {
+	ips := make(map[string][]string)
+	up := make(map[string]bool)
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ips, up
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if iface.Flags&net.FlagUp != 0 {
+			up[iface.Name] = true
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || isBenchmarkNet(v4) {
+				continue
+			}
+			ips[iface.Name] = append(ips[iface.Name], v4.String())
+		}
+	}
+	return ips, up
 }
 
 func detectPhysicalNetIfaces() map[string]bool {

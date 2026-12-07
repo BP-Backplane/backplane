@@ -148,22 +148,32 @@ type EnrollResponse struct {
 	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
 }
 
+// InterfaceThroughput captures per-NIC RX/TX rates and resolved IPv4 addresses.
+type InterfaceThroughput struct {
+	Name   string   `json:"name"`
+	Master string   `json:"master,omitempty"`
+	IPs    []string `json:"ips,omitempty"`
+	RxBps  float64  `json:"rx_bps"`
+	TxBps  float64  `json:"tx_bps"`
+}
+
 // HeartbeatPayload is emitted periodically by an agent over the control stream.
 type HeartbeatPayload struct {
-	NodeID            string             `json:"node_id"`
-	TimestampUnix     int64              `json:"timestamp_unix"`
-	UptimeSec         uint64             `json:"uptime_sec"`
-	MemUsedBytes      uint64             `json:"mem_used_bytes"`
-	CPUUsagePct       float64            `json:"cpu_usage_pct,omitempty"`
-	StorageTotalBytes uint64             `json:"storage_total_bytes,omitempty"`
-	StorageUsedBytes  uint64             `json:"storage_used_bytes,omitempty"`
-	StoragePartitions []StoragePartition `json:"storage_partitions,omitempty"`
-	NetRxBps          float64            `json:"net_rx_bps,omitempty"`
-	NetTxBps          float64            `json:"net_tx_bps,omitempty"`
-	LatencyMs         float64            `json:"latency_ms,omitempty"`
-	Load1             float64            `json:"load1"`
-	Load5             float64            `json:"load5"`
-	Load15            float64            `json:"load15"`
+	NodeID            string                `json:"node_id"`
+	TimestampUnix     int64                 `json:"timestamp_unix"`
+	UptimeSec         uint64                `json:"uptime_sec"`
+	MemUsedBytes      uint64                `json:"mem_used_bytes"`
+	CPUUsagePct       float64               `json:"cpu_usage_pct,omitempty"`
+	StorageTotalBytes uint64                `json:"storage_total_bytes,omitempty"`
+	StorageUsedBytes  uint64                `json:"storage_used_bytes,omitempty"`
+	StoragePartitions []StoragePartition    `json:"storage_partitions,omitempty"`
+	NetRxBps          float64               `json:"net_rx_bps,omitempty"`
+	NetTxBps          float64               `json:"net_tx_bps,omitempty"`
+	NetInterfaces     []InterfaceThroughput `json:"net_interfaces,omitempty"`
+	LatencyMs         float64               `json:"latency_ms,omitempty"`
+	Load1             float64               `json:"load1"`
+	Load5             float64               `json:"load5"`
+	Load15            float64               `json:"load15"`
 }
 
 // CommandRequest is pushed from Master to an Agent over a dedicated Yamux stream.
