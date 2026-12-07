@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Cpu, HardDrive, MemoryStick, Network, Server, Sparkles } from "lucide-react";
+import { Cpu, HardDrive, MemoryStick, Network, Server } from "lucide-react";
 import type { NodeRecord } from "../types/backplane";
 import { computeNodeHeatScore, formatBytes, formatUptime, heatToColor } from "../utils/thermal";
 
@@ -20,30 +20,21 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
   return (
     <div className="space-y-6">
       {/* KPI summary strip */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <StatCard
           icon={<Server className="h-4 w-4 text-zinc-400" />}
           label="集群节点"
           value={`${onlineCount} / ${nodes.length}`}
-          sub={onlineCount === nodes.length ? "全部在线" : `${nodes.length - onlineCount} 离线`}
         />
         <StatCard
           icon={<Cpu className="h-4 w-4 text-zinc-400" />}
           label="总逻辑核心"
           value={`${totalCores}`}
-          sub={`${nodes.filter((n) => n.host.arch === "arm64").length} 台 ARM64`}
         />
         <StatCard
           icon={<MemoryStick className="h-4 w-4 text-zinc-400" />}
           label="总内存使用"
-          value={formatBytes(usedMem)}
-          sub={`共 ${formatBytes(totalMem)}`}
-        />
-        <StatCard
-          icon={<Sparkles className="h-4 w-4 text-zinc-400" />}
-          label="虚拟化平台"
-          value={`${nodes.filter((n) => n.host.virtualization?.platform === "pve").length} PVE`}
-          sub="支持物理/虚拟同图"
+          value={`${formatBytes(usedMem)} / ${formatBytes(totalMem)}`}
         />
       </div>
 
@@ -154,21 +145,18 @@ function StatCard({
   icon,
   label,
   value,
-  sub,
 }: {
   icon: React.ReactNode;
   label: string;
   value: string;
-  sub: string;
 }) {
   return (
-    <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-4 py-3">
+    <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-4 py-3.5">
       <div className="flex items-center justify-between text-xs text-zinc-400">
         <span>{label}</span>
         {icon}
       </div>
       <div className="mt-1.5 text-xl font-semibold tracking-tight text-zinc-100 tabular-nums">{value}</div>
-      <div className="mt-0.5 text-[11px] text-zinc-500">{sub}</div>
     </div>
   );
 }
