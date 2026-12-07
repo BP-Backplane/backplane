@@ -17,6 +17,11 @@ stepping	: 7`
 	if got := ParseCPUModel(cpuinfo); got != "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz" {
 		t.Fatalf("unexpected CPUModel: %q", got)
 	}
+	lscpuArm := `Architecture:                         aarch64
+Model name:                           Kunpeng-920`
+	if got := ParseCPUModel(lscpuArm); got != "Kunpeng-920" {
+		t.Fatalf("unexpected ARM64 lscpu CPUModel: %q", got)
+	}
 
 	meminfo := `MemTotal:       16384000 kB
 MemFree:         2000000 kB

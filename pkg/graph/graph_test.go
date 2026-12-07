@@ -54,3 +54,17 @@ func TestTopologyGraphValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeBDF(t *testing.T) {
+	cases := map[string]string{
+		"00000000:1C:00.0": "0000:1c:00.0",
+		"0000:81:00.0":     "0000:81:00.0",
+		"34:00.0":          "0000:34:00.0",
+		"  ":               "",
+	}
+	for in, want := range cases {
+		if got := NormalizeBDF(in); got != want {
+			t.Fatalf("NormalizeBDF(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

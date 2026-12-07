@@ -14,6 +14,7 @@ import (
 	"git.itouc.cn/Backplane/backplane/internal/agent"
 	"git.itouc.cn/Backplane/backplane/internal/master"
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 type syncLogBuffer struct {
@@ -135,6 +136,9 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 		t.Fatalf("unexpected topology nodes: %+v", topo.Nodes)
 	}
 
+	// Verify /api/v1/nodes/{id}/topology receives the node's hardware subgraph.
+	waitForNodeTopology(t, ts.URL, nodeID, 3*time.Second)
+
 	// Disconnect agent and ensure Master transitions node to offline.
 	cancel1()
 	<-done1
@@ -182,4 +186,25 @@ func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, time
 	}
 	t.Fatalf("timed out waiting for node status %q", want)
 	return ""
+}
+
+func waitForNodeTopology(t *testing.T, baseURL, nodeID string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(baseURL + "/api/v1/nodes/" + nodeID + "/topology")
+		if err == nil {
+			var rep protocol.NodeTopologyReport
+			_ = json.NewDecoder(resp.Body).Decode(&rep)
+			resp.Body.Close()
+			if len(rep.Graph.Nodes) >= 2 && rep.TopologyHash != "" {
+				if err := rep.Graph.Validate(); err != nil {
+					t.Fatalf("reported node topology invalid: %v", err)
+				}
+				return
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for node %s topology report", nodeID)
 }
