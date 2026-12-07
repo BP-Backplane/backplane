@@ -409,10 +409,9 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                   </div>
                 </div>
 
-                <div className="mt-3 flex items-center justify-between border-t border-zinc-800/80 pt-2.5 text-[11px] text-zinc-400">
-                  <span className="flex items-center gap-1 truncate tabular-nums">
-                    <Network className="h-3 w-3 shrink-0" />
-                    {(node.host.primary_ips ?? []).join(", ") || "无物理 IP"}
+                <div className="mt-3 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5 text-[11px] text-zinc-400">
+                  <span className="truncate text-zinc-500" title={node.host.cpu_model || undefined}>
+                    {node.host.cpu_model || node.host.os_pretty || node.host.os}
                   </span>
                   <span className="flex shrink-0 items-center gap-1 tabular-nums text-zinc-500 group-hover:text-zinc-300">
                     <span
