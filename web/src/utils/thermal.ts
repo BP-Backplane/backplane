@@ -102,3 +102,35 @@ export function generateBlueprintIssueMarkdown(node: NodeRecord, topo: NodeTopol
     "_Generated automatically by Backplane (sensitive IPs, serials, and MACs omitted)._",
   ].join("\n");
 }
+
+/**
+ * Copies text safely over both HTTPS (`navigator.clipboard`) and plain HTTP (`execCommand`).
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(ta);
+  }
+  return ok;
+}

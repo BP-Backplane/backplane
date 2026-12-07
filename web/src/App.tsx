@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Layers } from "lucide-react";
 import { Toaster } from "sonner";
 import { ClusterOverview } from "./components/ClusterOverview";
+import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { HardwareTwinCanvas } from "./components/HardwareTwinCanvas";
 import type { MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
 
@@ -13,6 +14,7 @@ export function App() {
   const [selectedTopo, setSelectedTopo] = useState<NodeTopologyResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [lastEventTime, setLastEventTime] = useState<string | null>(null);
+  const [clusterTab, setClusterTab] = useState<"overview" | "topology">("overview");
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
 
   const selectNode = useCallback((id: string | null) => {
@@ -176,7 +178,37 @@ export function App() {
             }
           />
         ) : (
-          <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
+          <div className="space-y-4">
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setClusterTab("overview")}
+                className={
+                  clusterTab === "overview"
+                    ? "rounded-md bg-zinc-800 px-3 py-1.5 font-medium text-zinc-100"
+                    : "rounded-md px-3 py-1.5 text-zinc-400 hover:text-zinc-200"
+                }
+              >
+                节点概览
+              </button>
+              <button
+                type="button"
+                onClick={() => setClusterTab("topology")}
+                className={
+                  clusterTab === "topology"
+                    ? "rounded-md bg-zinc-800 px-3 py-1.5 font-medium text-zinc-100"
+                    : "rounded-md px-3 py-1.5 text-zinc-400 hover:text-zinc-200"
+                }
+              >
+                全网拓扑与探测
+              </button>
+            </div>
+            {clusterTab === "overview" ? (
+              <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
+            ) : (
+              <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
+            )}
+          </div>
         )}
       </main>
     </div>

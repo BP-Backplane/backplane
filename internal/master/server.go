@@ -2,6 +2,7 @@ package master
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
@@ -261,28 +262,67 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		Edges: []graph.Edge{},
 	}
 	seenNodeIDs := make(map[string]struct{}, len(nodes))
-	for _, n := range nodes {
-		if includeChildren {
+	seenEdgeIDs := make(map[string]struct{})
+	addNode := func(gn graph.Node) {
+		if _, dup := seenNodeIDs[gn.ID]; dup {
+			return
+		}
+		seenNodeIDs[gn.ID] = struct{}{}
+		topo.Nodes = append(topo.Nodes, gn)
+	}
+	addEdge := func(ge graph.Edge) {
+		if _, dup := seenEdgeIDs[ge.ID]; dup {
+			return
+		}
+		seenEdgeIDs[ge.ID] = struct{}{}
+		topo.Edges = append(topo.Edges, ge)
+	}
+
+	if includeChildren {
+		for _, n := range nodes {
 			if rep, ok := s.store.GetTopologyReport(n.ID); ok {
 				for _, subNode := range rep.Graph.Nodes {
 					if subNode.ID == n.ID {
 						subNode.Status = n.Status
 					}
-					if _, dup := seenNodeIDs[subNode.ID]; !dup {
-						seenNodeIDs[subNode.ID] = struct{}{}
-						topo.Nodes = append(topo.Nodes, subNode)
-					}
+					addNode(subNode)
 				}
-				topo.Edges = append(topo.Edges, rep.Graph.Edges...)
-				continue
+				for _, e := range rep.Graph.Edges {
+					addEdge(e)
+				}
 			}
 		}
+		writeJSON(w, http.StatusOK, topo)
+		return
+	}
+
+	managedIPs := make(map[string]string)
+	for _, n := range nodes {
+		for _, ip := range n.Host.PrimaryIPs {
+			managedIPs[ip] = n.ID
+		}
+	}
+
+	subnetHosts := make(map[string][]string)
+	type discoveredEntry struct {
+		ip            string
+		mac           string
+		role          string
+		manageability string
+		vendor        string
+		openPorts     []any
+		isGateway     bool
+		seenBy        map[string]struct{}
+	}
+	discovered := make(map[string]*discoveredEntry)
+	guestIdxByMAC := make(map[string]int)
+
+	for _, n := range nodes {
 		kind := graph.KindHost
 		if n.Host.Virtualization.Platform == "pve" {
 			kind = graph.KindHypervisor
 		}
-		seenNodeIDs[n.ID] = struct{}{}
-		topo.Nodes = append(topo.Nodes, graph.Node{
+		addNode(graph.Node{
 			ID:     n.ID,
 			Kind:   kind,
 			Name:   n.Host.Hostname,
@@ -295,8 +335,251 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				"ips":       n.Host.PrimaryIPs,
 			},
 		})
+
+		for _, ip := range n.Host.PrimaryIPs {
+			if prefix := ipv4Slash24(ip); prefix != "" {
+				subnetHosts[prefix] = append(subnetHosts[prefix], n.ID)
+			}
+		}
+
+		if rep, ok := s.store.GetTopologyReport(n.ID); ok {
+			// Lift SWITCH nodes and host->switch links from each node's report.
+			swByID := make(map[string]graph.Node)
+			for _, subNode := range rep.Graph.Nodes {
+				if subNode.Kind == graph.KindSwitch {
+					swByID[subNode.ID] = subNode
+					addNode(subNode)
+				}
+				if subNode.Kind == graph.KindVM || subNode.Kind == graph.KindLXC {
+					if _, dup := seenNodeIDs[subNode.ID]; !dup {
+						idx := len(topo.Nodes)
+						addNode(subNode)
+						if subNode.Metadata != nil {
+							switch macList := subNode.Metadata["macs"].(type) {
+							case []string:
+								for _, mc := range macList {
+									guestIdxByMAC[strings.ToLower(mc)] = idx
+								}
+							case []any:
+								for _, rawMC := range macList {
+									if mc, ok := rawMC.(string); ok {
+										guestIdxByMAC[strings.ToLower(mc)] = idx
+									}
+								}
+							}
+						}
+					}
+					addEdge(graph.Edge{
+						ID:       fmt.Sprintf("e:guest:%s->%s", n.ID, subNode.ID),
+						From:     n.ID,
+						To:       subNode.ID,
+						Relation: graph.RelContains,
+					})
+				}
+				if subNode.ID == n.ID && subNode.Metadata != nil {
+					if rawARPs, ok := subNode.Metadata["arp_neighbors"].([]any); ok {
+						for _, item := range rawARPs {
+							m, ok := item.(map[string]any)
+							if !ok {
+								continue
+							}
+							ip := fmt.Sprint(m["ip"])
+							mac := fmt.Sprint(m["mac"])
+							if ip == "" || managedIPs[ip] != "" || ipv4Slash24(ip) == "" {
+								continue
+							}
+							ent, exists := discovered[ip]
+							role, _ := m["role"].(string)
+							mgmt, _ := m["manageability"].(string)
+							vendor, _ := m["vendor"].(string)
+							ports, _ := m["open_ports"].([]any)
+							isGW, _ := m["is_gateway"].(bool)
+							if role == "" && len(mac) >= 8 {
+								oui := strings.ToLower(mac[:8])
+								if oui == "bc:24:11" || oui == "52:54:00" {
+									role = "VM_GUEST"
+									mgmt = "guest"
+									vendor = "Proxmox VE / KVM VM"
+								}
+							}
+							if !exists {
+								ent = &discoveredEntry{
+									ip:            ip,
+									mac:           mac,
+									role:          role,
+									manageability: mgmt,
+									vendor:        vendor,
+									openPorts:     ports,
+									isGateway:     isGW,
+									seenBy:        make(map[string]struct{}),
+								}
+								discovered[ip] = ent
+							} else if role != "" && (ent.role == "" || ent.role == "UNKNOWN" || isGW) {
+								ent.role = role
+								ent.manageability = mgmt
+								if vendor != "" {
+									ent.vendor = vendor
+								}
+								if len(ports) > 0 {
+									ent.openPorts = ports
+								}
+								ent.isGateway = ent.isGateway || isGW
+							}
+							ent.seenBy[n.Host.Hostname] = struct{}{}
+						}
+					}
+				}
+			}
+			for _, e := range rep.Graph.Edges {
+				if e.Relation == graph.RelConnectsTo {
+					if _, isSw := swByID[e.To]; isSw {
+						addEdge(graph.Edge{
+							ID:       fmt.Sprintf("e:cluster:%s->%s", n.ID, e.To),
+							From:     n.ID,
+							To:       e.To,
+							Relation: graph.RelConnectsTo,
+							Metadata: e.Metadata,
+						})
+					}
+				}
+			}
+		}
 	}
+
+	// Emit shared L2/L3 subnet hubs when >=2 hosts share a /24 or discovered neighbors exist.
+	for prefix, hostIDs := range subnetHosts {
+		if len(hostIDs) < 2 {
+			continue
+		}
+		hubID := "subnet:" + prefix
+		addNode(graph.Node{
+			ID:     hubID,
+			Kind:   graph.KindVirtualHub,
+			Name:   prefix + ".0/24",
+			Status: graph.StatusOnline,
+			Metadata: map[string]any{
+				"cidr":       prefix + ".0/24",
+				"host_count": len(hostIDs),
+			},
+		})
+		for _, hid := range hostIDs {
+			addEdge(graph.Edge{
+				ID:       fmt.Sprintf("e:subnet:%s->%s", hid, hubID),
+				From:     hid,
+				To:       hubID,
+				Relation: graph.RelConnectsTo,
+				Metadata: map[string]any{"cidr": prefix + ".0/24"},
+			})
+		}
+	}
+
+	// Emit up to 24 discovered devices from ARP/route neighbors,
+	// first matching any known VM/LXC guest MAC directly to its parent Hypervisor!
+	discCount := 0
+	for ip, ent := range discovered {
+		if idx, isKnownGuest := guestIdxByMAC[strings.ToLower(ent.mac)]; isKnownGuest {
+			gNode := &topo.Nodes[idx]
+			if gNode.Metadata == nil {
+				gNode.Metadata = make(map[string]any)
+			}
+			var ips []string
+			if existing, ok := gNode.Metadata["ips"].([]string); ok {
+				ips = existing
+			}
+			ips = append(ips, ip)
+			gNode.Metadata["ips"] = ips
+			gNode.Metadata["ip"] = ips[0]
+			continue
+		}
+		if discCount >= 24 {
+			break
+		}
+		prefix := ipv4Slash24(ip)
+		hubID := "subnet:" + prefix
+		if _, hasHub := seenNodeIDs[hubID]; !hasHub {
+			addNode(graph.Node{
+				ID:     hubID,
+				Kind:   graph.KindVirtualHub,
+				Name:   prefix + ".0/24",
+				Status: graph.StatusOnline,
+				Metadata: map[string]any{
+					"cidr":       prefix + ".0/24",
+					"discovered": true,
+				},
+			})
+			for hostName := range ent.seenBy {
+				for _, n := range nodes {
+					if n.Host.Hostname == hostName {
+						addEdge(graph.Edge{
+							ID:       fmt.Sprintf("e:subnet:%s->%s", n.ID, hubID),
+							From:     n.ID,
+							To:       hubID,
+							Relation: graph.RelConnectsTo,
+							Metadata: map[string]any{"cidr": prefix + ".0/24"},
+						})
+					}
+				}
+			}
+		}
+		discCount++
+		seenList := make([]string, 0, len(ent.seenBy))
+		for h := range ent.seenBy {
+			seenList = append(seenList, h)
+		}
+
+		nodeKind := graph.KindHost
+		nodeID := "unmanaged:" + ip
+		nodeStatus := graph.StatusUnknown
+		switch ent.role {
+		case "ROUTER":
+			nodeKind = graph.KindRouter
+			nodeID = "router:" + ip
+			nodeStatus = graph.StatusOnline
+		case "SWITCH":
+			nodeKind = graph.KindSwitch
+			nodeID = "switch:arp:" + ip
+			nodeStatus = graph.StatusOnline
+		}
+
+		addNode(graph.Node{
+			ID:     nodeID,
+			Kind:   nodeKind,
+			Name:   ip,
+			Status: nodeStatus,
+			Metadata: map[string]any{
+				"discovered_via": "arp",
+				"unmanaged":      true,
+				"role":           ent.role,
+				"manageability":  ent.manageability,
+				"vendor":         ent.vendor,
+				"open_ports":     ent.openPorts,
+				"is_gateway":     ent.isGateway,
+				"ip":             ip,
+				"mac":            ent.mac,
+				"seen_by":        seenList,
+			},
+		})
+		addEdge(graph.Edge{
+			ID:       fmt.Sprintf("e:disc:%s->%s", nodeID, hubID),
+			From:     nodeID,
+			To:       hubID,
+			Relation: graph.RelConnectsTo,
+			Metadata: map[string]any{"discovered_via": "arp", "role": ent.role},
+		})
+	}
+
 	writeJSON(w, http.StatusOK, topo)
+}
+
+func ipv4Slash24(ip string) string {
+	parts := strings.Split(strings.TrimSpace(ip), ".")
+	if len(parts) != 4 {
+		return ""
+	}
+	if parts[0] == "127" || parts[0] == "169" || parts[0] == "224" || parts[0] == "255" {
+		return ""
+	}
+	return parts[0] + "." + parts[1] + "." + parts[2]
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
