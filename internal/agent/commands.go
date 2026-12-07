@@ -122,6 +122,30 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			Data:   map[string]any{"lines": len(lines)},
 		}
 
+	case "dmesg_logs":
+		limit := 500
+		if v, ok := req.Params["limit"].(float64); ok && v > 0 {
+			limit = int(v)
+			if limit > 1500 {
+				limit = 1500
+			}
+		}
+		out, err := exec.CommandContext(ctx, "dmesg", "-T", "-x").CombinedOutput()
+		decoded := true
+		if err != nil && len(out) == 0 {
+			decoded = false
+			out, err = exec.CommandContext(ctx, "dmesg", "-T").CombinedOutput()
+			if err != nil && len(out) == 0 {
+				return protocol.CommandResponse{OK: false, Error: err.Error()}
+			}
+		}
+		entries := ParseDmesgOutput(string(out), decoded, limit)
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("loaded %d kernel log lines", len(entries)),
+			Data:   map[string]any{"entries": entries, "total": len(entries)},
+		}
+
 	case "self_refresh":
 		hostinfo.RefreshLocalBMC()
 		summary := hostinfo.CollectSummary()
@@ -163,5 +187,87 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 
 	default:
 		return protocol.CommandResponse{OK: false, Error: "unknown action: " + req.Action}
+	}
+}
+
+// DmesgEntry represents one parsed line from `dmesg -T -x`.
+type DmesgEntry struct {
+	Facility string `json:"facility,omitempty"`
+	Level    string `json:"level"`
+	Time     string `json:"time,omitempty"`
+	Message  string `json:"message"`
+}
+
+var knownDmesgLevels = map[string]bool{
+	"emerg": true, "alert": true, "crit": true, "err": true,
+	"warn": true, "notice": true, "info": true, "debug": true,
+}
+
+// ParseDmesgOutput parses `dmesg -T -x` (or `dmesg -T`) output and returns up to limit trailing entries.
+func ParseDmesgOutput(output string, decoded bool, limit int) []DmesgEntry {
+	var out []DmesgEntry
+	lastLevel := "info"
+	lastFacility := "kern"
+
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(rawLine) == "" {
+			continue
+		}
+		entry := parseDmesgLine(rawLine, decoded, lastFacility, lastLevel)
+		lastFacility = entry.Facility
+		lastLevel = entry.Level
+		out = append(out, entry)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+func parseDmesgLine(line string, decoded bool, prevFac, prevLvl string) DmesgEntry {
+	fac := prevFac
+	lvl := prevLvl
+	rest := line
+
+	if decoded {
+		// Format: "kern  :err   : [Mon Dec  7 22:00:01 2026] message..."
+		if c1 := strings.IndexByte(line, ':'); c1 > 0 && c1 <= 12 {
+			after1 := line[c1+1:]
+			if c2 := strings.IndexByte(after1, ':'); c2 > 0 && c2 <= 12 {
+				candFac := strings.TrimSpace(line[:c1])
+				candLvl := strings.ToLower(strings.TrimSpace(after1[:c2]))
+				if knownDmesgLevels[candLvl] {
+					fac = candFac
+					lvl = candLvl
+					rest = strings.TrimSpace(after1[c2+1:])
+				}
+			}
+		}
+	} else {
+		low := strings.ToLower(line)
+		switch {
+		case strings.Contains(low, "xid") || strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "bug:"):
+			lvl = "err"
+		case strings.Contains(low, "warn"):
+			lvl = "warn"
+		default:
+			lvl = "info"
+		}
+	}
+
+	ts := ""
+	msg := strings.TrimSpace(rest)
+	if strings.HasPrefix(msg, "[") {
+		if end := strings.IndexByte(msg, ']'); end > 1 {
+			ts = strings.TrimSpace(msg[1:end])
+			msg = strings.TrimSpace(msg[end+1:])
+		}
+	}
+
+	return DmesgEntry{
+		Facility: fac,
+		Level:    lvl,
+		Time:     ts,
+		Message:  msg,
 	}
 }
