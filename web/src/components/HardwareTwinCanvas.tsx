@@ -390,7 +390,7 @@ export function HardwareTwinCanvas({
           }}
         >
           <div
-            className="relative"
+            className="relative mx-auto"
             style={{ width: layout.width, height: layout.height }}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
@@ -712,6 +712,10 @@ function HardwareCard({
     switch (n.kind) {
       case "CPU_SOCKET":
         return <Cpu className="h-3.5 w-3.5 text-zinc-300" />;
+      case "PCIE_SWITCH":
+        return <Cpu className="h-3.5 w-3.5 text-sky-400" />;
+      case "NVSWITCH":
+        return <Cpu className="h-3.5 w-3.5 text-emerald-400" />;
       case "GPU":
         return <Flame className="h-3.5 w-3.5" style={{ color: heatColor }} />;
       case "NIC":
@@ -890,7 +894,11 @@ function HardwareCard({
           <span className="truncate">
             {item.gpuMetric
               ? `${item.gpuMetric.temp_c}°C · ${item.gpuMetric.power_w}W`
-              : node.kind === "NIC"
+              : node.kind === "PCIE_SWITCH"
+                ? `PCIe x${String(node.metadata?.current_width ?? "?")} · ${String(node.metadata?.max_gbps ?? 0)} GB/s`
+                : node.kind === "NVSWITCH"
+                  ? "NVSwitch Fabric"
+                  : node.kind === "NIC"
                 ? `${String(node.metadata?.speed_mbps ?? 0)} Mbps`
                 : node.kind === "VM" || node.kind === "LXC"
                   ? `${node.status} · ${String(node.metadata?.mem_mb ?? 0)} MB`

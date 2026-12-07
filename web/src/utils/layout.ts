@@ -54,8 +54,8 @@ export interface TwinLayoutResult {
 
 const GPU_W = 196;
 const GPU_H = 74;
-const GPU_GAP_X = 28;
-const GPU_GAP_Y = 54;
+const GPU_GAP_X = 38;
+const GPU_GAP_Y = 90;
 
 /**
  * Converts a polyline into a 45-degree mitered PCB copper trace path.
@@ -141,19 +141,27 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
 
   const cpuSockets = nodes.filter((n) => n.kind === "CPU_SOCKET");
   const cpuParentByNode: Record<string, string> = {};
+  const switchParentByNode: Record<string, string> = {};
   for (const e of edges) {
     if (e.relation === "CONTAINS" && nodeMap[e.from]?.kind === "CPU_SOCKET") {
       cpuParentByNode[e.to] = e.from;
+    }
+    if (e.relation === "CONTAINS" && nodeMap[e.from]?.kind === "PCIE_SWITCH") {
+      switchParentByNode[e.to] = e.from;
     }
   }
 
   const cpuForNode = (n: GraphNode): string | undefined => {
     if (cpuParentByNode[n.id]) return cpuParentByNode[n.id];
+    const swId = switchParentByNode[n.id];
+    if (swId && cpuParentByNode[swId]) return cpuParentByNode[swId];
     const slot = slotByCard[n.id];
     if (slot && cpuParentByNode[slot.id]) return cpuParentByNode[slot.id];
     return cpuSockets[0]?.id;
   };
 
+  const pcieSwitches = nodes.filter((n) => n.kind === "PCIE_SWITCH");
+  const nvSwitches = nodes.filter((n) => n.kind === "NVSWITCH");
   const gpus = nodes.filter((n) => n.kind === "GPU");
   const nics = nodes.filter((n) => n.kind === "NIC");
   const ctrls = nodes.filter((n) => n.kind === "STORAGE_CONTROLLER");
@@ -271,11 +279,21 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   }
 
   const cpuItems: PositionedNode[] = [];
+  const cpusPerRow = 2;
+  const cpuRowGap = 28;
   let assemblyX = boardX + 24;
+  let assemblyY = cpuY;
+  let maxAssemblyRight = boardX + 24;
   let dimmBottomY = cpuY + cpuH;
 
   if (cpuSockets.length > 0) {
     cpuSockets.forEach((sock, idx) => {
+      const col = idx % cpusPerRow;
+      if (col === 0 && idx > 0) {
+        assemblyX = boardX + 24;
+        assemblyY += cpuH + cpuRowGap;
+      }
+
       const bucket = dimmBuckets[idx] ?? [];
       const leftCount = Math.ceil(bucket.length / 2);
       const rightCount = bucket.length - leftCount;
@@ -285,18 +303,18 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
       // Left vertical DIMM bank
       for (let i = 0; i < leftCount; i++) {
         const dx = assemblyX + i * dimmStep;
-        placeItem(bucket[i], dx, cpuY, dimmW, dimmH, -1);
+        placeItem(bucket[i], dx, assemblyY, dimmW, dimmH, -1);
       }
 
       // Centered CPU socket
       const cx = assemblyX + leftBankW + (leftCount > 0 ? bankCpuGap : 0);
-      cpuItems.push(placeItem(sock, cx, cpuY, cpuW, cpuH, idx));
+      cpuItems.push(placeItem(sock, cx, assemblyY, cpuW, cpuH, col));
 
       // Right vertical DIMM bank
       const rightStartX = cx + cpuW + bankCpuGap;
       for (let i = 0; i < rightCount; i++) {
         const dx = rightStartX + i * dimmStep;
-        placeItem(bucket[leftCount + i], dx, cpuY, dimmW, dimmH, -1);
+        placeItem(bucket[leftCount + i], dx, assemblyY, dimmW, dimmH, -1);
       }
 
       const assemblyW =
@@ -304,17 +322,23 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
         (leftCount > 0 ? bankCpuGap : 0) +
         cpuW +
         (rightCount > 0 ? bankCpuGap + rightBankW : 0);
+      if (assemblyX + assemblyW > maxAssemblyRight) {
+        maxAssemblyRight = assemblyX + assemblyW;
+      }
+      if (assemblyY + cpuH > dimmBottomY) {
+        dimmBottomY = assemblyY + cpuH;
+      }
       assemblyX += assemblyW + assemblyGap;
     });
   } else if (sortedDimms.length > 0) {
     sortedDimms.forEach((dimm, i) => {
       placeItem(dimm, assemblyX + i * dimmStep, cpuY, dimmW, dimmH, -1);
     });
-    assemblyX += sortedDimms.length * dimmStep + assemblyGap;
+    maxAssemblyRight = assemblyX + sortedDimms.length * dimmStep;
   }
 
   const cpuZoneBottom = Math.max(cpuY + cpuH, dimmBottomY) + 22;
-  const boardContentRight = Math.max(assemblyX - assemblyGap + 24, boardX + 680);
+  const boardContentRight = Math.max(maxAssemblyRight + 24, boardX + 680);
 
   zones.push({
     id: "zone-motherboard",
@@ -326,8 +350,28 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     tone: "board",
   });
 
+  // --- ZONE 1.5: PCIe Switch Fabric Chips (between CPU & Baseboard/Riser) ---
+  let curY = cpuZoneBottom + 56;
+  const switchItems: PositionedNode[] = [];
+  if (pcieSwitches.length > 0) {
+    const swW = 186;
+    const swH = 44;
+    const swGap = 36;
+    // Sort switches by owning CPU index, then BDF
+    const sortedSwitches = [...pcieSwitches].sort((a, b) => {
+      const ca = cpuSockets.findIndex((c) => c.id === cpuParentByNode[a.id]);
+      const cb = cpuSockets.findIndex((c) => c.id === cpuParentByNode[b.id]);
+      if (ca !== cb) return ca - cb;
+      return String(a.metadata?.bdf ?? "").localeCompare(String(b.metadata?.bdf ?? ""));
+    });
+    const swStartX = boardX + 24;
+    sortedSwitches.forEach((sw, idx) => {
+      switchItems.push(placeItem(sw, swStartX + idx * (swW + swGap), curY, swW, swH, idx));
+    });
+    curY += swH + 58;
+  }
+
   // --- ZONE 2: GPU / Accelerator Baseboard (2x4 SXM2 / PCIe Matrix) ---
-  let curY = cpuZoneBottom + 36;
   const gpuGridPos: Record<string, { row: number; col: number }> = {};
 
   if (gpus.length > 0) {
@@ -344,9 +388,9 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     });
 
     const bbX = boardX;
-    const bbPadX = 28;
-    const bbTopPad = 48; // room for top NVLink/PIX skip-trace channel
-    const bbBottomPad = 40; // room for bottom skip-trace channel
+    const bbPadX = 52;
+    const bbTopPad = 72; // generous room for top NVLink/PIX skip-trace channels
+    const bbBottomPad = 64; // generous room for bottom skip-trace channels
     const gpuStartX = bbX + bbPadX;
     const gpuStartY = curY + bbTopPad;
 
@@ -373,7 +417,20 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
       tone: "baseboard",
     });
 
-    curY += bbH + 34;
+    // Place NVSwitch chips if present (centered in inter-row channel or below row 0)
+    if (nvSwitches.length > 0) {
+      const nvW = 148;
+      const nvH = 30;
+      const nvGap = 16;
+      const totalNvW = nvSwitches.length * nvW + (nvSwitches.length - 1) * nvGap;
+      const nvX0 = bbX + Math.max(bbPadX, (bbW - totalNvW) / 2);
+      const nvY = numRows > 1 ? gpuStartY + GPU_H + Math.max(8, (GPU_GAP_Y - nvH) / 2) : gpuStartY + GPU_H + 10;
+      nvSwitches.forEach((nvs, idx) => {
+        placeItem(nvs, nvX0 + idx * (nvW + nvGap), nvY, nvW, nvH, idx);
+      });
+    }
+
+    curY += bbH + 48;
   }
 
   // --- ZONE 3: I/O Riser & Storage Backplane ---
@@ -424,6 +481,42 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     });
   }
 
+  // --- Center stacked horizontal motherboard zones relative to the widest board zone ---
+  const boardZones = zones.filter((z) => z.id !== "zone-virt");
+  const swSpan =
+    switchItems.length > 0
+      ? switchItems[switchItems.length - 1].x + switchItems[switchItems.length - 1].w - switchItems[0].x
+      : 0;
+  const widestBoardW = Math.max(
+    ...boardZones.map((z) => z.w),
+    swSpan > 0 ? swSpan + 48 : 0
+  );
+
+  for (const z of boardZones) {
+    const dx = Math.round((widestBoardW - z.w) / 2);
+    if (dx <= 0) continue;
+    const oldLeft = z.x;
+    const oldRight = z.x + z.w;
+    const oldTop = z.y;
+    const oldBottom = z.y + z.h;
+    z.x += dx;
+    for (const it of items) {
+      if (overrides[it.node.id]) continue;
+      if (it.x >= oldLeft && it.x + it.w <= oldRight && it.y >= oldTop && it.y + it.h <= oldBottom) {
+        it.x += dx;
+      }
+    }
+  }
+
+  if (switchItems.length > 0) {
+    const swDx = Math.round((widestBoardW - swSpan) / 2) - 24;
+    if (swDx > 0) {
+      for (const sw of switchItems) {
+        if (!overrides[sw.node.id]) sw.x += swDx;
+      }
+    }
+  }
+
   // --- ZONE 4: Hypervisor Guests (Right Rail) ---
   const maxBoardRight = zones.reduce((m, z) => Math.max(m, z.x + z.w), 700);
   if (guests.length > 0) {
@@ -447,27 +540,44 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   // --- ROUTING: Real PCB 45° Mitered Traces ---
   const links: RoutedLink[] = [];
 
-  // 1. CPU-to-CPU UPI / HCCS Interconnect (routed cleanly above DIMM banks)
-  for (let i = 0; i + 1 < cpuItems.length; i++) {
+  // 1. CPU-to-CPU UPI / HCCS Interconnect (2-per-row grid: horizontal above row, vertical between rows)
+  for (let i = 0; i < cpuItems.length; i++) {
     const a = cpuItems[i];
-    const b = cpuItems[i + 1];
-    const laneY = a.y - 11 - (i % 2) * 5;
-    const ax = a.x + a.w * 0.72;
-    const bx = b.x + b.w * 0.28;
-    links.push({
-      id: `upi:${a.node.id}<->${b.node.id}`,
-      edge: { id: `upi:${i}`, from: a.node.id, to: b.node.id, relation: "PEER_LINK" },
-      kind: "upi",
-      label: "UPI",
-      from: a,
-      to: b,
-      path: pcbMiterPath([
-        [ax, a.y],
-        [ax, laneY],
-        [bx, laneY],
-        [bx, b.y],
-      ]),
-    });
+    // Horizontal neighbor in same row (0<->1, 2<->3)
+    if (i % 2 === 0 && i + 1 < cpuItems.length) {
+      const b = cpuItems[i + 1];
+      const laneY = a.y - 11;
+      const ax = a.x + a.w * 0.72;
+      const bx = b.x + b.w * 0.28;
+      links.push({
+        id: `upi:${a.node.id}<->${b.node.id}`,
+        edge: { id: `upi:h:${i}`, from: a.node.id, to: b.node.id, relation: "PEER_LINK" },
+        kind: "upi",
+        label: "UPI",
+        from: a,
+        to: b,
+        path: pcbMiterPath([
+          [ax, a.y],
+          [ax, laneY],
+          [bx, laneY],
+          [bx, b.y],
+        ]),
+      });
+    }
+    // Vertical neighbor between rows (0<->2, 1<->3)
+    if (i + 2 < cpuItems.length) {
+      const b = cpuItems[i + 2];
+      const vx = a.x + a.w * 0.5;
+      links.push({
+        id: `upi:${a.node.id}<->${b.node.id}`,
+        edge: { id: `upi:v:${i}`, from: a.node.id, to: b.node.id, relation: "PEER_LINK" },
+        kind: "upi",
+        label: "UPI",
+        from: a,
+        to: b,
+        path: `M ${vx} ${a.y + a.h} V ${b.y}`,
+      });
+    }
   }
 
   // 2. Peer Links (NVLink / MetaX PIX) routed inside GPU Baseboard PCB channels!
@@ -505,7 +615,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
         const ax = from.x + from.w / 2 + (posA.col < posB.col ? 12 : -12);
         const bx = to.x + to.w / 2 + (posA.col < posB.col ? -12 : 12);
         if (posA.row === 0) {
-          const laneY = from.y - 12 - (topChanIdx % 4) * 7;
+          const laneY = from.y - 16 - (topChanIdx % 4) * 12;
           topChanIdx++;
           pts = [
             [ax, from.y],
@@ -514,7 +624,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
             [bx, to.y],
           ];
         } else {
-          const laneY = from.y + from.h + 12 + (botChanIdx % 4) * 7;
+          const laneY = from.y + from.h + 16 + (botChanIdx % 4) * 12;
           botChanIdx++;
           pts = [
             [ax, from.y + from.h],
@@ -537,7 +647,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
       // Diagonal cross-bank link routed through the central inter-row PCB channel
       const top = posA.row < posB.row ? from : to;
       const bot = posA.row < posB.row ? to : from;
-      const laneY = top.y + top.h + 14 + (midChanIdx % 4) * 7;
+      const laneY = top.y + top.h + 18 + (midChanIdx % 4) * 12;
       midChanIdx++;
       pts = [
         [top.x + top.w / 2, top.y + top.h],
@@ -560,69 +670,123 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     });
   }
 
-  // 3. CPU -> GPU PCIe Root Complex bus-bar + spur routing (never crosses GPU cards)
+  // 3. CPU -> (PCIe Switch ->) GPU PCIe Root Complex bus-bar + spur routing
   const gpuZone = zones.find((z) => z.id === "zone-gpu-baseboard");
   const ioZone = zones.find((z) => z.id === "zone-io-riser");
 
-  cpuItems.forEach((cpuItem, idx) => {
+  // 3a. CPU -> PCIe Switch uplinks
+  switchItems.forEach((swItem, idx) => {
+    const parentCpuId = cpuParentByNode[swItem.node.id] ?? cpuItems[0]?.node.id;
+    const cpuItem = parentCpuId ? byId[parentCpuId] : undefined;
+    if (!cpuItem) return;
     const startX = cpuItem.x + cpuItem.w / 2;
     const startY = cpuItem.y + cpuItem.h;
-    const busY = cpuZoneBottom + 10 + idx * 6;
+    const targetX = swItem.x + swItem.w / 2;
+    const targetY = swItem.y;
+    const busY = cpuZoneBottom + 16 + (idx % 4) * 11;
+    links.push({
+      id: `pcie-sw-up:${cpuItem.node.id}->${swItem.node.id}`,
+      edge: {
+        id: `sw-up-${swItem.node.id}`,
+        from: cpuItem.node.id,
+        to: swItem.node.id,
+        relation: "CONTAINS",
+      },
+      kind: "pcie",
+      from: cpuItem,
+      to: swItem,
+      path: pcbMiterPath(
+        [
+          [startX, startY],
+          [startX, busY],
+          [targetX, busY],
+          [targetX, targetY],
+        ],
+        7
+      ),
+      startDot: { x: startX, y: startY },
+      endDot: { x: targetX, y: targetY },
+    });
+  });
 
-    const ownedGPUs = gpus
-      .filter((g) => cpuForNode(g) === cpuItem.node.id)
+  // 3b. Switch/CPU -> GPU downlinks
+  const routeDownlinksForSource = (
+    sourceItem: PositionedNode,
+    sourceIdx: number,
+    ownedGPUs: PositionedNode[],
+    busYBase: number
+  ) => {
+    if (!gpuZone || ownedGPUs.length === 0) return;
+    const startX = sourceItem.x + sourceItem.w / 2;
+    const startY = sourceItem.y + sourceItem.h;
+    const busY = busYBase + (sourceIdx % 4) * 12;
+    const gutterX =
+      sourceIdx === 0
+        ? gpuZone.x + 18
+        : gpuZone.x + gpuZone.w - 18 - (sourceIdx - 1) * 12;
+
+    for (const gpuItem of ownedGPUs) {
+      const pos = gpuGridPos[gpuItem.node.id];
+      const targetX = gpuItem.x + gpuItem.w * 0.22;
+      const targetY = gpuItem.y;
+      let pts: Array<[number, number]>;
+
+      if (!pos || pos.row === 0) {
+        pts = [
+          [startX, startY],
+          [startX, busY],
+          [targetX, busY],
+          [targetX, targetY],
+        ];
+      } else {
+        const rowBusY = targetY - 16 - (sourceIdx % 4) * 12;
+        pts = [
+          [startX, startY],
+          [startX, busY],
+          [gutterX, busY],
+          [gutterX, rowBusY],
+          [targetX, rowBusY],
+          [targetX, targetY],
+        ];
+      }
+
+      links.push({
+        id: `pcie:${sourceItem.node.id}->${gpuItem.node.id}`,
+        edge: {
+          id: `pcie-${sourceItem.node.id}-${gpuItem.node.id}`,
+          from: sourceItem.node.id,
+          to: gpuItem.node.id,
+          relation: "CONTAINS",
+        },
+        kind: "pcie",
+        from: sourceItem,
+        to: gpuItem,
+        path: pcbMiterPath(pts, 7),
+        startDot: { x: startX, y: startY },
+        endDot: { x: targetX, y: targetY },
+      });
+    }
+  };
+
+  switchItems.forEach((swItem, idx) => {
+    const swGPUs = gpus
+      .filter((g) => switchParentByNode[g.id] === swItem.node.id)
+      .map((g) => byId[g.id])
+      .filter((g): g is PositionedNode => Boolean(g));
+    routeDownlinksForSource(swItem, idx, swGPUs, swItem.y + swItem.h + 10);
+  });
+
+  cpuItems.forEach((cpuItem, idx) => {
+    const directGPUs = gpus
+      .filter((g) => !switchParentByNode[g.id] && cpuForNode(g) === cpuItem.node.id)
       .map((g) => byId[g.id])
       .filter((g): g is PositionedNode => Boolean(g));
 
-    if (gpuZone && ownedGPUs.length > 0) {
-      const gutterX =
-        idx === 0
-          ? gpuZone.x + 12
-          : gpuZone.x + gpuZone.w - 12 - (idx - 1) * 7;
-
-      for (const gpuItem of ownedGPUs) {
-        const pos = gpuGridPos[gpuItem.node.id];
-        const targetX = gpuItem.x + gpuItem.w * 0.22;
-        const targetY = gpuItem.y;
-        let pts: Array<[number, number]>;
-
-        if (!pos || pos.row === 0) {
-          pts = [
-            [startX, startY],
-            [startX, busY],
-            [targetX, busY],
-            [targetX, targetY],
-          ];
-        } else {
-          // Route Row 1+ GPUs cleanly down the baseboard side gutter, then along inter-row channel
-          const rowBusY = targetY - 10 - idx * 6;
-          pts = [
-            [startX, startY],
-            [startX, busY],
-            [gutterX, busY],
-            [gutterX, rowBusY],
-            [targetX, rowBusY],
-            [targetX, targetY],
-          ];
-        }
-
-        links.push({
-          id: `pcie:${cpuItem.node.id}->${gpuItem.node.id}`,
-          edge: {
-            id: `pcie-${cpuItem.node.id}-${gpuItem.node.id}`,
-            from: cpuItem.node.id,
-            to: gpuItem.node.id,
-            relation: "CONTAINS",
-          },
-          kind: "pcie",
-          from: cpuItem,
-          to: gpuItem,
-          path: pcbMiterPath(pts, 7),
-          startDot: { x: startX, y: startY },
-          endDot: { x: targetX, y: targetY },
-        });
-      }
-    } else if (ioZone && idx === 0) {
+    if (gpuZone && directGPUs.length > 0) {
+      routeDownlinksForSource(cpuItem, idx, directGPUs, cpuZoneBottom + 10);
+    } else if (ioZone && idx === 0 && switchItems.length === 0) {
+      const startX = cpuItem.x + cpuItem.w / 2;
+      const startY = cpuItem.y + cpuItem.h;
       const targetX = ioZone.x + 80;
       const midY = startY + 18;
       const pts: Array<[number, number]> = [

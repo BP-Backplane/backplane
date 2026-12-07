@@ -198,3 +198,71 @@ func TestBuildNodeGraphValidationAndCustomAccel(t *testing.T) {
 		t.Fatalf("expected custom [9999:4001] accelerator to mount on matched PCIe slot CPU0_PE1_PCIE1")
 	}
 }
+
+func TestPCIeSwitchAggregation(t *testing.T) {
+	snap := HardwareSnapshot{
+		CPUSockets: []int{0},
+		PCIDevices: []PCIDevice{
+			{
+				BDF:          "0000:18:00.0",
+				VendorID:     "0x10b5",
+				DeviceID:     "0x9781",
+				Class:        "0x060400",
+				VendorName:   "PLX Technology, Inc.",
+				DeviceName:   "PEX9781 97-Lane, 25-Port PCIe Gen 3 ExpressFabric Switch",
+				NUMANode:     0,
+				CurrentSpeed: "8.0 GT/s PCIe",
+				CurrentWidth: 16,
+			},
+			{
+				BDF:          "0000:19:0c.0",
+				VendorID:     "0x10b5",
+				DeviceID:     "0x9781",
+				Class:        "0x060400",
+				VendorName:   "PLX Technology, Inc.",
+				DeviceName:   "PEX9781 97-Lane, 25-Port PCIe Gen 3 ExpressFabric Switch",
+				NUMANode:     0,
+				AncestorBDFs: []string{"0000:18:00.0"},
+			},
+			{
+				BDF:          "0000:1c:00.0",
+				VendorID:     "0x10de",
+				DeviceID:     "0x1db5",
+				Class:        "0x030200",
+				VendorName:   "NVIDIA Corporation",
+				DeviceName:   "Tesla V100-SXM2-32GB",
+				NUMANode:     0,
+				CurrentSpeed: "8.0 GT/s PCIe",
+				CurrentWidth: 16,
+				AncestorBDFs: []string{"0000:19:0c.0", "0000:18:00.0"},
+			},
+		},
+	}
+
+	g := BuildNodeGraph("node-sw", snap)
+	if err := g.Validate(); err != nil {
+		t.Fatalf("invalid graph: %v", err)
+	}
+
+	var swCount int
+	var swToGPU, cpuToSw bool
+	for _, n := range g.Nodes {
+		if n.Kind == graph.KindPCIeSwitch {
+			swCount++
+			if n.Name != "PEX9781" {
+				t.Fatalf("unexpected switch name: %q", n.Name)
+			}
+		}
+	}
+	for _, e := range g.Edges {
+		if e.From == "node-sw:cpu:0" && e.To == "node-sw:pcie-switch:0000:18:00.0" {
+			cpuToSw = true
+		}
+		if e.From == "node-sw:pcie-switch:0000:18:00.0" && e.To == "node-sw:gpu:0000:1c:00.0" {
+			swToGPU = true
+		}
+	}
+	if swCount != 1 || !cpuToSw || !swToGPU {
+		t.Fatalf("expected 1 aggregated PCIE_SWITCH with CPU->Switch->GPU edges, got sw=%d cpuToSw=%v swToGPU=%v", swCount, cpuToSw, swToGPU)
+	}
+}

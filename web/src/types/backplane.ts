@@ -9,6 +9,8 @@ export type NodeKind =
   | "VM"
   | "LXC"
   | "CPU_SOCKET"
+  | "PCIE_SWITCH"
+  | "NVSWITCH"
   | "PCIE_SLOT"
   | "GPU"
   | "NIC"
