@@ -311,6 +311,19 @@ func TestNodeStatusHistoryRecording(t *testing.T) {
 	if len(rec3.StatusHistory) != 1 || !rec3.StatusHistory[0].Up {
 		t.Fatalf("expected immediate reconnect heartbeat to recover current minute bucket, got %+v", rec3.StatusHistory)
 	}
+
+	if err := store.SaveTopologyReport("n1", protocol.NodeTopologyReport{
+		NodeID:      "n1",
+		CollectedAt: 1700000000,
+		Sensors:     []protocol.SensorReading{{Name: "coretemp: Package id 0", Kind: "temp", Value: 48.5, Unit: "C"}},
+		GPUMetrics:  []protocol.GPUDynamicMetric{{Index: 0, Name: "Tesla V100", TempC: 61}},
+	}); err != nil {
+		t.Fatalf("SaveTopologyReport: %v", err)
+	}
+	sh := store.GetSensorHistory("n1")
+	if len(sh) != 1 || len(sh[0].Temps) != 2 {
+		t.Fatalf("expected 2 temperature points in sensor history, got %+v", sh)
+	}
 }
 
 func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, timeout time.Duration) string {

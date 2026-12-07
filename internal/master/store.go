@@ -18,7 +18,22 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
-const maxStatusBuckets = 24
+const (
+	maxStatusBuckets = 24
+	maxSensorSamples = 90
+)
+
+// SensorPoint stores a single temperature sensor value in a snapshot.
+type SensorPoint struct {
+	Name  string  `json:"name"`
+	Value float64 `json:"value"`
+}
+
+// SensorSnapshot stores one timestamped set of temperature readings for a node.
+type SensorSnapshot struct {
+	TimestampUnix int64         `json:"ts"`
+	Temps         []SensorPoint `json:"temps"`
+}
 
 // StatusBucket records whether a node was healthy during a 1-minute UTC slot.
 type StatusBucket struct {
@@ -77,6 +92,7 @@ type Store interface {
 	UpdateHost(nodeID string, host protocol.HostSummary) error
 	SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error
 	GetTopologyReport(nodeID string) (*protocol.NodeTopologyReport, bool)
+	GetSensorHistory(nodeID string) []SensorSnapshot
 	SaveNodeLayout(nodeID string, layout map[string]NodeLayoutOverride) error
 	GetNodeLayout(nodeID string) map[string]NodeLayoutOverride
 	SetNodeStatus(nodeID string, status graph.NodeStatus) error
@@ -93,9 +109,10 @@ type persistedState struct {
 // FileStore implements Store with in-memory locking and atomic JSON file persistence.
 // When filePath is empty, it operates purely in memory (useful for unit tests).
 type FileStore struct {
-	mu       sync.RWMutex
-	filePath string
-	state    persistedState
+	mu            sync.RWMutex
+	filePath      string
+	state         persistedState
+	sensorHistory map[string][]SensorSnapshot
 }
 
 // NewFileStore initializes a FileStore backed by dataDir/state.json (or memory if dataDir is empty).
@@ -107,6 +124,7 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 			Topologies: make(map[string]*protocol.NodeTopologyReport),
 			Layouts:    make(map[string]map[string]NodeLayoutOverride),
 		},
+		sensorHistory: make(map[string][]SensorSnapshot),
 	}
 	if dataDir == "" {
 		return fs, nil
@@ -331,7 +349,63 @@ func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolo
 	copyRep := report
 	s.state.Topologies[nodeID] = &copyRep
 	rec.LastSeen = time.Now().UTC()
+	s.recordSensorSampleLocked(nodeID, report)
 	return s.persistLocked()
+}
+
+func (s *FileStore) recordSensorSampleLocked(nodeID string, report protocol.NodeTopologyReport) {
+	var temps []SensorPoint
+	seen := make(map[string]struct{})
+	for _, sr := range report.Sensors {
+		if sr.Kind != "temp" || sr.Value <= -40 || sr.Value >= 200 {
+			continue
+		}
+		if _, dup := seen[sr.Name]; dup {
+			continue
+		}
+		seen[sr.Name] = struct{}{}
+		temps = append(temps, SensorPoint{Name: sr.Name, Value: sr.Value})
+	}
+	for _, gm := range report.GPUMetrics {
+		if gm.TempC <= 0 || gm.TempC >= 200 {
+			continue
+		}
+		label := fmt.Sprintf("GPU#%d %s", gm.Index, gm.Name)
+		if _, dup := seen[label]; dup {
+			continue
+		}
+		seen[label] = struct{}{}
+		temps = append(temps, SensorPoint{Name: label, Value: gm.TempC})
+	}
+	if len(temps) == 0 {
+		return
+	}
+	ts := report.CollectedAt
+	if ts <= 0 {
+		ts = time.Now().UTC().Unix()
+	}
+	hist := append(s.sensorHistory[nodeID], SensorSnapshot{
+		TimestampUnix: ts,
+		Temps:         temps,
+	})
+	if len(hist) > maxSensorSamples {
+		hist = append([]SensorSnapshot(nil), hist[len(hist)-maxSensorSamples:]...)
+	}
+	s.sensorHistory[nodeID] = hist
+}
+
+// GetSensorHistory returns recent in-memory temperature snapshots for nodeID.
+func (s *FileStore) GetSensorHistory(nodeID string) []SensorSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	src := s.sensorHistory[nodeID]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]SensorSnapshot, len(src))
+	copy(out, src)
+	return out
 }
 
 // GetTopologyReport returns the latest stored NodeTopologyReport for nodeID.

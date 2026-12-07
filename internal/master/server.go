@@ -388,7 +388,8 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, ok := s.store.GetNode(id); !ok {
+	nodeRec, ok := s.store.GetNode(id)
+	if !ok {
 		writeJSONError(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -398,14 +399,94 @@ func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 			NodeID: id,
 			Graph:  graph.TopologyGraph{Nodes: []graph.Node{}, Edges: []graph.Edge{}},
 		}
+	} else {
+		repCopy := *rep
+		repCopy.Sensors = append([]protocol.SensorReading(nil), rep.Sensors...)
+		rep = &repCopy
 	}
+	s.mergeBoundRedfishSensors(nodeRec, rep)
 	writeJSON(w, http.StatusOK, struct {
 		*protocol.NodeTopologyReport
-		Layout map[string]NodeLayoutOverride `json:"layout,omitempty"`
+		Layout        map[string]NodeLayoutOverride `json:"layout,omitempty"`
+		SensorHistory []SensorSnapshot              `json:"sensor_history,omitempty"`
 	}{
 		NodeTopologyReport: rep,
 		Layout:             s.store.GetNodeLayout(id),
+		SensorHistory:      s.store.GetSensorHistory(id),
 	})
+}
+
+func (s *Server) mergeBoundRedfishSensors(nodeRec *NodeRecord, rep *protocol.NodeTopologyReport) {
+	if nodeRec == nil || rep == nil {
+		return
+	}
+	bmcIP := strings.TrimSpace(nodeRec.Host.BMC.IP)
+	if bmcIP == "" {
+		return
+	}
+	s.applianceMu.RLock()
+	cached := s.applianceCache[bmcIP]
+	s.applianceMu.RUnlock()
+	if cached == nil {
+		return
+	}
+	rawRF, ok := cached["redfish"]
+	if !ok || rawRF == nil {
+		return
+	}
+	var rfMap map[string]any
+	if m, ok := rawRF.(map[string]any); ok {
+		rfMap = m
+	} else if b, err := json.Marshal(rawRF); err == nil {
+		_ = json.Unmarshal(b, &rfMap)
+	}
+	if rfMap == nil {
+		return
+	}
+
+	hasFan := false
+	for _, sr := range rep.Sensors {
+		if sr.Kind == "fan" {
+			hasFan = true
+			break
+		}
+	}
+	if !hasFan {
+		if rawFans, ok := rfMap["fans"].([]any); ok {
+			for _, item := range rawFans {
+				fm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := fm["name"].(string)
+				val, okVal := fm["value"].(float64)
+				unit, _ := fm["unit"].(string)
+				if name == "" || !okVal {
+					continue
+				}
+				if unit == "" {
+					unit = "RPM"
+				}
+				rep.Sensors = append(rep.Sensors, protocol.SensorReading{
+					Name:   name,
+					Kind:   "fan",
+					Value:  val,
+					Unit:   unit,
+					Source: "redfish",
+				})
+			}
+		}
+	}
+
+	if watts, ok := rfMap["power_watts"].(float64); ok && watts > 0 {
+		rep.Sensors = append(rep.Sensors, protocol.SensorReading{
+			Name:   "BMC 整机功耗",
+			Kind:   "power",
+			Value:  watts,
+			Unit:   "W",
+			Source: "redfish",
+		})
+	}
 }
 
 func (s *Server) handleSaveNodeLayout(w http.ResponseWriter, r *http.Request) {
