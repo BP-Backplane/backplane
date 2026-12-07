@@ -34,6 +34,7 @@ type HardwareSnapshot struct {
 	LLDPNeighbors []LLDPNeighbor
 	IBPorts       []IBPort
 	ARPNeighbors  []ARPNeighbor
+	RAIDArrays    []protocol.RAIDArray
 }
 
 // CollectNodeSnapshot gathers full single-node hardware, sensor, port, and virtualization topology.
@@ -57,6 +58,7 @@ func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.Node
 		snap.LLDPNeighbors = CollectLLDPNeighbors()
 		snap.IBPorts = CollectIBDevices()
 		snap.ARPNeighbors = CollectARPNeighbors()
+		snap.RAIDArrays = CollectRAIDArrays()
 	}
 
 	g := BuildNodeGraph(nodeID, snap)
@@ -69,6 +71,7 @@ func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.Node
 		ListeningPorts: snap.Ports,
 		GPUMetrics:     snap.GPUMetrics,
 		KernelAlerts:   snap.KernelAlert,
+		RAIDArrays:     snap.RAIDArrays,
 	}
 }
 
