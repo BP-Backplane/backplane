@@ -28,6 +28,8 @@ const (
 	FrameHeartbeat      FrameType = "heartbeat"
 	FrameHostUpdate     FrameType = "host_update"
 	FrameTopologyReport FrameType = "topology_report"
+	FrameCommandReq     FrameType = "command_req"
+	FrameCommandResp    FrameType = "command_resp"
 	FrameAck            FrameType = "ack"
 	FrameError          FrameType = "error"
 )
@@ -45,6 +47,14 @@ type VirtPlatformInfo struct {
 	Version  string `json:"version,omitempty"`
 }
 
+// BMCInfo records the local physical BMC interface reported by the host's own IPMI device.
+type BMCInfo struct {
+	IP      string `json:"ip,omitempty"`
+	MAC     string `json:"mac,omitempty"`
+	Channel int    `json:"channel,omitempty"`
+	Source  string `json:"source,omitempty"`
+}
+
 // HostSummary captures baseline OS, hardware, and network identity for a node.
 type HostSummary struct {
 	Hostname       string           `json:"hostname"`
@@ -59,6 +69,7 @@ type HostSummary struct {
 	UptimeSec      uint64           `json:"uptime_sec"`
 	DMI            DMIInfo          `json:"dmi,omitempty"`
 	Virtualization VirtPlatformInfo `json:"virtualization,omitempty"`
+	BMC            BMCInfo          `json:"bmc,omitempty"`
 	PrimaryIPs     []string         `json:"primary_ips,omitempty"`
 	TunnelIPs      []string         `json:"tunnel_ips,omitempty"`
 }
@@ -134,6 +145,20 @@ type HeartbeatPayload struct {
 	Load1         float64 `json:"load1"`
 	Load5         float64 `json:"load5"`
 	Load15        float64 `json:"load15"`
+}
+
+// CommandRequest is pushed from Master to an Agent over a dedicated Yamux stream.
+type CommandRequest struct {
+	Action string         `json:"action"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// CommandResponse carries execution output and structured telemetry back to Master.
+type CommandResponse struct {
+	OK     bool           `json:"ok"`
+	Output string         `json:"output,omitempty"`
+	Data   map[string]any `json:"data,omitempty"`
+	Error  string         `json:"error,omitempty"`
 }
 
 // Frame is the length-prefixed JSON envelope exchanged on the Yamux control stream.

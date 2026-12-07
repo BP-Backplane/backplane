@@ -1,12 +1,17 @@
 package master
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -33,9 +38,25 @@ type Server struct {
 	store    Store
 	hub      *Hub
 	events   *EventBroadcaster
-	logger   *log.Logger
-	upgrader websocket.Upgrader
-	mux      *http.ServeMux
+	logger         *log.Logger
+	upgrader       websocket.Upgrader
+	mux            *http.ServeMux
+	applianceMu    sync.RWMutex
+	applianceCache map[string]map[string]any
+	bmcAuth        bmcPersistedState
+}
+
+// BmcCredential stores Redfish/BMC access credentials on Master.
+type BmcCredential struct {
+	Username string `json:"username"`
+	Password string `json:"password,omitempty"`
+}
+
+type bmcPersistedState struct {
+	DefaultAuth  BmcCredential            `json:"default_auth,omitempty"`
+	PerHostAuth  map[string]BmcCredential `json:"per_host_auth,omitempty"`
+	LastError    map[string]string        `json:"last_error,omitempty"`
+	LastProbedAt map[string]int64         `json:"last_probed_at,omitempty"`
 }
 
 // NewServer constructs a configured Master HTTP handler.
@@ -59,8 +80,15 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
-		mux: http.NewServeMux(),
+		mux:            http.NewServeMux(),
+		applianceCache: make(map[string]map[string]any),
+		bmcAuth: bmcPersistedState{
+			PerHostAuth:  make(map[string]BmcCredential),
+			LastError:    make(map[string]string),
+			LastProbedAt: make(map[string]int64),
+		},
 	}
+	s.loadBMCState()
 	s.registerRoutes()
 	return s
 }
@@ -79,6 +107,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
+	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
+	s.mux.HandleFunc("GET /api/v1/bmc", s.handleListBMCs)
+	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
 
@@ -541,23 +573,30 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 			nodeStatus = graph.StatusOnline
 		}
 
+		meta := map[string]any{
+			"discovered_via": "arp",
+			"unmanaged":      true,
+			"role":           ent.role,
+			"manageability":  ent.manageability,
+			"vendor":         ent.vendor,
+			"open_ports":     ent.openPorts,
+			"is_gateway":     ent.isGateway,
+			"ip":             ip,
+			"mac":            ent.mac,
+			"seen_by":        seenList,
+		}
+		s.applianceMu.RLock()
+		if cached, ok := s.applianceCache[ip]; ok {
+			meta["appliance_telemetry"] = cached
+		}
+		s.applianceMu.RUnlock()
+
 		addNode(graph.Node{
-			ID:     nodeID,
-			Kind:   nodeKind,
-			Name:   ip,
-			Status: nodeStatus,
-			Metadata: map[string]any{
-				"discovered_via": "arp",
-				"unmanaged":      true,
-				"role":           ent.role,
-				"manageability":  ent.manageability,
-				"vendor":         ent.vendor,
-				"open_ports":     ent.openPorts,
-				"is_gateway":     ent.isGateway,
-				"ip":             ip,
-				"mac":            ent.mac,
-				"seen_by":        seenList,
-			},
+			ID:       nodeID,
+			Kind:     nodeKind,
+			Name:     ip,
+			Status:   nodeStatus,
+			Metadata: meta,
 		})
 		addEdge(graph.Edge{
 			ID:       fmt.Sprintf("e:disc:%s->%s", nodeID, hubID),
@@ -580,6 +619,473 @@ func ipv4Slash24(ip string) string {
 		return ""
 	}
 	return parts[0] + "." + parts[1] + "." + parts[2]
+}
+
+func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if _, ok := s.store.GetNode(nodeID); !ok {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	var req protocol.CommandRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid command json")
+		return
+	}
+	if req.Action == "" {
+		writeJSONError(w, http.StatusBadRequest, "action is required")
+		return
+	}
+	resp, err := s.hub.ExecuteCommand(r.Context(), nodeID, req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ViaNodeID string `json:"via_node_id"`
+		TargetIP  string `json:"target_ip"`
+		Protocol  string `json:"protocol"` // "redfish" or "snmp"
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		Community string `json:"community"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid probe json")
+		return
+	}
+	targetIP := strings.TrimSpace(body.TargetIP)
+	if targetIP == "" {
+		writeJSONError(w, http.StatusBadRequest, "target_ip is required")
+		return
+	}
+
+	viaID := strings.TrimSpace(body.ViaNodeID)
+	if viaID == "" {
+		viaID = s.selectProxyForTarget(targetIP)
+	}
+	if viaID == "" {
+		writeJSONError(w, http.StatusServiceUnavailable, "no online agent node available to proxy probe")
+		return
+	}
+
+	action := "probe_redfish"
+	username := strings.TrimSpace(body.Username)
+	password := body.Password
+	if !strings.EqualFold(body.Protocol, "snmp") {
+		s.applianceMu.RLock()
+		savedUser, savedPass, _ := s.resolveBMCCredentialLocked(targetIP)
+		s.applianceMu.RUnlock()
+		if username == "" && password == "" {
+			username = savedUser
+			password = savedPass
+		} else if username != "" && password == "" && username == savedUser {
+			password = savedPass
+		}
+	}
+
+	params := map[string]any{
+		"target_ip": targetIP,
+		"username":  username,
+		"password":  password,
+	}
+	if strings.EqualFold(body.Protocol, "snmp") {
+		action = "probe_snmp"
+		params = map[string]any{
+			"target_ip": targetIP,
+			"community": body.Community,
+		}
+	}
+
+	cmdCtx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
+	defer cancel()
+	resp, err := s.hub.ExecuteCommand(cmdCtx, viaID, protocol.CommandRequest{
+		Action: action,
+		Params: params,
+	})
+	nowUnix := time.Now().Unix()
+	if err != nil {
+		s.applianceMu.Lock()
+		s.bmcAuth.LastError[targetIP] = err.Error()
+		s.bmcAuth.LastProbedAt[targetIP] = nowUnix
+		_ = s.saveBMCStateLocked()
+		s.applianceMu.Unlock()
+		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	s.applianceMu.Lock()
+	s.bmcAuth.LastProbedAt[targetIP] = nowUnix
+	if resp.OK && resp.Data != nil {
+		s.bmcAuth.LastError[targetIP] = ""
+		s.applianceCache[targetIP] = resp.Data
+	} else {
+		errMsg := strings.TrimSpace(resp.Error)
+		if errMsg == "" {
+			errMsg = "probe failed without telemetry"
+		}
+		s.bmcAuth.LastError[targetIP] = errMsg
+	}
+	_ = s.saveBMCStateLocked()
+	s.applianceMu.Unlock()
+
+	if resp.OK && resp.Data != nil {
+		s.events.Publish("appliance_updated", viaID, map[string]any{
+			"target_ip": targetIP,
+			"data":      resp.Data,
+		})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) selectProxyForTarget(targetIP string) string {
+	nodes := s.store.ListNodes()
+	// 1. Prefer an online node that observed targetIP in its ARP table
+	for _, n := range nodes {
+		if n.Status != graph.StatusOnline {
+			continue
+		}
+		if rep, ok := s.store.GetTopologyReport(n.ID); ok {
+			for _, subNode := range rep.Graph.Nodes {
+				if subNode.ID != n.ID || subNode.Metadata == nil {
+					continue
+				}
+				if rawARPs, ok := subNode.Metadata["arp_neighbors"].([]any); ok {
+					for _, item := range rawARPs {
+						if m, ok := item.(map[string]any); ok && fmt.Sprint(m["ip"]) == targetIP {
+							return n.ID
+						}
+					}
+				}
+			}
+		}
+	}
+	// 2. Fallback to any online node
+	for _, n := range nodes {
+		if n.Status == graph.StatusOnline {
+			return n.ID
+		}
+	}
+	return ""
+}
+
+// BmcDeviceRecord combines auto-discovered BMC ARP/port metadata with cached Redfish telemetry, credential status, and owning host mapping.
+type BmcDeviceRecord struct {
+	IP              string         `json:"ip"`
+	MAC             string         `json:"mac,omitempty"`
+	Vendor          string         `json:"vendor,omitempty"`
+	ManagedNodeID   string         `json:"managed_node_id,omitempty"`
+	ManagedHostname string         `json:"managed_hostname,omitempty"`
+	ManagedHostIP   string         `json:"managed_host_ip,omitempty"`
+	OpenPorts       []any          `json:"open_ports,omitempty"`
+	SeenBy          []string       `json:"seen_by,omitempty"`
+	Redfish         map[string]any `json:"redfish,omitempty"`
+	AuthSource      string         `json:"auth_source"`
+	AuthUsername    string         `json:"auth_username,omitempty"`
+	HasPassword     bool           `json:"has_password"`
+	LastError       string         `json:"last_error,omitempty"`
+	LastProbedAt    int64          `json:"last_probed_at,omitempty"`
+}
+
+func (s *Server) bmcStatePath() string {
+	if strings.TrimSpace(s.cfg.DataDir) == "" {
+		return ""
+	}
+	return filepath.Join(s.cfg.DataDir, "bmc_credentials.json")
+}
+
+func (s *Server) loadBMCState() {
+	p := s.bmcStatePath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var loaded bmcPersistedState
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		s.logger.Printf("warning: failed to parse %s: %v", p, err)
+		return
+	}
+	s.applianceMu.Lock()
+	defer s.applianceMu.Unlock()
+	if loaded.PerHostAuth == nil {
+		loaded.PerHostAuth = make(map[string]BmcCredential)
+	}
+	if loaded.LastError == nil {
+		loaded.LastError = make(map[string]string)
+	}
+	if loaded.LastProbedAt == nil {
+		loaded.LastProbedAt = make(map[string]int64)
+	}
+	s.bmcAuth = loaded
+}
+
+func (s *Server) saveBMCStateLocked() error {
+	p := s.bmcStatePath()
+	if p == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0750); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(s.bmcAuth, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (s *Server) resolveBMCCredentialLocked(ip string) (username, password, source string) {
+	if c, ok := s.bmcAuth.PerHostAuth[ip]; ok && strings.TrimSpace(c.Username) != "" {
+		return strings.TrimSpace(c.Username), c.Password, "custom"
+	}
+	if strings.TrimSpace(s.bmcAuth.DefaultAuth.Username) != "" {
+		return strings.TrimSpace(s.bmcAuth.DefaultAuth.Username), s.bmcAuth.DefaultAuth.Password, "default"
+	}
+	return "", "", "none"
+}
+
+func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Scope    string `json:"scope"`
+		TargetIP string `json:"target_ip"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Clear    bool   `json:"clear"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid credentials json")
+		return
+	}
+	scope := strings.TrimSpace(strings.ToLower(body.Scope))
+	if scope == "" {
+		scope = "default"
+	}
+	if scope != "default" && scope != "host" {
+		writeJSONError(w, http.StatusBadRequest, "scope must be default or host")
+		return
+	}
+	targetIP := strings.TrimSpace(body.TargetIP)
+	if scope == "host" && targetIP == "" {
+		writeJSONError(w, http.StatusBadRequest, "target_ip is required for host scope")
+		return
+	}
+
+	s.applianceMu.Lock()
+	defer s.applianceMu.Unlock()
+
+	if body.Clear {
+		if scope == "default" {
+			s.bmcAuth.DefaultAuth = BmcCredential{}
+		} else {
+			delete(s.bmcAuth.PerHostAuth, targetIP)
+		}
+	} else {
+		username := strings.TrimSpace(body.Username)
+		if username == "" {
+			writeJSONError(w, http.StatusBadRequest, "username is required")
+			return
+		}
+		password := body.Password
+		if password == "" {
+			if scope == "default" {
+				password = s.bmcAuth.DefaultAuth.Password
+			} else if existing, ok := s.bmcAuth.PerHostAuth[targetIP]; ok {
+				password = existing.Password
+			}
+		}
+		if password == "" {
+			writeJSONError(w, http.StatusBadRequest, "password is required")
+			return
+		}
+		cred := BmcCredential{Username: username, Password: password}
+		if scope == "default" {
+			s.bmcAuth.DefaultAuth = cred
+		} else {
+			s.bmcAuth.PerHostAuth[targetIP] = cred
+		}
+	}
+
+	if err := s.saveBMCStateLocked(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save credentials: %v", err))
+		return
+	}
+
+	resp := map[string]any{
+		"ok": true,
+		"default_auth": map[string]any{
+			"configured":   strings.TrimSpace(s.bmcAuth.DefaultAuth.Username) != "" && s.bmcAuth.DefaultAuth.Password != "",
+			"username":     strings.TrimSpace(s.bmcAuth.DefaultAuth.Username),
+			"has_password": s.bmcAuth.DefaultAuth.Password != "",
+		},
+	}
+	if scope == "host" {
+		u, p, src := s.resolveBMCCredentialLocked(targetIP)
+		resp["target_ip"] = targetIP
+		resp["auth_source"] = src
+		resp["auth_username"] = u
+		resp["has_password"] = p != ""
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListBMCs(w http.ResponseWriter, r *http.Request) {
+	byIP := make(map[string]*BmcDeviceRecord)
+	seenMap := make(map[string]map[string]struct{})
+
+	for _, n := range s.store.ListNodes() {
+		rep, ok := s.store.GetTopologyReport(n.ID)
+		if !ok {
+			continue
+		}
+		for _, subNode := range rep.Graph.Nodes {
+			if subNode.ID != n.ID || subNode.Metadata == nil {
+				continue
+			}
+			rawARPs, ok := subNode.Metadata["arp_neighbors"].([]any)
+			if !ok {
+				continue
+			}
+			for _, item := range rawARPs {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := m["role"].(string)
+				if role != "BMC" {
+					continue
+				}
+				ip := fmt.Sprint(m["ip"])
+				if ip == "" {
+					continue
+				}
+				rec, exists := byIP[ip]
+				if !exists {
+					mac := fmt.Sprint(m["mac"])
+					vendor, _ := m["vendor"].(string)
+					ports, _ := m["open_ports"].([]any)
+					rec = &BmcDeviceRecord{
+						IP:        ip,
+						MAC:       mac,
+						Vendor:    vendor,
+						OpenPorts: ports,
+					}
+					byIP[ip] = rec
+					seenMap[ip] = make(map[string]struct{})
+				}
+				seenMap[ip][n.Host.Hostname] = struct{}{}
+			}
+		}
+	}
+
+	// Bind each host's locally-discovered IPMI BMC IP/MAC directly to its owning managed node.
+	for _, n := range s.store.ListNodes() {
+		bmcIP := strings.TrimSpace(n.Host.BMC.IP)
+		bmcMAC := strings.ToLower(strings.TrimSpace(n.Host.BMC.MAC))
+		if bmcIP == "" && bmcMAC == "" {
+			continue
+		}
+		var targetRec *BmcDeviceRecord
+		if bmcIP != "" {
+			targetRec = byIP[bmcIP]
+		}
+		if targetRec == nil && bmcMAC != "" {
+			for _, candidate := range byIP {
+				if strings.EqualFold(candidate.MAC, bmcMAC) {
+					targetRec = candidate
+					break
+				}
+			}
+		}
+		if targetRec == nil && bmcIP != "" {
+			targetRec = &BmcDeviceRecord{
+				IP:     bmcIP,
+				MAC:    bmcMAC,
+				Vendor: strings.TrimSpace(n.Host.DMI.SysVendor),
+			}
+			byIP[bmcIP] = targetRec
+			seenMap[bmcIP] = make(map[string]struct{})
+		}
+		if targetRec != nil {
+			if targetRec.MAC == "" && bmcMAC != "" {
+				targetRec.MAC = bmcMAC
+			}
+			targetRec.ManagedNodeID = n.ID
+			targetRec.ManagedHostname = n.Host.Hostname
+			if len(n.Host.PrimaryIPs) > 0 {
+				targetRec.ManagedHostIP = n.Host.PrimaryIPs[0]
+			}
+		}
+	}
+
+	// Merge cached Redfish results (including any manually probed BMC IPs not in ARP)
+	s.applianceMu.RLock()
+	for ip, cached := range s.applianceCache {
+		rf, hasRF := cached["redfish"].(map[string]any)
+		if !hasRF {
+			// Also handle typed *topology.RedfishTelemetry marshaled via JSON or direct map
+			if _, ok := cached["redfish"]; !ok {
+				continue
+			}
+		}
+		rec, exists := byIP[ip]
+		if !exists {
+			rec = &BmcDeviceRecord{IP: ip, Vendor: "Manual Redfish"}
+			byIP[ip] = rec
+			seenMap[ip] = make(map[string]struct{})
+		}
+		if hasRF {
+			rec.Redfish = rf
+		} else {
+			// Marshal/unmarshal generic struct from cached["redfish"] so JSON shape is uniform
+			if b, err := json.Marshal(cached["redfish"]); err == nil {
+				var m map[string]any
+				if json.Unmarshal(b, &m) == nil {
+					rec.Redfish = m
+				}
+			}
+		}
+	}
+	for ip, rec := range byIP {
+		u, p, src := s.resolveBMCCredentialLocked(ip)
+		rec.AuthSource = src
+		rec.AuthUsername = u
+		rec.HasPassword = p != ""
+		rec.LastError = s.bmcAuth.LastError[ip]
+		rec.LastProbedAt = s.bmcAuth.LastProbedAt[ip]
+	}
+	defaultAuthUser := strings.TrimSpace(s.bmcAuth.DefaultAuth.Username)
+	defaultAuthPass := s.bmcAuth.DefaultAuth.Password != ""
+	s.applianceMu.RUnlock()
+
+	list := make([]BmcDeviceRecord, 0, len(byIP))
+	for ip, rec := range byIP {
+		for host := range seenMap[ip] {
+			rec.SeenBy = append(rec.SeenBy, host)
+		}
+		sort.Strings(rec.SeenBy)
+		list = append(list, *rec)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].IP < list[j].IP
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bmcs": list,
+		"default_auth": map[string]any{
+			"configured":   defaultAuthUser != "" && defaultAuthPass,
+			"username":     defaultAuthUser,
+			"has_password": defaultAuthPass,
+		},
+	})
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {

@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import type { GraphEdge, GraphNode } from "../types/backplane";
 import { pcbMiterPath } from "../utils/layout";
 import { copyTextToClipboard } from "../utils/thermal";
+import { useDragScroll } from "../utils/useDragScroll";
 
 interface ClusterTopologyResponse {
   nodes: GraphNode[];
@@ -196,6 +197,50 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showVMGuests, setShowVMGuests] = useState(true);
   const [actionNode, setActionNode] = useState<GraphNode | null>(null);
+  const [rfUser, setRfUser] = useState("admin");
+  const [rfPass, setRfPass] = useState("");
+  const [snmpComm, setSnmpComm] = useState("public");
+  const [probing, setProbing] = useState(false);
+
+  const probeAppliance = async (targetIP: string, protocol: "redfish" | "snmp") => {
+    setProbing(true);
+    try {
+      const resp = await fetch("/api/v1/appliances/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_ip: targetIP,
+          protocol,
+          username: rfUser,
+          password: rfPass,
+          community: snmpComm,
+        }),
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) {
+        toast.error(res.error || `采集失败 (HTTP ${resp.status})`);
+        return;
+      }
+      toast.success(res.output || "只读采集成功");
+      // Update modal & refresh full topology
+      setActionNode((prev) =>
+        prev
+          ? {
+              ...prev,
+              metadata: {
+                ...prev.metadata,
+                appliance_telemetry: res.data,
+              },
+            }
+          : prev
+      );
+      await fetchTopo();
+    } catch (err) {
+      toast.error(`采集异常: ${String(err)}`);
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const fetchTopo = useCallback(async () => {
     setLoading(true);
@@ -210,6 +255,8 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
       setLoading(false);
     }
   }, []);
+
+  const { containerRef, isDragging, dragHandlers } = useDragScroll<HTMLDivElement>(true);
 
   useEffect(() => {
     fetchTopo();
@@ -634,13 +681,19 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
               </span>
             );
           })}
+          <span className="ml-1 text-zinc-500">· 按住左键拖拽画布可平移</span>
         </div>
       </div>
 
       {/* Orthogonal Network Tree Canvas */}
       <div
+        ref={containerRef}
+        {...dragHandlers}
         onClick={() => setSelectedId(null)}
-        className="overflow-auto rounded-xl border border-zinc-800/90 bg-zinc-950"
+        className={clsx(
+          "max-h-[calc(100vh-225px)] overflow-auto rounded-xl border border-zinc-800/90 bg-zinc-950",
+          isDragging ? "cursor-grabbing select-none" : "cursor-grab"
+        )}
         style={{
           backgroundImage: "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
           backgroundSize: "20px 20px",
@@ -817,9 +870,21 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
 
                 {(isUnmanaged || isInfra) && (
                   <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400 tabular-nums">
-                    <span className="truncate font-mono">
-                      {String(node.metadata?.vendor || node.metadata?.mac || node.metadata?.mgmt_ip || "未知厂商")}
-                    </span>
+                    {(() => {
+                      const ap = node.metadata?.appliance_telemetry as Record<string, any> | undefined;
+                      const rf = ap?.redfish as Record<string, any> | undefined;
+                      const snmp = ap?.snmp as Record<string, any> | undefined;
+                      const summary = rf
+                        ? `${String(rf.model || rf.manufacturer || "BMC")} · ${rf.power_watts ? `${rf.power_watts}W` : String(rf.power_state || "OK")}`
+                        : snmp
+                          ? `${String(snmp.sys_name || "Switch")} · ${String(snmp.ports_up ?? 0)}/${String(snmp.ports_total ?? 0)} Up`
+                          : String(node.metadata?.vendor || node.metadata?.mac || node.metadata?.mgmt_ip || "未知厂商");
+                      return (
+                        <span className={clsx("truncate font-mono", (rf || snmp) && "text-cyan-300")}>
+                          {summary}
+                        </span>
+                      );
+                    })()}
                     {canEnroll ? (
                       <button
                         type="button"
@@ -931,22 +996,129 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                   </div>
                 </div>
               ) : (
-                <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-zinc-400">
-                  <p className="font-medium text-zinc-200">
-                    {actionNode.metadata?.role === "VM_GUEST"
-                      ? "该地址属于虚拟化宿主机上的虚机/容器实例，由宿主机 Agent 统一采集。"
-                      : "闭源 / 带外网络设备（无法安装自定义 Agent）"}
-                  </p>
-                  <p>
-                    此类路由器、交换机或 BMC 设备（iBMC / iDRAC / iLO）无需安装 <code className="font-mono">bp-agent</code>，系统已自动将其标记为只读基础设施节点。
-                    {actionNode.metadata?.role === "BMC" && (
-                      <>
-                        {" "}
-                        可尝试通过带外管理口访问：
-                        <code className="font-mono text-zinc-200">https://{actionNode.name}</code>
-                      </>
-                    )}
-                  </p>
+                <div className="space-y-3">
+                  {/* Live Appliance Telemetry if collected */}
+                  {(() => {
+                    const ap = actionNode.metadata?.appliance_telemetry as Record<string, any> | undefined;
+                    const rf = ap?.redfish as Record<string, any> | undefined;
+                    const snmp = ap?.snmp as Record<string, any> | undefined;
+                    if (rf) {
+                      return (
+                        <div className="space-y-1.5 rounded-lg border border-rose-500/30 bg-rose-950/15 p-3 text-[11px]">
+                          <div className="font-medium text-rose-300">Redfish 实机遥测</div>
+                          <div className="grid grid-cols-2 gap-1.5 text-zinc-300">
+                            <div>型号：<span className="font-mono">{String(rf.manufacturer || "")} {String(rf.model || "-")}</span></div>
+                            <div>电源：<span className="font-mono">{String(rf.power_state || "-")} · {rf.power_watts ? `${rf.power_watts}W` : "-"}</span></div>
+                            <div>序列号：<span className="font-mono">{String(rf.serial_number || "-")}</span></div>
+                            <div>BIOS：<span className="font-mono">{String(rf.bios_version || "-")}</span></div>
+                          </div>
+                          {Array.isArray(rf.temperatures) && rf.temperatures.length > 0 && (
+                            <div className="truncate text-[10px] text-zinc-400">
+                              温度：{(rf.temperatures as Array<{ name: string; value: number }>).slice(0, 4).map((t) => `${t.name}=${t.value}°C`).join(" · ")}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (snmp) {
+                      const ifaces = (snmp.interfaces as Array<{ name: string; oper_up: boolean; speed_mbps: number }>) || [];
+                      return (
+                        <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-cyan-950/15 p-3 text-[11px]">
+                          <div className="flex items-center justify-between">
+                            <span className="font-medium text-cyan-300">SNMPv2c 交换机实测 ({String(snmp.sys_name || actionNode.name)})</span>
+                            <span className="font-mono text-zinc-300">{String(snmp.ports_up)}/{String(snmp.ports_total)} Up</span>
+                          </div>
+                          <div className="truncate text-[10px] text-zinc-400">{String(snmp.sys_descr || "")}</div>
+                          {ifaces.length > 0 && (
+                            <div className="max-h-28 overflow-y-auto space-y-0.5 border-t border-zinc-800/80 pt-1.5 font-mono text-[10px]">
+                              {ifaces.slice(0, 20).map((ifc) => (
+                                <div key={ifc.name} className="flex justify-between">
+                                  <span className="text-zinc-300">{ifc.name}</span>
+                                  <span className={ifc.oper_up ? "text-emerald-400" : "text-zinc-500"}>
+                                    {ifc.oper_up ? `UP (${ifc.speed_mbps} Mbps)` : "DOWN"}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
+
+                  {/* Trigger Redfish / SNMP Read-only Probe */}
+                  {(actionNode.metadata?.role === "BMC" || actionNode.kind === "SWITCH" || actionNode.kind === "ROUTER") ? (
+                    <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
+                      {actionNode.metadata?.role === "BMC" ? (
+                        <>
+                          <div className="text-xs font-medium text-zinc-200">
+                            Redfish 只读采集（经在线节点代理访问 https://{actionNode.name}）
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              placeholder="BMC 只读用户名"
+                              value={rfUser}
+                              onChange={(e) => setRfUser(e.target.value)}
+                              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                            />
+                            <input
+                              type="password"
+                              placeholder="BMC 密码"
+                              value={rfPass}
+                              onChange={(e) => setRfPass(e.target.value)}
+                              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                            />
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={probing}
+                              onClick={() => probeAppliance(actionNode.name, "redfish")}
+                              className="bp-btn rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                            >
+                              {probing ? "采集中..." : "立即采集 Redfish"}
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-xs font-medium text-zinc-200">
+                            SNMPv2c 只读采集（读取系统信息与交换机端口表）
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              placeholder="Community (默认 public)"
+                              value={snmpComm}
+                              onChange={(e) => setSnmpComm(e.target.value)}
+                              className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={probing}
+                              onClick={() => probeAppliance(actionNode.name, "snmp")}
+                              className="bp-btn rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
+                            >
+                              {probing ? "采集中..." : "立即采集 SNMP"}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-zinc-400">
+                      <p className="font-medium text-zinc-200">
+                        {actionNode.metadata?.role === "VM_GUEST"
+                          ? "该地址属于虚拟化宿主机上的虚机/容器实例，由宿主机 Agent 统一采集。"
+                          : "闭源 / 带外网络设备（无法安装自定义 Agent）"}
+                      </p>
+                      <p>
+                        此类设备无需安装 <code className="font-mono">bp-agent</code>，系统已自动将其标记为只读基础设施节点。
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

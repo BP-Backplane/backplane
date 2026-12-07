@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +64,7 @@ func NewClient(cfg Config) (*Client, error) {
 
 // Run ensures the agent is enrolled and maintains a persistent reverse tunnel until ctx is cancelled.
 func (c *Client) Run(ctx context.Context) error {
+	hostinfo.InitBMCDiscovery(c.cfg.StateDir, c.logger)
 	creds, err := c.ensureEnrolled(ctx)
 	if err != nil {
 		return err
@@ -195,16 +197,25 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 	c.logger.Printf("connected to master %s as node_id=%s", c.cfg.MasterURL, creds.NodeID)
 
 	// Send fresh host summary, hardware topology snapshot, and initial heartbeat upon connect.
+	var sendMu sync.Mutex
 	summary := hostinfo.CollectSummary()
+	lastBMC := summary.BMC
+	sendMu.Lock()
 	if err := c.sendHostUpdate(stream, summary); err != nil {
+		sendMu.Unlock()
 		return err
 	}
 	if err := c.sendTopologyReport(stream, creds.NodeID, summary); err != nil {
+		sendMu.Unlock()
 		return err
 	}
 	if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
+		sendMu.Unlock()
 		return err
 	}
+	sendMu.Unlock()
+
+	go c.acceptMasterCommands(ctx, session, creds, stream, &sendMu)
 
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -227,13 +238,27 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 		case err := <-readErrCh:
 			return fmt.Errorf("control stream closed: %w", err)
 		case <-ticker.C:
-			if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
+			sendMu.Lock()
+			err := c.sendHeartbeat(stream, creds.NodeID)
+			sendMu.Unlock()
+			if err != nil {
 				return fmt.Errorf("send heartbeat: %w", err)
 			}
 			topoTick++
 			if topoTick >= 2 {
 				topoTick = 0
-				if err := c.sendTopologyReport(stream, creds.NodeID, hostinfo.CollectSummary()); err != nil {
+				snapSummary := hostinfo.CollectSummary()
+				sendMu.Lock()
+				if snapSummary.BMC != lastBMC {
+					if err := c.sendHostUpdate(stream, snapSummary); err != nil {
+						sendMu.Unlock()
+						return fmt.Errorf("send host update: %w", err)
+					}
+					lastBMC = snapSummary.BMC
+				}
+				err := c.sendTopologyReport(stream, creds.NodeID, snapSummary)
+				sendMu.Unlock()
+				if err != nil {
 					return fmt.Errorf("send topology report: %w", err)
 				}
 			}

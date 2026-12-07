@@ -54,6 +54,13 @@ export interface VirtPlatformInfo {
   version?: string;
 }
 
+export interface BMCInfo {
+  ip?: string;
+  mac?: string;
+  channel?: number;
+  source?: string;
+}
+
 export interface HostSummary {
   hostname: string;
   os: string;
@@ -67,6 +74,7 @@ export interface HostSummary {
   uptime_sec: number;
   dmi?: DMIInfo;
   virtualization?: VirtPlatformInfo;
+  bmc?: BMCInfo;
   primary_ips?: string[];
   tunnel_ips?: string[];
 }

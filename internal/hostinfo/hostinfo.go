@@ -63,6 +63,7 @@ func CollectSummary() protocol.HostSummary {
 
 	summary.DMI = collectLinuxDMI()
 	summary.Virtualization = detectVirtualization()
+	summary.BMC = CachedLocalBMC()
 	return summary
 }
 
