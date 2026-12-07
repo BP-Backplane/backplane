@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
+
+var macAddressPattern = regexp.MustCompile(`(?i)[0-9a-f]{2}(?::[0-9a-f]{2}){5}`)
 
 // GuestInstance represents a VM or LXC container hosted on a hypervisor.
 type GuestInstance struct {
@@ -21,6 +24,7 @@ type GuestInstance struct {
 	MemMB      int            `json:"mem_mb,omitempty"`
 	BootDiskGB float64        `json:"bootdisk_gb,omitempty"`
 	PID        int            `json:"pid,omitempty"`
+	MACs       []string       `json:"macs,omitempty"`
 }
 
 // CollectPVEGuests queries QEMU VMs and LXC containers on Proxmox VE hosts.
@@ -35,7 +39,38 @@ func CollectPVEGuests() []GuestInstance {
 	if out, err := exec.Command("pct", "list").Output(); err == nil {
 		guests = append(guests, ParsePCTList(string(out))...)
 	}
+	for i := range guests {
+		subDir := "qemu-server"
+		if guests[i].Kind == graph.KindLXC {
+			subDir = "lxc"
+		}
+		confPath := filepath.Join("/etc/pve/local", subDir, guests[i].VMID+".conf")
+		if raw, err := os.ReadFile(confPath); err == nil {
+			guests[i].MACs = ParsePVEGuestMACs(string(raw))
+		}
+	}
 	return guests
+}
+
+// ParsePVEGuestMACs extracts normalized lowercase MAC addresses from PVE VM/LXC config `netN:` lines.
+func ParsePVEGuestMACs(conf string) []string {
+	var macs []string
+	seen := make(map[string]struct{})
+	for _, rawLine := range strings.Split(conf, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "net") {
+			continue
+		}
+		for _, m := range macAddressPattern.FindAllString(line, -1) {
+			low := strings.ToLower(m)
+			if _, dup := seen[low]; dup {
+				continue
+			}
+			seen[low] = struct{}{}
+			macs = append(macs, low)
+		}
+	}
+	return macs
 }
 
 // ParseQMList parses `qm list` output into VM GuestInstance entries.

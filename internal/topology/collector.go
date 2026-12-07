@@ -29,8 +29,11 @@ type HardwareSnapshot struct {
 	NICs         []PhysicalNIC
 	Ports        []protocol.PortBinding
 	Guests       []GuestInstance
-	Sensors      []protocol.SensorReading
-	KernelAlert  []string
+	Sensors       []protocol.SensorReading
+	KernelAlert   []string
+	LLDPNeighbors []LLDPNeighbor
+	IBPorts       []IBPort
+	ARPNeighbors  []ARPNeighbor
 }
 
 // CollectNodeSnapshot gathers full single-node hardware, sensor, port, and virtualization topology.
@@ -51,6 +54,9 @@ func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.Node
 		snap.Ports = CollectListeningPorts()
 		snap.Guests = CollectPVEGuests()
 		snap.Sensors = CollectHwmonSensors()
+		snap.LLDPNeighbors = CollectLLDPNeighbors()
+		snap.IBPorts = CollectIBDevices()
+		snap.ARPNeighbors = CollectARPNeighbors()
 	}
 
 	g := BuildNodeGraph(nodeID, snap)
@@ -73,19 +79,31 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		hostKind = graph.KindHypervisor
 	}
 
+	hostMeta := map[string]any{
+		"os":        snap.Host.OSPretty,
+		"arch":      snap.Host.Arch,
+		"cpu_cores": snap.Host.CPUCores,
+		"cpu_model": snap.Host.CPUModel,
+		"dmi":       snap.Host.DMI,
+	}
+	if len(snap.ARPNeighbors) > 0 {
+		limit := len(snap.ARPNeighbors)
+		if limit > 64 {
+			limit = 64
+		}
+		hostMeta["arp_neighbors"] = snap.ARPNeighbors[:limit]
+	}
+	if len(snap.IBPorts) > 0 {
+		hostMeta["ib_ports"] = snap.IBPorts
+	}
+
 	g := graph.TopologyGraph{
 		Nodes: []graph.Node{{
-			ID:     nodeID,
-			Kind:   hostKind,
-			Name:   snap.Host.Hostname,
-			Status: graph.StatusOnline,
-			Metadata: map[string]any{
-				"os":        snap.Host.OSPretty,
-				"arch":      snap.Host.Arch,
-				"cpu_cores": snap.Host.CPUCores,
-				"cpu_model": snap.Host.CPUModel,
-				"dmi":       snap.Host.DMI,
-			},
+			ID:       nodeID,
+			Kind:     hostKind,
+			Name:     snap.Host.Hostname,
+			Status:   graph.StatusOnline,
+			Metadata: hostMeta,
 		}},
 		Edges: []graph.Edge{},
 	}
@@ -438,7 +456,13 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		})
 	}
 
-	// Add Physical NICs.
+	// Add Physical NICs and LLDP / IB fabric connections.
+	lldpByIface := make(map[string]LLDPNeighbor, len(snap.LLDPNeighbors))
+	for _, n := range snap.LLDPNeighbors {
+		lldpByIface[n.LocalIface] = n
+	}
+	emittedSwitches := make(map[string]struct{})
+
 	for _, nic := range snap.NICs {
 		nicID := fmt.Sprintf("%s:nic:%s", nodeID, nic.Name)
 		nicNodeByBDF[nic.PCIBDF] = nicID
@@ -446,18 +470,23 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		if nic.OperState == "up" {
 			status = graph.StatusOnline
 		}
+		nicMeta := map[string]any{
+			"mac":        nic.MAC,
+			"speed_mbps": nic.SpeedMbps,
+			"oper_state": nic.OperState,
+			"bridge":     nic.Bridge,
+			"pci_bdf":    nic.PCIBDF,
+		}
+		if lldp, ok := lldpByIface[nic.Name]; ok {
+			nicMeta["lldp_switch"] = lldp.SysName
+			nicMeta["lldp_port"] = lldp.PortID
+		}
 		g.Nodes = append(g.Nodes, graph.Node{
-			ID:     nicID,
-			Kind:   graph.KindNIC,
-			Name:   nic.Name,
-			Status: status,
-			Metadata: map[string]any{
-				"mac":        nic.MAC,
-				"speed_mbps": nic.SpeedMbps,
-				"oper_state": nic.OperState,
-				"bridge":     nic.Bridge,
-				"pci_bdf":    nic.PCIBDF,
-			},
+			ID:       nicID,
+			Kind:     graph.KindNIC,
+			Name:     nic.Name,
+			Status:   status,
+			Metadata: nicMeta,
 		})
 		if dev, ok := pciByBDF[nic.PCIBDF]; ok {
 			attachToSlotOrCPU(dev, nicID)
@@ -469,6 +498,83 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 				Relation: graph.RelContains,
 			})
 		}
+
+		if lldp, ok := lldpByIface[nic.Name]; ok {
+			swKey := lldp.ChassisID
+			if swKey == "" {
+				swKey = lldp.SysName
+			}
+			swID := "switch:" + strings.ToLower(strings.ReplaceAll(swKey, " ", "_"))
+			if _, exists := emittedSwitches[swID]; !exists {
+				emittedSwitches[swID] = struct{}{}
+				swName := lldp.SysName
+				if swName == "" {
+					swName = lldp.ChassisID
+				}
+				g.Nodes = append(g.Nodes, graph.Node{
+					ID:     swID,
+					Kind:   graph.KindSwitch,
+					Name:   swName,
+					Status: graph.StatusOnline,
+					Metadata: map[string]any{
+						"chassis_id": lldp.ChassisID,
+						"mgmt_ip":    lldp.MgmtIP,
+						"source":     "lldp",
+					},
+				})
+			}
+			g.Edges = append(g.Edges, graph.Edge{
+				ID:       fmt.Sprintf("e:lldp:%s->%s", nicID, swID),
+				From:     nicID,
+				To:       swID,
+				Relation: graph.RelConnectsTo,
+				Metadata: map[string]any{
+					"local_iface": nic.Name,
+					"remote_port": lldp.PortID,
+					"remote_desc": lldp.PortDesc,
+					"speed_mbps":  nic.SpeedMbps,
+					"link_layer":  "ethernet",
+				},
+			})
+		}
+	}
+
+	for _, ib := range snap.IBPorts {
+		if !strings.EqualFold(ib.LinkLayer, "InfiniBand") || !strings.EqualFold(ib.State, "ACTIVE") {
+			continue
+		}
+		smKey := ib.SMLID
+		if smKey == "" {
+			smKey = "default"
+		}
+		swID := "switch:ib-fabric:" + strings.ToLower(smKey)
+		if _, exists := emittedSwitches[swID]; !exists {
+			emittedSwitches[swID] = struct{}{}
+			g.Nodes = append(g.Nodes, graph.Node{
+				ID:     swID,
+				Kind:   graph.KindSwitch,
+				Name:   fmt.Sprintf("InfiniBand Fabric (SM %s)", smKey),
+				Status: graph.StatusOnline,
+				Metadata: map[string]any{
+					"sm_lid":     ib.SMLID,
+					"link_layer": "InfiniBand",
+					"source":     "infiniband",
+				},
+			})
+		}
+		g.Edges = append(g.Edges, graph.Edge{
+			ID:       fmt.Sprintf("e:ib:%s:%s:%d->%s", nodeID, ib.HCA, ib.Port, swID),
+			From:     nodeID,
+			To:       swID,
+			Relation: graph.RelConnectsTo,
+			Metadata: map[string]any{
+				"hca":        ib.HCA,
+				"port":       ib.Port,
+				"rate":       ib.Rate,
+				"lid":        ib.LID,
+				"link_layer": "InfiniBand",
+			},
+		})
 	}
 
 	// Add physical disks linked under their PCIe storage controller.
@@ -506,17 +612,21 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		if guest.Status == "running" {
 			status = graph.StatusOnline
 		}
+		guestMeta := map[string]any{
+			"vmid":        guest.VMID,
+			"mem_mb":      guest.MemMB,
+			"bootdisk_gb": guest.BootDiskGB,
+			"pid":         guest.PID,
+		}
+		if len(guest.MACs) > 0 {
+			guestMeta["macs"] = guest.MACs
+		}
 		g.Nodes = append(g.Nodes, graph.Node{
-			ID:     guestID,
-			Kind:   guest.Kind,
-			Name:   guest.Name,
-			Status: status,
-			Metadata: map[string]any{
-				"vmid":        guest.VMID,
-				"mem_mb":      guest.MemMB,
-				"bootdisk_gb": guest.BootDiskGB,
-				"pid":         guest.PID,
-			},
+			ID:       guestID,
+			Kind:     guest.Kind,
+			Name:     guest.Name,
+			Status:   status,
+			Metadata: guestMeta,
 		})
 		g.Edges = append(g.Edges, graph.Edge{
 			ID:       fmt.Sprintf("e:%s->%s", nodeID, guestID),

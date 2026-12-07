@@ -24,7 +24,7 @@ import type {
   NodeTopologyResponse,
 } from "../types/backplane";
 import { computeHardwareTwinLayout, type PCBZone, type PositionedNode, type SemanticLinkKind } from "../utils/layout";
-import { formatBytes, generateBlueprintIssueMarkdown, heatToColor } from "../utils/thermal";
+import { copyTextToClipboard, formatBytes, generateBlueprintIssueMarkdown, heatToColor } from "../utils/thermal";
 
 interface HardwareTwinCanvasProps {
   node: NodeRecord;
@@ -240,8 +240,12 @@ export function HardwareTwinCanvas({
   );
 
   const copyIssue = async () => {
-    await navigator.clipboard.writeText(issueMarkdown);
-    toast.success("已复制硬件蓝图 Issue 模板");
+    const ok = await copyTextToClipboard(issueMarkdown);
+    if (ok) {
+      toast.success("已复制硬件蓝图 Issue 模板");
+    } else {
+      toast.error("复制失败，请手动选中文本复制");
+    }
   };
 
   return (

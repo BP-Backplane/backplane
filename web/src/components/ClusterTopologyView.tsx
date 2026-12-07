@@ -1,0 +1,958 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import clsx from "clsx";
+import {
+  Copy,
+  Network,
+  RefreshCw,
+  Router as RouterIcon,
+  Server,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import type { GraphEdge, GraphNode } from "../types/backplane";
+import { pcbMiterPath } from "../utils/layout";
+import { copyTextToClipboard } from "../utils/thermal";
+
+interface ClusterTopologyResponse {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+interface ClusterTopologyViewProps {
+  onSelectNode: (nodeId: string) => void;
+}
+
+const SUBNET_PALETTE = [
+  { hex: "#38bdf8", badge: "border-sky-500/40 bg-sky-500/15 text-sky-300" },
+  { hex: "#10b981", badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
+  { hex: "#a855f7", badge: "border-purple-500/40 bg-purple-500/15 text-purple-300" },
+  { hex: "#f59e0b", badge: "border-amber-500/40 bg-amber-500/15 text-amber-300" },
+  { hex: "#fb7185", badge: "border-rose-500/40 bg-rose-500/15 text-rose-300" },
+  { hex: "#22d3ee", badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300" },
+];
+
+type VisualCategory =
+  | "ROUTER"
+  | "SWITCH"
+  | "BMC"
+  | "HOST"
+  | "LINUX_CANDIDATE"
+  | "VM"
+  | "HUB"
+  | "APPLIANCE";
+
+function visualCategoryOf(node: GraphNode): VisualCategory {
+  if (node.kind === "VIRTUAL_HUB") return "HUB";
+  if (node.kind === "VM" || node.kind === "LXC") return "VM";
+  const role = String(node.metadata?.role ?? "");
+  const mgmt = String(node.metadata?.manageability ?? "");
+  if (node.kind === "ROUTER" || role === "ROUTER") return "ROUTER";
+  if (node.kind === "SWITCH" || role === "SWITCH") return "SWITCH";
+  if (role === "BMC") return "BMC";
+  if (role === "VM_GUEST" || mgmt === "guest") return "VM";
+  if (!node.metadata?.unmanaged && (node.kind === "HOST" || node.kind === "HYPERVISOR")) return "HOST";
+  if (role === "PVE_HOST" || role === "LINUX_HOST" || mgmt === "agent_eligible") return "LINUX_CANDIDATE";
+  return "APPLIANCE";
+}
+
+function DeviceCategoryIcon({ cat, size = "md" }: { cat: VisualCategory; size?: "sm" | "md" }) {
+  const boxCls = size === "sm" ? "h-5 w-5 rounded" : "h-7 w-7 rounded-md";
+  const svgCls = size === "sm" ? "h-3 w-3" : "h-4 w-4";
+
+  switch (cat) {
+    case "ROUTER":
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-purple-500/45 bg-purple-500/20 text-purple-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 3v5m0 8v5M3 12h5m8 0h5" strokeLinecap="round" />
+            <path d="M9.5 6.5 12 9l2.5-2.5M9.5 17.5 12 15l2.5 2.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </span>
+      );
+    case "SWITCH":
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-cyan-500/45 bg-cyan-500/20 text-cyan-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <rect x="2.5" y="6" width="19" height="12" rx="2.5" />
+            <path d="M7 10h9m-2-2 2 2-2 2M17 14H8m2-2-2 2 2 2" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </span>
+      );
+    case "BMC":
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-rose-500/45 bg-rose-500/20 text-rose-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <path d="M12 3 5 6v5c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3Z" strokeLinejoin="round" />
+            <circle cx="12" cy="11.5" r="2.2" />
+          </svg>
+        </span>
+      );
+    case "HOST":
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-emerald-500/45 bg-emerald-500/20 text-emerald-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <rect x="3" y="4" width="18" height="6.5" rx="1.5" />
+            <rect x="3" y="13.5" width="18" height="6.5" rx="1.5" />
+            <circle cx="7" cy="7.25" r="1" fill="currentColor" />
+            <circle cx="7" cy="16.75" r="1" fill="currentColor" />
+          </svg>
+        </span>
+      );
+    case "LINUX_CANDIDATE":
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-amber-500/45 bg-amber-500/15 text-amber-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <rect x="3" y="5" width="14" height="14" rx="2" />
+            <path d="M19 9v6m-3-3h6" strokeLinecap="round" />
+          </svg>
+        </span>
+      );
+    case "VM":
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-blue-500/45 bg-blue-500/20 text-blue-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" strokeLinejoin="round" />
+            <path d="M12 12 4 7.5M12 12l8-4.5M12 12v9" strokeLinejoin="round" />
+          </svg>
+        </span>
+      );
+    default:
+      return (
+        <span className={clsx("inline-flex shrink-0 items-center justify-center border border-zinc-700 bg-zinc-800 text-zinc-300", boxCls)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={svgCls}>
+            <rect x="4" y="4" width="16" height="16" rx="3" />
+            <circle cx="12" cy="12" r="2.5" />
+          </svg>
+        </span>
+      );
+  }
+}
+
+function roleDisplay(node: GraphNode): { label: string; tone: string } {
+  const role = String(node.metadata?.role ?? "");
+  const mgmt = String(node.metadata?.manageability ?? "");
+  if (node.kind === "ROUTER" || role === "ROUTER") {
+    return { label: "路由器 / 网关", tone: "border-purple-500/40 bg-purple-500/15 text-purple-300" };
+  }
+  if (node.kind === "SWITCH" || role === "SWITCH") {
+    return { label: "物理交换机", tone: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300" };
+  }
+  if (role === "BMC") {
+    return { label: "BMC 带外口", tone: "border-rose-500/40 bg-rose-500/15 text-rose-300" };
+  }
+  if (node.kind === "VM" || node.kind === "LXC" || role === "VM_GUEST" || mgmt === "guest") {
+    return { label: node.kind === "LXC" ? "LXC 容器" : "虚拟机 / 虚机 MAC", tone: "border-blue-500/40 bg-blue-500/15 text-blue-300" };
+  }
+  if (role === "PVE_HOST" || role === "LINUX_HOST" || mgmt === "agent_eligible") {
+    return { label: "可纳管 Linux", tone: "border-amber-500/40 bg-amber-500/15 text-amber-300" };
+  }
+  if (role === "WINDOWS_HOST") {
+    return { label: "Windows 主机", tone: "border-blue-500/40 bg-blue-500/15 text-blue-300" };
+  }
+  if (mgmt === "appliance" || role === "APPLIANCE") {
+    return { label: "闭源设备", tone: "border-amber-500/40 bg-amber-500/15 text-amber-300" };
+  }
+  return { label: "已纳管服务器", tone: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" };
+}
+
+function ipInBranch(node: GraphNode, branchCidr: string): string {
+  const prefix = branchCidr.replace(/\.0\/24$/, ".");
+  const ips = Array.isArray(node.metadata?.ips) ? (node.metadata?.ips as string[]) : [];
+  const match = ips.find((ip) => ip.startsWith(prefix));
+  if (match) return match;
+  if (typeof node.metadata?.ip === "string") return node.metadata.ip;
+  return ips[0] ?? node.name;
+}
+
+interface TreeCardPos {
+  instanceKey: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  node: GraphNode;
+  accentHex: string;
+  branchCidr: string;
+  branchIP: string;
+  subnets: string[];
+  guestCount: number;
+  isChildGuest?: boolean;
+}
+
+interface TreeWire {
+  id: string;
+  fromId: string;
+  toId: string;
+  path: string;
+  color: string;
+  dashed?: boolean;
+}
+
+export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) {
+  const [data, setData] = useState<ClusterTopologyResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showVMGuests, setShowVMGuests] = useState(true);
+  const [actionNode, setActionNode] = useState<GraphNode | null>(null);
+
+  const fetchTopo = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch("/api/v1/topology");
+      if (!res.ok) return;
+      const json: ClusterTopologyResponse = await res.json();
+      setData(json);
+    } catch {
+      // ignore transient error
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchTopo();
+    const timer = window.setInterval(fetchTopo, 15000);
+    return () => window.clearInterval(timer);
+  }, [fetchTopo]);
+
+  const tree = useMemo(() => {
+    const nodes = data?.nodes ?? [];
+    const edges = data?.edges ?? [];
+    const nodeMap = Object.fromEntries(nodes.map((n) => [n.id, n]));
+
+    const routersAndSwitches = nodes
+      .filter((n) => n.kind === "ROUTER" || n.kind === "SWITCH")
+      .sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+
+    const subnets = nodes
+      .filter((n) => n.kind === "VIRTUAL_HUB")
+      .sort((a, b) => {
+        const ac = Number(a.metadata?.host_count ?? 0);
+        const bc = Number(b.metadata?.host_count ?? 0);
+        if (ac !== bc) return bc - ac;
+        return a.name.localeCompare(b.name);
+      });
+
+    const subnetColorIdx: Record<string, number> = {};
+    subnets.forEach((s, i) => {
+      subnetColorIdx[s.id] = i % SUBNET_PALETTE.length;
+    });
+
+    const guestsByHost: Record<string, GraphNode[]> = {};
+    for (const e of edges) {
+      const child = nodeMap[e.to];
+      if (e.relation === "CONTAINS" && child && (child.kind === "VM" || child.kind === "LXC")) {
+        guestsByHost[e.from] = guestsByHost[e.from] || [];
+        guestsByHost[e.from].push(child);
+      }
+    }
+    for (const hid of Object.keys(guestsByHost)) {
+      guestsByHost[hid].sort((a, b) =>
+        String(a.metadata?.vmid ?? a.name).localeCompare(String(b.metadata?.vmid ?? b.name), undefined, { numeric: true })
+      );
+    }
+
+    const nodeSubnets: Record<string, string[]> = {};
+    for (const e of edges) {
+      const targetHub =
+        nodeMap[e.to]?.kind === "VIRTUAL_HUB"
+          ? e.to
+          : nodeMap[e.from]?.kind === "VIRTUAL_HUB"
+            ? e.from
+            : null;
+      const leaf = targetHub === e.to ? e.from : targetHub === e.from ? e.to : null;
+      if (targetHub && leaf && nodeMap[leaf]?.kind !== "ROUTER" && nodeMap[leaf]?.kind !== "SWITCH") {
+        nodeSubnets[leaf] = nodeSubnets[leaf] || [];
+        if (!nodeSubnets[leaf].includes(targetHub)) nodeSubnets[leaf].push(targetHub);
+      }
+    }
+
+    const branchLeaves: Record<string, GraphNode[]> = {};
+    subnets.forEach((s) => {
+      branchLeaves[s.id] = [];
+    });
+
+    const leafNodes = nodes.filter((n) => {
+      if (
+        n.kind === "ROUTER" ||
+        n.kind === "SWITCH" ||
+        n.kind === "VIRTUAL_HUB" ||
+        n.kind === "VM" ||
+        n.kind === "LXC"
+      ) {
+        return false;
+      }
+      if (!showVMGuests && n.metadata?.role === "VM_GUEST") return false;
+      return true;
+    });
+
+    for (const leaf of leafNodes) {
+      const hubs = nodeSubnets[leaf.id] ?? [];
+      if (hubs.length === 0 && subnets[0]) {
+        branchLeaves[subnets[0].id].push(leaf);
+        continue;
+      }
+      for (const hubId of hubs) {
+        if (branchLeaves[hubId]) {
+          branchLeaves[hubId].push(leaf);
+        }
+      }
+    }
+
+    for (const hubId of Object.keys(branchLeaves)) {
+      branchLeaves[hubId].sort((a, b) => {
+        const ua = a.metadata?.unmanaged ? 1 : 0;
+        const ub = b.metadata?.unmanaged ? 1 : 0;
+        if (ua !== ub) return ua - ub;
+        return a.name.localeCompare(b.name, undefined, { numeric: true });
+      });
+    }
+
+    const padX = 36;
+    const topY = 30;
+    const hubCardW = 224;
+    const hubCardH = 54;
+    const leafW = 222;
+    const leafH = 68;
+    const guestW = 196;
+    const guestH = 38;
+    const guestIndent = 26;
+    const spineOffset = 22;
+    const leafColGap = 16;
+    const leafRowGap = 14;
+    const branchGap = 32;
+
+    const cards: TreeCardPos[] = [];
+    const cardById: Record<string, TreeCardPos> = {};
+    const wires: TreeWire[] = [];
+
+    const activeBranches = subnets.filter(
+      (s) => (branchLeaves[s.id]?.length ?? 0) > 0 || routersAndSwitches.length === 0
+    );
+    const branchCols = activeBranches.map((hub) => {
+      const leaves = branchLeaves[hub.id] ?? [];
+      const subCols = leaves.length >= 5 ? 2 : 1;
+      const colW = Math.max(hubCardW, spineOffset + subCols * leafW + (subCols - 1) * leafColGap);
+      return { hub, leaves, subCols, colW };
+    });
+
+    const totalBranchesW =
+      branchCols.reduce((sum, b) => sum + b.colW, 0) + Math.max(0, branchCols.length - 1) * branchGap;
+    const infraCardW = 216;
+    const infraCardH = 58;
+    const infraGap = 24;
+    const totalInfraW =
+      routersAndSwitches.length * infraCardW + Math.max(0, routersAndSwitches.length - 1) * infraGap;
+
+    const totalW = Math.max(780, totalBranchesW, totalInfraW) + padX * 2;
+    const infraY = topY;
+    const hasInfra = routersAndSwitches.length > 0;
+    const branchY = hasInfra ? infraY + infraCardH + 64 : topY;
+    const leafStartY = branchY + hubCardH + 34;
+
+    if (hasInfra) {
+      const x0 = Math.round((totalW - totalInfraW) / 2);
+      routersAndSwitches.forEach((n, idx) => {
+        const c: TreeCardPos = {
+          instanceKey: `infra:${n.id}`,
+          x: x0 + idx * (infraCardW + infraGap),
+          y: infraY,
+          w: infraCardW,
+          h: infraCardH,
+          node: n,
+          accentHex: n.kind === "ROUTER" ? "#a855f7" : "#22d3ee",
+          branchCidr: "",
+          branchIP: n.name,
+          subnets: [],
+          guestCount: 0,
+        };
+        cards.push(c);
+        cardById[n.id] = c;
+      });
+    }
+
+    let curX = Math.round((totalW - totalBranchesW) / 2);
+    let maxY = branchY + hubCardH + 40;
+
+    for (const b of branchCols) {
+      const color = SUBNET_PALETTE[subnetColorIdx[b.hub.id] ?? 0].hex;
+      const hubX = curX + Math.round((b.colW - hubCardW) / 2);
+      const hubCard: TreeCardPos = {
+        instanceKey: `hub:${b.hub.id}`,
+        x: hubX,
+        y: branchY,
+        w: hubCardW,
+        h: hubCardH,
+        node: b.hub,
+        accentHex: color,
+        branchCidr: b.hub.name,
+        branchIP: b.hub.name,
+        subnets: [b.hub.name],
+        guestCount: 0,
+      };
+      cards.push(hubCard);
+      cardById[b.hub.id] = hubCard;
+
+      const spineX = curX + 8;
+      const colBottomY = new Array<number>(b.subCols).fill(leafStartY);
+
+      b.leaves.forEach((leaf, idx) => {
+        const c = idx % b.subCols;
+        const guests = guestsByHost[leaf.id] ?? [];
+        const lx = curX + spineOffset + c * (leafW + leafColGap);
+        const ly = colBottomY[c];
+        const leafSubnets = (nodeSubnets[leaf.id] ?? []).map((sid) => nodeMap[sid]?.name).filter(Boolean);
+
+        const card: TreeCardPos = {
+          instanceKey: `${b.hub.id}:${leaf.id}`,
+          x: lx,
+          y: ly,
+          w: leafW,
+          h: leafH,
+          node: leaf,
+          accentHex: color,
+          branchCidr: b.hub.name,
+          branchIP: ipInBranch(leaf, b.hub.name),
+          subnets: leafSubnets,
+          guestCount: guests.length,
+        };
+        cards.push(card);
+        if (!cardById[leaf.id]) {
+          cardById[leaf.id] = card;
+        }
+
+        const leafCenterY = ly + leafH / 2;
+        const spurPts: Array<[number, number]> =
+          c === 0
+            ? [
+                [hubX + 24, branchY + hubCardH],
+                [hubX + 24, branchY + hubCardH + 16],
+                [spineX, branchY + hubCardH + 16],
+                [spineX, leafCenterY],
+                [lx, leafCenterY],
+              ]
+            : [
+                [hubX + hubCardW - 24, branchY + hubCardH],
+                [hubX + hubCardW - 24, branchY + hubCardH + 16],
+                [lx - 8, branchY + hubCardH + 16],
+                [lx - 8, leafCenterY],
+                [lx, leafCenterY],
+              ];
+
+        wires.push({
+          id: `tree:${b.hub.id}->${leaf.id}`,
+          fromId: b.hub.id,
+          toId: leaf.id,
+          color,
+          dashed: Boolean(leaf.metadata?.unmanaged),
+          path: pcbMiterPath(spurPts, 6),
+        });
+
+        let nextY = ly + leafH;
+        // Render child VM / LXC cards as indented tree leaves wired under their parent Hypervisor!
+        if (showVMGuests && guests.length > 0) {
+          const childSpineX = lx + 12;
+          const childX = lx + guestIndent;
+          guests.forEach((guest, gIdx) => {
+            const gy = nextY + 8 + gIdx * (guestH + 6);
+            const gCard: TreeCardPos = {
+              instanceKey: `${b.hub.id}:${leaf.id}:guest:${guest.id}`,
+              x: childX,
+              y: gy,
+              w: guestW,
+              h: guestH,
+              node: guest,
+              accentHex: "#60a5fa",
+              branchCidr: b.hub.name,
+              branchIP: "",
+              subnets: [],
+              guestCount: 0,
+              isChildGuest: true,
+            };
+            cards.push(gCard);
+            const gMidY = gy + guestH / 2;
+            wires.push({
+              id: `guest-tree:${b.hub.id}:${leaf.id}->${guest.id}`,
+              fromId: leaf.id,
+              toId: guest.id,
+              color: "#60a5fa",
+              dashed: true,
+              path: pcbMiterPath(
+                [
+                  [childSpineX, ly + leafH],
+                  [childSpineX, gMidY],
+                  [childX, gMidY],
+                ],
+                4
+              ),
+            });
+            if (gy + guestH > nextY) nextY = gy + guestH;
+          });
+        }
+
+        colBottomY[c] = nextY + leafRowGap;
+        if (nextY > maxY) maxY = nextY;
+      });
+
+      curX += b.colW + branchGap;
+    }
+
+    if (hasInfra) {
+      let wireIdx = 0;
+      for (const e of edges) {
+        const fromCard = cardById[e.from];
+        const toCard = cardById[e.to];
+        if (!fromCard || !toCard) continue;
+        const isInfraFrom = fromCard.node.kind === "ROUTER" || fromCard.node.kind === "SWITCH";
+        const isInfraTo = toCard.node.kind === "ROUTER" || toCard.node.kind === "SWITCH";
+        if (!isInfraFrom && !isInfraTo) continue;
+
+        const top = isInfraFrom ? fromCard : toCard;
+        const bot = isInfraFrom ? toCard : fromCard;
+        const laneY = infraY + infraCardH + 18 + (wireIdx % 5) * 9;
+        wireIdx++;
+        wires.push({
+          id: `infra:${e.id}`,
+          fromId: top.node.id,
+          toId: bot.node.id,
+          color: top.accentHex,
+          path: pcbMiterPath(
+            [
+              [top.x + top.w / 2, top.y + top.h],
+              [top.x + top.w / 2, laneY],
+              [bot.x + bot.w / 2, laneY],
+              [bot.x + bot.w / 2, bot.y],
+            ],
+            7
+          ),
+        });
+      }
+    }
+
+    const managedCount = leafNodes.filter((n) => !n.metadata?.unmanaged).length;
+    const unmanagedCount = leafNodes.filter((n) => Boolean(n.metadata?.unmanaged)).length;
+    const guestTotal = Object.values(guestsByHost).reduce((s, list) => s + list.length, 0);
+
+    return {
+      width: totalW,
+      height: maxY + 32,
+      cards,
+      wires,
+      subnets,
+      subnetColorIdx,
+      routersAndSwitches,
+      managedCount,
+      unmanagedCount,
+      guestTotal,
+    };
+  }, [data, showVMGuests]);
+
+  const enrollCmd = `curl -fsSL http://${window.location.host}/install-agent.sh | sudo bash -s -- --master http://${window.location.host}`;
+
+  const handleCopyCommand = async (cmd: string) => {
+    const ok = await copyTextToClipboard(cmd);
+    if (ok) {
+      toast.success("已复制 Agent 部署命令到剪贴板");
+    } else {
+      toast.error("浏览器阻止自动复制，请从弹窗中手动复制命令");
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Summary & Controls Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
+          <span className="inline-flex items-center gap-1.5">
+            <RouterIcon className="h-3.5 w-3.5 text-purple-400" />
+            路由/交换核心：{tree.routersAndSwitches.length}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <Network className="h-3.5 w-3.5 text-sky-400" />
+            网段分支：{tree.subnets.length}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <Server className="h-3.5 w-3.5 text-emerald-400" />
+            已纳管主机：{tree.managedCount}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+            探测设备：{tree.unmanagedCount}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowVMGuests((v) => !v)}
+            className={clsx(
+              "bp-btn rounded-lg border px-2.5 py-1.5 text-xs",
+              showVMGuests
+                ? "border-blue-500/40 bg-blue-500/10 text-blue-300"
+                : "border-zinc-800 bg-zinc-950 text-zinc-400"
+            )}
+          >
+            {showVMGuests ? `已展开虚机/LXC (${tree.guestTotal})` : `显示虚机/LXC (${tree.guestTotal})`}
+          </button>
+          <button
+            type="button"
+            onClick={fetchTopo}
+            disabled={loading}
+            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
+          >
+            <RefreshCw className={clsx("h-3.5 w-3.5", loading && "animate-spin")} />
+            刷新探测
+          </button>
+        </div>
+      </div>
+
+      {/* Device Icon Legend + Subnet Color Legend */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-[11px] text-zinc-400">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-zinc-500">设备图标：</span>
+          <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="ROUTER" size="sm" />路由器</span>
+          <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="SWITCH" size="sm" />交换机</span>
+          <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="BMC" size="sm" />BMC 带外</span>
+          <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="HOST" size="sm" />已纳管主机</span>
+          <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="LINUX_CANDIDATE" size="sm" />可纳管 Linux</span>
+          <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="VM" size="sm" />虚拟机 / LXC</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-zinc-500">网段色标：</span>
+          {tree.subnets.map((s) => {
+            const palette = SUBNET_PALETTE[tree.subnetColorIdx[s.id] ?? 0];
+            return (
+              <span
+                key={s.id}
+                className={clsx("inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono", palette.badge)}
+              >
+                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: palette.hex }} />
+                {s.name}
+              </span>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Orthogonal Network Tree Canvas */}
+      <div
+        onClick={() => setSelectedId(null)}
+        className="overflow-auto rounded-xl border border-zinc-800/90 bg-zinc-950"
+        style={{
+          backgroundImage: "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
+          backgroundSize: "20px 20px",
+          minHeight: "540px",
+        }}
+      >
+        <div className="relative mx-auto" style={{ width: tree.width, height: tree.height }}>
+          <svg className="pointer-events-none absolute inset-0" width={tree.width} height={tree.height}>
+            {tree.wires.map((w) => {
+              const active = selectedId === null || w.fromId === selectedId || w.toId === selectedId;
+              return (
+                <path
+                  key={w.id}
+                  d={w.path}
+                  fill="none"
+                  stroke={w.color}
+                  strokeWidth={selectedId && active ? 2.2 : 1.5}
+                  strokeDasharray={w.dashed ? "4 3" : undefined}
+                  opacity={active ? 0.8 : 0.14}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              );
+            })}
+          </svg>
+
+          {tree.cards.map(({ instanceKey, x, y, w, h, node, accentHex, branchIP, subnets, guestCount, isChildGuest }) => {
+            const cat = visualCategoryOf(node);
+            const isInfra = node.kind === "ROUTER" || node.kind === "SWITCH";
+            const isHub = node.kind === "VIRTUAL_HUB";
+            const isUnmanaged = Boolean(node.metadata?.unmanaged);
+            const mgmt = String(node.metadata?.manageability ?? "");
+            const roleInfo = roleDisplay(node);
+            const selected = selectedId === node.id;
+            const canEnroll = isUnmanaged && mgmt === "agent_eligible";
+            const isAppliance = isInfra || (isUnmanaged && mgmt === "appliance");
+            const isMultiIP = subnets.length > 1;
+
+            if (isChildGuest) {
+              const guestIP = typeof node.metadata?.ip === "string" ? node.metadata.ip : "";
+              return (
+                <div
+                  key={instanceKey}
+                  title={guestIP ? `${node.name} · ${guestIP}` : node.name}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedId((prev) => (prev === node.id ? null : node.id));
+                  }}
+                  style={{ left: x, top: y, width: w, height: h }}
+                  className={clsx(
+                    "bp-btn absolute flex cursor-pointer items-center justify-between gap-2 rounded-md border border-blue-500/30 bg-blue-950/20 px-2 text-xs text-zinc-200 select-none hover:border-blue-400/60",
+                    selected && "ring-1 ring-blue-400"
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <DeviceCategoryIcon cat="VM" size="sm" />
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-[11px] font-medium leading-tight text-blue-100">
+                        {node.name}
+                      </div>
+                      {guestIP && (
+                        <div className="truncate font-mono text-[9px] leading-tight text-zinc-400">
+                          {guestIP}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded bg-blue-500/15 px-1 py-0.5 font-mono text-[9px] text-blue-300">
+                    {node.kind} {String(node.metadata?.vmid ?? "")}
+                  </span>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={instanceKey}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!isInfra && !isHub && !isUnmanaged) {
+                    onSelectNode(node.id);
+                    return;
+                  }
+                  setSelectedId((prev) => (prev === node.id ? null : node.id));
+                  if (isUnmanaged || isInfra) {
+                    setActionNode(node);
+                  }
+                }}
+                style={{
+                  left: x,
+                  top: y,
+                  width: w,
+                  height: h,
+                  borderColor: selected ? "#60a5fa" : isHub || isInfra ? `${accentHex}88` : undefined,
+                  borderLeftWidth: !isHub && !isInfra ? "3px" : undefined,
+                  borderLeftColor: !isHub && !isInfra ? accentHex : undefined,
+                }}
+                className={clsx(
+                  "bp-btn absolute flex cursor-pointer flex-col justify-between rounded-lg border px-2.5 py-1.5 select-none",
+                  isHub
+                    ? "bg-zinc-900/95 text-zinc-100"
+                    : isInfra
+                      ? "bg-zinc-900 text-zinc-100"
+                      : isUnmanaged
+                        ? "border-zinc-800/90 bg-zinc-950/90 text-zinc-200 hover:border-zinc-600"
+                        : "border-zinc-800 bg-zinc-900/90 text-zinc-100 hover:border-zinc-600",
+                  selected && "ring-2 ring-blue-400/80"
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {isHub ? (
+                      <span className="h-3 w-3 shrink-0 rounded-full" style={{ backgroundColor: accentHex }} />
+                    ) : (
+                      <DeviceCategoryIcon cat={cat} size="sm" />
+                    )}
+                    <span className="truncate text-xs font-semibold">{node.name}</span>
+                  </div>
+
+                  {isUnmanaged || isInfra ? (
+                    <span className={clsx("shrink-0 rounded border px-1 py-0.5 text-[9px]", roleInfo.tone)}>
+                      {roleInfo.label}
+                    </span>
+                  ) : isHub ? (
+                    <span className="shrink-0 font-mono text-[10px] text-zinc-400">VLAN/子网</span>
+                  ) : isMultiIP ? (
+                    <span
+                      title={`多网卡镜像 (${subnets.join(", ")})`}
+                      className="shrink-0 rounded border border-indigo-500/40 bg-indigo-500/15 px-1 py-0.5 text-[9px] font-medium text-indigo-300"
+                    >
+                      多IP×{subnets.length}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 font-mono text-[9px] text-zinc-400">
+                      {String(node.metadata?.arch ?? "")}
+                    </span>
+                  )}
+                </div>
+
+                {!isHub && !isInfra && !isUnmanaged && (
+                  <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-400 tabular-nums">
+                    <span className="truncate font-mono text-zinc-300">{branchIP}</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {guestCount > 0 && (
+                        <span className="rounded bg-blue-500/15 px-1 text-[9px] text-blue-300">
+                          {guestCount} 虚机/LXC
+                        </span>
+                      )}
+                      {isMultiIP && (
+                        <div className="flex items-center gap-0.5">
+                          {subnets.map((sn) => {
+                            const hubMatch = tree.subnets.find((s) => s.name === sn);
+                            const pal = SUBNET_PALETTE[hubMatch ? (tree.subnetColorIdx[hubMatch.id] ?? 0) : 0];
+                            return (
+                              <span
+                                key={sn}
+                                title={sn}
+                                className="h-2 w-2 rounded-full"
+                                style={{ backgroundColor: pal.hex }}
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {isHub && (
+                  <div className="text-[10px] text-zinc-400 tabular-nums">
+                    {node.metadata?.discovered ? "ARP 探测网段" : `${String(node.metadata?.host_count ?? 0)} 台直连主机`}
+                  </div>
+                )}
+
+                {(isUnmanaged || isInfra) && (
+                  <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400 tabular-nums">
+                    <span className="truncate font-mono">
+                      {String(node.metadata?.vendor || node.metadata?.mac || node.metadata?.mgmt_ip || "未知厂商")}
+                    </span>
+                    {canEnroll ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActionNode(node);
+                          handleCopyCommand(enrollCmd);
+                        }}
+                        className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                      >
+                        纳管
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActionNode(node);
+                        }}
+                        className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                      >
+                        {isAppliance ? "闭源/只读" : "详情"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Device Inspection & Enroll / Closed-Source Appliance Modal */}
+      {actionNode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setActionNode(null)}
+        >
+          <div
+            className="bp-modal w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-800 pb-3">
+              <div className="flex items-center gap-3">
+                <DeviceCategoryIcon cat={visualCategoryOf(actionNode)} />
+                <div>
+                  <span className={clsx("rounded border px-1.5 py-0.5 text-[10px]", roleDisplay(actionNode).tone)}>
+                    {roleDisplay(actionNode).label}
+                  </span>
+                  <h3 className="mt-1 font-mono text-base font-semibold text-zinc-100">
+                    {actionNode.name}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActionNode(null)}
+                className="bp-btn rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-2 text-xs text-zinc-300">
+              <div className="grid grid-cols-2 gap-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
+                <div>
+                  <span className="text-zinc-500">MAC 地址：</span>
+                  <span className="font-mono">{String(actionNode.metadata?.mac ?? "-")}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500">硬件/OUI 厂商：</span>
+                  <span>{String(actionNode.metadata?.vendor || "未识别")}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500">开放探测端口：</span>
+                  <span className="font-mono">
+                    {Array.isArray(actionNode.metadata?.open_ports) && actionNode.metadata.open_ports.length > 0
+                      ? actionNode.metadata.open_ports.join(", ")
+                      : "无/被防火墙拦截"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-zinc-500">发现来源：</span>
+                  <span>
+                    {Array.isArray(actionNode.metadata?.seen_by)
+                      ? actionNode.metadata.seen_by.join(", ")
+                      : String(actionNode.metadata?.source ?? "ARP")}
+                  </span>
+                </div>
+              </div>
+
+              {actionNode.metadata?.manageability === "agent_eligible" ? (
+                <div className="space-y-2 pt-1">
+                  <p className="text-xs text-emerald-300">
+                    检测到 SSH / PVE 端口开放，可通过安装轻量级 <code className="font-mono">bp-agent</code> 纳管为完整数字孪生节点：
+                  </p>
+                  <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-200 select-all">
+                    {enrollCmd}
+                  </pre>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCommand(enrollCmd)}
+                      className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      复制纳管命令
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-zinc-400">
+                  <p className="font-medium text-zinc-200">
+                    {actionNode.metadata?.role === "VM_GUEST"
+                      ? "该地址属于虚拟化宿主机上的虚机/容器实例，由宿主机 Agent 统一采集。"
+                      : "闭源 / 带外网络设备（无法安装自定义 Agent）"}
+                  </p>
+                  <p>
+                    此类路由器、交换机或 BMC 设备（iBMC / iDRAC / iLO）无需安装 <code className="font-mono">bp-agent</code>，系统已自动将其标记为只读基础设施节点。
+                    {actionNode.metadata?.role === "BMC" && (
+                      <>
+                        {" "}
+                        可尝试通过带外管理口访问：
+                        <code className="font-mono text-zinc-200">https://{actionNode.name}</code>
+                      </>
+                    )}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -265,4 +265,9 @@ func TestPCIeSwitchAggregation(t *testing.T) {
 	if swCount != 1 || !cpuToSw || !swToGPU {
 		t.Fatalf("expected 1 aggregated PCIE_SWITCH with CPU->Switch->GPU edges, got sw=%d cpuToSw=%v swToGPU=%v", swCount, cpuToSw, swToGPU)
 	}
+
+	macs := ParsePVEGuestMACs("arch: amd64\nnet0: name=eth0,bridge=vmbr0,hwaddr=BC:24:11:74:0B:EF,ip=dhcp\n")
+	if len(macs) != 1 || macs[0] != "bc:24:11:74:0b:ef" {
+		t.Fatalf("unexpected parsed PVE guest MACs: %+v", macs)
+	}
 }
