@@ -1,0 +1,173 @@
+package master
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/yamux"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+// Hub tracks active Yamux agent sessions and processes control stream messages.
+type Hub struct {
+	store    Store
+	logger   *log.Logger
+	mu       sync.RWMutex
+	sessions map[string]*yamux.Session
+}
+
+// NewHub creates a Hub backed by store.
+func NewHub(store Store, logger *log.Logger) *Hub {
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &Hub{
+		store:    store,
+		logger:   logger,
+		sessions: make(map[string]*yamux.Session),
+	}
+}
+
+// ActiveCount returns the number of currently connected Yamux agent sessions.
+func (h *Hub) ActiveCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.sessions)
+}
+
+// ServeSession registers session for nodeID and handles incoming streams until disconnect.
+func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
+	h.mu.Lock()
+	if prev, exists := h.sessions[nodeID]; exists {
+		_ = prev.Close()
+	}
+	h.sessions[nodeID] = session
+	h.mu.Unlock()
+
+	_ = h.store.SetNodeStatus(nodeID, graph.StatusOnline)
+	h.logger.Printf("agent connected: node_id=%s", nodeID)
+
+	defer func() {
+		h.mu.Lock()
+		if cur, ok := h.sessions[nodeID]; ok && cur == session {
+			delete(h.sessions, nodeID)
+			_ = h.store.SetNodeStatus(nodeID, graph.StatusOffline)
+		}
+		h.mu.Unlock()
+		_ = session.Close()
+		h.logger.Printf("agent disconnected: node_id=%s", nodeID)
+	}()
+
+	for {
+		stream, err := session.AcceptStream()
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !session.IsClosed() {
+				h.logger.Printf("accept stream error (node_id=%s): %v", nodeID, err)
+			}
+			return
+		}
+		go h.handleControlStream(nodeID, stream)
+	}
+}
+
+func (h *Hub) handleControlStream(nodeID string, stream io.ReadWriteCloser) {
+	defer stream.Close()
+
+	for {
+		frame, err := protocol.ReadFrame(stream)
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				h.logger.Printf("read frame error (node_id=%s): %v", nodeID, err)
+			}
+			return
+		}
+
+		switch frame.Type {
+		case protocol.FrameHeartbeat:
+			var hb protocol.HeartbeatPayload
+			if err := json.Unmarshal(frame.Payload, &hb); err != nil {
+				h.sendError(stream, frame.Seq, "invalid heartbeat payload")
+				continue
+			}
+			hb.NodeID = nodeID
+			if err := h.store.UpdateHeartbeat(nodeID, hb); err != nil {
+				h.sendError(stream, frame.Seq, err.Error())
+				continue
+			}
+			h.sendAck(stream, frame.Seq)
+
+		case protocol.FrameHostUpdate:
+			var host protocol.HostSummary
+			if err := json.Unmarshal(frame.Payload, &host); err != nil {
+				h.sendError(stream, frame.Seq, "invalid host_update payload")
+				continue
+			}
+			if err := h.store.UpdateHost(nodeID, host); err != nil {
+				h.sendError(stream, frame.Seq, err.Error())
+				continue
+			}
+			h.sendAck(stream, frame.Seq)
+
+		default:
+			h.sendError(stream, frame.Seq, "unsupported frame type")
+		}
+	}
+}
+
+func (h *Hub) sendAck(w io.Writer, seq uint64) {
+	ack, err := protocol.NewFrame(protocol.FrameAck, seq, nil)
+	if err == nil {
+		_ = protocol.WriteFrame(w, ack)
+	}
+}
+
+func (h *Hub) sendError(w io.Writer, seq uint64, msg string) {
+	_ = protocol.WriteFrame(w, &protocol.Frame{
+		Type:  protocol.FrameError,
+		Seq:   seq,
+		Error: msg,
+	})
+}
+
+// StartReaper periodically marks nodes offline when no heartbeat arrives within timeout.
+func (h *Hub) StartReaper(ctx context.Context, timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	interval := timeout / 3
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cutoff := time.Now().UTC().Add(-timeout)
+			expired := h.store.MarkOfflineIfExpired(cutoff)
+			for _, id := range expired {
+				h.logger.Printf("node marked offline (heartbeat timeout): node_id=%s", id)
+			}
+		}
+	}
+}
+
+// CloseAll terminates all active agent sessions gracefully.
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, s := range h.sessions {
+		_ = s.Close()
+		delete(h.sessions, id)
+	}
+}
