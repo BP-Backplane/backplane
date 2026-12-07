@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -35,11 +36,14 @@ type Config struct {
 
 // Client manages node enrollment, WebSocket/Yamux tunnel lifecycle, and periodic reporting.
 type Client struct {
-	cfg        Config
-	store      *CredentialStore
-	httpClient *http.Client
-	logger     *log.Logger
-	seq        atomic.Uint64
+	cfg           Config
+	store         *CredentialStore
+	httpClient    *http.Client
+	logger        *log.Logger
+	seq           atomic.Uint64
+	rttMu         sync.Mutex
+	pendingHB     map[uint64]time.Time
+	lastLatencyMs float64
 }
 
 // NewClient constructs an Agent Client.
@@ -59,6 +63,7 @@ func NewClient(cfg Config) (*Client, error) {
 		store:      NewCredentialStore(cfg.StateDir),
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 		logger:     cfg.Logger,
+		pendingHB:  make(map[uint64]time.Time),
 	}, nil
 }
 
@@ -220,9 +225,13 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 	readErrCh := make(chan error, 1)
 	go func() {
 		for {
-			if _, err := protocol.ReadFrame(stream); err != nil {
+			frame, err := protocol.ReadFrame(stream)
+			if err != nil {
 				readErrCh <- err
 				return
+			}
+			if frame.Type == protocol.FrameAck {
+				c.recordHeartbeatAck(frame.Seq)
 			}
 		}
 	}()
@@ -293,17 +302,53 @@ func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
 		CPUUsagePct:       stats.CPUUsagePct,
 		StorageTotalBytes: stats.StorageTotalBytes,
 		StorageUsedBytes:  stats.StorageUsedBytes,
+		StoragePartitions: stats.StoragePartitions,
 		NetRxBps:          stats.NetRxBps,
 		NetTxBps:          stats.NetTxBps,
+		LatencyMs:         c.currentLatencyMs(),
 		Load1:             stats.Load1,
 		Load5:             stats.Load5,
 		Load15:            stats.Load15,
 	}
-	frame, err := protocol.NewFrame(protocol.FrameHeartbeat, c.seq.Add(1), hb)
+	seq := c.seq.Add(1)
+	frame, err := protocol.NewFrame(protocol.FrameHeartbeat, seq, hb)
 	if err != nil {
 		return err
 	}
+	c.markHeartbeatSent(seq)
 	return protocol.WriteFrame(w, frame)
+}
+
+func (c *Client) markHeartbeatSent(seq uint64) {
+	now := time.Now()
+	c.rttMu.Lock()
+	if c.pendingHB == nil {
+		c.pendingHB = make(map[uint64]time.Time)
+	}
+	for k, t := range c.pendingHB {
+		if now.Sub(t) > time.Minute {
+			delete(c.pendingHB, k)
+		}
+	}
+	c.pendingHB[seq] = now
+	c.rttMu.Unlock()
+}
+
+func (c *Client) recordHeartbeatAck(seq uint64) {
+	now := time.Now()
+	c.rttMu.Lock()
+	if sentAt, ok := c.pendingHB[seq]; ok {
+		delete(c.pendingHB, seq)
+		ms := now.Sub(sentAt).Seconds() * 1000.0
+		c.lastLatencyMs = math.Round(ms*100) / 100
+	}
+	c.rttMu.Unlock()
+}
+
+func (c *Client) currentLatencyMs() float64 {
+	c.rttMu.Lock()
+	defer c.rttMu.Unlock()
+	return c.lastLatencyMs
 }
 
 func buildWSURL(masterURL, path string) (string, error) {

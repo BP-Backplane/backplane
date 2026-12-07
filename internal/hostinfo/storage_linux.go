@@ -4,13 +4,16 @@ package hostinfo
 
 import (
 	"os"
+	"sort"
 	"syscall"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
-func collectStorageUsage() (totalBytes, usedBytes uint64) {
+func collectStorageUsage() (totalBytes, usedBytes uint64, partitions []protocol.StoragePartition) {
 	raw, err := os.ReadFile("/proc/mounts")
 	if err != nil {
-		return 0, 0
+		return 0, 0, nil
 	}
 	mounts := ParseProcMounts(string(raw))
 	for _, m := range mounts {
@@ -26,6 +29,21 @@ func collectStorageUsage() (totalBytes, usedBytes uint64) {
 		}
 		totalBytes += total
 		usedBytes += used
+		if total >= 64*1024*1024 {
+			partitions = append(partitions, protocol.StoragePartition{
+				Device:     m.Device,
+				MountPoint: m.MountPoint,
+				FSType:     m.FSType,
+				TotalBytes: total,
+				UsedBytes:  used,
+			})
+		}
 	}
-	return totalBytes, usedBytes
+	sort.Slice(partitions, func(i, j int) bool {
+		if partitions[i].TotalBytes != partitions[j].TotalBytes {
+			return partitions[i].TotalBytes > partitions[j].TotalBytes
+		}
+		return partitions[i].MountPoint < partitions[j].MountPoint
+	})
+	return totalBytes, usedBytes, partitions
 }

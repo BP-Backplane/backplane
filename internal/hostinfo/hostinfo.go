@@ -23,6 +23,7 @@ type RuntimeStats struct {
 	CPUUsagePct       float64
 	StorageTotalBytes uint64
 	StorageUsedBytes  uint64
+	StoragePartitions []protocol.StoragePartition
 	NetRxBps          float64
 	NetTxBps          float64
 	Load1             float64
@@ -84,7 +85,7 @@ func CollectSummary() protocol.HostSummary {
 		summary.MemTotalBytes = total
 		summary.MemUsedBytes = used
 	}
-	summary.StorageTotalBytes, summary.StorageUsedBytes = collectStorageUsage()
+	summary.StorageTotalBytes, summary.StorageUsedBytes, summary.StoragePartitions = collectStorageUsage()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		summary.UptimeSec = ParseUptime(string(b))
 	}
@@ -117,7 +118,7 @@ func CollectRuntimeStats() RuntimeStats {
 		stats.Load1, stats.Load5, stats.Load15 = ParseLoadAvg(string(b))
 	}
 	stats.CPUUsagePct = sampleCPUUsagePct()
-	stats.StorageTotalBytes, stats.StorageUsedBytes = collectStorageUsage()
+	stats.StorageTotalBytes, stats.StorageUsedBytes, stats.StoragePartitions = collectStorageUsage()
 	stats.NetRxBps, stats.NetTxBps = sampleNetThroughputBps()
 	return stats
 }
