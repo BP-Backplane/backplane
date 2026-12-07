@@ -13,6 +13,7 @@ import {
   Pencil,
   Save,
   Thermometer,
+  Undo2,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -48,14 +49,17 @@ export function HardwareTwinCanvas({
   const [draftOverrides, setDraftOverrides] = useState<Record<string, NodeLayoutOverride>>(
     () => topo.layout ?? {}
   );
+  const [undoStack, setUndoStack] = useState<Array<Record<string, NodeLayoutOverride>>>([]);
 
   useEffect(() => {
     setDraftOverrides(topo.layout ?? {});
+    setUndoStack([]);
   }, [topo.node_id, topo.layout]);
 
   useEffect(() => {
     setSelectedId(null);
     setEditMode(false);
+    setUndoStack([]);
   }, [topo.node_id]);
 
   const effectiveTopo = useMemo<NodeTopologyResponse>(
@@ -74,6 +78,7 @@ export function HardwareTwinCanvas({
     startY: number;
     origX: number;
     origY: number;
+    prevSnapshot: Record<string, NodeLayoutOverride>;
   } | null>(null);
 
   const [inspectorOffset, setInspectorOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -86,27 +91,34 @@ export function HardwareTwinCanvas({
 
   const handleInspectorPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest("button")) return;
+    e.preventDefault();
     e.stopPropagation();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     inspectorDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
       origX: inspectorOffset.x,
       origY: inspectorOffset.y,
     };
-  };
 
-  const handleInspectorPointerMove = (e: React.PointerEvent) => {
-    const drag = inspectorDragRef.current;
-    if (!drag) return;
-    setInspectorOffset({
-      x: drag.origX + (e.clientX - drag.startX),
-      y: drag.origY + (e.clientY - drag.startY),
-    });
-  };
+    const onMove = (ev: PointerEvent) => {
+      const drag = inspectorDragRef.current;
+      if (!drag) return;
+      setInspectorOffset({
+        x: drag.origX + (ev.clientX - drag.startX),
+        y: drag.origY + (ev.clientY - drag.startY),
+      });
+    };
 
-  const handleInspectorPointerUp = () => {
-    inspectorDragRef.current = null;
+    const onUp = () => {
+      inspectorDragRef.current = null;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   const justDraggedRef = useRef(false);
@@ -114,6 +126,16 @@ export function HardwareTwinCanvas({
   const cancelEdit = () => {
     setEditMode(false);
     setDraftOverrides(topo.layout ?? {});
+    setUndoStack([]);
+  };
+
+  const undoLastMove = () => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setDraftOverrides(last);
+      return prev.slice(0, -1);
+    });
   };
 
   useEffect(() => {
@@ -123,7 +145,13 @@ export function HardwareTwinCanvas({
         if (editMode) {
           setEditMode(false);
           setDraftOverrides(topo.layout ?? {});
+          setUndoStack([]);
         }
+        return;
+      }
+      if (editMode && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undoLastMove();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -144,7 +172,6 @@ export function HardwareTwinCanvas({
       setSelectedId((prev) => (prev === item.node.id ? null : item.node.id));
       return;
     }
-    setSelectedId(item.node.id);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     justDraggedRef.current = false;
     dragRef.current = {
@@ -153,6 +180,7 @@ export function HardwareTwinCanvas({
       startY: e.clientY,
       origX: item.x,
       origY: item.y,
+      prevSnapshot: { ...draftOverrides },
     };
   };
 
@@ -175,7 +203,11 @@ export function HardwareTwinCanvas({
   };
 
   const handlePointerUp = () => {
+    const drag = dragRef.current;
     dragRef.current = null;
+    if (editMode && drag && justDraggedRef.current) {
+      setUndoStack((prev) => [...prev, drag.prevSnapshot]);
+    }
     if (justDraggedRef.current) {
       setTimeout(() => {
         justDraggedRef.current = false;
@@ -236,8 +268,11 @@ export function HardwareTwinCanvas({
               </span>
             </div>
             <p className="text-[11px] text-zinc-400 tabular-nums">
-              {node.host.cpu_model} · {node.host.cpu_cores}C · {formatBytes(node.host.mem_total_bytes)} · Hash{" "}
-              <code className="text-zinc-300">{topo.topology_hash || "-"}</code>
+              {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
+              {formatBytes(node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes)}/
+              {formatBytes(node.host.mem_total_bytes)}
+              {node.last_heartbeat && ` · Load ${node.last_heartbeat.load1.toFixed(2)}`} · 采集{" "}
+              {new Date(topo.collected_at_unix * 1000).toLocaleTimeString([], { hour12: false })}
             </p>
           </div>
         </div>
@@ -284,6 +319,16 @@ export function HardwareTwinCanvas({
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                title="撤回上一步拖动 (Ctrl+Z / Cmd+Z)"
+                disabled={undoStack.length === 0 || saving}
+                onClick={undoLastMove}
+                className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                撤回一步
+              </button>
+              <button
+                type="button"
                 disabled={saving}
                 onClick={cancelEdit}
                 className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
@@ -304,7 +349,11 @@ export function HardwareTwinCanvas({
           ) : (
             <button
               type="button"
-              onClick={() => setEditMode(true)}
+              onClick={() => {
+                setSelectedId(null);
+                setUndoStack([]);
+                setEditMode(true);
+              }}
               className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
             >
               <Pencil className="h-3.5 w-3.5" />
@@ -417,19 +466,18 @@ export function HardwareTwinCanvas({
         </div>
 
         {/* Floating, Draggable, Content-Sized Inspector Window */}
-        {selectedItem && (
+        {!editMode && selectedItem && (
           <aside
             onClick={(e) => e.stopPropagation()}
             style={{
-              transform: `translate3d(${inspectorOffset.x}px, ${inspectorOffset.y}px, 0)`,
+              top: 96 + inspectorOffset.y,
+              right: 24 - inspectorOffset.x,
             }}
-            className="bp-drawer fixed top-24 right-6 z-40 h-fit max-h-[75vh] w-fit min-w-[230px] max-w-[380px] overflow-y-auto rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
+            className="bp-drawer fixed z-40 h-fit max-h-[75vh] w-fit min-w-[230px] max-w-[380px] overflow-y-auto rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
           >
             <div
               onPointerDown={handleInspectorPointerDown}
-              onPointerMove={handleInspectorPointerMove}
-              onPointerUp={handleInspectorPointerUp}
-              className="flex cursor-grab items-start justify-between gap-4 border-b border-zinc-800 pb-2.5 select-none active:cursor-grabbing"
+              className="flex touch-none cursor-grab items-start justify-between gap-4 border-b border-zinc-800 pb-2.5 select-none active:cursor-grabbing"
             >
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -810,16 +858,19 @@ function HardwareCard({
         top: item.y,
         width: item.w,
         height: item.h,
-        borderColor: selected ? "#60a5fa" : isCPU ? "#3f3f46" : showHeatmap && item.gpuMetric ? `${heatColor}88` : undefined,
+        borderColor: selected
+          ? "#60a5fa"
+          : showHeatmap && item.gpuMetric
+            ? heatColor
+            : "",
       }}
       className={clsx(
         "bp-btn absolute flex flex-col justify-between rounded-lg border px-3 py-2 select-none",
         editMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer",
         isEmptySlot
           ? "border-dashed border-zinc-800 bg-zinc-900/30 text-zinc-500"
-          : isCPU
-            ? "border-zinc-700 bg-zinc-900 text-zinc-100"
-            : "border-zinc-800 bg-zinc-900/90 text-zinc-100 hover:border-zinc-600"
+          : "border-zinc-800 bg-zinc-900/90 text-zinc-100 hover:border-zinc-600",
+        selected && "ring-2 ring-blue-400/80 shadow-[0_0_16px_rgba(96,165,250,0.28)]"
       )}
     >
       <div className="flex items-center justify-between gap-2">

@@ -231,7 +231,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 				return fmt.Errorf("send heartbeat: %w", err)
 			}
 			topoTick++
-			if topoTick >= 6 {
+			if topoTick >= 2 {
 				topoTick = 0
 				if err := c.sendTopologyReport(stream, creds.NodeID, hostinfo.CollectSummary()); err != nil {
 					return fmt.Errorf("send topology report: %w", err)

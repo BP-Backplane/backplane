@@ -560,33 +560,68 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     });
   }
 
-  // 3. Clean CPU -> GPU Baseboard & CPU -> I/O Riser trunk feeders (1 trunk per CPU socket, no spaghetti!)
+  // 3. CPU -> GPU PCIe Root Complex bus-bar + spur routing (never crosses GPU cards)
   const gpuZone = zones.find((z) => z.id === "zone-gpu-baseboard");
   const ioZone = zones.find((z) => z.id === "zone-io-riser");
 
   cpuItems.forEach((cpuItem, idx) => {
     const startX = cpuItem.x + cpuItem.w / 2;
     const startY = cpuItem.y + cpuItem.h;
+    const busY = cpuZoneBottom + 10 + idx * 6;
 
-    if (gpuZone && gpus.some((g) => cpuForNode(g) === cpuItem.node.id)) {
-      const targetX = gpuZone.x + Math.min(gpuZone.w - 40, 80 + idx * 140);
-      const midY = startY + 18 + idx * 4;
-      const pts: Array<[number, number]> = [
-        [startX, startY],
-        [startX, midY],
-        [targetX, midY],
-        [targetX, gpuZone.y],
-      ];
-      links.push({
-        id: `pcie-feed:gpu:${cpuItem.node.id}`,
-        edge: { id: `feed-gpu-${idx}`, from: cpuItem.node.id, to: gpus[0].id, relation: "CONTAINS" },
-        kind: "pcie",
-        from: cpuItem,
-        to: byId[gpus[0].id],
-        path: pcbMiterPath(pts, 8),
-        startDot: { x: startX, y: startY },
-        endDot: { x: targetX, y: gpuZone.y },
-      });
+    const ownedGPUs = gpus
+      .filter((g) => cpuForNode(g) === cpuItem.node.id)
+      .map((g) => byId[g.id])
+      .filter((g): g is PositionedNode => Boolean(g));
+
+    if (gpuZone && ownedGPUs.length > 0) {
+      const gutterX =
+        idx === 0
+          ? gpuZone.x + 12
+          : gpuZone.x + gpuZone.w - 12 - (idx - 1) * 7;
+
+      for (const gpuItem of ownedGPUs) {
+        const pos = gpuGridPos[gpuItem.node.id];
+        const targetX = gpuItem.x + gpuItem.w * 0.22;
+        const targetY = gpuItem.y;
+        let pts: Array<[number, number]>;
+
+        if (!pos || pos.row === 0) {
+          pts = [
+            [startX, startY],
+            [startX, busY],
+            [targetX, busY],
+            [targetX, targetY],
+          ];
+        } else {
+          // Route Row 1+ GPUs cleanly down the baseboard side gutter, then along inter-row channel
+          const rowBusY = targetY - 10 - idx * 6;
+          pts = [
+            [startX, startY],
+            [startX, busY],
+            [gutterX, busY],
+            [gutterX, rowBusY],
+            [targetX, rowBusY],
+            [targetX, targetY],
+          ];
+        }
+
+        links.push({
+          id: `pcie:${cpuItem.node.id}->${gpuItem.node.id}`,
+          edge: {
+            id: `pcie-${cpuItem.node.id}-${gpuItem.node.id}`,
+            from: cpuItem.node.id,
+            to: gpuItem.node.id,
+            relation: "CONTAINS",
+          },
+          kind: "pcie",
+          from: cpuItem,
+          to: gpuItem,
+          path: pcbMiterPath(pts, 7),
+          startDot: { x: startX, y: startY },
+          endDot: { x: targetX, y: targetY },
+        });
+      }
     } else if (ioZone && idx === 0) {
       const targetX = ioZone.x + 80;
       const midY = startY + 18;
