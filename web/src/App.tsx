@@ -122,6 +122,8 @@ export function App() {
 
   useEffect(() => {
     fetchNodes();
+    const timer = window.setInterval(fetchNodes, 30000);
+    return () => window.clearInterval(timer);
   }, [fetchNodes]);
 
   useEffect(() => {
@@ -154,17 +156,25 @@ export function App() {
           setLastEventTime(new Date().toLocaleTimeString([], { hour12: false }));
           if (evt.type === "heartbeat" && evt.node_id && evt.payload) {
             const nowISO = new Date().toISOString();
+            const hb = evt.payload as NonNullable<NodeRecord["last_heartbeat"]>;
+            const minUnix = (hb.timestamp_unix || Math.floor(Date.now() / 1000)) - ((hb.timestamp_unix || Math.floor(Date.now() / 1000)) % 60);
             setNodes((prev) =>
-              prev.map((n) =>
-                n.id === evt.node_id
-                  ? {
-                      ...n,
-                      status: "online",
-                      last_seen: nowISO,
-                      last_heartbeat: evt.payload as NodeRecord["last_heartbeat"],
-                    }
-                  : n
-              )
+              prev.map((n) => {
+                if (n.id !== evt.node_id) return n;
+                const hist = [...(n.status_history ?? [])];
+                const last = hist[hist.length - 1];
+                if (!last || last.m < minUnix) {
+                  hist.push({ m: minUnix, up: true });
+                }
+                const trimmed = hist.length > 24 ? hist.slice(hist.length - 24) : hist;
+                return {
+                  ...n,
+                  status: "online",
+                  last_seen: nowISO,
+                  last_heartbeat: hb,
+                  status_history: trimmed,
+                };
+              })
             );
           } else if (evt.type === "node_online" || evt.type === "node_offline" || evt.type === "host_updated") {
             fetchNodes();

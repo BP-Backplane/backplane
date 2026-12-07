@@ -172,16 +172,25 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
           <span>节点明细 ({nodes.length})</span>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {nodes.map((node) => {
             const isOnline = node.status === "online";
             const memTotal = node.host.mem_total_bytes || 1;
             const memUsed = node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes ?? 0;
             const memPct = Math.min(100, Math.round((memUsed / memTotal) * 100));
+            const cpuPct = Math.max(0, Math.min(100, node.last_heartbeat?.cpu_usage_pct ?? 0));
+            const load1 = node.last_heartbeat?.load1 ?? 0;
             const heat = computeNodeHeatScore(node);
             const heatColor = isOnline ? heatToColor(heat) : "#52525b";
-            const cpuPct = node.last_heartbeat?.cpu_usage_pct;
-            const load1 = node.last_heartbeat?.load1 ?? 0;
+            const cpuBarColor = isOnline ? heatToColor(cpuPct / 100) : "#52525b";
+            const memBarColor = isOnline ? heatToColor((memUsed / memTotal) * 0.9) : "#52525b";
+            const partitions = node.last_heartbeat?.storage_partitions ?? node.host.storage_partitions ?? [];
+            const rxBps = isOnline ? node.last_heartbeat?.net_rx_bps ?? 0 : 0;
+            const txBps = isOnline ? node.last_heartbeat?.net_tx_bps ?? 0 : 0;
+            const latencyMs = node.last_heartbeat?.latency_ms;
+            const history = node.status_history ?? [];
+            const upSlots = history.filter((b) => b.up).length;
+            const uptimePct = history.length > 0 ? (upSlots / history.length) * 100 : isOnline ? 100 : 0;
             const dmiName = [node.host.dmi?.sys_vendor, node.host.dmi?.product_name]
               .filter(Boolean)
               .join(" ");
@@ -196,13 +205,14 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                   "border-zinc-800/90 hover:border-zinc-600/80 hover:bg-zinc-900"
                 )}
               >
-                <div>
+                <div className="space-y-3">
+                  {/* Host header + RTT latency */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span
                           className="inline-block h-2 w-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: isOnline ? "#10b981" : "#71717a" }}
+                          style={{ backgroundColor: isOnline ? "#10b981" : "#ef4444" }}
                         />
                         <span className="truncate text-sm font-semibold text-zinc-100">
                           {node.host.hostname || node.id}
@@ -222,37 +232,150 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                     </div>
 
                     <span
-                      className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums"
-                      style={{
-                        backgroundColor: isOnline ? `${heatColor}22` : "rgba(63,63,70,0.4)",
-                        color: isOnline ? heatColor : "#a1a1aa",
-                      }}
+                      className={clsx(
+                        "shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums",
+                        isOnline
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                          : "border-red-500/30 bg-red-500/10 text-red-300"
+                      )}
+                      title="Agent ↔ Master 心跳往返时延"
                     >
-                      {cpuPct !== undefined ? `CPU ${cpuPct.toFixed(1)}%` : `Load ${load1.toFixed(2)}`}
+                      {isOnline
+                        ? latencyMs !== undefined && latencyMs > 0
+                          ? `${latencyMs.toFixed(2)} ms`
+                          : "在线"
+                        : "离线"}
                     </span>
                   </div>
 
-                  <div className="mt-3 space-y-1.5 text-xs text-zinc-400">
-                    <div className="flex items-center justify-between">
-                      <span className="truncate pr-2">{node.host.cpu_model || "CPU"}</span>
-                      <span className="shrink-0 tabular-nums text-zinc-300">{node.host.cpu_cores}C</span>
-                    </div>
-
-                    {/* Memory bar */}
+                  {/* CPU + Memory bars */}
+                  <div className="space-y-2 text-xs text-zinc-400">
                     <div>
                       <div className="flex items-center justify-between text-[11px]">
-                        <span>内存 {formatBytes(memUsed)} / {formatBytes(memTotal)}</span>
-                        <span className="tabular-nums text-zinc-300">{memPct}%</span>
+                        <span className="truncate pr-2">
+                          CPU ({node.host.cpu_cores}C · Load {load1.toFixed(2)})
+                        </span>
+                        <span className="shrink-0 tabular-nums font-medium text-zinc-200">
+                          {cpuPct.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-300"
+                          style={{
+                            width: `${isOnline ? Math.max(cpuPct, 2) : 0}%`,
+                            backgroundColor: cpuBarColor,
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span>
+                          内存 {formatBytes(memUsed)} / {formatBytes(memTotal)}
+                        </span>
+                        <span className="tabular-nums font-medium text-zinc-200">{memPct}%</span>
                       </div>
                       <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                         <div
                           className="h-full rounded-full transition-[width] duration-300"
                           style={{
                             width: `${memPct}%`,
-                            backgroundColor: heatColor,
+                            backgroundColor: memBarColor,
                           }}
                         />
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Storage partitions */}
+                  <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                      <span className="flex items-center gap-1 font-medium text-zinc-300">
+                        <HardDrive className="h-3 w-3 text-zinc-400" />
+                        硬盘分区
+                      </span>
+                      <span className="tabular-nums text-zinc-500">
+                        {partitions.length > 0 ? `${partitions.length} 个挂载` : "等待上报"}
+                      </span>
+                    </div>
+                    {partitions.length > 0 && (
+                      <div className="max-h-24 space-y-1.5 overflow-y-auto pr-0.5">
+                        {partitions.map((part) => {
+                          const pTotal = part.total_bytes || 1;
+                          const pPct = Math.min(100, Math.round((part.used_bytes / pTotal) * 100));
+                          const pColor = pPct >= 90 ? "#ef4444" : pPct >= 75 ? "#f59e0b" : "#0ea5e9";
+                          return (
+                            <div key={part.mount_point} className="text-[11px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate font-mono text-zinc-300" title={`${part.device} (${part.fs_type || ""})`}>
+                                  {part.mount_point}
+                                </span>
+                                <span className="shrink-0 tabular-nums text-zinc-400">
+                                  {formatBytes(part.used_bytes)} / {formatBytes(part.total_bytes)} ({pPct}%)
+                                </span>
+                              </div>
+                              <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{ width: `${pPct}%`, backgroundColor: pColor }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Network throughput */}
+                  <div className="flex items-center justify-between rounded-lg border border-zinc-800/70 bg-zinc-950/40 px-2.5 py-1.5 text-[11px] tabular-nums">
+                    <span className="flex items-center gap-1 text-zinc-400">
+                      <Network className="h-3 w-3" />
+                      网络吞吐
+                    </span>
+                    <div className="flex items-center gap-3">
+                      <span className="inline-flex items-center gap-0.5 text-emerald-400">
+                        <ArrowDown className="h-3 w-3" />
+                        {formatThroughput(rxBps)}
+                      </span>
+                      <span className="inline-flex items-center gap-0.5 text-sky-400">
+                        <ArrowUp className="h-3 w-3" />
+                        {formatThroughput(txBps)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 24-slot segmented status pill bar */}
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px]">
+                      <span className="text-zinc-400">状态</span>
+                      <span className="tabular-nums font-medium text-zinc-200">{uptimePct.toFixed(2)}%</span>
+                    </div>
+                    <div className="flex items-center gap-[3px]" aria-label={`在线率 ${uptimePct.toFixed(2)}%`}>
+                      {Array.from({ length: 24 }, (_, idx) => {
+                        const offset = 24 - history.length;
+                        const bucket = idx >= offset ? history[idx - offset] : undefined;
+                        if (!bucket) {
+                          return <span key={idx} className="h-4 flex-1 rounded-[3px] bg-zinc-800/80" />;
+                        }
+                        const tLabel = new Date(bucket.m * 1000).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          hour12: false,
+                        });
+                        return (
+                          <span
+                            key={bucket.m}
+                            title={`${tLabel} · ${bucket.up ? "在线" : "离线"}`}
+                            className={clsx(
+                              "h-4 flex-1 rounded-[3px] transition-colors",
+                              bucket.up ? "bg-emerald-500" : "bg-red-500"
+                            )}
+                          />
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -263,8 +386,11 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                     {(node.host.primary_ips ?? []).join(", ") || "无物理 IP"}
                   </span>
                   <span className="flex shrink-0 items-center gap-1 tabular-nums text-zinc-500 group-hover:text-zinc-300">
-                    <HardDrive className="h-3 w-3" />
-                    {formatUptime(node.last_heartbeat?.uptime_sec ?? node.host.uptime_sec)}
+                    <span
+                      className="inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: heatColor }}
+                    />
+                    运行 {formatUptime(node.last_heartbeat?.uptime_sec ?? node.host.uptime_sec)}
                   </span>
                 </div>
               </button>

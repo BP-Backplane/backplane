@@ -61,6 +61,14 @@ export interface BMCInfo {
   source?: string;
 }
 
+export interface StoragePartition {
+  device: string;
+  mount_point: string;
+  fs_type?: string;
+  total_bytes: number;
+  used_bytes: number;
+}
+
 export interface HostSummary {
   hostname: string;
   os: string;
@@ -73,6 +81,7 @@ export interface HostSummary {
   mem_used_bytes: number;
   storage_total_bytes?: number;
   storage_used_bytes?: number;
+  storage_partitions?: StoragePartition[];
   uptime_sec: number;
   dmi?: DMIInfo;
   virtualization?: VirtPlatformInfo;
@@ -89,8 +98,10 @@ export interface HeartbeatPayload {
   cpu_usage_pct?: number;
   storage_total_bytes?: number;
   storage_used_bytes?: number;
+  storage_partitions?: StoragePartition[];
   net_rx_bps?: number;
   net_tx_bps?: number;
+  latency_ms?: number;
   load1: number;
   load5: number;
   load15: number;
@@ -119,12 +130,18 @@ export interface ClusterSummary {
   gpu_models: ModelInventoryItem[];
 }
 
+export interface StatusBucket {
+  m: number;
+  up: boolean;
+}
+
 export interface NodeRecord {
   id: string;
   status: NodeStatus;
   agent_version: string;
   host: HostSummary;
   last_heartbeat?: HeartbeatPayload;
+  status_history?: StatusBucket[];
   last_seen: string;
   created_at: string;
 }
