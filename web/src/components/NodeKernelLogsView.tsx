@@ -1,0 +1,328 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import clsx from "clsx";
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  Copy,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  Terminal,
+} from "lucide-react";
+import { toast } from "sonner";
+import type { DmesgEntry, NodeRecord, NodeTopologyResponse } from "../types/backplane";
+import { copyTextToClipboard } from "../utils/thermal";
+
+interface NodeKernelLogsViewProps {
+  node: NodeRecord;
+  topo: NodeTopologyResponse;
+}
+
+type LevelFilter = "all" | "critical" | "err" | "warn" | "notice" | "info" | "debug";
+
+const LEVEL_FILTERS: Array<{ id: LevelFilter; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "critical", label: "严重 (emerg/crit)" },
+  { id: "err", label: "err" },
+  { id: "warn", label: "warn" },
+  { id: "notice", label: "notice" },
+  { id: "info", label: "info" },
+  { id: "debug", label: "debug" },
+];
+
+function matchesLevelFilter(level: string, filter: LevelFilter): boolean {
+  const l = level.toLowerCase();
+  if (filter === "all") return true;
+  if (filter === "critical") return l === "emerg" || l === "alert" || l === "crit";
+  return l === filter;
+}
+
+function levelBadgeTone(level: string): string {
+  switch (level.toLowerCase()) {
+    case "emerg":
+    case "alert":
+    case "crit":
+      return "border-rose-500/40 bg-rose-500/20 text-rose-300";
+    case "err":
+      return "border-red-500/40 bg-red-500/15 text-red-300";
+    case "warn":
+      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+    case "notice":
+      return "border-cyan-500/35 bg-cyan-500/10 text-cyan-300";
+    case "debug":
+      return "border-zinc-700 bg-zinc-800/60 text-zinc-400";
+    default:
+      return "border-sky-500/30 bg-sky-500/10 text-sky-300";
+  }
+}
+
+export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
+  const [entries, setEntries] = useState<DmesgEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
+  const [keyword, setKeyword] = useState("");
+  const [liveRefresh, setLiveRefresh] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const fetchLogs = useCallback(
+    async (silent = false) => {
+      if (node.status !== "online") {
+        setErrorMsg("节点当前离线，无法读取实时内核日志");
+        return;
+      }
+      if (!silent) setLoading(true);
+      try {
+        const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "dmesg_logs", params: { limit: 600 } }),
+        });
+        const json = await resp.json();
+        if (!resp.ok || !json.ok) {
+          setErrorMsg(json.error || `读取内核日志失败 (HTTP ${resp.status})`);
+          return;
+        }
+        setErrorMsg(null);
+        const list = (json.data?.entries as DmesgEntry[] | undefined) ?? [];
+        setEntries(list);
+      } catch (err) {
+        setErrorMsg(String(err));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [node.id, node.status]
+  );
+
+  useEffect(() => {
+    setEntries([]);
+    setErrorMsg(null);
+    fetchLogs();
+  }, [fetchLogs]);
+
+  useEffect(() => {
+    if (!liveRefresh || node.status !== "online") return;
+    const timer = window.setInterval(() => {
+      fetchLogs(true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [liveRefresh, node.status, fetchLogs]);
+
+  const counts = useMemo(() => {
+    const map: Record<LevelFilter, number> = {
+      all: entries.length,
+      critical: 0,
+      err: 0,
+      warn: 0,
+      notice: 0,
+      info: 0,
+      debug: 0,
+    };
+    for (const e of entries) {
+      const l = e.level.toLowerCase();
+      if (l === "emerg" || l === "alert" || l === "crit") map.critical++;
+      else if (l === "err") map.err++;
+      else if (l === "warn") map.warn++;
+      else if (l === "notice") map.notice++;
+      else if (l === "debug") map.debug++;
+      else map.info++;
+    }
+    return map;
+  }, [entries]);
+
+  const filtered = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    return entries.filter((e) => {
+      if (!matchesLevelFilter(e.level, levelFilter)) return false;
+      if (!q) return true;
+      return (
+        e.message.toLowerCase().includes(q) ||
+        (e.time ?? "").toLowerCase().includes(q) ||
+        (e.facility ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [entries, levelFilter, keyword]);
+
+  useEffect(() => {
+    if (!autoScroll || !scrollRef.current) return;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [filtered, autoScroll]);
+
+  const handleLogScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+    if (!nearBottom && autoScroll) {
+      setAutoScroll(false);
+    }
+  };
+
+  const handleCopy = async () => {
+    const text = filtered
+      .map((e) => `[${e.level}] ${e.time ? `[${e.time}] ` : ""}${e.message}`)
+      .join("\n");
+    const ok = await copyTextToClipboard(text);
+    if (ok) toast.success(`已复制 ${filtered.length} 条内核日志`);
+    else toast.error("复制失败");
+  };
+
+  const kernelAlerts = topo.kernel_alerts ?? [];
+
+  return (
+    <div className="space-y-4">
+      {kernelAlerts.length > 0 && (
+        <section className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-amber-300">
+            <AlertTriangle className="h-4 w-4" />
+            <span>硬件 / GPU 内核异常告警 ({kernelAlerts.length})</span>
+          </div>
+          <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11px] text-amber-200/90">
+            {kernelAlerts.map((line, i) => (
+              <div key={i} className="border-b border-amber-500/15 py-0.5 last:border-b-0">
+                {line}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
+        {/* Controls bar */}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800/80 pb-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {LEVEL_FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setLevelFilter(f.id)}
+                className={clsx(
+                  "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors",
+                  levelFilter === f.id
+                    ? "border-blue-500/50 bg-blue-500/15 text-blue-200"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                <span>{f.label}</span>
+                <span className="tabular-nums text-[11px] opacity-75">{counts[f.id]}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                placeholder="搜索内核日志..."
+                className="w-44 rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none sm:w-56"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setLiveRefresh((v) => !v)}
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
+                liveRefresh
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+              )}
+              title="每 3 秒自动拉取最新内核日志"
+            >
+              {liveRefresh ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              <span>实时刷新</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAutoScroll((v) => !v)}
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
+                autoScroll
+                  ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
+              )}
+              title="收到新日志时自动滚动到底部"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+              <span>自动滚动</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={loading || node.status !== "online"}
+              onClick={() => fetchLogs(false)}
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+            >
+              <RefreshCw className={clsx("h-3.5 w-3.5", loading && "animate-spin")} />
+              <span>刷新</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={filtered.length === 0}
+              onClick={handleCopy}
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              <span>复制</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Log output box */}
+        {errorMsg ? (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-6 text-center text-xs text-red-300">
+            {errorMsg}
+          </div>
+        ) : (
+          <div
+            ref={scrollRef}
+            onScroll={handleLogScroll}
+            className="h-[58vh] min-h-[360px] overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs"
+          >
+            {loading && entries.length === 0 ? (
+              <div className="flex h-full items-center justify-center gap-2 text-zinc-500">
+                <Terminal className="h-4 w-4 animate-pulse" />
+                <span>正在读取 dmesg 内核日志...</span>
+              </div>
+            ) : filtered.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-zinc-500">
+                暂无匹配的内核日志记录
+              </div>
+            ) : (
+              <div className="space-y-1">
+                {filtered.map((entry, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-start gap-2 rounded px-1.5 py-0.5 leading-relaxed hover:bg-zinc-900/80"
+                  >
+                    <span
+                      className={clsx(
+                        "mt-0.5 w-14 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] font-semibold uppercase",
+                        levelBadgeTone(entry.level)
+                      )}
+                    >
+                      {entry.level}
+                    </span>
+                    {entry.time && (
+                      <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
+                        {entry.time}
+                      </span>
+                    )}
+                    <span className="min-w-0 break-all text-zinc-200">{entry.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
