@@ -1,0 +1,285 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
+
+	"git.itouc.cn/Backplane/backplane/internal/hostinfo"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+// Config configures the Backplane agent client runtime.
+type Config struct {
+	MasterURL         string
+	EnrollToken       string
+	StateDir          string
+	AgentVersion      string
+	HeartbeatInterval time.Duration
+	Logger            *log.Logger
+}
+
+// Client manages node enrollment, WebSocket/Yamux tunnel lifecycle, and periodic reporting.
+type Client struct {
+	cfg        Config
+	store      *CredentialStore
+	httpClient *http.Client
+	logger     *log.Logger
+	seq        atomic.Uint64
+}
+
+// NewClient constructs an Agent Client.
+func NewClient(cfg Config) (*Client, error) {
+	if strings.TrimSpace(cfg.MasterURL) == "" {
+		return nil, errors.New("master URL is required")
+	}
+	cfg.MasterURL = strings.TrimRight(cfg.MasterURL, "/")
+	if cfg.AgentVersion == "" {
+		cfg.AgentVersion = "0.1.0-dev"
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = log.Default()
+	}
+	return &Client{
+		cfg:        cfg,
+		store:      NewCredentialStore(cfg.StateDir),
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+		logger:     cfg.Logger,
+	}, nil
+}
+
+// Run ensures the agent is enrolled and maintains a persistent reverse tunnel until ctx is cancelled.
+func (c *Client) Run(ctx context.Context) error {
+	creds, err := c.ensureEnrolled(ctx)
+	if err != nil {
+		return err
+	}
+
+	hbInterval := c.cfg.HeartbeatInterval
+	if hbInterval <= 0 {
+		if creds.HeartbeatIntervalSec > 0 {
+			hbInterval = time.Duration(creds.HeartbeatIntervalSec) * time.Second
+		} else {
+			hbInterval = 5 * time.Second
+		}
+	}
+
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		err := c.connectAndServe(ctx, creds, hbInterval)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		c.logger.Printf("tunnel disconnected (%v); reconnecting in %s", err, backoff)
+		if !sleepWithContext(ctx, backoff) {
+			return ctx.Err()
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func (c *Client) ensureEnrolled(ctx context.Context) (*Credentials, error) {
+	creds, err := c.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	if creds != nil {
+		c.logger.Printf("loaded existing credentials for node_id=%s", creds.NodeID)
+		return creds, nil
+	}
+	if c.cfg.EnrollToken == "" {
+		return nil, errors.New("node is not enrolled yet: --token is required for initial registration")
+	}
+
+	summary := hostinfo.CollectSummary()
+	reqBody := protocol.EnrollRequest{
+		Token:        c.cfg.EnrollToken,
+		AgentVersion: c.cfg.AgentVersion,
+		Host:         summary,
+	}
+	rawReq, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.MasterURL+"/api/v1/enroll", bytes.NewReader(rawReq))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("enroll request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusCreated {
+		return nil, fmt.Errorf("enroll rejected (status %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var enrollResp protocol.EnrollResponse
+	if err := json.Unmarshal(body, &enrollResp); err != nil {
+		return nil, fmt.Errorf("parse enroll response: %w", err)
+	}
+
+	creds = &Credentials{
+		MasterURL:            c.cfg.MasterURL,
+		NodeID:               enrollResp.NodeID,
+		NodeSecret:           enrollResp.NodeSecret,
+		HeartbeatIntervalSec: enrollResp.HeartbeatIntervalSec,
+	}
+	if err := c.store.Save(creds); err != nil {
+		return nil, err
+	}
+	c.logger.Printf("enrolled successfully: node_id=%s", creds.NodeID)
+	return creds, nil
+}
+
+func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInterval time.Duration) error {
+	wsURL, err := buildWSURL(c.cfg.MasterURL, "/api/v1/agent/connect")
+	if err != nil {
+		return err
+	}
+
+	headers := http.Header{}
+	headers.Set(protocol.HeaderNodeID, creds.NodeID)
+	headers.Set(protocol.HeaderNodeSecret, creds.NodeSecret)
+
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if err != nil {
+		if resp != nil {
+			return fmt.Errorf("websocket dial failed (status %d): %w", resp.StatusCode, err)
+		}
+		return fmt.Errorf("websocket dial failed: %w", err)
+	}
+
+	session, err := yamux.Client(protocol.NewWSNetConn(ws), protocol.DefaultYamuxConfig())
+	if err != nil {
+		_ = ws.Close()
+		return fmt.Errorf("yamux client init failed: %w", err)
+	}
+	defer session.Close()
+
+	stream, err := session.OpenStream()
+	if err != nil {
+		return fmt.Errorf("open control stream: %w", err)
+	}
+	defer stream.Close()
+
+	c.logger.Printf("connected to master %s as node_id=%s", c.cfg.MasterURL, creds.NodeID)
+
+	// Send fresh host summary and immediate initial heartbeat upon connect.
+	if err := c.sendHostUpdate(stream); err != nil {
+		return err
+	}
+	if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
+		return err
+	}
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := protocol.ReadFrame(stream); err != nil {
+				readErrCh <- err
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(hbInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-readErrCh:
+			return fmt.Errorf("control stream closed: %w", err)
+		case <-ticker.C:
+			if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
+				return fmt.Errorf("send heartbeat: %w", err)
+			}
+		}
+	}
+}
+
+func (c *Client) sendHostUpdate(w io.Writer) error {
+	summary := hostinfo.CollectSummary()
+	frame, err := protocol.NewFrame(protocol.FrameHostUpdate, c.seq.Add(1), summary)
+	if err != nil {
+		return err
+	}
+	return protocol.WriteFrame(w, frame)
+}
+
+func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
+	stats := hostinfo.CollectRuntimeStats()
+	hb := protocol.HeartbeatPayload{
+		NodeID:        nodeID,
+		TimestampUnix: time.Now().UTC().Unix(),
+		UptimeSec:     stats.UptimeSec,
+		MemUsedBytes:  stats.MemUsedBytes,
+		Load1:         stats.Load1,
+		Load5:         stats.Load5,
+		Load15:        stats.Load15,
+	}
+	frame, err := protocol.NewFrame(protocol.FrameHeartbeat, c.seq.Add(1), hb)
+	if err != nil {
+		return err
+	}
+	return protocol.WriteFrame(w, frame)
+}
+
+func buildWSURL(masterURL, path string) (string, error) {
+	u, err := url.Parse(masterURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid master url: %w", err)
+	}
+	switch u.Scheme {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return "", fmt.Errorf("unsupported master url scheme %q", u.Scheme)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	return u.String(), nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}

@@ -1,0 +1,155 @@
+// Package protocol defines wire contracts, headers, and framing between Master and Agent.
+package protocol
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
+
+const (
+	// HeaderNodeID identifies the authenticated agent node on WebSocket connect.
+	HeaderNodeID = "X-Backplane-Node-ID"
+	// HeaderNodeSecret carries the issued node secret on WebSocket connect.
+	HeaderNodeSecret = "X-Backplane-Node-Secret"
+
+	// MaxFrameSize guards against malformed or oversized control frames (4 MiB).
+	MaxFrameSize = 4 << 20
+)
+
+// FrameType classifies control messages sent over a multiplexed Yamux stream.
+type FrameType string
+
+const (
+	FrameHeartbeat  FrameType = "heartbeat"
+	FrameHostUpdate FrameType = "host_update"
+	FrameAck        FrameType = "ack"
+	FrameError      FrameType = "error"
+)
+
+// DMIInfo captures SMBIOS hardware vendor and board identifiers when available.
+type DMIInfo struct {
+	SysVendor   string `json:"sys_vendor,omitempty"`
+	ProductName string `json:"product_name,omitempty"`
+	BoardName   string `json:"board_name,omitempty"`
+}
+
+// VirtPlatformInfo describes whether the host runs a hypervisor platform (e.g. pve).
+type VirtPlatformInfo struct {
+	Platform string `json:"platform,omitempty"` // "pve", "kvm", "none"
+	Version  string `json:"version,omitempty"`
+}
+
+// HostSummary captures baseline OS, hardware, and network identity for a node.
+type HostSummary struct {
+	Hostname       string           `json:"hostname"`
+	OS             string           `json:"os"`
+	OSPretty       string           `json:"os_pretty,omitempty"`
+	Kernel         string           `json:"kernel"`
+	Arch           string           `json:"arch"`
+	CPUCores       int              `json:"cpu_cores"`
+	CPUModel       string           `json:"cpu_model,omitempty"`
+	MemTotalBytes  uint64           `json:"mem_total_bytes"`
+	MemUsedBytes   uint64           `json:"mem_used_bytes"`
+	UptimeSec      uint64           `json:"uptime_sec"`
+	DMI            DMIInfo          `json:"dmi,omitempty"`
+	Virtualization VirtPlatformInfo `json:"virtualization,omitempty"`
+	PrimaryIPs     []string         `json:"primary_ips,omitempty"`
+}
+
+// EnrollRequest is sent by an unconfigured agent to register with a one-time or reusable token.
+type EnrollRequest struct {
+	Token        string      `json:"token"`
+	AgentVersion string      `json:"agent_version"`
+	Host         HostSummary `json:"host"`
+}
+
+// EnrollResponse returns the persistent node identity and runtime configuration.
+type EnrollResponse struct {
+	NodeID               string `json:"node_id"`
+	NodeSecret           string `json:"node_secret"`
+	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
+}
+
+// HeartbeatPayload is emitted periodically by an agent over the control stream.
+type HeartbeatPayload struct {
+	NodeID        string  `json:"node_id"`
+	TimestampUnix int64   `json:"timestamp_unix"`
+	UptimeSec     uint64  `json:"uptime_sec"`
+	MemUsedBytes  uint64  `json:"mem_used_bytes"`
+	Load1         float64 `json:"load1"`
+	Load5         float64 `json:"load5"`
+	Load15        float64 `json:"load15"`
+}
+
+// Frame is the length-prefixed JSON envelope exchanged on the Yamux control stream.
+type Frame struct {
+	Type    FrameType       `json:"type"`
+	Seq     uint64          `json:"seq,omitempty"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Error   string          `json:"error,omitempty"`
+}
+
+// NewFrame marshals payload into a typed control Frame.
+func NewFrame(frameType FrameType, seq uint64, payload any) (*Frame, error) {
+	var raw json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal frame payload: %w", err)
+		}
+		raw = b
+	}
+	return &Frame{
+		Type:    frameType,
+		Seq:     seq,
+		Payload: raw,
+	}, nil
+}
+
+// WriteFrame writes a 4-byte big-endian length-prefixed JSON frame to w.
+func WriteFrame(w io.Writer, f *Frame) error {
+	if f == nil {
+		return errors.New("frame is nil")
+	}
+	body, err := json.Marshal(f)
+	if err != nil {
+		return fmt.Errorf("marshal frame: %w", err)
+	}
+	if len(body) > MaxFrameSize {
+		return fmt.Errorf("frame size %d exceeds max %d", len(body), MaxFrameSize)
+	}
+
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(body)))
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	_, err = w.Write(body)
+	return err
+}
+
+// ReadFrame reads a 4-byte big-endian length-prefixed JSON frame from r.
+func ReadFrame(r io.Reader) (*Frame, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(lenBuf[:])
+	if size == 0 || size > MaxFrameSize {
+		return nil, fmt.Errorf("invalid frame size %d", size)
+	}
+
+	body := make([]byte, size)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+
+	var f Frame
+	if err := json.Unmarshal(body, &f); err != nil {
+		return nil, fmt.Errorf("unmarshal frame: %w", err)
+	}
+	return &f, nil
+}
