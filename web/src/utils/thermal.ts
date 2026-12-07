@@ -28,7 +28,7 @@ export function heatToColor(ratio: number): string {
 
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
   let idx = 0;
   let val = bytes;
   while (val >= 1024 && idx < units.length - 1) {
@@ -36,6 +36,11 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatThroughput(bytesPerSec: number): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return "0 B/s";
+  return `${formatBytes(bytesPerSec)}/s`;
 }
 
 export function formatUptime(sec: number): string {

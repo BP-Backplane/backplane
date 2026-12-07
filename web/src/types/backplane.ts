@@ -71,6 +71,8 @@ export interface HostSummary {
   cpu_model?: string;
   mem_total_bytes: number;
   mem_used_bytes: number;
+  storage_total_bytes?: number;
+  storage_used_bytes?: number;
   uptime_sec: number;
   dmi?: DMIInfo;
   virtualization?: VirtPlatformInfo;
@@ -84,9 +86,37 @@ export interface HeartbeatPayload {
   timestamp_unix: number;
   uptime_sec: number;
   mem_used_bytes: number;
+  cpu_usage_pct?: number;
+  storage_total_bytes?: number;
+  storage_used_bytes?: number;
+  net_rx_bps?: number;
+  net_tx_bps?: number;
   load1: number;
   load5: number;
   load15: number;
+}
+
+export interface ModelInventoryItem {
+  model: string;
+  vendor?: string;
+  count: number;
+  nodes: number;
+  cores?: number;
+}
+
+export interface ClusterSummary {
+  nodes_total: number;
+  nodes_online: number;
+  cpu_cores_total: number;
+  cpu_usage_pct: number;
+  mem_total_bytes: number;
+  mem_used_bytes: number;
+  storage_total_bytes: number;
+  storage_used_bytes: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+  cpu_models: ModelInventoryItem[];
+  gpu_models: ModelInventoryItem[];
 }
 
 export interface NodeRecord {

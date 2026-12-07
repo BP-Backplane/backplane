@@ -231,7 +231,7 @@ export function App() {
                       onClick={() => selectNode(null)}
                       className="text-zinc-400 hover:text-zinc-100"
                     >
-                      集群主机
+                      概览
                     </button>
                     <span className="text-zinc-600">/</span>
                     <span className="truncate font-semibold text-zinc-100">

@@ -12,13 +12,13 @@ interface NavItem {
 }
 
 export const VIEW_TITLES: Record<RouteView, string> = {
-  overview: "集群主机",
+  overview: "概览",
   topology: "全网拓扑",
   bmc: "BMC 带外管理",
 };
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "集群主机", icon: Server, tone: "default" },
+  { id: "overview", label: "概览", icon: Server, tone: "default" },
   { id: "topology", label: "全网拓扑", icon: Network, tone: "default" },
   { id: "bmc", label: "BMC 带外管理", icon: Cpu, tone: "rose" },
 ];
