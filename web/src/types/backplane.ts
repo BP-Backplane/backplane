@@ -90,6 +90,14 @@ export interface HostSummary {
   tunnel_ips?: string[];
 }
 
+export interface InterfaceThroughput {
+  name: string;
+  master?: string;
+  ips?: string[];
+  rx_bps: number;
+  tx_bps: number;
+}
+
 export interface HeartbeatPayload {
   node_id: string;
   timestamp_unix: number;
@@ -101,6 +109,7 @@ export interface HeartbeatPayload {
   storage_partitions?: StoragePartition[];
   net_rx_bps?: number;
   net_tx_bps?: number;
+  net_interfaces?: InterfaceThroughput[];
   latency_ms?: number;
   load1: number;
   load5: number;

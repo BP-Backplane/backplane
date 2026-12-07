@@ -187,6 +187,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
             const partitions = node.last_heartbeat?.storage_partitions ?? node.host.storage_partitions ?? [];
             const rxBps = isOnline ? node.last_heartbeat?.net_rx_bps ?? 0 : 0;
             const txBps = isOnline ? node.last_heartbeat?.net_tx_bps ?? 0 : 0;
+            const netInterfaces = isOnline ? node.last_heartbeat?.net_interfaces ?? [] : [];
             const latencyMs = node.last_heartbeat?.latency_ms;
             const history = node.status_history ?? [];
             const upSlots = history.filter((b) => b.up).length;
@@ -329,22 +330,50 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                     )}
                   </div>
 
-                  {/* Network throughput */}
-                  <div className="flex items-center justify-between rounded-lg border border-zinc-800/70 bg-zinc-950/40 px-2.5 py-1.5 text-[11px] tabular-nums">
-                    <span className="flex items-center gap-1 text-zinc-400">
-                      <Network className="h-3 w-3" />
-                      网络吞吐
-                    </span>
-                    <div className="flex items-center gap-3">
-                      <span className="inline-flex items-center gap-0.5 text-emerald-400">
-                        <ArrowDown className="h-3 w-3" />
-                        {formatThroughput(rxBps)}
+                  {/* Network throughput (per-IP / per-NIC) */}
+                  <div className="rounded-lg border border-zinc-800/70 bg-zinc-950/40 p-2.5 text-[11px] tabular-nums">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1 font-medium text-zinc-300">
+                        <Network className="h-3 w-3 text-zinc-400" />
+                        网络吞吐
                       </span>
-                      <span className="inline-flex items-center gap-0.5 text-sky-400">
-                        <ArrowUp className="h-3 w-3" />
-                        {formatThroughput(txBps)}
-                      </span>
+                      <div className="flex items-center gap-2.5 text-zinc-400">
+                        <span className="inline-flex items-center gap-0.5 text-emerald-400">
+                          <ArrowDown className="h-3 w-3" />
+                          {formatThroughput(rxBps)}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-sky-400">
+                          <ArrowUp className="h-3 w-3" />
+                          {formatThroughput(txBps)}
+                        </span>
+                      </div>
                     </div>
+
+                    {netInterfaces.length > 0 && (
+                      <div className="mt-1.5 space-y-1 border-t border-zinc-800/70 pt-1.5">
+                        {netInterfaces.map((nic) => {
+                          const nicTag = nic.master ? `${nic.name} → ${nic.master}` : nic.name;
+                          const ipLabel =
+                            nic.ips && nic.ips.length > 0
+                              ? nic.ips.join(", ")
+                              : nic.master
+                                ? `${nic.master} (无主机IP)`
+                                : nic.name;
+                          return (
+                            <div key={nic.name} className="flex items-center justify-between gap-2">
+                              <span className="min-w-0 truncate text-zinc-300" title={nicTag}>
+                                <span>{ipLabel}</span>
+                                <span className="ml-1 text-[10px] text-zinc-500">({nicTag})</span>
+                              </span>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span className="text-emerald-400">↓ {formatThroughput(nic.rx_bps)}</span>
+                                <span className="text-sky-400">↑ {formatThroughput(nic.tx_bps)}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   {/* 24-slot segmented status pill bar */}
