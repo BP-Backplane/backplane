@@ -1,0 +1,947 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import clsx from "clsx";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Boxes,
+  Copy,
+  Cpu,
+  FileCode2,
+  Flame,
+  HardDrive,
+  Network,
+  Pencil,
+  Save,
+  Thermometer,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import type {
+  GraphNode,
+  NodeLayoutOverride,
+  NodeRecord,
+  NodeTopologyResponse,
+} from "../types/backplane";
+import { computeHardwareTwinLayout, type PCBZone, type PositionedNode, type SemanticLinkKind } from "../utils/layout";
+import { formatBytes, generateBlueprintIssueMarkdown, heatToColor } from "../utils/thermal";
+
+interface HardwareTwinCanvasProps {
+  node: NodeRecord;
+  topo: NodeTopologyResponse;
+  onBack: () => void;
+  onSavedLayout: (layout: Record<string, NodeLayoutOverride>) => void;
+}
+
+export function HardwareTwinCanvas({
+  node,
+  topo,
+  onBack,
+  onSavedLayout,
+}: HardwareTwinCanvasProps) {
+  const [editMode, setEditMode] = useState(false);
+  const [showHeatmap, setShowHeatmap] = useState(true);
+  const [showPeerLinks, setShowPeerLinks] = useState(true);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showIssueModal, setShowIssueModal] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const [draftOverrides, setDraftOverrides] = useState<Record<string, NodeLayoutOverride>>(
+    () => topo.layout ?? {}
+  );
+
+  useEffect(() => {
+    setDraftOverrides(topo.layout ?? {});
+  }, [topo.node_id, topo.layout]);
+
+  useEffect(() => {
+    setSelectedId(null);
+    setEditMode(false);
+  }, [topo.node_id]);
+
+  const effectiveTopo = useMemo<NodeTopologyResponse>(
+    () => ({ ...topo, layout: draftOverrides }),
+    [topo, draftOverrides]
+  );
+
+  const layout = useMemo(() => computeHardwareTwinLayout(effectiveTopo), [effectiveTopo]);
+
+  const selectedItem = selectedId ? layout.byId[selectedId] : undefined;
+
+  // Dragging state in Edit Mode
+  const dragRef = useRef<{
+    id: string;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const [inspectorOffset, setInspectorOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const inspectorDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const handleInspectorPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    inspectorDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: inspectorOffset.x,
+      origY: inspectorOffset.y,
+    };
+  };
+
+  const handleInspectorPointerMove = (e: React.PointerEvent) => {
+    const drag = inspectorDragRef.current;
+    if (!drag) return;
+    setInspectorOffset({
+      x: drag.origX + (e.clientX - drag.startX),
+      y: drag.origY + (e.clientY - drag.startY),
+    });
+  };
+
+  const handleInspectorPointerUp = () => {
+    inspectorDragRef.current = null;
+  };
+
+  const justDraggedRef = useRef(false);
+
+  const cancelEdit = () => {
+    setEditMode(false);
+    setDraftOverrides(topo.layout ?? {});
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSelectedId(null);
+        if (editMode) {
+          setEditMode(false);
+          setDraftOverrides(topo.layout ?? {});
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editMode, topo.layout]);
+
+  const handleBlankClick = () => {
+    if (justDraggedRef.current) return;
+    setSelectedId(null);
+    if (editMode) {
+      cancelEdit();
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent, item: PositionedNode) => {
+    e.stopPropagation();
+    if (!editMode) {
+      setSelectedId((prev) => (prev === item.node.id ? null : item.node.id));
+      return;
+    }
+    setSelectedId(item.node.id);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    justDraggedRef.current = false;
+    dragRef.current = {
+      id: item.node.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: item.x,
+      origY: item.y,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag || !editMode) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.hypot(dx, dy) > 3) {
+      justDraggedRef.current = true;
+    }
+    setDraftOverrides((prev) => ({
+      ...prev,
+      [drag.id]: {
+        ...prev[drag.id],
+        x: Math.max(8, Math.round(drag.origX + dx)),
+        y: Math.max(8, Math.round(drag.origY + dy)),
+      },
+    }));
+  };
+
+  const handlePointerUp = () => {
+    dragRef.current = null;
+    if (justDraggedRef.current) {
+      setTimeout(() => {
+        justDraggedRef.current = false;
+      }, 0);
+    }
+  };
+
+  const saveLayout = async () => {
+    setSaving(true);
+    try {
+      const resp = await fetch(`/api/v1/nodes/${node.id}/topology/layout`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(draftOverrides),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      onSavedLayout(draftOverrides);
+      toast.success("拓扑布局与丝印标注已保存");
+      setEditMode(false);
+    } catch (err) {
+      toast.error(`保存失败: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const issueMarkdown = useMemo(
+    () => generateBlueprintIssueMarkdown(node, topo),
+    [node, topo]
+  );
+
+  const copyIssue = async () => {
+    await navigator.clipboard.writeText(issueMarkdown);
+    toast.success("已复制硬件蓝图 Issue 模板");
+  };
+
+  return (
+    <div className="space-y-4" onClick={handleBlankClick}>
+      {/* Toolbar */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-4 py-2.5"
+      >
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            返回集群
+          </button>
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+              <span>{node.host.hostname}</span>
+              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-400 tabular-nums">
+              {node.host.cpu_model} · {node.host.cpu_cores}C · {formatBytes(node.host.mem_total_bytes)} · Hash{" "}
+              <code className="text-zinc-300">{topo.topology_hash || "-"}</code>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowHeatmap((v) => !v)}
+            className={clsx(
+              "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
+              showHeatmap
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                : "border-zinc-800 bg-zinc-950 text-zinc-400"
+            )}
+          >
+            <Flame className="h-3.5 w-3.5" />
+            总线热力
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowPeerLinks((v) => !v)}
+            className={clsx(
+              "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
+              showPeerLinks
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                : "border-zinc-800 bg-zinc-950 text-zinc-400"
+            )}
+          >
+            <Network className="h-3.5 w-3.5" />
+            卡间互联
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowIssueModal(true)}
+            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
+          >
+            <FileCode2 className="h-3.5 w-3.5" />
+            生成蓝图 Issue
+          </button>
+
+          {editMode ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={cancelEdit}
+                className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <X className="h-3.5 w-3.5" />
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={saveLayout}
+                className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saving ? "保存中..." : "保存布局"}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setEditMode(true)}
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              编辑拓扑
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Legend strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
+        <div className="flex flex-wrap items-center gap-4">
+          <LegendItem color="#38bdf8" label="PCIe 总线" />
+          <LegendItem color="#64748b" label="CPU UPI/HCCS" />
+          <LegendItem color="#10b981" label="NVLink 互联" />
+          <LegendItem color="#a855f7" label="PCIe P2P (PIX/PXB)" />
+          <LegendItem color="#14b8a6" dashed label="虚拟化 (VM/LXC)" />
+        </div>
+        {selectedId && (
+          <span className="text-zinc-500">已高亮选中设备通路 · 点击空白处取消</span>
+        )}
+      </div>
+
+      {/* Main canvas + optional inspector drawer */}
+      <div className="relative flex gap-4">
+        <div
+          onClick={handleBlankClick}
+          className="relative flex-1 overflow-auto rounded-xl border border-zinc-800/90 bg-zinc-950"
+          style={{
+            backgroundImage:
+              "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
+            backgroundSize: "20px 20px",
+            minHeight: "560px",
+          }}
+        >
+          <div
+            className="relative"
+            style={{ width: layout.width, height: layout.height }}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+          >
+            {/* PCB Zone Frames (System Board / GPU Baseboard / I/O Riser / Hypervisor) */}
+            {layout.zones.map((zone) => (
+              <ZoneFrame key={zone.id} zone={zone} />
+            ))}
+
+            {/* SVG 45° Mitered PCB Trace Layer */}
+            <svg
+              className="pointer-events-none absolute inset-0"
+              width={layout.width}
+              height={layout.height}
+            >
+              {layout.links.map((link) => {
+                const isPeer = link.kind === "nvlink" || link.kind === "p2p";
+                if (isPeer && !showPeerLinks) return null;
+
+                const isConnectedToSelected =
+                  selectedId !== null &&
+                  (link.from.node.id === selectedId || link.to.node.id === selectedId);
+
+                const baseColor = linkColorForKind(link.kind);
+                const heat = Math.max(link.from.heatRatio, link.to.heatRatio);
+                const stroke =
+                  showHeatmap && link.kind === "pcie" && heat > 0.45
+                    ? heatToColor(heat)
+                    : baseColor;
+
+                const opacity = selectedId
+                  ? isConnectedToSelected
+                    ? 0.95
+                    : 0.14
+                  : isPeer
+                    ? 0.8
+                    : 0.6;
+
+                return (
+                  <g key={link.id} opacity={opacity}>
+                    <path
+                      d={link.path}
+                      fill="none"
+                      stroke={stroke}
+                      strokeWidth={isConnectedToSelected ? 2.5 : isPeer ? 1.85 : 1.5}
+                      strokeDasharray={link.kind === "virt" ? "4 3" : undefined}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    {link.startDot && (
+                      <circle cx={link.startDot.x} cy={link.startDot.y} r={2.5} fill={stroke} />
+                    )}
+                    {link.endDot && (
+                      <circle cx={link.endDot.x} cy={link.endDot.y} r={2.5} fill={stroke} />
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* Hardware & Virtualization Node Cards */}
+            {layout.items.map((item) => (
+              <HardwareCard
+                key={item.node.id}
+                item={item}
+                selected={selectedId === item.node.id}
+                editMode={editMode}
+                showHeatmap={showHeatmap}
+                onPointerDown={(e) => handlePointerDown(e, item)}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Floating, Draggable, Content-Sized Inspector Window */}
+        {selectedItem && (
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              transform: `translate3d(${inspectorOffset.x}px, ${inspectorOffset.y}px, 0)`,
+            }}
+            className="bp-drawer fixed top-24 right-6 z-40 h-fit max-h-[75vh] w-fit min-w-[230px] max-w-[380px] overflow-y-auto rounded-xl border border-zinc-700/80 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
+          >
+            <div
+              onPointerDown={handleInspectorPointerDown}
+              onPointerMove={handleInspectorPointerMove}
+              onPointerUp={handleInspectorPointerUp}
+              className="flex cursor-grab items-start justify-between gap-4 border-b border-zinc-800 pb-2.5 select-none active:cursor-grabbing"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                    {selectedItem.node.kind}
+                  </span>
+                  {selectedItem.node.kind === "DIMM_SLOT" &&
+                    (Boolean(selectedItem.node.metadata?.is_pmem) ||
+                      /non-volatile|persistent|nvdimm/i.test(
+                        String(selectedItem.node.metadata?.type ?? "") +
+                          " " +
+                          String(selectedItem.node.metadata?.memory_technology ?? "")
+                      )) && (
+                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                        持久内存 (Optane PMem)
+                      </span>
+                    )}
+                </div>
+                <h3 className="mt-1 text-sm font-semibold text-zinc-100">
+                  {selectedItem.displayLabel}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedId(null)}
+                className="bp-btn shrink-0 rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {editMode && (
+              <div className="mt-3 space-y-1.5 border-b border-zinc-800 pb-3">
+                <label className="block text-[11px] text-zinc-400">自定义丝印 / 显示名称</label>
+                <input
+                  type="text"
+                  value={draftOverrides[selectedItem.node.id]?.label ?? selectedItem.displayLabel}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraftOverrides((prev) => ({
+                      ...prev,
+                      [selectedItem.node.id]: {
+                        x: selectedItem.x,
+                        y: selectedItem.y,
+                        label: val,
+                      },
+                    }));
+                  }}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="mt-3 space-y-2 text-xs">
+              {selectedItem.gpuMetric && (
+                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 tabular-nums">
+                  <div className="flex justify-between">
+                    <span className="text-zinc-400">算力 / 显存占用</span>
+                    <span className="text-zinc-100">
+                      {selectedItem.gpuMetric.util_gpu_pct}% ·{" "}
+                      {selectedItem.gpuMetric.mem_used_mb}/{selectedItem.gpuMetric.mem_total_mb} MiB
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-zinc-400">温度 / 功耗</span>
+                    <span className="text-zinc-100">
+                      {selectedItem.gpuMetric.temp_c}°C · {selectedItem.gpuMetric.power_w}W /{" "}
+                      {selectedItem.gpuMetric.power_limit_w || "-"}W
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-zinc-400">ECC 错误 (Corr / Uncorr)</span>
+                    <span
+                      className={
+                        selectedItem.gpuMetric.ecc_uncorrected > 0 ? "text-red-400" : "text-emerald-400"
+                      }
+                    >
+                      {selectedItem.gpuMetric.ecc_corrected} / {selectedItem.gpuMetric.ecc_uncorrected}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {selectedItem.attachedChildren.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-zinc-400">挂载物理磁盘</div>
+                  {selectedItem.attachedChildren.map((d) => (
+                    <div
+                      key={d.id}
+                      className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-[11px]"
+                    >
+                      <span className="font-mono text-zinc-200">{d.name}</span>
+                      <span className="text-zinc-400">{String(d.metadata?.size ?? "")}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1 pt-1">
+                <div className="text-[11px] font-medium text-zinc-400">硬件元数据</div>
+                {Object.entries(selectedItem.node.metadata ?? {}).map(([k, v]) => {
+                  const text = typeof v === "object" ? JSON.stringify(v) : String(v);
+                  return (
+                    <div key={k} className="flex items-baseline justify-between gap-5 border-b border-zinc-800/50 py-1 text-[11px]">
+                      <span className="shrink-0 text-zinc-500">{k}</span>
+                      <span title={text} className="max-w-[230px] truncate font-mono text-zinc-200">
+                        {text}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Sensors, Listening Ports & Kernel Alerts */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <PanelCard
+          title={`传感器 (${topo.sensors?.length ?? 0})`}
+          icon={<Thermometer className="h-3.5 w-3.5 text-zinc-400" />}
+        >
+          <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
+            {(topo.sensors ?? []).slice(0, 24).map((s, idx) => (
+              <div key={idx} className="flex justify-between border-b border-zinc-800/40 py-1">
+                <span className="truncate pr-2 text-zinc-400">{s.name}</span>
+                <span className="shrink-0 font-mono text-zinc-200">
+                  {s.value.toFixed(1)} {s.unit}
+                </span>
+              </div>
+            ))}
+          </div>
+        </PanelCard>
+
+        <PanelCard
+          title={`监听端口与服务 (${topo.listening_ports?.length ?? 0})`}
+          icon={<Network className="h-3.5 w-3.5 text-zinc-400" />}
+        >
+          <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
+            {(topo.listening_ports ?? []).slice(0, 30).map((p, idx) => (
+              <div key={idx} className="flex justify-between border-b border-zinc-800/40 py-1">
+                <span className="font-mono text-zinc-300">
+                  {p.proto}:{p.port}
+                </span>
+                <span className="truncate text-zinc-400">{p.process || `pid ${p.pid}`}</span>
+              </div>
+            ))}
+          </div>
+        </PanelCard>
+
+        <PanelCard
+          title={`内核告警 (${topo.kernel_alerts?.length ?? 0})`}
+          icon={<AlertTriangle className="h-3.5 w-3.5 text-zinc-400" />}
+        >
+          {(topo.kernel_alerts?.length ?? 0) === 0 ? (
+            <p className="text-xs text-emerald-400/90">未检测到 Xid / PCIe 硬件告警日志</p>
+          ) : (
+            <div className="max-h-48 space-y-1 overflow-y-auto font-mono text-[11px] text-amber-300">
+              {topo.kernel_alerts!.map((line, i) => (
+                <div key={i} className="border-b border-zinc-800/40 py-1">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </PanelCard>
+      </div>
+
+      {/* Blueprint Issue Modal */}
+      {showIssueModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setShowIssueModal(false)}
+        >
+          <div
+            className="bp-modal w-full max-w-2xl rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-zinc-100">
+                硬件蓝图适配 Issue 模板（已自动脱敏）
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowIssueModal(false)}
+                className="bp-btn rounded p-1 text-zinc-400 hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <pre className="mt-3 max-h-80 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+              {issueMarkdown}
+            </pre>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={copyIssue}
+                className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                复制到剪贴板
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HardwareCard({
+  item,
+  selected,
+  editMode,
+  showHeatmap,
+  onPointerDown,
+}: {
+  item: PositionedNode;
+  selected: boolean;
+  editMode: boolean;
+  showHeatmap: boolean;
+  onPointerDown: (e: React.PointerEvent) => void;
+}) {
+  const { node } = item;
+  const isDIMM = node.kind === "DIMM_SLOT";
+  const isEmptySlot = node.kind === "PCIE_SLOT";
+  const isCPU = node.kind === "CPU_SOCKET";
+  const heatColor = showHeatmap ? heatToColor(item.heatRatio) : "#3f3f46";
+
+  const iconForKind = (n: GraphNode) => {
+    switch (n.kind) {
+      case "CPU_SOCKET":
+        return <Cpu className="h-3.5 w-3.5 text-zinc-300" />;
+      case "GPU":
+        return <Flame className="h-3.5 w-3.5" style={{ color: heatColor }} />;
+      case "NIC":
+        return <Network className="h-3.5 w-3.5 text-cyan-400" />;
+      case "STORAGE_CONTROLLER":
+      case "DRIVE":
+        return <HardDrive className="h-3.5 w-3.5 text-amber-400" />;
+      case "VM":
+      case "LXC":
+        return <Boxes className="h-3.5 w-3.5 text-emerald-400" />;
+      default:
+        return null;
+    }
+  };
+
+  if (isDIMM) {
+    const populated = Boolean(node.metadata?.populated);
+    const typeStr = String(node.metadata?.type ?? "");
+    const techStr = String(node.metadata?.memory_technology ?? "");
+    const isPMem =
+      Boolean(node.metadata?.is_pmem) ||
+      /non-volatile|persistent|nvdimm/i.test(`${typeStr} ${techStr}`);
+    const rawSize = String(node.metadata?.size ?? "");
+    const mbMatch = rawSize.match(/^(\d+)\s*MB$/i);
+    const compactSize =
+      mbMatch && Number(mbMatch[1]) >= 1024
+        ? `${Math.round(Number(mbMatch[1]) / 1024)}G`
+        : rawSize.replace(/\s*GB/i, "G").replace(/\s*MB/i, "M");
+    const compactLabel = item.displayLabel
+      .replace(/^DIMM[_-]?/i, "")
+      .replace(/^CPU\d+[_-]?/i, "")
+      .replace(/^P\d+[_-]?/i, "");
+    const tooltip = populated
+      ? `${item.displayLabel}${isPMem ? " [持久内存 PMem]" : ""} · ${rawSize || "Populated"} ${typeStr} ${String(node.metadata?.speed ?? "")}`.trim()
+      : `${item.displayLabel} · 空插槽`;
+
+    return (
+      <div
+        title={tooltip}
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={onPointerDown}
+        style={{ left: item.x, top: item.y, width: item.w, height: item.h }}
+        className={clsx(
+          "bp-btn absolute flex flex-col items-center justify-between rounded-[3px] border py-1 select-none overflow-hidden",
+          editMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer",
+          populated
+            ? isPMem
+              ? "border-amber-500/60 bg-amber-500/15 text-amber-100 hover:border-amber-400"
+              : "border-sky-500/60 bg-sky-500/15 text-sky-100 hover:border-sky-400"
+            : "border-zinc-800/90 bg-zinc-950/70 text-zinc-600 hover:border-zinc-700",
+          selected && "ring-1 ring-blue-400"
+        )}
+      >
+        {/* Top retention latch */}
+        <span
+          className={clsx(
+            "h-1 w-2.5 rounded-[1px]",
+            populated
+              ? isPMem
+                ? "bg-amber-400/80"
+                : "bg-sky-400/80"
+              : "bg-zinc-800"
+          )}
+        />
+        {/* Vertical PCB silkscreen label */}
+        <div
+          style={{ writingMode: "vertical-rl" }}
+          className="flex rotate-180 items-center gap-1 overflow-hidden font-mono text-[9px] leading-none tracking-tight whitespace-nowrap"
+        >
+          <span className="truncate max-h-[54px]">{compactLabel}</span>
+          {populated && compactSize && (
+            <span
+              className={clsx(
+                "text-[8px] font-semibold",
+                isPMem ? "text-amber-300" : "text-sky-300"
+              )}
+            >
+              {compactSize}
+            </span>
+          )}
+        </div>
+        {/* Bottom retention latch */}
+        <span
+          className={clsx(
+            "h-1 w-2.5 rounded-[1px]",
+            populated
+              ? isPMem
+                ? "bg-amber-400/80"
+                : "bg-sky-400/80"
+              : "bg-zinc-800"
+          )}
+        />
+      </div>
+    );
+  }
+
+  if (isCPU) {
+    const modelText = String(node.metadata?.model ?? node.metadata?.architecture ?? "");
+    const cores = node.metadata?.cores ?? node.metadata?.vcpus;
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={onPointerDown}
+        style={{
+          left: item.x,
+          top: item.y,
+          width: item.w,
+          height: item.h,
+          borderColor: selected ? "#60a5fa" : "#52525b",
+        }}
+        className={clsx(
+          "bp-btn absolute flex flex-col justify-between rounded-lg border bg-zinc-900 p-2 text-zinc-100 select-none",
+          editMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+        )}
+      >
+        {/* Pin-1 socket corner marker */}
+        <span className="absolute top-1 left-1 h-0 w-0 border-t-[6px] border-r-[6px] border-t-amber-400/80 border-r-transparent" />
+        <div className="flex items-center justify-between gap-1 pl-2">
+          <div className="flex min-w-0 items-center gap-1">
+            <Cpu className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+            <span className="truncate text-xs font-semibold">{item.displayLabel}</span>
+          </div>
+        </div>
+        <div className="rounded border border-zinc-800/90 bg-zinc-950/60 px-1.5 py-1 text-center">
+          <div className="truncate font-mono text-[9px] text-zinc-300">
+            {modelText || "CPU SOCKET"}
+          </div>
+          {cores !== undefined && (
+            <div className="mt-0.5 font-mono text-[9px] text-zinc-500 tabular-nums">
+              {String(cores)} Cores
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={onPointerDown}
+      style={{
+        left: item.x,
+        top: item.y,
+        width: item.w,
+        height: item.h,
+        borderColor: selected ? "#60a5fa" : isCPU ? "#3f3f46" : showHeatmap && item.gpuMetric ? `${heatColor}88` : undefined,
+      }}
+      className={clsx(
+        "bp-btn absolute flex flex-col justify-between rounded-lg border px-3 py-2 select-none",
+        editMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer",
+        isEmptySlot
+          ? "border-dashed border-zinc-800 bg-zinc-900/30 text-zinc-500"
+          : isCPU
+            ? "border-zinc-700 bg-zinc-900 text-zinc-100"
+            : "border-zinc-800 bg-zinc-900/90 text-zinc-100 hover:border-zinc-600"
+      )}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {iconForKind(node)}
+          <span className="truncate text-xs font-medium">{item.displayLabel}</span>
+        </div>
+        <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+          {item.gpuMetric
+            ? `${item.gpuMetric.util_gpu_pct}%`
+            : String(node.metadata?.bdf ?? node.metadata?.vmid ?? node.kind)}
+        </span>
+      </div>
+
+      {!isEmptySlot && (
+        <div className="flex items-center justify-between text-[10px] text-zinc-400 tabular-nums">
+          <span className="truncate">
+            {item.gpuMetric
+              ? `${item.gpuMetric.temp_c}°C · ${item.gpuMetric.power_w}W`
+              : node.kind === "NIC"
+                ? `${String(node.metadata?.speed_mbps ?? 0)} Mbps`
+                : node.kind === "VM" || node.kind === "LXC"
+                  ? `${node.status} · ${String(node.metadata?.mem_mb ?? 0)} MB`
+                  : String(node.metadata?.model ?? node.metadata?.driver ?? "")}
+          </span>
+          {item.attachedChildren.length > 0 && (
+            <span className="shrink-0 rounded bg-zinc-800 px-1 text-zinc-300">
+              {item.attachedChildren.length} 盘
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function linkColorForKind(kind: SemanticLinkKind): string {
+  switch (kind) {
+    case "pcie":
+      return "#38bdf8";
+    case "upi":
+      return "#64748b";
+    case "nvlink":
+      return "#10b981";
+    case "p2p":
+      return "#a855f7";
+    case "storage":
+      return "#f59e0b";
+    case "virt":
+      return "#14b8a6";
+  }
+}
+
+function ZoneFrame({ zone }: { zone: PCBZone }) {
+  const toneClass =
+    zone.tone === "baseboard"
+      ? "border-emerald-500/25 bg-emerald-950/15"
+      : zone.tone === "virt"
+        ? "border-teal-500/20 bg-teal-950/10"
+        : "border-zinc-800/80 bg-zinc-900/25";
+  const labelColor =
+    zone.tone === "baseboard"
+      ? "text-emerald-400/80"
+      : zone.tone === "virt"
+        ? "text-teal-400/80"
+        : "text-zinc-500";
+
+  return (
+    <div
+      style={{ left: zone.x, top: zone.y, width: zone.w, height: zone.h }}
+      className={clsx("pointer-events-none absolute rounded-xl border", toneClass)}
+    >
+      <div className={clsx("px-3 pt-1.5 font-mono text-[10px] tracking-wider uppercase", labelColor)}>
+        {zone.label}
+      </div>
+    </div>
+  );
+}
+
+function LegendItem({
+  color,
+  label,
+  dashed = false,
+}: {
+  color: string;
+  label: string;
+  dashed?: boolean;
+}) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <svg width="18" height="6" className="shrink-0">
+        <line
+          x1="0"
+          y1="3"
+          x2="18"
+          y2="3"
+          stroke={color}
+          strokeWidth="2"
+          strokeDasharray={dashed ? "4 2" : undefined}
+        />
+      </svg>
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function PanelCard({
+  title,
+  icon,
+  children,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
+      <div className="mb-2.5 flex items-center justify-between">
+        <h4 className="text-xs font-semibold text-zinc-200">{title}</h4>
+        {icon}
+      </div>
+      {children}
+    </div>
+  );
+}

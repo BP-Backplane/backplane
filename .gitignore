@@ -1,6 +1,8 @@
 # Binaries & build outputs
 /bin/
 /dist/
+/web/node_modules/
+/web/dist/
 *.exe
 *.out
 coverage.out

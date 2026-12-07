@@ -1,0 +1,148 @@
+export type NodeKind =
+  | "SITE"
+  | "RACK"
+  | "ROUTER"
+  | "SWITCH"
+  | "VIRTUAL_HUB"
+  | "HOST"
+  | "HYPERVISOR"
+  | "VM"
+  | "LXC"
+  | "CPU_SOCKET"
+  | "PCIE_SLOT"
+  | "GPU"
+  | "NIC"
+  | "STORAGE_CONTROLLER"
+  | "DRIVE"
+  | "DIMM_SLOT";
+
+export type EdgeRelation = "CONTAINS" | "MOUNTED_ON" | "CONNECTS_TO" | "PEER_LINK";
+
+export type NodeStatus = "online" | "offline" | "unreachable" | "unknown";
+
+export interface GraphNode {
+  id: string;
+  kind: NodeKind;
+  name: string;
+  status: NodeStatus;
+  metadata?: Record<string, unknown>;
+}
+
+export interface GraphEdge {
+  id: string;
+  from: string;
+  to: string;
+  relation: EdgeRelation;
+  metadata?: Record<string, unknown>;
+}
+
+export interface TopologyGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface DMIInfo {
+  sys_vendor?: string;
+  product_name?: string;
+  board_name?: string;
+}
+
+export interface VirtPlatformInfo {
+  platform?: string;
+  version?: string;
+}
+
+export interface HostSummary {
+  hostname: string;
+  os: string;
+  os_pretty?: string;
+  kernel: string;
+  arch: string;
+  cpu_cores: number;
+  cpu_model?: string;
+  mem_total_bytes: number;
+  mem_used_bytes: number;
+  uptime_sec: number;
+  dmi?: DMIInfo;
+  virtualization?: VirtPlatformInfo;
+  primary_ips?: string[];
+  tunnel_ips?: string[];
+}
+
+export interface HeartbeatPayload {
+  node_id: string;
+  timestamp_unix: number;
+  uptime_sec: number;
+  mem_used_bytes: number;
+  load1: number;
+  load5: number;
+  load15: number;
+}
+
+export interface NodeRecord {
+  id: string;
+  status: NodeStatus;
+  agent_version: string;
+  host: HostSummary;
+  last_heartbeat?: HeartbeatPayload;
+  last_seen: string;
+  created_at: string;
+}
+
+export interface SensorReading {
+  name: string;
+  kind: string;
+  value: number;
+  unit: string;
+  source?: string;
+}
+
+export interface PortBinding {
+  proto: string;
+  address: string;
+  port: number;
+  pid?: number;
+  process?: string;
+}
+
+export interface GPUDynamicMetric {
+  vendor?: string;
+  index: number;
+  bdf: string;
+  name: string;
+  vbios?: string;
+  util_gpu_pct: number;
+  util_mem_pct: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  temp_c: number;
+  power_w: number;
+  power_limit_w: number;
+  ecc_corrected: number;
+  ecc_uncorrected: number;
+}
+
+export interface NodeLayoutOverride {
+  x: number;
+  y: number;
+  label?: string;
+}
+
+export interface NodeTopologyResponse {
+  node_id: string;
+  collected_at_unix: number;
+  topology_hash: string;
+  graph: TopologyGraph;
+  sensors?: SensorReading[];
+  listening_ports?: PortBinding[];
+  gpu_metrics?: GPUDynamicMetric[];
+  kernel_alerts?: string[];
+  layout?: Record<string, NodeLayoutOverride>;
+}
+
+export interface MasterEvent {
+  type: "node_online" | "node_offline" | "heartbeat" | "host_updated" | "topology_updated";
+  node_id?: string;
+  timestamp: number;
+  payload?: unknown;
+}

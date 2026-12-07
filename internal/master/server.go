@@ -2,8 +2,10 @@ package master
 
 import (
 	"encoding/json"
+	"io/fs"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,30 +23,37 @@ type Config struct {
 	HeartbeatTimeout  time.Duration
 	InitialToken      string
 	ReusableToken     bool
+	WebFS             fs.FS
 }
 
-// Server exposes Master's control plane REST API and agent WebSocket/Yamux endpoint.
+// Server exposes Master's control plane REST API, UI WebSocket events, and agent tunnel endpoint.
 type Server struct {
 	cfg      Config
 	store    Store
 	hub      *Hub
+	events   *EventBroadcaster
 	logger   *log.Logger
 	upgrader websocket.Upgrader
 	mux      *http.ServeMux
 }
 
 // NewServer constructs a configured Master HTTP handler.
-func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger) *Server {
+func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...*EventBroadcaster) *Server {
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 5 * time.Second
 	}
 	if logger == nil {
 		logger = log.Default()
 	}
+	eb := NewEventBroadcaster()
+	if len(events) > 0 && events[0] != nil {
+		eb = events[0]
+	}
 	s := &Server{
 		cfg:    cfg,
 		store:  store,
 		hub:    hub,
+		events: eb,
 		logger: logger,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
@@ -64,11 +73,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v1/enroll", s.handleEnroll)
 	s.mux.HandleFunc("GET /api/v1/agent/connect", s.handleAgentConnect)
+	s.mux.HandleFunc("GET /api/v1/ws/events", s.handleWSEvents)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
+	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+
+	if s.cfg.WebFS != nil {
+		s.mux.Handle("/", s.handleSPA(s.cfg.WebFS))
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -184,13 +199,58 @@ func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, ok := s.store.GetTopologyReport(id)
 	if !ok {
-		writeJSON(w, http.StatusOK, protocol.NodeTopologyReport{
+		rep = &protocol.NodeTopologyReport{
 			NodeID: id,
 			Graph:  graph.TopologyGraph{Nodes: []graph.Node{}, Edges: []graph.Edge{}},
-		})
+		}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		*protocol.NodeTopologyReport
+		Layout map[string]NodeLayoutOverride `json:"layout,omitempty"`
+	}{
+		NodeTopologyReport: rep,
+		Layout:             s.store.GetNodeLayout(id),
+	})
+}
+
+func (s *Server) handleSaveNodeLayout(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.store.GetNode(id); !ok {
+		writeJSONError(w, http.StatusNotFound, "node not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	var layout map[string]NodeLayoutOverride
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&layout); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid layout body")
+		return
+	}
+	if err := s.store.SaveNodeLayout(id, layout); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "saved", "count": len(layout)})
+}
+
+func (s *Server) handleSPA(webFS fs.FS) http.Handler {
+	fileServer := http.FileServerFS(webFS)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		cleanPath := strings.TrimPrefix(r.URL.Path, "/")
+		if cleanPath == "" {
+			cleanPath = "index.html"
+		}
+		if _, err := fs.Stat(webFS, cleanPath); err != nil {
+			// SPA fallback to index.html for client-side routes.
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/"
+			fileServer.ServeHTTP(w, r2)
+			return
+		}
+		fileServer.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,139 @@
+import { useCallback, useEffect, useState } from "react";
+import { Activity, Layers } from "lucide-react";
+import { Toaster } from "sonner";
+import { ClusterOverview } from "./components/ClusterOverview";
+import { HardwareTwinCanvas } from "./components/HardwareTwinCanvas";
+import type { MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
+
+export function App() {
+  const [nodes, setNodes] = useState<NodeRecord[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedTopo, setSelectedTopo] = useState<NodeTopologyResponse | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+
+  const fetchNodes = useCallback(async () => {
+    try {
+      const res = await fetch("/api/v1/nodes");
+      if (!res.ok) return;
+      const data = await res.json();
+      setNodes(data.nodes ?? []);
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  const fetchNodeTopo = useCallback(async (id: string) => {
+    try {
+      const res = await fetch(`/api/v1/nodes/${id}/topology`);
+      if (!res.ok) return;
+      const data: NodeTopologyResponse = await res.json();
+      setSelectedTopo(data);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchNodes();
+  }, [fetchNodes]);
+
+  useEffect(() => {
+    if (selectedNodeId) {
+      fetchNodeTopo(selectedNodeId);
+    } else {
+      setSelectedTopo(null);
+    }
+  }, [selectedNodeId, fetchNodeTopo]);
+
+  // Real-time Master WebSocket event subscription
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let timer: number | undefined;
+    let closed = false;
+
+    const connect = () => {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/ws/events`);
+      ws.onopen = () => setWsConnected(true);
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!closed) {
+          timer = window.setTimeout(connect, 2500);
+        }
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const evt: MasterEvent = JSON.parse(ev.data);
+          if (evt.type === "heartbeat" && evt.node_id && evt.payload) {
+            setNodes((prev) =>
+              prev.map((n) =>
+                n.id === evt.node_id
+                  ? { ...n, status: "online", last_heartbeat: evt.payload as NodeRecord["last_heartbeat"] }
+                  : n
+              )
+            );
+          } else if (evt.type === "node_online" || evt.type === "node_offline" || evt.type === "host_updated") {
+            fetchNodes();
+          } else if (evt.type === "topology_updated") {
+            if (evt.node_id && evt.node_id === selectedNodeId) {
+              fetchNodeTopo(evt.node_id);
+            }
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      window.clearTimeout(timer);
+      ws?.close();
+    };
+  }, [fetchNodes, fetchNodeTopo, selectedNodeId]);
+
+  const selectedNode = nodes.find((n) => n.id === selectedNodeId);
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      <Toaster theme="dark" position="bottom-right" />
+
+      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400">
+              <Layers className="h-4 w-4" />
+            </div>
+            <span className="text-sm font-semibold tracking-tight text-zinc-100">Backplane</span>
+            <span className="hidden text-xs text-zinc-500 sm:inline">
+              Hardware Digital Twin &amp; Cluster Control Plane
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs text-zinc-400">
+            <Activity className={wsConnected ? "h-3.5 w-3.5 text-emerald-400" : "h-3.5 w-3.5 text-zinc-500"} />
+            <span>{wsConnected ? "实时流已连接" : "重连中..."}</span>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        {selectedNode && selectedTopo ? (
+          <HardwareTwinCanvas
+            node={selectedNode}
+            topo={selectedTopo}
+            onBack={() => setSelectedNodeId(null)}
+            onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
+              setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
+            }
+          />
+        ) : (
+          <ClusterOverview nodes={nodes} onSelectNode={(id) => setSelectedNodeId(id)} />
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;

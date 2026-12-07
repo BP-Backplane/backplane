@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -138,6 +139,32 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 
 	// Verify /api/v1/nodes/{id}/topology receives the node's hardware subgraph.
 	waitForNodeTopology(t, ts.URL, nodeID, 3*time.Second)
+
+	// Save custom layout override and verify it is returned on subsequent GET.
+	req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/topology/layout",
+		strings.NewReader(`{"`+nodeID+`:cpu:0":{"x":120,"y":80,"label":"Socket-0"}}`))
+	if err != nil {
+		t.Fatalf("NewRequest layout: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(req)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT layout failed: status=%v err=%v", putResp, err)
+	}
+	putResp.Body.Close()
+
+	getTopoResp, err := http.Get(ts.URL + "/api/v1/nodes/" + nodeID + "/topology")
+	if err != nil {
+		t.Fatalf("GET node topology after layout: %v", err)
+	}
+	var withLayout struct {
+		Layout map[string]master.NodeLayoutOverride `json:"layout"`
+	}
+	_ = json.NewDecoder(getTopoResp.Body).Decode(&withLayout)
+	getTopoResp.Body.Close()
+	if ov, ok := withLayout.Layout[nodeID+":cpu:0"]; !ok || ov.Label != "Socket-0" || ov.X != 120 {
+		t.Fatalf("expected persisted layout override, got %+v", withLayout.Layout)
+	}
 
 	// Disconnect agent and ensure Master transitions node to offline.
 	cancel1()

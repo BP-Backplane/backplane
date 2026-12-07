@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/master"
+	"git.itouc.cn/Backplane/backplane/web"
 )
 
 func main() {
@@ -36,13 +37,15 @@ func main() {
 		logger.Fatalf("init enrollment token: %v", err)
 	}
 
-	hub := master.NewHub(store, logger)
+	events := master.NewEventBroadcaster()
+	hub := master.NewHub(store, logger, events)
 	srv := master.NewServer(master.Config{
 		ListenAddr:        *listenAddr,
 		DataDir:           *dataDir,
 		HeartbeatInterval: *hbInterval,
 		HeartbeatTimeout:  *hbTimeout,
-	}, store, hub, logger)
+		WebFS:             web.DistFS(),
+	}, store, hub, logger, events)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
