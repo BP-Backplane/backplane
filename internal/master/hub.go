@@ -155,6 +155,49 @@ func (h *Hub) sendAck(w io.Writer, seq uint64) {
 	}
 }
 
+// ExecuteCommand opens a dedicated Yamux stream to an online agent node and runs a control command.
+func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	h.mu.RLock()
+	session := h.sessions[nodeID]
+	h.mu.RUnlock()
+	if session == nil || session.IsClosed() {
+		return nil, errors.New("agent session is offline or disconnected")
+	}
+
+	stream, err := session.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	} else {
+		_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
+	}
+
+	reqFrame, err := protocol.NewFrame(protocol.FrameCommandReq, uint64(time.Now().UnixNano()), req)
+	if err != nil {
+		return nil, err
+	}
+	if err := protocol.WriteFrame(stream, reqFrame); err != nil {
+		return nil, err
+	}
+
+	respFrame, err := protocol.ReadFrame(stream)
+	if err != nil {
+		return nil, err
+	}
+	if respFrame.Type == protocol.FrameError {
+		return &protocol.CommandResponse{OK: false, Error: respFrame.Error}, nil
+	}
+	var resp protocol.CommandResponse
+	if err := json.Unmarshal(respFrame.Payload, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func (h *Hub) sendError(w io.Writer, seq uint64, msg string) {
 	_ = protocol.WriteFrame(w, &protocol.Frame{
 		Type:  protocol.FrameError,

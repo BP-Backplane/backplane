@@ -9,9 +9,12 @@ import {
   FileCode2,
   Flame,
   HardDrive,
+  Lightbulb,
   Network,
   Pencil,
+  RefreshCw,
   Save,
+  Terminal,
   Thermometer,
   Undo2,
   X,
@@ -25,6 +28,7 @@ import type {
 } from "../types/backplane";
 import { computeHardwareTwinLayout, type PCBZone, type PositionedNode, type SemanticLinkKind } from "../utils/layout";
 import { copyTextToClipboard, formatBytes, generateBlueprintIssueMarkdown, heatToColor } from "../utils/thermal";
+import { useDragScroll } from "../utils/useDragScroll";
 
 interface HardwareTwinCanvasProps {
   node: NodeRecord;
@@ -44,6 +48,8 @@ export function HardwareTwinCanvas({
   const [showPeerLinks, setShowPeerLinks] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showIssueModal, setShowIssueModal] = useState(false);
+  const [diagLog, setDiagLog] = useState<string | null>(null);
+  const [runningAction, setRunningAction] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [draftOverrides, setDraftOverrides] = useState<Record<string, NodeLayoutOverride>>(
@@ -122,6 +128,8 @@ export function HardwareTwinCanvas({
   };
 
   const justDraggedRef = useRef(false);
+  const { containerRef: canvasRef, isDragging: isPanning, dragHandlers: canvasDragHandlers } =
+    useDragScroll<HTMLDivElement>(true);
 
   const cancelEdit = () => {
     setEditMode(false);
@@ -167,11 +175,10 @@ export function HardwareTwinCanvas({
   };
 
   const handlePointerDown = (e: React.PointerEvent, item: PositionedNode) => {
-    e.stopPropagation();
     if (!editMode) {
-      setSelectedId((prev) => (prev === item.node.id ? null : item.node.id));
       return;
     }
+    e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     justDraggedRef.current = false;
     dragRef.current = {
@@ -248,6 +255,31 @@ export function HardwareTwinCanvas({
     }
   };
 
+  const runRemoteCommand = async (action: string, params?: Record<string, unknown>) => {
+    setRunningAction(action);
+    try {
+      const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, params }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        toast.error(data.error || `指令失败 (HTTP ${resp.status})`);
+        return;
+      }
+      if (action === "dmesg_errors") {
+        setDiagLog(data.output || "未发现级别 >= err 的内核错误日志");
+      } else {
+        toast.success(data.output || "指令执行成功");
+      }
+    } catch (err) {
+      toast.error(`远程执行异常: ${String(err)}`);
+    } finally {
+      setRunningAction(null);
+    }
+  };
+
   return (
     <div className="space-y-4" onClick={handleBlankClick}>
       {/* Toolbar */}
@@ -270,6 +302,15 @@ export function HardwareTwinCanvas({
               <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
                 {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
               </span>
+              {node.host.bmc?.ip && (
+                <a
+                  href="/bmc"
+                  className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
+                  title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})`}
+                >
+                  BMC {node.host.bmc.ip}
+                </a>
+              )}
             </div>
             <p className="text-[11px] text-zinc-400 tabular-nums">
               {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
@@ -308,6 +349,39 @@ export function HardwareTwinCanvas({
           >
             <Network className="h-3.5 w-3.5" />
             卡间互联
+          </button>
+
+          <button
+            type="button"
+            disabled={node.status !== "online" || runningAction !== null}
+            onClick={() => runRemoteCommand("chassis_identify", { seconds: 15 })}
+            title="调用 ipmitool 点亮服务器面板 UID 定位灯 15 秒"
+            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
+          >
+            <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
+            {runningAction === "chassis_identify" ? "点亮中..." : "点亮定位灯"}
+          </button>
+
+          <button
+            type="button"
+            disabled={node.status !== "online" || runningAction !== null}
+            onClick={() => runRemoteCommand("self_refresh")}
+            title="远程通知节点立即采集最新硬件遥测"
+            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+          >
+            <RefreshCw className={clsx("h-3.5 w-3.5", runningAction === "self_refresh" && "animate-spin")} />
+            立即采集
+          </button>
+
+          <button
+            type="button"
+            disabled={node.status !== "online" || runningAction !== null}
+            onClick={() => runRemoteCommand("dmesg_errors")}
+            title="远程拉取最近内核硬件错误日志 (dmesg err+)"
+            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            内核诊断
           </button>
 
           <button
@@ -384,8 +458,13 @@ export function HardwareTwinCanvas({
       {/* Main canvas + optional inspector drawer */}
       <div className="relative flex gap-4">
         <div
+          ref={canvasRef}
+          {...canvasDragHandlers}
           onClick={handleBlankClick}
-          className="relative flex-1 overflow-auto rounded-xl border border-zinc-800/90 bg-zinc-950"
+          className={clsx(
+            "relative flex-1 overflow-auto rounded-xl border border-zinc-800/90 bg-zinc-950",
+            isPanning ? "cursor-grabbing select-none" : "cursor-grab"
+          )}
           style={{
             backgroundImage:
               "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
@@ -463,6 +542,7 @@ export function HardwareTwinCanvas({
                 selected={selectedId === item.node.id}
                 editMode={editMode}
                 showHeatmap={showHeatmap}
+                onSelect={() => setSelectedId((prev) => (prev === item.node.id ? null : item.node.id))}
                 onPointerDown={(e) => handlePointerDown(e, item)}
               />
             ))}
@@ -651,6 +731,35 @@ export function HardwareTwinCanvas({
         </PanelCard>
       </div>
 
+      {/* Kernel Diagnostics Modal */}
+      {diagLog !== null && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setDiagLog(null)}
+        >
+          <div
+            className="bp-modal w-full max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <h3 className="text-sm font-semibold text-zinc-100">
+                远程内核硬件诊断日志 · {node.host.hostname}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDiagLog(null)}
+                className="bp-btn rounded p-1 text-zinc-400 hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <pre className="mt-3 max-h-96 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-amber-200/90">
+              {diagLog || "无异常日志"}
+            </pre>
+          </div>
+        </div>
+      )}
+
       {/* Blueprint Issue Modal */}
       {showIssueModal && (
         <div
@@ -698,12 +807,14 @@ function HardwareCard({
   selected,
   editMode,
   showHeatmap,
+  onSelect,
   onPointerDown,
 }: {
   item: PositionedNode;
   selected: boolean;
   editMode: boolean;
   showHeatmap: boolean;
+  onSelect: () => void;
   onPointerDown: (e: React.PointerEvent) => void;
 }) {
   const { node } = item;
@@ -759,7 +870,10 @@ function HardwareCard({
     return (
       <div
         title={tooltip}
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!editMode) onSelect();
+        }}
         onPointerDown={onPointerDown}
         style={{ left: item.x, top: item.y, width: item.w, height: item.h }}
         className={clsx(
@@ -821,7 +935,10 @@ function HardwareCard({
     const cores = node.metadata?.cores ?? node.metadata?.vcpus;
     return (
       <div
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!editMode) onSelect();
+        }}
         onPointerDown={onPointerDown}
         style={{
           left: item.x,
@@ -859,7 +976,10 @@ function HardwareCard({
 
   return (
     <div
-      onClick={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!editMode) onSelect();
+      }}
       onPointerDown={onPointerDown}
       style={{
         left: item.x,

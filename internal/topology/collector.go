@@ -96,6 +96,9 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 	if len(snap.IBPorts) > 0 {
 		hostMeta["ib_ports"] = snap.IBPorts
 	}
+	if snap.Host.BMC.IP != "" || snap.Host.BMC.MAC != "" {
+		hostMeta["bmc"] = snap.Host.BMC
+	}
 
 	g := graph.TopologyGraph{
 		Nodes: []graph.Node{{

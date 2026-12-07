@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Layers } from "lucide-react";
 import { Toaster } from "sonner";
+import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { HardwareTwinCanvas } from "./components/HardwareTwinCanvas";
@@ -14,12 +15,37 @@ export function App() {
   const [selectedTopo, setSelectedTopo] = useState<NodeTopologyResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [lastEventTime, setLastEventTime] = useState<string | null>(null);
-  const [clusterTab, setClusterTab] = useState<"overview" | "topology">("overview");
+  const [routeView, setRouteView] = useState<"overview" | "topology" | "bmc">(() => {
+    const p = window.location.pathname;
+    if (p === "/bmc") return "bmc";
+    if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
+      return "topology";
+    }
+    return "overview";
+  });
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
+
+  const navigateView = useCallback((view: "overview" | "topology" | "bmc") => {
+    setSelectedNodeId(null);
+    setRouteView(view);
+    const url = new URL(window.location.href);
+    url.searchParams.delete("node");
+    url.searchParams.delete("view");
+    if (view === "bmc") {
+      url.pathname = "/bmc";
+    } else if (view === "topology") {
+      url.pathname = "/topology";
+    } else {
+      url.pathname = "/";
+    }
+    window.history.pushState(null, "", url.toString());
+  }, []);
 
   const selectNode = useCallback((id: string | null) => {
     setSelectedNodeId(id);
     const url = new URL(window.location.href);
+    url.pathname = "/";
+    url.searchParams.delete("view");
     if (id) {
       url.searchParams.set("node", id);
     } else {
@@ -30,7 +56,16 @@ export function App() {
 
   useEffect(() => {
     const onPopState = () => {
-      setSelectedNodeId(new URLSearchParams(window.location.search).get("node"));
+      const nodeParam = new URLSearchParams(window.location.search).get("node");
+      setSelectedNodeId(nodeParam);
+      const p = window.location.pathname;
+      if (p === "/bmc") {
+        setRouteView("bmc");
+      } else if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
+        setRouteView("topology");
+      } else {
+        setRouteView("overview");
+      }
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -136,15 +171,54 @@ export function App() {
       <Toaster theme="dark" position="bottom-right" />
 
       <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400">
-              <Layers className="h-4 w-4" />
-            </div>
-            <span className="text-sm font-semibold tracking-tight text-zinc-100">Backplane</span>
-            <span className="hidden text-xs text-zinc-500 sm:inline">
-              Hardware Digital Twin &amp; Cluster Control Plane
-            </span>
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => navigateView("overview")}
+              className="flex items-center gap-2.5 text-left"
+            >
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400">
+                <Layers className="h-4 w-4" />
+              </div>
+              <span className="text-sm font-semibold tracking-tight text-zinc-100">Backplane</span>
+            </button>
+
+            <nav className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => navigateView("overview")}
+                className={
+                  !selectedNodeId && routeView === "overview"
+                    ? "rounded-md bg-zinc-800 px-2.5 py-1 font-medium text-zinc-100"
+                    : "rounded-md px-2.5 py-1 text-zinc-400 hover:text-zinc-200"
+                }
+              >
+                集群主机
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateView("topology")}
+                className={
+                  !selectedNodeId && routeView === "topology"
+                    ? "rounded-md bg-zinc-800 px-2.5 py-1 font-medium text-zinc-100"
+                    : "rounded-md px-2.5 py-1 text-zinc-400 hover:text-zinc-200"
+                }
+              >
+                全网拓扑
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateView("bmc")}
+                className={
+                  !selectedNodeId && routeView === "bmc"
+                    ? "rounded-md bg-rose-600/25 px-2.5 py-1 font-medium text-rose-200"
+                    : "rounded-md px-2.5 py-1 text-zinc-400 hover:text-zinc-200"
+                }
+              >
+                BMC 带外管理
+              </button>
+            </nav>
           </div>
 
           <div className="flex items-center gap-2 text-xs text-zinc-400">
@@ -177,38 +251,12 @@ export function App() {
               setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
             }
           />
+        ) : routeView === "bmc" ? (
+          <BmcManagerView />
+        ) : routeView === "topology" ? (
+          <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
         ) : (
-          <div className="space-y-4">
-            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setClusterTab("overview")}
-                className={
-                  clusterTab === "overview"
-                    ? "rounded-md bg-zinc-800 px-3 py-1.5 font-medium text-zinc-100"
-                    : "rounded-md px-3 py-1.5 text-zinc-400 hover:text-zinc-200"
-                }
-              >
-                节点概览
-              </button>
-              <button
-                type="button"
-                onClick={() => setClusterTab("topology")}
-                className={
-                  clusterTab === "topology"
-                    ? "rounded-md bg-zinc-800 px-3 py-1.5 font-medium text-zinc-100"
-                    : "rounded-md px-3 py-1.5 text-zinc-400 hover:text-zinc-200"
-                }
-              >
-                全网拓扑与探测
-              </button>
-            </div>
-            {clusterTab === "overview" ? (
-              <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
-            ) : (
-              <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
-            )}
-          </div>
+          <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
         )}
       </main>
     </div>
