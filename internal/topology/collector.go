@@ -163,7 +163,69 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		})
 	}
 
+	switchNodeByBDF := make(map[string]string)
+	ensureSwitchForDevice := func(dev PCIDevice) string {
+		for i := len(dev.AncestorBDFs) - 1; i >= 0; i-- {
+			ancBDF := dev.AncestorBDFs[i]
+			swDev, ok := pciByBDF[ancBDF]
+			if !ok || !IsPCIeSwitchBridge(swDev) {
+				continue
+			}
+			if swID, exists := switchNodeByBDF[swDev.BDF]; exists {
+				return swID
+			}
+			swID := fmt.Sprintf("%s:pcie-switch:%s", nodeID, swDev.BDF)
+			switchNodeByBDF[swDev.BDF] = swID
+			g.Nodes = append(g.Nodes, graph.Node{
+				ID:     swID,
+				Kind:   graph.KindPCIeSwitch,
+				Name:   ShortSwitchName(swDev),
+				Status: graph.StatusOnline,
+				Metadata: map[string]any{
+					"bdf":           swDev.BDF,
+					"vendor_id":     swDev.VendorID,
+					"device_id":     swDev.DeviceID,
+					"vendor_name":   swDev.VendorName,
+					"device_name":   swDev.DeviceName,
+					"numa_node":     swDev.NUMANode,
+					"current_speed": swDev.CurrentSpeed,
+					"current_width": swDev.CurrentWidth,
+					"max_gbps":      CalculatePCIeMaxGBps(swDev.CurrentSpeed, swDev.CurrentWidth),
+				},
+			})
+			parentID := parentForNUMA(swDev.NUMANode)
+			g.Edges = append(g.Edges, graph.Edge{
+				ID:       fmt.Sprintf("e:%s->%s", parentID, swID),
+				From:     parentID,
+				To:       swID,
+				Relation: graph.RelContains,
+				Metadata: map[string]any{
+					"bdf":      swDev.BDF,
+					"link":     fmt.Sprintf("%s x%d", swDev.CurrentSpeed, swDev.CurrentWidth),
+					"max_gbps": CalculatePCIeMaxGBps(swDev.CurrentSpeed, swDev.CurrentWidth),
+				},
+			})
+			return swID
+		}
+		return ""
+	}
+
 	attachToSlotOrCPU := func(dev PCIDevice, childID string) {
+		switchID := ensureSwitchForDevice(dev)
+		if switchID != "" {
+			g.Edges = append(g.Edges, graph.Edge{
+				ID:       fmt.Sprintf("e:%s->%s", switchID, childID),
+				From:     switchID,
+				To:       childID,
+				Relation: graph.RelContains,
+				Metadata: map[string]any{
+					"bdf":      dev.BDF,
+					"link":     fmt.Sprintf("%s x%d", dev.CurrentSpeed, dev.CurrentWidth),
+					"max_gbps": CalculatePCIeMaxGBps(dev.CurrentSpeed, dev.CurrentWidth),
+				},
+			})
+		}
+
 		if matched := MatchSlotForDevice(dev, snap.PCIeSlots); matched != nil {
 			if slotNodeID, ok := slotNodeByDesignation[matched.Designation]; ok {
 				g.Edges = append(g.Edges, graph.Edge{
@@ -180,6 +242,9 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 				})
 				return
 			}
+		}
+		if switchID != "" {
+			return
 		}
 		parentID := parentForNUMA(dev.NUMANode)
 		g.Edges = append(g.Edges, graph.Edge{
@@ -260,6 +325,35 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 	nicNodeByBDF := make(map[string]string)
 
 	for _, dev := range snap.PCIDevices {
+		if IsNVSwitchPCI(dev) {
+			nvswID := fmt.Sprintf("%s:nvswitch:%s", nodeID, dev.BDF)
+			name := strings.TrimSpace(dev.DeviceName)
+			if name == "" {
+				name = fmt.Sprintf("NVSwitch %s", dev.BDF)
+			}
+			g.Nodes = append(g.Nodes, graph.Node{
+				ID:     nvswID,
+				Kind:   graph.KindNVSwitch,
+				Name:   name,
+				Status: graph.StatusOnline,
+				Metadata: map[string]any{
+					"bdf":       dev.BDF,
+					"vendor_id": dev.VendorID,
+					"device_id": dev.DeviceID,
+					"driver":    dev.Driver,
+					"numa_node": dev.NUMANode,
+				},
+			})
+			parentID := parentForNUMA(dev.NUMANode)
+			g.Edges = append(g.Edges, graph.Edge{
+				ID:       fmt.Sprintf("e:%s->%s", parentID, nvswID),
+				From:     parentID,
+				To:       nvswID,
+				Relation: graph.RelContains,
+			})
+			continue
+		}
+
 		isAccel, isBMCVGA := IsAcceleratorPCI(dev)
 		if isAccel && !isBMCVGA {
 			gpuID := fmt.Sprintf("%s:gpu:%s", nodeID, dev.BDF)

@@ -2,6 +2,7 @@
 package topology
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -429,4 +430,48 @@ func readInt(path string, fallback int) int {
 		return fallback
 	}
 	return v
+}
+
+// IsPCIeSwitchBridge reports whether a PCI device is a dedicated PCIe switch bridge port.
+func IsPCIeSwitchBridge(dev PCIDevice) bool {
+	cls := strings.ToLower(dev.Class)
+	if !strings.HasPrefix(cls, "0x0604") {
+		return false
+	}
+	vid := strings.ToLower(dev.VendorID)
+	switch vid {
+	case "0x10b5", "0x1000", "0x11f8", "0x111d", "0x1fa4", "0x12d8", "0x1bd4":
+		return true
+	}
+	combined := strings.ToLower(dev.VendorName + " " + dev.DeviceName)
+	return strings.Contains(combined, "expressfabric") ||
+		strings.Contains(combined, "pcie switch") ||
+		strings.Contains(combined, "pci express switch") ||
+		strings.Contains(combined, "pex")
+}
+
+// IsNVSwitchPCI reports whether a PCI device is an NVIDIA NVSwitch fabric bridge.
+func IsNVSwitchPCI(dev PCIDevice) bool {
+	if strings.ToLower(dev.VendorID) != "0x10de" {
+		return false
+	}
+	cls := strings.ToLower(dev.Class)
+	return strings.HasPrefix(cls, "0x0680") || strings.Contains(strings.ToLower(dev.DeviceName), "nvswitch")
+}
+
+// ShortSwitchName builds a concise human-readable name for a PCIe switch chip.
+func ShortSwitchName(dev PCIDevice) string {
+	name := strings.TrimSpace(dev.DeviceName)
+	if name != "" {
+		if strings.HasPrefix(name, "Device ") && dev.VendorName != "" {
+			vendorShort := strings.Fields(dev.VendorName)[0]
+			return fmt.Sprintf("%s Switch %s", vendorShort, strings.TrimPrefix(name, "Device "))
+		}
+		// e.g. "PEX9781 97-Lane, 25-Port PCIe Gen 3 (8.0 GT/s) ExpressFabric Switch" -> "PEX9781"
+		if fields := strings.Fields(name); len(fields) > 0 && len(fields[0]) >= 4 {
+			return fields[0]
+		}
+		return name
+	}
+	return fmt.Sprintf("PCIe Switch %s", dev.BDF)
 }

@@ -21,6 +21,8 @@ const (
 	KindVM                NodeKind = "VM"
 	KindLXC               NodeKind = "LXC"
 	KindCPUSocket         NodeKind = "CPU_SOCKET"
+	KindPCIeSwitch        NodeKind = "PCIE_SWITCH"
+	KindNVSwitch          NodeKind = "NVSWITCH"
 	KindPCIeSlot          NodeKind = "PCIE_SLOT"
 	KindGPU               NodeKind = "GPU"
 	KindNIC               NodeKind = "NIC"
