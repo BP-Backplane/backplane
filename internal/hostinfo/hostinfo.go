@@ -2,24 +2,51 @@
 package hostinfo
 
 import (
+	"math"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // RuntimeStats holds periodic dynamic host resource metrics for heartbeats.
 type RuntimeStats struct {
-	UptimeSec    uint64
-	MemUsedBytes uint64
-	Load1        float64
-	Load5        float64
-	Load15       float64
+	UptimeSec         uint64
+	MemUsedBytes      uint64
+	CPUUsagePct       float64
+	StorageTotalBytes uint64
+	StorageUsedBytes  uint64
+	NetRxBps          float64
+	NetTxBps          float64
+	Load1             float64
+	Load5             float64
+	Load15            float64
 }
+
+// MountEntry represents one deduplicated local filesystem mount from /proc/mounts.
+type MountEntry struct {
+	Device     string
+	MountPoint string
+	FSType     string
+}
+
+var (
+	sampleMu       sync.Mutex
+	hasPrevCPU     bool
+	prevCPUTotal   uint64
+	prevCPUIdle    uint64
+	hasPrevNet     bool
+	prevNetAt      time.Time
+	prevNetRxBytes uint64
+	prevNetTxBytes uint64
+)
 
 // CollectSummary gathers static and baseline dynamic host attributes.
 func CollectSummary() protocol.HostSummary {
@@ -57,9 +84,14 @@ func CollectSummary() protocol.HostSummary {
 		summary.MemTotalBytes = total
 		summary.MemUsedBytes = used
 	}
+	summary.StorageTotalBytes, summary.StorageUsedBytes = collectStorageUsage()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		summary.UptimeSec = ParseUptime(string(b))
 	}
+
+	// Warm up CPU and network byte baselines so the next tick produces an accurate delta.
+	_ = sampleCPUUsagePct()
+	_, _ = sampleNetThroughputBps()
 
 	summary.DMI = collectLinuxDMI()
 	summary.Virtualization = detectVirtualization()
@@ -67,7 +99,7 @@ func CollectSummary() protocol.HostSummary {
 	return summary
 }
 
-// CollectRuntimeStats samples current uptime, memory usage, and load averages.
+// CollectRuntimeStats samples current uptime, memory, CPU%, storage, network throughput, and load averages.
 func CollectRuntimeStats() RuntimeStats {
 	if runtime.GOOS != "linux" {
 		return RuntimeStats{}
@@ -84,6 +116,9 @@ func CollectRuntimeStats() RuntimeStats {
 	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
 		stats.Load1, stats.Load5, stats.Load15 = ParseLoadAvg(string(b))
 	}
+	stats.CPUUsagePct = sampleCPUUsagePct()
+	stats.StorageTotalBytes, stats.StorageUsedBytes = collectStorageUsage()
+	stats.NetRxBps, stats.NetTxBps = sampleNetThroughputBps()
 	return stats
 }
 
@@ -281,4 +316,213 @@ func isTunnelInterface(name string) bool {
 func isBenchmarkNet(ip net.IP) bool {
 	v4 := ip.To4()
 	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
+func sampleCPUUsagePct() float64 {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0
+	}
+	total, idle, ok := ParseProcStatCPU(string(raw))
+	if !ok {
+		return 0
+	}
+
+	sampleMu.Lock()
+	defer sampleMu.Unlock()
+	if !hasPrevCPU {
+		hasPrevCPU = true
+		prevCPUTotal = total
+		prevCPUIdle = idle
+		return 0
+	}
+	if total <= prevCPUTotal {
+		prevCPUTotal = total
+		prevCPUIdle = idle
+		return 0
+	}
+	dTotal := float64(total - prevCPUTotal)
+	var dIdle float64
+	if idle >= prevCPUIdle {
+		dIdle = float64(idle - prevCPUIdle)
+	}
+	prevCPUTotal = total
+	prevCPUIdle = idle
+
+	pct := (1.0 - dIdle/dTotal) * 100.0
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return math.Round(pct*10) / 10
+}
+
+func sampleNetThroughputBps() (rxBps, txBps float64) {
+	raw, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return 0, 0
+	}
+	counters := ParseProcNetDev(string(raw))
+	if len(counters) == 0 {
+		return 0, 0
+	}
+
+	physIfaces := detectPhysicalNetIfaces()
+	var totalRx, totalTx uint64
+	for iface, pair := range counters {
+		if !IsCountedNetInterface(iface, physIfaces) {
+			continue
+		}
+		totalRx += pair[0]
+		totalTx += pair[1]
+	}
+
+	now := time.Now()
+	sampleMu.Lock()
+	defer sampleMu.Unlock()
+	if !hasPrevNet {
+		hasPrevNet = true
+		prevNetAt = now
+		prevNetRxBytes = totalRx
+		prevNetTxBytes = totalTx
+		return 0, 0
+	}
+	dt := now.Sub(prevNetAt).Seconds()
+	prevRx := prevNetRxBytes
+	prevTx := prevNetTxBytes
+	prevNetAt = now
+	prevNetRxBytes = totalRx
+	prevNetTxBytes = totalTx
+
+	if dt <= 0.1 || totalRx < prevRx || totalTx < prevTx {
+		return 0, 0
+	}
+	rxBps = math.Round(float64(totalRx-prevRx) / dt)
+	txBps = math.Round(float64(totalTx-prevTx) / dt)
+	return rxBps, txBps
+}
+
+func detectPhysicalNetIfaces() map[string]bool {
+	entries, err := os.ReadDir("/sys/class/net")
+	if err != nil {
+		return nil
+	}
+	phys := make(map[string]bool)
+	for _, e := range entries {
+		devPath := filepath.Join("/sys/class/net", e.Name(), "device")
+		if _, err := os.Stat(devPath); err == nil {
+			phys[e.Name()] = true
+		}
+	}
+	return phys
+}
+
+// IsCountedNetInterface selects physical NICs when available (preventing bridge/tap/VLAN double-counting),
+// or falls back to non-virtual interfaces inside containers without /sys/class/net/*/device.
+func IsCountedNetInterface(name string, physIfaces map[string]bool) bool {
+	if name == "" || name == "lo" {
+		return false
+	}
+	if len(physIfaces) > 0 {
+		return physIfaces[name]
+	}
+	if isIgnoredInterface(name) || isTunnelInterface(name) || strings.HasPrefix(name, "br") || strings.HasPrefix(name, "vmbr") {
+		return false
+	}
+	return true
+}
+
+// ParseProcStatCPU extracts aggregate (totalJiffies, idlePlusIOWaitJiffies) from /proc/stat.
+func ParseProcStatCPU(content string) (total, idle uint64, ok bool) {
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[0] != "cpu" {
+			continue
+		}
+		for i := 1; i < len(fields); i++ {
+			v, err := strconv.ParseUint(fields[i], 10, 64)
+			if err != nil {
+				continue
+			}
+			total += v
+			if i == 4 || i == 5 { // idle (4) + iowait (5)
+				idle += v
+			}
+		}
+		return total, idle, total > 0
+	}
+	return 0, 0, false
+}
+
+// ParseProcNetDev extracts per-interface [rxBytes, txBytes] from /proc/net/dev.
+func ParseProcNetDev(content string) map[string][2]uint64 {
+	out := make(map[string][2]uint64)
+	for _, rawLine := range strings.Split(content, "\n") {
+		iface, rest, ok := strings.Cut(rawLine, ":")
+		if !ok {
+			continue
+		}
+		iface = strings.TrimSpace(iface)
+		fields := strings.Fields(rest)
+		if iface == "" || len(fields) < 9 {
+			continue
+		}
+		rx, err1 := strconv.ParseUint(fields[0], 10, 64)
+		tx, err2 := strconv.ParseUint(fields[8], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		out[iface] = [2]uint64{rx, tx}
+	}
+	return out
+}
+
+// ParseProcMounts returns deduplicated local block/ZFS mounts from /proc/mounts,
+// skipping pseudo, fuse, overlay, squashfs, and network filesystems (NFS/CIFS).
+func ParseProcMounts(content string) []MountEntry {
+	var out []MountEntry
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		dev, mp, fsType := fields[0], fields[1], fields[2]
+		if fsType == "fuse" || strings.HasPrefix(fsType, "fuse.") ||
+			fsType == "overlay" || fsType == "squashfs" ||
+			fsType == "tmpfs" || fsType == "devtmpfs" || fsType == "efivarfs" ||
+			fsType == "nfs" || fsType == "nfs4" || fsType == "cifs" || fsType == "smb3" ||
+			fsType == "iso9660" || fsType == "udf" {
+			continue
+		}
+		dedupeKey := ""
+		switch {
+		case strings.HasPrefix(dev, "/dev/") && !strings.HasPrefix(dev, "/dev/loop") && dev != "/dev/fuse":
+			dedupeKey = dev
+		case fsType == "zfs":
+			pool, _, _ := strings.Cut(dev, "/")
+			if pool != "" {
+				dedupeKey = "zfs:" + pool
+			}
+		}
+		if dedupeKey == "" {
+			continue
+		}
+		if _, dup := seen[dedupeKey]; dup {
+			continue
+		}
+		seen[dedupeKey] = struct{}{}
+		out = append(out, MountEntry{
+			Device:     dev,
+			MountPoint: unescapeProcMountField(mp),
+			FSType:     fsType,
+		})
+	}
+	return out
+}
+
+func unescapeProcMountField(s string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(s)
 }

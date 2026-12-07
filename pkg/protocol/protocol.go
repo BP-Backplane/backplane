@@ -57,21 +57,23 @@ type BMCInfo struct {
 
 // HostSummary captures baseline OS, hardware, and network identity for a node.
 type HostSummary struct {
-	Hostname       string           `json:"hostname"`
-	OS             string           `json:"os"`
-	OSPretty       string           `json:"os_pretty,omitempty"`
-	Kernel         string           `json:"kernel"`
-	Arch           string           `json:"arch"`
-	CPUCores       int              `json:"cpu_cores"`
-	CPUModel       string           `json:"cpu_model,omitempty"`
-	MemTotalBytes  uint64           `json:"mem_total_bytes"`
-	MemUsedBytes   uint64           `json:"mem_used_bytes"`
-	UptimeSec      uint64           `json:"uptime_sec"`
-	DMI            DMIInfo          `json:"dmi,omitempty"`
-	Virtualization VirtPlatformInfo `json:"virtualization,omitempty"`
-	BMC            BMCInfo          `json:"bmc,omitempty"`
-	PrimaryIPs     []string         `json:"primary_ips,omitempty"`
-	TunnelIPs      []string         `json:"tunnel_ips,omitempty"`
+	Hostname          string           `json:"hostname"`
+	OS                string           `json:"os"`
+	OSPretty          string           `json:"os_pretty,omitempty"`
+	Kernel            string           `json:"kernel"`
+	Arch              string           `json:"arch"`
+	CPUCores          int              `json:"cpu_cores"`
+	CPUModel          string           `json:"cpu_model,omitempty"`
+	MemTotalBytes     uint64           `json:"mem_total_bytes"`
+	MemUsedBytes      uint64           `json:"mem_used_bytes"`
+	StorageTotalBytes uint64           `json:"storage_total_bytes,omitempty"`
+	StorageUsedBytes  uint64           `json:"storage_used_bytes,omitempty"`
+	UptimeSec         uint64           `json:"uptime_sec"`
+	DMI               DMIInfo          `json:"dmi,omitempty"`
+	Virtualization    VirtPlatformInfo `json:"virtualization,omitempty"`
+	BMC               BMCInfo          `json:"bmc,omitempty"`
+	PrimaryIPs        []string         `json:"primary_ips,omitempty"`
+	TunnelIPs         []string         `json:"tunnel_ips,omitempty"`
 }
 
 // SensorReading represents a single hardware sensor measurement (temperature, fan RPM, or power).
@@ -138,13 +140,18 @@ type EnrollResponse struct {
 
 // HeartbeatPayload is emitted periodically by an agent over the control stream.
 type HeartbeatPayload struct {
-	NodeID        string  `json:"node_id"`
-	TimestampUnix int64   `json:"timestamp_unix"`
-	UptimeSec     uint64  `json:"uptime_sec"`
-	MemUsedBytes  uint64  `json:"mem_used_bytes"`
-	Load1         float64 `json:"load1"`
-	Load5         float64 `json:"load5"`
-	Load15        float64 `json:"load15"`
+	NodeID            string  `json:"node_id"`
+	TimestampUnix     int64   `json:"timestamp_unix"`
+	UptimeSec         uint64  `json:"uptime_sec"`
+	MemUsedBytes      uint64  `json:"mem_used_bytes"`
+	CPUUsagePct       float64 `json:"cpu_usage_pct,omitempty"`
+	StorageTotalBytes uint64  `json:"storage_total_bytes,omitempty"`
+	StorageUsedBytes  uint64  `json:"storage_used_bytes,omitempty"`
+	NetRxBps          float64 `json:"net_rx_bps,omitempty"`
+	NetTxBps          float64 `json:"net_tx_bps,omitempty"`
+	Load1             float64 `json:"load1"`
+	Load5             float64 `json:"load5"`
+	Load15            float64 `json:"load15"`
 }
 
 // CommandRequest is pushed from Master to an Agent over a dedicated Yamux stream.

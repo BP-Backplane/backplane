@@ -286,13 +286,18 @@ func (c *Client) sendTopologyReport(w io.Writer, nodeID string, summary protocol
 func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
 	stats := hostinfo.CollectRuntimeStats()
 	hb := protocol.HeartbeatPayload{
-		NodeID:        nodeID,
-		TimestampUnix: time.Now().UTC().Unix(),
-		UptimeSec:     stats.UptimeSec,
-		MemUsedBytes:  stats.MemUsedBytes,
-		Load1:         stats.Load1,
-		Load5:         stats.Load5,
-		Load15:        stats.Load15,
+		NodeID:            nodeID,
+		TimestampUnix:     time.Now().UTC().Unix(),
+		UptimeSec:         stats.UptimeSec,
+		MemUsedBytes:      stats.MemUsedBytes,
+		CPUUsagePct:       stats.CPUUsagePct,
+		StorageTotalBytes: stats.StorageTotalBytes,
+		StorageUsedBytes:  stats.StorageUsedBytes,
+		NetRxBps:          stats.NetRxBps,
+		NetTxBps:          stats.NetTxBps,
+		Load1:             stats.Load1,
+		Load5:             stats.Load5,
+		Load15:            stats.Load15,
 	}
 	frame, err := protocol.NewFrame(protocol.FrameHeartbeat, c.seq.Add(1), hb)
 	if err != nil {
