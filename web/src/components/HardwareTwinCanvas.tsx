@@ -75,6 +75,33 @@ export function HardwareTwinCanvas({
 
   const layout = useMemo(() => computeHardwareTwinLayout(effectiveTopo), [effectiveTopo]);
 
+  const groupedPorts = useMemo(() => {
+    const map = new Map<
+      string,
+      { proto: string; port: number; process: string; pid?: number; addresses: string[] }
+    >();
+    for (const p of topo.listening_ports ?? []) {
+      const proc = p.process || (p.pid ? `pid ${p.pid}` : "-");
+      const key = `${p.proto}|${p.port}|${proc}`;
+      const cleanAddr = (p.address || "*").replace(/%[a-zA-Z0-9_.-]+$/, "");
+      const existing = map.get(key);
+      if (existing) {
+        if (!existing.addresses.includes(cleanAddr)) {
+          existing.addresses.push(cleanAddr);
+        }
+      } else {
+        map.set(key, {
+          proto: p.proto,
+          port: p.port,
+          process: proc,
+          pid: p.pid,
+          addresses: [cleanAddr],
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [topo.listening_ports]);
+
   const selectedItem = selectedId ? layout.byId[selectedId] : undefined;
 
   // Dragging state in Edit Mode
@@ -698,16 +725,24 @@ export function HardwareTwinCanvas({
         </PanelCard>
 
         <PanelCard
-          title={`监听端口与服务 (${topo.listening_ports?.length ?? 0})`}
+          title={`监听端口与服务 (${groupedPorts.length})`}
           icon={<Network className="h-3.5 w-3.5 text-zinc-400" />}
         >
           <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
-            {(topo.listening_ports ?? []).slice(0, 30).map((p, idx) => (
-              <div key={idx} className="flex justify-between border-b border-zinc-800/40 py-1">
-                <span className="font-mono text-zinc-300">
-                  {p.proto}:{p.port}
-                </span>
-                <span className="truncate text-zinc-400">{p.process || `pid ${p.pid}`}</span>
+            {groupedPorts.slice(0, 30).map((p) => (
+              <div
+                key={`${p.proto}:${p.port}:${p.process}`}
+                className="flex items-center justify-between gap-2 border-b border-zinc-800/40 py-1"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="shrink-0 font-mono text-zinc-300">
+                    {p.proto}:{p.port}
+                  </span>
+                  <span className="truncate font-mono text-[11px] text-zinc-500" title={p.addresses.join(", ")}>
+                    {p.addresses.join(", ")}
+                  </span>
+                </div>
+                <span className="shrink-0 truncate text-zinc-400">{p.process}</span>
               </div>
             ))}
           </div>
