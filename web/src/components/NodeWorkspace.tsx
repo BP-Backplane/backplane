@@ -1,0 +1,228 @@
+import { useCallback, useEffect, useState } from "react";
+import clsx from "clsx";
+import { ArrowLeft, Cpu, Lightbulb, RefreshCw, Terminal, Thermometer } from "lucide-react";
+import { toast } from "sonner";
+import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
+import { formatBytes } from "../utils/thermal";
+import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
+import { NodeKernelLogsView } from "./NodeKernelLogsView";
+import { NodeSensorsView } from "./NodeSensorsView";
+
+export type NodeTab = "topology" | "sensors" | "kernel";
+
+interface NodeWorkspaceProps {
+  node: NodeRecord;
+  topo: NodeTopologyResponse;
+  onBack: () => void;
+  onSavedLayout: (layout: Record<string, NodeLayoutOverride>) => void;
+}
+
+function readTabFromURL(): NodeTab {
+  const t = new URLSearchParams(window.location.search).get("tab");
+  if (t === "sensors" || t === "kernel" || t === "topology") {
+    return t;
+  }
+  return "topology";
+}
+
+export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspaceProps) {
+  const [activeTab, setActiveTab] = useState<NodeTab>(() => readTabFromURL());
+  const [runningAction, setRunningAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActiveTab(readTabFromURL());
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const switchTab = useCallback((tab: NodeTab) => {
+    setActiveTab(tab);
+    const url = new URL(window.location.href);
+    if (tab === "topology") {
+      url.searchParams.delete("tab");
+    } else {
+      url.searchParams.set("tab", tab);
+    }
+    window.history.pushState(null, "", url.toString());
+  }, []);
+
+  const runQuickCommand = async (action: string, params?: Record<string, unknown>) => {
+    setRunningAction(action);
+    try {
+      const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, params }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        toast.error(data.error || `指令失败 (HTTP ${resp.status})`);
+        return;
+      }
+      toast.success(data.output || "指令执行成功");
+    } catch (err) {
+      toast.error(`远程执行异常: ${String(err)}`);
+    } finally {
+      setRunningAction(null);
+    }
+  };
+
+  const sensorCount = (topo.sensors?.length ?? 0) + (topo.gpu_metrics?.length ?? 0);
+  const kernelAlertCount = topo.kernel_alerts?.length ?? 0;
+
+  return (
+    <div className="space-y-4">
+      {/* Shared Host Header + Sub-Nav */}
+      <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-4 pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onBack}
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              返回概览
+            </button>
+            <div>
+              <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-zinc-100">
+                <span>{node.host.hostname}</span>
+                {(node.host.dmi?.sys_vendor || node.host.dmi?.product_name) && (
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                    {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
+                  </span>
+                )}
+                {node.host.bmc?.ip && (
+                  <a
+                    href="/bmc"
+                    className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
+                    title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})`}
+                  >
+                    BMC {node.host.bmc.ip}
+                  </a>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-400 tabular-nums">
+                {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
+                {formatBytes(node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes)}/
+                {formatBytes(node.host.mem_total_bytes)}
+                {node.last_heartbeat && ` · Load ${node.last_heartbeat.load1.toFixed(2)}`} · 采集{" "}
+                {new Date(topo.collected_at_unix * 1000).toLocaleTimeString([], { hour12: false })}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={node.status !== "online" || runningAction !== null}
+              onClick={() => runQuickCommand("chassis_identify", { seconds: 15 })}
+              title="调用 ipmitool 点亮服务器面板 UID 定位灯 15 秒"
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
+            >
+              <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
+              {runningAction === "chassis_identify" ? "点亮中..." : "点亮定位灯"}
+            </button>
+
+            <button
+              type="button"
+              disabled={node.status !== "online" || runningAction !== null}
+              onClick={() => runQuickCommand("self_refresh")}
+              title="远程通知节点立即采集最新硬件遥测"
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+            >
+              <RefreshCw className={clsx("h-3.5 w-3.5", runningAction === "self_refresh" && "animate-spin")} />
+              立即采集
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-view navigation bar */}
+        <nav className="-mb-px flex items-center gap-1 overflow-x-auto border-t border-zinc-800/80 pt-1.5" aria-label="主机视图导航">
+          <TabButton
+            active={activeTab === "topology"}
+            icon={<Cpu className="h-3.5 w-3.5" />}
+            label="硬件拓扑"
+            onClick={() => switchTab("topology")}
+          />
+          <TabButton
+            active={activeTab === "sensors"}
+            icon={<Thermometer className="h-3.5 w-3.5" />}
+            label="传感器"
+            badge={sensorCount > 0 ? String(sensorCount) : undefined}
+            onClick={() => switchTab("sensors")}
+          />
+          <TabButton
+            active={activeTab === "kernel"}
+            icon={<Terminal className="h-3.5 w-3.5" />}
+            label="内核日志"
+            badge={kernelAlertCount > 0 ? String(kernelAlertCount) : undefined}
+            badgeTone="amber"
+            onClick={() => switchTab("kernel")}
+          />
+        </nav>
+      </div>
+
+      {/* Active sub-view */}
+      {activeTab === "sensors" ? (
+        <NodeSensorsView topo={topo} />
+      ) : activeTab === "kernel" ? (
+        <NodeKernelLogsView node={node} topo={topo} />
+      ) : (
+        <HardwareTwinCanvas
+          node={node}
+          topo={topo}
+          embedded
+          onBack={onBack}
+          onSavedLayout={onSavedLayout}
+        />
+      )}
+    </div>
+  );
+}
+
+function TabButton({
+  active,
+  icon,
+  label,
+  badge,
+  badgeTone = "zinc",
+  onClick,
+}: {
+  active: boolean;
+  icon: React.ReactNode;
+  label: string;
+  badge?: string;
+  badgeTone?: "zinc" | "amber";
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={clsx(
+        "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors",
+        active
+          ? "border-blue-500 text-zinc-100"
+          : "border-transparent text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+      )}
+    >
+      {icon}
+      <span>{label}</span>
+      {badge && (
+        <span
+          className={clsx(
+            "rounded px-1.5 py-0.2 text-[10px] tabular-nums",
+            badgeTone === "amber"
+              ? "bg-amber-500/20 text-amber-300"
+              : "bg-zinc-800 text-zinc-300"
+          )}
+        >
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}

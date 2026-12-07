@@ -4,7 +4,7 @@ import { Toaster } from "sonner";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
-import { HardwareTwinCanvas } from "./components/HardwareTwinCanvas";
+import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
 import type { MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
 
@@ -73,6 +73,7 @@ export function App() {
       url.searchParams.set("node", id);
     } else {
       url.searchParams.delete("node");
+      url.searchParams.delete("tab");
     }
     window.history.pushState(null, "", url.toString());
   }, []);
@@ -277,7 +278,7 @@ export function App() {
         <main className="min-w-0 flex-1">
           <div className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
             {selectedNode && selectedTopo ? (
-              <HardwareTwinCanvas
+              <NodeWorkspace
                 node={selectedNode}
                 topo={selectedTopo}
                 onBack={() => selectNode(null)}

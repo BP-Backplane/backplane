@@ -33,6 +33,7 @@ import { useDragScroll } from "../utils/useDragScroll";
 interface HardwareTwinCanvasProps {
   node: NodeRecord;
   topo: NodeTopologyResponse;
+  embedded?: boolean;
   onBack: () => void;
   onSavedLayout: (layout: Record<string, NodeLayoutOverride>) => void;
 }
@@ -40,6 +41,7 @@ interface HardwareTwinCanvasProps {
 export function HardwareTwinCanvas({
   node,
   topo,
+  embedded = false,
   onBack,
   onSavedLayout,
 }: HardwareTwinCanvasProps) {
@@ -314,40 +316,46 @@ export function HardwareTwinCanvas({
         onClick={(e) => e.stopPropagation()}
         className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-4 py-2.5"
       >
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            返回集群
-          </button>
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <span>{node.host.hostname}</span>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
-                {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
-              </span>
-              {node.host.bmc?.ip && (
-                <a
-                  href="/bmc"
-                  className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
-                  title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})`}
-                >
-                  BMC {node.host.bmc.ip}
-                </a>
-              )}
+        {!embedded ? (
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onBack}
+              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              返回集群
+            </button>
+            <div>
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <span>{node.host.hostname}</span>
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                  {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
+                </span>
+                {node.host.bmc?.ip && (
+                  <a
+                    href="/bmc"
+                    className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
+                    title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})`}
+                  >
+                    BMC {node.host.bmc.ip}
+                  </a>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-400 tabular-nums">
+                {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
+                {formatBytes(node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes)}/
+                {formatBytes(node.host.mem_total_bytes)}
+                {node.last_heartbeat && ` · Load ${node.last_heartbeat.load1.toFixed(2)}`} · 采集{" "}
+                {new Date(topo.collected_at_unix * 1000).toLocaleTimeString([], { hour12: false })}
+              </p>
             </div>
-            <p className="text-[11px] text-zinc-400 tabular-nums">
-              {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
-              {formatBytes(node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes)}/
-              {formatBytes(node.host.mem_total_bytes)}
-              {node.last_heartbeat && ` · Load ${node.last_heartbeat.load1.toFixed(2)}`} · 采集{" "}
-              {new Date(topo.collected_at_unix * 1000).toLocaleTimeString([], { hour12: false })}
-            </p>
           </div>
-        </div>
+        ) : (
+          <div className="text-xs text-zinc-400">
+            硬件空间拓扑视图（支持按住空白处拖拽平移，点击组件查看元数据）
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -378,38 +386,42 @@ export function HardwareTwinCanvas({
             卡间互联
           </button>
 
-          <button
-            type="button"
-            disabled={node.status !== "online" || runningAction !== null}
-            onClick={() => runRemoteCommand("chassis_identify", { seconds: 15 })}
-            title="调用 ipmitool 点亮服务器面板 UID 定位灯 15 秒"
-            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
-          >
-            <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
-            {runningAction === "chassis_identify" ? "点亮中..." : "点亮定位灯"}
-          </button>
+          {!embedded && (
+            <>
+              <button
+                type="button"
+                disabled={node.status !== "online" || runningAction !== null}
+                onClick={() => runRemoteCommand("chassis_identify", { seconds: 15 })}
+                title="调用 ipmitool 点亮服务器面板 UID 定位灯 15 秒"
+                className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
+              >
+                <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
+                {runningAction === "chassis_identify" ? "点亮中..." : "点亮定位灯"}
+              </button>
 
-          <button
-            type="button"
-            disabled={node.status !== "online" || runningAction !== null}
-            onClick={() => runRemoteCommand("self_refresh")}
-            title="远程通知节点立即采集最新硬件遥测"
-            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
-          >
-            <RefreshCw className={clsx("h-3.5 w-3.5", runningAction === "self_refresh" && "animate-spin")} />
-            立即采集
-          </button>
+              <button
+                type="button"
+                disabled={node.status !== "online" || runningAction !== null}
+                onClick={() => runRemoteCommand("self_refresh")}
+                title="远程通知节点立即采集最新硬件遥测"
+                className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+              >
+                <RefreshCw className={clsx("h-3.5 w-3.5", runningAction === "self_refresh" && "animate-spin")} />
+                立即采集
+              </button>
 
-          <button
-            type="button"
-            disabled={node.status !== "online" || runningAction !== null}
-            onClick={() => runRemoteCommand("dmesg_errors")}
-            title="远程拉取最近内核硬件错误日志 (dmesg err+)"
-            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
-          >
-            <Terminal className="h-3.5 w-3.5" />
-            内核诊断
-          </button>
+              <button
+                type="button"
+                disabled={node.status !== "online" || runningAction !== null}
+                onClick={() => runRemoteCommand("dmesg_errors")}
+                title="远程拉取最近内核硬件错误日志 (dmesg err+)"
+                className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+              >
+                <Terminal className="h-3.5 w-3.5" />
+                内核诊断
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -706,65 +718,67 @@ export function HardwareTwinCanvas({
         )}
       </div>
 
-      {/* Sensors, Listening Ports & Kernel Alerts */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <PanelCard
-          title={`传感器 (${topo.sensors?.length ?? 0})`}
-          icon={<Thermometer className="h-3.5 w-3.5 text-zinc-400" />}
-        >
-          <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
-            {(topo.sensors ?? []).slice(0, 24).map((s, idx) => (
-              <div key={idx} className="flex justify-between border-b border-zinc-800/40 py-1">
-                <span className="truncate pr-2 text-zinc-400">{s.name}</span>
-                <span className="shrink-0 font-mono text-zinc-200">
-                  {s.value.toFixed(1)} {s.unit}
-                </span>
-              </div>
-            ))}
-          </div>
-        </PanelCard>
-
-        <PanelCard
-          title={`监听端口与服务 (${groupedPorts.length})`}
-          icon={<Network className="h-3.5 w-3.5 text-zinc-400" />}
-        >
-          <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
-            {groupedPorts.slice(0, 30).map((p) => (
-              <div
-                key={`${p.proto}:${p.port}:${p.process}`}
-                className="flex items-center justify-between gap-2 border-b border-zinc-800/40 py-1"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="shrink-0 font-mono text-zinc-300">
-                    {p.proto}:{p.port}
+      {/* Sensors, Listening Ports & Kernel Alerts (standalone fallback only) */}
+      {!embedded && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <PanelCard
+            title={`传感器 (${topo.sensors?.length ?? 0})`}
+            icon={<Thermometer className="h-3.5 w-3.5 text-zinc-400" />}
+          >
+            <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
+              {(topo.sensors ?? []).slice(0, 24).map((s, idx) => (
+                <div key={idx} className="flex justify-between border-b border-zinc-800/40 py-1">
+                  <span className="truncate pr-2 text-zinc-400">{s.name}</span>
+                  <span className="shrink-0 font-mono text-zinc-200">
+                    {s.value.toFixed(1)} {s.unit}
                   </span>
-                  <span className="truncate font-mono text-[11px] text-zinc-500" title={p.addresses.join(", ")}>
-                    {p.addresses.join(", ")}
-                  </span>
-                </div>
-                <span className="shrink-0 truncate text-zinc-400">{p.process}</span>
-              </div>
-            ))}
-          </div>
-        </PanelCard>
-
-        <PanelCard
-          title={`内核告警 (${topo.kernel_alerts?.length ?? 0})`}
-          icon={<AlertTriangle className="h-3.5 w-3.5 text-zinc-400" />}
-        >
-          {(topo.kernel_alerts?.length ?? 0) === 0 ? (
-            <p className="text-xs text-emerald-400/90">未检测到 Xid / PCIe 硬件告警日志</p>
-          ) : (
-            <div className="max-h-48 space-y-1 overflow-y-auto font-mono text-[11px] text-amber-300">
-              {topo.kernel_alerts!.map((line, i) => (
-                <div key={i} className="border-b border-zinc-800/40 py-1">
-                  {line}
                 </div>
               ))}
             </div>
-          )}
-        </PanelCard>
-      </div>
+          </PanelCard>
+
+          <PanelCard
+            title={`监听端口与服务 (${groupedPorts.length})`}
+            icon={<Network className="h-3.5 w-3.5 text-zinc-400" />}
+          >
+            <div className="max-h-48 space-y-1 overflow-y-auto text-xs tabular-nums">
+              {groupedPorts.slice(0, 30).map((p) => (
+                <div
+                  key={`${p.proto}:${p.port}:${p.process}`}
+                  className="flex items-center justify-between gap-2 border-b border-zinc-800/40 py-1"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 font-mono text-zinc-300">
+                      {p.proto}:{p.port}
+                    </span>
+                    <span className="truncate font-mono text-[11px] text-zinc-500" title={p.addresses.join(", ")}>
+                      {p.addresses.join(", ")}
+                    </span>
+                  </div>
+                  <span className="shrink-0 truncate text-zinc-400">{p.process}</span>
+                </div>
+              ))}
+            </div>
+          </PanelCard>
+
+          <PanelCard
+            title={`内核告警 (${topo.kernel_alerts?.length ?? 0})`}
+            icon={<AlertTriangle className="h-3.5 w-3.5 text-zinc-400" />}
+          >
+            {(topo.kernel_alerts?.length ?? 0) === 0 ? (
+              <p className="text-xs text-emerald-400/90">未检测到 Xid / PCIe 硬件告警日志</p>
+            ) : (
+              <div className="max-h-48 space-y-1 overflow-y-auto font-mono text-[11px] text-amber-300">
+                {topo.kernel_alerts!.map((line, i) => (
+                  <div key={i} className="border-b border-zinc-800/40 py-1">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </PanelCard>
+        </div>
+      )}
 
       {/* Kernel Diagnostics Modal */}
       {diagLog !== null && (

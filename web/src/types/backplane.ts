@@ -194,12 +194,30 @@ export interface NodeLayoutOverride {
   label?: string;
 }
 
+export interface SensorPoint {
+  name: string;
+  value: number;
+}
+
+export interface SensorSnapshot {
+  ts: number;
+  temps: SensorPoint[];
+}
+
+export interface DmesgEntry {
+  facility?: string;
+  level: string;
+  time?: string;
+  message: string;
+}
+
 export interface NodeTopologyResponse {
   node_id: string;
   collected_at_unix: number;
   topology_hash: string;
   graph: TopologyGraph;
   sensors?: SensorReading[];
+  sensor_history?: SensorSnapshot[];
   listening_ports?: PortBinding[];
   gpu_metrics?: GPUDynamicMetric[];
   kernel_alerts?: string[];
