@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -142,16 +145,115 @@ func CollectHwmonSensors() []protocol.SensorReading {
 	sort.Strings(hwmons)
 
 	var readings []protocol.SensorReading
+	hasFan := false
 	for _, dir := range hwmons {
 		chip := readTrimmed(filepath.Join(dir, "name"))
 		if chip == "" {
 			chip = filepath.Base(dir)
 		}
 		readings = append(readings, readHwmonInputs(dir, chip, "temp*_input", "temp", "C", 1000.0)...)
-		readings = append(readings, readHwmonInputs(dir, chip, "fan*_input", "fan", "RPM", 1.0)...)
+		fans := readHwmonInputs(dir, chip, "fan*_input", "fan", "RPM", 1.0)
+		if len(fans) > 0 {
+			hasFan = true
+		}
+		readings = append(readings, fans...)
 		readings = append(readings, readHwmonInputs(dir, chip, "power*_average", "power", "W", 1000000.0)...)
 	}
+	if !hasFan {
+		readings = append(readings, cachedIPMIFanSensors()...)
+	}
 	return readings
+}
+
+var (
+	ipmiFanMu         sync.Mutex
+	ipmiFanCache      []protocol.SensorReading
+	ipmiFanLastFetch  time.Time
+	ipmiFanInProgress bool
+)
+
+func cachedIPMIFanSensors() []protocol.SensorReading {
+	if !hasLocalIPMIDevice() {
+		return nil
+	}
+	if _, err := exec.LookPath("ipmitool"); err != nil {
+		return nil
+	}
+
+	now := time.Now()
+	ipmiFanMu.Lock()
+	cached := make([]protocol.SensorReading, len(ipmiFanCache))
+	copy(cached, ipmiFanCache)
+	shouldRefresh := !ipmiFanInProgress && (ipmiFanLastFetch.IsZero() || now.Sub(ipmiFanLastFetch) >= 45*time.Second)
+	if shouldRefresh {
+		ipmiFanInProgress = true
+		ipmiFanLastFetch = now
+	}
+	ipmiFanMu.Unlock()
+
+	if shouldRefresh {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			out, err := exec.CommandContext(ctx, "ipmitool", "sdr", "type", "Fan").Output()
+			cancel()
+
+			var parsed []protocol.SensorReading
+			if err == nil && len(out) > 0 {
+				parsed = ParseIPMIFanSDR(string(out))
+			}
+
+			ipmiFanMu.Lock()
+			if len(parsed) > 0 {
+				ipmiFanCache = parsed
+			}
+			ipmiFanLastFetch = time.Now()
+			ipmiFanInProgress = false
+			ipmiFanMu.Unlock()
+		}()
+	}
+	return cached
+}
+
+func hasLocalIPMIDevice() bool {
+	for _, dev := range []string{"/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0"} {
+		if _, err := os.Stat(dev); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseIPMIFanSDR parses `ipmitool sdr type Fan` rows into RPM SensorReadings, skipping status-only lines.
+func ParseIPMIFanSDR(output string) []protocol.SensorReading {
+	var out []protocol.SensorReading
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) < 5 {
+			continue
+		}
+		name := strings.TrimSpace(parts[0])
+		reading := strings.TrimSpace(parts[4])
+		if name == "" || !strings.HasSuffix(strings.ToUpper(reading), "RPM") {
+			continue
+		}
+		numStr := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(reading, "RPM"), "rpm"))
+		val, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || val < 0 {
+			continue
+		}
+		out = append(out, protocol.SensorReading{
+			Name:   name,
+			Kind:   "fan",
+			Value:  val,
+			Unit:   "RPM",
+			Source: "ipmi",
+		})
+	}
+	return out
 }
 
 func readHwmonInputs(dir, chip, pattern, kind, unit string, scale float64) []protocol.SensorReading {
