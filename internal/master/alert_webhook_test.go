@@ -379,13 +379,14 @@ func d0() *WebhookDispatcher {
 	return newWebhookDispatcher(st)
 }
 
-// TestSSRFBlocklist 默认策略下内网/保留地址与非法 scheme 全被拒（不发请求）。
+// TestSSRFBlocklist 默认策略下内网/保留地址与非法 scheme 全被拒（不发请求）；
+// 端口不限制（任意端口放行）。
 func TestSSRFBlocklist(t *testing.T) {
 	d := d0()
 	rejected := []string{
 		"http://127.0.0.1:8080/hook",
 		"http://127.1.2.3:80/hook",      // 127.0.0.0/8 内
-		"http://169.254.169.254/latest", // 元数据（无端口，也缺默认端口）
+		"http://169.254.169.254/latest", // 元数据地址（无端口也拒：黑名单兜底，与端口无关）
 		"http://169.254.169.254:80/latest",
 		"http://10.0.0.1:8080/hook",
 		"http://172.16.5.5:8080/hook",
@@ -400,42 +401,86 @@ func TestSSRFBlocklist(t *testing.T) {
 			t.Fatalf("URL %q 应被 SSRF/scheme 策略拒绝", raw)
 		}
 		if !strings.Contains(err.Error(), "拒绝") && !strings.Contains(err.Error(), "scheme") &&
-			!strings.Contains(err.Error(), "端口") && !strings.Contains(err.Error(), "解析") {
+			!strings.Contains(err.Error(), "解析") {
 			t.Fatalf("URL %q 拒绝原因异常: %v", raw, err)
 		}
 	}
 
-	// 缺端口（非默认）拒绝：https 无端口正常放行到 DNS 阶段（公网域名解析可能失败但非 SSRF 错误）。
-	if _, err := d.webhookTargetAllowed("https://example.com:8443/hook"); err != nil {
-		t.Fatalf("公网 URL scheme 校验失败: %v", err)
-	}
-	if _, err := d.webhookTargetAllowed("http://example.com/hook"); err != nil {
-		t.Fatalf("默认端口 80 应通过 scheme 校验: %v", err)
-	}
-	u, _ := url.Parse("http://example.com/hook")
-	if !webhookURLHasPort(u) {
-		t.Fatal("默认端口 80 应视为带端口")
-	}
-	u2, _ := url.Parse("http://example.com:8443/hook")
-	if !webhookURLHasPort(u2) {
-		t.Fatal("显式端口应视为带端口")
-	}
-	u3, _ := url.Parse("http://example.com/hook")
-	u3.Host = "example.com"
-	if !webhookURLHasPort(u3) {
-		t.Fatal("无显式端口 + http 默认 80 应放行")
+	// 任意端口放行（M2 意图）：注入 lookupFn 避免真实 DNS，断言非默认端口不报错。
+	dFake := d0()
+	dFake.lookupFn = func(host string) ([]net.IP, error) { return []net.IP{net.ParseIP("93.184.216.34")}, nil }
+	for _, raw := range []string{
+		"http://example.com/hook",       // 默认端口
+		"https://example.com:8443/hook", // 非默认端口
+		"http://example.com:9/hook",     // 任意低端端口同样放行
+	} {
+		if _, ips, err := dFake.webhookTargetAllowed(raw); err != nil || len(ips) == 0 {
+			t.Fatalf("URL %q 应任意端口放行: err=%v ips=%v", raw, err, ips)
+		}
 	}
 
 	// 白名单放行私网：allowedCIDRs 命中 127.0.0.0/8 时跳过拦截。
 	_, n, _ := net.ParseCIDR("127.0.0.0/8")
 	d2 := d0()
 	d2.allowedCIDRs = append(d2.allowedCIDRs, n)
-	if _, err := d2.webhookTargetAllowed("http://127.0.0.1:8080/hook"); err != nil {
+	if _, _, err := d2.webhookTargetAllowed("http://127.0.0.1:8080/hook"); err != nil {
 		t.Fatalf("白名单应放行 127.0.0.1: %v", err)
 	}
 	// 但白名单不影响非白名单目标（192.168 仍拒）。
-	if _, err := d2.webhookTargetAllowed("http://192.168.1.1:8080/hook"); err == nil {
+	if _, _, err := d2.webhookTargetAllowed("http://192.168.1.1:8080/hook"); err == nil {
 		t.Fatal("白名单外私网仍应拒绝")
+	}
+}
+
+// TestDNSRebindingGuard 验证实际拨号 IP 是校验阶段解析并放行的那个 IP，
+// 连接时不再二次解析 DNS（M1 修复）：lookupFn 返回公网 IP，dialer 钩子断言
+// 收到的拨号目标就是该 IP（而非 host 或第二次解析结果）。
+func TestDNSRebindingGuard(t *testing.T) {
+	st, _ := newAlertStore("")
+	d := newWebhookDispatcher(st)
+	verified := net.ParseIP("93.184.216.34") // 公网，黑名单不命中
+	lookupCalls := 0
+	d.lookupFn = func(host string) ([]net.IP, error) {
+		lookupCalls++
+		return []net.IP{verified}, nil
+	}
+
+	// httptest 监听 127.0.0.1：拨号目标会被 dial 钩子捕获后改拨到本地服务器，
+	// 以此验证「拨号地址=已校验 IP」且请求能真实完成。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "hook.example.test" {
+			t.Errorf("Host 头应为原始 URL host: %q", r.Host)
+		}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	_, srvPort, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+
+	var dialedAddr string
+	var dialMu sync.Mutex
+	origDial := alertDialFn
+	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialMu.Lock()
+		dialedAddr = addr
+		dialMu.Unlock()
+		// 把拨号目标改到 httptest 服务器，完成真实往返。
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, "127.0.0.1:"+srvPort)
+	}
+	t.Cleanup(func() { alertDialFn = origDial })
+
+	target := WebhookTarget{ID: "w", Name: "n", Kind: WebhookKindGeneric, URL: "http://hook.example.test/hook", Enabled: true}
+	code, _, err := d.TestWebhook(context.Background(), target)
+	if err != nil || code != 200 {
+		t.Fatalf("投递失败: code=%d err=%v", code, err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("DNS 解析次数 = %d, 期望 1（连接时不得二次解析）", lookupCalls)
+	}
+	dialMu.Lock()
+	got := dialedAddr
+	dialMu.Unlock()
+	if got != verified.String()+":80" {
+		t.Fatalf("实际拨号地址 = %q, 期望 %q（应为已校验 IP 直连）", got, verified.String()+":80")
 	}
 }
 

@@ -180,7 +180,9 @@ func TestEvaluatorAllRulesFire(t *testing.T) {
 	ms.metrics["n1"] = []HostMetricSample{{TS: now.Unix() - 5, CPUPct: 95, MemUsedPct: 93, DiskIOPS: 98}}
 	ms.sensors["n1"] = []SensorSnapshot{{TimestampUnix: now.Unix(), Temps: []SensorPoint{{Name: "cpu", Value: 90}}}}
 	ms.topology["n1"] = &protocol.NodeTopologyReport{
-		RAIDArrays:   []protocol.RAIDArray{{Device: "/dev/md0", State: "DEGRADED", TotalDisks: 4, ActiveDisks: 3, FailedDisks: 1}},
+		// 真实 mdadm fixture（照抄 internal/topology/raid_test.go）：
+		// State 为 `mdadm --detail` 原样整串 "clean, degraded, recovering"。
+		RAIDArrays:   []protocol.RAIDArray{{Device: "/dev/md0", State: "clean, degraded, recovering", TotalDisks: 6, ActiveDisks: 5, FailedDisks: 0, SpareDisks: 1}},
 		KernelAlerts: []string{"MCE: machine check exception"},
 	}
 	ms.klogs["n1"] = []protocol.DmesgEntry{{Level: "err", Message: "nvme timeout"}}
@@ -589,17 +591,40 @@ func TestEvaluatorConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
-// ---------- 9. 边界：raid 健康态大小写容错 / kernel 级别过滤 ----------
+// ---------- 9. 边界：raid 健康/坏态判定对齐采集端真实产出 / kernel 级别过滤 ----------
 
 func TestEvaluatorRaidKernelEdgeCases(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, _, st := newTestEvaluator(t, base)
 	defer ev.Close()
 
-	// 大小写容错：state 全大写 "OPTIMAL" 且盘数一致 → 不触发。
-	ms.addNode(onlineNode("ok"))
-	ms.topology["ok"] = &protocol.NodeTopologyReport{
-		RAIDArrays: []protocol.RAIDArray{{Device: "/dev/md0", State: "Optimal", TotalDisks: 2, ActiveDisks: 2}},
+	// 健康节点（均为采集端真实产出）：mdadm 健康 "clean"；btrfs/lvm-raid 健康 "active"；
+	// zfs 健康 "ONLINE"；hwraid(storcli) "Optl"。盘数字段置 0 = 不启用盘数兜底，
+	// 隔离验证 State 子串主判定（"active" 与 "inactive" 无子串包含误判）。
+	ms.addNode(onlineNode("healthy"))
+	ms.topology["healthy"] = &protocol.NodeTopologyReport{
+		RAIDArrays: []protocol.RAIDArray{
+			{Device: "/dev/md0", Kind: "mdadm", State: "clean"},
+			{Device: "btrfs:uuid", Kind: "btrfs", State: "active"},
+			{Device: "/dev/vg/lv", Kind: "lvm-raid", State: "active"},
+			{Device: "zpool:tank", Kind: "zfs", State: "ONLINE"},
+			{Device: "hwraid:c0:0", Kind: "hwraid", State: "Optl"},
+		},
+	}
+	// 坏态节点：mdadm 真实 fixture 整串 + lvm degraded + zfs FAULTED（盘数均健康，
+	// 只能靠 State 子串判定——验证 FailedDisks/ActiveDisks 兜底之外的主判定）。
+	ms.addNode(onlineNode("bad"))
+	ms.topology["bad"] = &protocol.NodeTopologyReport{
+		RAIDArrays: []protocol.RAIDArray{
+			{Device: "/dev/md0", Kind: "mdadm", State: "clean, degraded, recovering", TotalDisks: 6, ActiveDisks: 5, FailedDisks: 0},
+			{Device: "/dev/vg/lv", Kind: "lvm-raid", State: "degraded", TotalDisks: 2, ActiveDisks: 2},
+			{Device: "zpool:tank", Kind: "zfs", State: "FAULTED", TotalDisks: 3, ActiveDisks: 3},
+		},
+	}
+	// 盘数兜底节点：State 健康但 ActiveDisks < TotalDisks。
+	ms.addNode(onlineNode("diskfall"))
+	ms.topology["diskfall"] = &protocol.NodeTopologyReport{
+		RAIDArrays: []protocol.RAIDArray{{Device: "/dev/md1", Kind: "mdadm", State: "clean", TotalDisks: 4, ActiveDisks: 3}},
 	}
 	// kernel 仅 warn 级别 → 不触发。
 	ms.klogs["warn"] = []protocol.DmesgEntry{{Level: "WARN", Message: "mild warning"}}
@@ -612,8 +637,49 @@ func TestEvaluatorRaidKernelEdgeCases(t *testing.T) {
 		}
 	}
 	evalOnce(ev)
-	events, _ := st.ListEvents("")
-	if len(events) != 0 {
-		t.Fatalf("健康 raid / warn 日志不应触发: %+v", events)
+
+	types := map[string]map[string]bool{} // nodeID -> ruleType
+	events, _ := st.ListEvents(AlertStatusFiring)
+	for _, e := range events {
+		if types[e.NodeID] == nil {
+			types[e.NodeID] = map[string]bool{}
+		}
+		types[e.NodeID][e.RuleType] = true
+	}
+	if types["bad"][AlertTypeRAIDDegraded] != true {
+		t.Fatalf("mdadm/lvm/zfs 坏态应触发 raid_degraded: %+v", types)
+	}
+	if types["diskfall"][AlertTypeRAIDDegraded] != true {
+		t.Fatalf("ActiveDisks<TotalDisks 兜底应触发: %+v", types)
+	}
+	if types["healthy"][AlertTypeRAIDDegraded] {
+		t.Fatal("健康阵列（clean/active/ONLINE/Optl）不应触发 raid_degraded")
+	}
+	if len(types["warn"]) != 0 {
+		t.Fatalf("warn 级日志不应触发任何规则: %+v", types["warn"])
+	}
+}
+
+// TestAlertRaidStateIsBad 坏态子串判定函数直测（含采集端全部真实产出值）。
+func TestAlertRaidStateIsBad(t *testing.T) {
+	bad := []string{
+		"clean, degraded, recovering", // raid_test.go 真实 mdadm fixture
+		"clean, degraded",             // raid_test.go 真实 mdadm fixture
+		"degraded", "DEGRADED", "Broken", "FAILED", "Offline", "fault", "Faulty", "crashed",
+		"inactive",           // lvm-raid 失效（与 "active" 不混淆：子串方向正确）
+		"UNAVAIL", "REMOVED", // zfs 坏态
+	}
+	for _, s := range bad {
+		if !alertRaidStateIsBad(s) {
+			t.Fatalf("State %q 应判坏态", s)
+		}
+	}
+	healthy := []string{
+		"clean", "active", "ACTIVE", "ONLINE", "Optl", "Optimal", "optimal", "ready", "healthy", "onln", "Online",
+	}
+	for _, s := range healthy {
+		if alertRaidStateIsBad(s) {
+			t.Fatalf("State %q 应判健康", s)
+		}
 	}
 }
