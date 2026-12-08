@@ -83,6 +83,11 @@ var defaultMetricsTracker = &sysMetricsTracker{}
 
 // CollectDiskThroughputDelta samples /proc/diskstats and computes physical read/write B/s and IOPS since last heartbeat.
 func CollectDiskThroughputDelta() (readBps, writeBps uint64, iops float64) {
+	if !procMetricsSupported() {
+		// Non-Linux GOOS has no /proc/diskstats; report zero instead of reading
+		// (or fabricating) nonexistent procfs data.
+		return 0, 0, 0
+	}
 	now := time.Now()
 	diskRaw, _ := os.ReadFile("/proc/diskstats")
 	blockDevs := listMonitoredBlockDevices()
@@ -103,6 +108,9 @@ func CollectDiskThroughputDelta() (readBps, writeBps uint64, iops float64) {
 }
 
 func readProcCPUStat() (rawCPUStat, bool) {
+	if !procMetricsSupported() {
+		return rawCPUStat{}, false
+	}
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return rawCPUStat{}, false
@@ -134,6 +142,9 @@ func ParseProcStatCPU(content string) (rawCPUStat, bool) {
 }
 
 func readProcMemStats() (usedBytes, totalBytes uint64, usedPct float64) {
+	if !procMetricsSupported() {
+		return 0, 0, 0
+	}
 	data, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
 		return 0, 0, 0
@@ -178,6 +189,9 @@ func readProcMemStats() (usedBytes, totalBytes uint64, usedPct float64) {
 
 func listMonitoredBlockDevices() map[string]string {
 	devs := make(map[string]string)
+	if !procMetricsSupported() {
+		return devs
+	}
 	entries, err := os.ReadDir("/sys/block")
 	if err != nil {
 		return devs
@@ -375,6 +389,9 @@ func buildDiskIOStats(prev, cur map[string]rawDiskCounter, kinds map[string]stri
 }
 
 func scanAllProcStats() (map[int]rawProcIOCounter, map[int]rawProcCPUCounter) {
+	if !procMetricsSupported() {
+		return nil, nil
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, nil
@@ -481,9 +498,9 @@ func ParseProcIO(content string) (rawProcIOCounter, bool) {
 }
 
 var (
-	ssSocketPIDRe      = regexp.MustCompile(`pid=(\d+)`)
-	ssBytesSentRe      = regexp.MustCompile(`\bbytes_sent:(\d+)`)
-	ssBytesReceivedRe  = regexp.MustCompile(`\bbytes_received:(\d+)`)
+	ssSocketPIDRe     = regexp.MustCompile(`pid=(\d+)`)
+	ssBytesSentRe     = regexp.MustCompile(`\bbytes_sent:(\d+)`)
+	ssBytesReceivedRe = regexp.MustCompile(`\bbytes_received:(\d+)`)
 )
 
 func collectTCPSocketCounters(ctx context.Context) map[string]rawSocketCounter {

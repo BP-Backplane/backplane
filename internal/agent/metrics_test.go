@@ -1,6 +1,10 @@
 package agent
 
-import "testing"
+import (
+	"context"
+	"runtime"
+	"testing"
+)
 
 func TestParseProcStatCPU(t *testing.T) {
 	raw := `cpu  1000 50 500 8400 50 0 0 0 0 0
@@ -102,5 +106,38 @@ func TestParseProcPIDStatAndRealTimeCPU(t *testing.T) {
 	socks := ParseSSTinpOutput(withHeader)
 	if len(socks) != 1 || socks["10.0.0.1:443|10.0.0.2:50000|777"].pid != 777 {
 		t.Fatalf("expected ss -tinp with header parsed cleanly, got %+v", socks)
+	}
+}
+
+func TestProcHelpersNonLinuxGuard(t *testing.T) {
+	// The guard must be consistent with runtime.GOOS on every platform, and the
+	// /proc-reading helpers must return zero values (never panic, never block)
+	// when procfs is unavailable.
+	if runtime.GOOS != "linux" {
+		if procMetricsSupported() {
+			t.Fatalf("procMetricsSupported must be false on %s", runtime.GOOS)
+		}
+		if rb, wb, io := CollectDiskThroughputDelta(); rb != 0 || wb != 0 || io != 0 {
+			t.Fatalf("non-linux CollectDiskThroughputDelta must be zero: %d %d %v", rb, wb, io)
+		}
+		if _, ok := readProcCPUStat(); ok {
+			t.Fatalf("non-linux readProcCPUStat must fail")
+		}
+		if used, total, pct := readProcMemStats(); used != 0 || total != 0 || pct != 0 {
+			t.Fatalf("non-linux readProcMemStats must be zero")
+		}
+		if devs := listMonitoredBlockDevices(); len(devs) != 0 {
+			t.Fatalf("non-linux listMonitoredBlockDevices must be empty: %+v", devs)
+		}
+		if ioOut, cpuOut := scanAllProcStats(); ioOut != nil || cpuOut != nil {
+			t.Fatalf("non-linux scanAllProcStats must be nil")
+		}
+		if u := lookupProcessCgroupUnit(1); u != "" {
+			t.Fatalf("non-linux lookupProcessCgroupUnit must be empty: %q", u)
+		}
+		if snap := collectServicesSnapshot(context.Background()); snap["service_manager"] != "unsupported" ||
+			snap["platform_supported"] != false {
+			t.Fatalf("non-linux snapshot must report unsupported: %+v", snap)
+		}
 	}
 }

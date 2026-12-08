@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,11 @@ type ServiceUnit struct {
 	NetRxBps      uint64 `json:"net_rx_bps,omitempty"`
 	NetTxBps      uint64 `json:"net_tx_bps,omitempty"`
 	TCPConns      int    `json:"tcp_conns,omitempty"`
+	// DisplayStartMode is the frozen web contract compatibility field: unit start
+	// mode (systemd UnitFileState, launchd Disabled=false, OpenRC boot default).
+	DisplayStartMode string `json:"start_mode,omitempty"`
+	// DisplayName is the frozen web contract compatibility field: human-readable service name.
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 // ProcessMetric captures a single running process sorted for resource inspection.
@@ -127,6 +133,12 @@ var (
 )
 
 func collectServicesSnapshot(ctx context.Context) map[string]any {
+	if !procMetricsSupported() {
+		// Non-Linux GOOS: never read /proc. services.go is compiled everywhere
+		// (the real per-platform snapshot backends live in tagged files); report
+		// the platform as unsupported instead of pretending an empty list.
+		return unsupportedSnapshot()
+	}
 	snapFlightMu.Lock()
 	if snapCached != nil && time.Since(snapCachedAt) < 1500*time.Millisecond {
 		cached := snapCached
@@ -419,11 +431,45 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 	}
 
 	return map[string]any{
-		"services":   services,
-		"processes":  processes,
-		"ports":      ports,
-		"interfaces": interfaces,
-		"disks":      disks,
+		"services":           services,
+		"processes":          processes,
+		"ports":              ports,
+		"interfaces":         interfaces,
+		"disks":              disks,
+		"service_manager":    "systemd",
+		"platform_supported": true,
+		"capabilities":       systemdCapabilities(),
+	}
+}
+
+// procMetricsSupported guards every /proc-reading helper in services.go /
+// metrics.go: only Linux exposes procfs. Callers on other GOOS bail out before
+// touching /proc.
+func procMetricsSupported() bool { return runtime.GOOS == "linux" }
+
+// unsupportedSnapshot builds the explicit "platform not supported" snapshot
+// (never a silently empty list) for platforms without a service backend.
+func unsupportedSnapshot() map[string]any {
+	return map[string]any{
+		"services":           []ServiceUnit{},
+		"processes":          []ProcessMetric{},
+		"ports":              []protocol.PortBinding{},
+		"interfaces":         []NetInterfaceStat{},
+		"disks":              []DiskIOStat{},
+		"service_manager":    "unsupported",
+		"platform_supported": false,
+		"capabilities":       map[string]bool{},
+	}
+}
+
+// serviceSnapshotBase assembles the frozen top-level ServicesSnapshot fields
+// (service_manager / platform_supported / capabilities) shared by every
+// per-platform snapshot backend (Linux systemd/OpenRC, macOS launchd).
+func serviceSnapshotBase(manager string, capabilities map[string]bool) map[string]any {
+	return map[string]any{
+		"service_manager":    manager,
+		"platform_supported": true,
+		"capabilities":       capabilities,
 	}
 }
 
@@ -654,6 +700,9 @@ func SelectTopProcesses(all []ProcessMetric, limit int) []ProcessMetric {
 }
 
 func lookupProcessCgroupUnit(pid int) string {
+	if !procMetricsSupported() {
+		return ""
+	}
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {
 		return ""
