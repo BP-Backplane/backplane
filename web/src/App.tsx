@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Menu } from "lucide-react";
-import { Toaster } from "sonner";
+import { Toaster, toast } from "sonner";
 import { BackplaneMark } from "./components/BackplaneLogo";
+import { AlertsCenterView } from "./components/AlertsCenterView";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
 import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
-import type { MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
+import type { AlertEvent, MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
 
 const SIDEBAR_STORAGE_KEY = "backplane.sidebar.collapsed";
 
@@ -20,6 +21,12 @@ export function App() {
   const [selectedTopo, setSelectedTopo] = useState<NodeTopologyResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [lastEventTime, setLastEventTime] = useState<string | null>(null);
+  const [firingAlertCount, setFiringAlertCount] = useState(() => 0);
+  // 递增信号：WS 告警事件与节点 meta 变更时递增，驱动 AlertsCenterView 重拉
+  const [alertRefreshSignal, setAlertRefreshSignal] = useState(() => 0);
+  // 节点 meta 保存后的延迟重拉信号（延迟较长，避免覆盖 AlertEventRow 本地状态）
+  const [metaRefreshSignal, setMetaRefreshSignal] = useState(0);
+  const [metaRefreshDebounceTick, setMetaRefreshDebounceTick] = useState(0);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
@@ -32,12 +39,14 @@ export function App() {
   const [routeView, setRouteView] = useState<RouteView>(() => {
     const p = window.location.pathname;
     if (p === "/bmc") return "bmc";
+    if (p === "/alerts") return "alerts";
     if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
       return "topology";
     }
     return "overview";
   });
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
+  const nodesRef = useRef<NodeRecord[]>(nodes);
   const selectedTopoHashRef = useRef<string | null>(null);
   const lastTopoFetchAtRef = useRef<number>(0);
 
@@ -63,6 +72,8 @@ export function App() {
       url.pathname = "/bmc";
     } else if (view === "topology") {
       url.pathname = "/topology";
+    } else if (view === "alerts") {
+      url.pathname = "/alerts";
     } else {
       url.pathname = "/";
     }
@@ -95,6 +106,8 @@ export function App() {
       const p = window.location.pathname;
       if (p === "/bmc") {
         setRouteView("bmc");
+      } else if (p === "/alerts") {
+        setRouteView("alerts");
       } else if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
         setRouteView("topology");
       } else {
@@ -109,15 +122,63 @@ export function App() {
     selectedNodeIdRef.current = selectedNodeId;
   }, [selectedNodeId]);
 
+  // 节点 meta 保存后的延迟重拉：等 WS node_online 事件（~500ms 防抖）完成后再拉，
+  // 用最新服务端数据覆盖本地乐观更新（避免被旧 WS 快照覆盖 meta）。
+  useEffect(() => {
+    if (metaRefreshSignal === 0) return;
+    const timer = window.setTimeout(() => setMetaRefreshDebounceTick(metaRefreshSignal), 1600);
+    return () => window.clearTimeout(timer);
+  }, [metaRefreshSignal]);
+
   const fetchNodes = useCallback(async () => {
     try {
       const res = await fetch("/api/v1/nodes");
       if (!res.ok) return;
       const data = await res.json();
-      setNodes(data.nodes ?? []);
+      const list = (data.nodes as NodeRecord[] | undefined) ?? [];
+      nodesRef.current = list;
+      setNodes(list);
     } catch {
       // ignore transient network errors
     }
+  }, []);
+
+  // firing 告警计数拉取：接口未就绪 / 网络错时静默为 0，不 toast 不报错
+  const fetchFiringCount = useCallback(async () => {
+    try {
+      const res = await fetch("/api/v1/alerts/history?status=firing");
+      if (!res.ok) return;
+      const json = await res.json();
+      const count = typeof json.firing_count === "number" ? json.firing_count : 0;
+      setFiringAlertCount(count);
+    } catch {
+      // ignore: 告警接口可能未就绪
+    }
+  }, []);
+
+  // 节点 meta 保存成功后：乐观更新本地列表（保留服务端回传 NodeRecord）
+  const handleNodeMetaSaved = useCallback((updated: NodeRecord) => {
+    setNodes((prev) => {
+      const next = prev.map((n) => (n.id === updated.id ? updated : n));
+      nodesRef.current = next;
+      return next;
+    });
+    toast.success("已保存");
+    setAlertRefreshSignal((n) => n + 1);
+    setMetaRefreshSignal((n) => n + 1);
+  }, []);
+
+  // 节点删除成功后：从本地列表移除；若选中节点已删则回到概览
+  const handleNodeDeleted = useCallback((deletedId: string) => {
+    setNodes((prev) => {
+      const next = prev.filter((n) => n.id !== deletedId);
+      nodesRef.current = next;
+      return next;
+    });
+    if (selectedNodeIdRef.current === deletedId) {
+      setSelectedNodeId(null);
+    }
+    toast.success("节点已删除");
   }, []);
 
   const fetchNodeTopo = useCallback(async (id: string) => {
@@ -136,12 +197,17 @@ export function App() {
 
   useEffect(() => {
     fetchNodes();
+    void fetchFiringCount();
     const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchNodes();
+      if (!document.hidden) {
+        void fetchNodes();
+        void fetchFiringCount();
+      }
     }, 30000);
     const onVisibilityChange = () => {
       if (!document.hidden) {
         void fetchNodes();
+        void fetchFiringCount();
         const curId = selectedNodeIdRef.current;
         if (curId && Date.now() - lastTopoFetchAtRef.current >= 25_000) {
           void fetchNodeTopo(curId);
@@ -153,7 +219,12 @@ export function App() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [fetchNodes, fetchNodeTopo]);
+  }, [fetchNodes, fetchNodeTopo, fetchFiringCount]);
+
+  // meta 保存后的延迟重拉节点列表
+  useEffect(() => {
+    if (metaRefreshDebounceTick > 0) void fetchNodes();
+  }, [metaRefreshDebounceTick, fetchNodes]);
 
   useEffect(() => {
     selectedTopoHashRef.current = null;
@@ -178,6 +249,14 @@ export function App() {
         if (!closed && !document.hidden) {
           void fetchNodes();
         }
+      }, 500);
+    };
+
+    let firingDebounceTimer: number | undefined;
+    const scheduleFetchFiring = () => {
+      window.clearTimeout(firingDebounceTimer);
+      firingDebounceTimer = window.setTimeout(() => {
+        if (!closed) void fetchFiringCount();
       }, 500);
     };
 
@@ -219,6 +298,17 @@ export function App() {
             );
           } else if (evt.type === "node_online" || evt.type === "node_offline" || evt.type === "host_updated") {
             scheduleFetchNodes();
+          } else if (evt.type === "alert_triggered" || evt.type === "alert_resolved") {
+            // 告警事件：防抖重拉 firing 计数 + 递增信号通知告警中心重拉；
+            // payload 解析失败（非对象 / 无 title）静默跳过
+            scheduleFetchFiring();
+            setAlertRefreshSignal((n) => n + 1);
+            const payload = evt.payload as Partial<AlertEvent> | undefined;
+            if (evt.type === "alert_triggered" && payload && typeof payload === "object" && typeof payload.title === "string") {
+              const who = payload.hostname || payload.node_id || "未知节点";
+              toast.warning(`节点 ${who} 触发告警：${payload.title}`);
+            }
+            // alert_resolved 不弹 toast，避免恢复风暴骚扰
           } else if (evt.type === "topology_updated") {
             if (evt.node_id && evt.node_id === selectedNodeIdRef.current && !document.hidden) {
               const incomingHash =
@@ -243,9 +333,10 @@ export function App() {
       closed = true;
       window.clearTimeout(timer);
       window.clearTimeout(nodesDebounceTimer);
+      window.clearTimeout(firingDebounceTimer);
       ws?.close();
     };
-  }, [fetchNodes, fetchNodeTopo]);
+  }, [fetchNodes, fetchNodeTopo, fetchFiringCount]);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
   const onlineCount = nodes.filter((n) => n.status === "online").length;
@@ -262,6 +353,7 @@ export function App() {
         mobileOpen={mobileMenuOpen}
         onlineCount={onlineCount}
         totalCount={nodes.length}
+        firingAlertCount={firingAlertCount}
         onToggleCollapse={toggleSidebar}
         onNavigate={navigateView}
         onSelectNode={(id) => selectNode(id)}
@@ -348,10 +440,20 @@ export function App() {
                 />
               ) : routeView === "bmc" ? (
                 <BmcManagerView />
+              ) : routeView === "alerts" ? (
+                <AlertsCenterView
+                  refreshSignal={alertRefreshSignal}
+                  onFiringCountChange={setFiringAlertCount}
+                />
               ) : routeView === "topology" ? (
                 <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
               ) : (
-                <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
+                <ClusterOverview
+                  nodes={nodes}
+                  onSelectNode={(id) => selectNode(id)}
+                  onNodeMetaSaved={handleNodeMetaSaved}
+                  onNodeDeleted={handleNodeDeleted}
+                />
               )}
             </div>
           </main>
