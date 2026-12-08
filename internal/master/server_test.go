@@ -324,6 +324,94 @@ func TestNodeStatusHistoryRecording(t *testing.T) {
 	if len(sh) != 1 || len(sh[0].Temps) != 2 {
 		t.Fatalf("expected 2 temperature points in sensor history, got %+v", sh)
 	}
+
+	// Add a second sample > 15 min later and verify 24h merged history preserves 2-min bucketed earlier sample
+	if err := store.SaveTopologyReport("n1", protocol.NodeTopologyReport{
+		NodeID:      "n1",
+		CollectedAt: 1700001200,
+		Sensors:     []protocol.SensorReading{{Name: "coretemp: Package id 0", Kind: "temp", Value: 50.0, Unit: "C"}},
+	}); err != nil {
+		t.Fatalf("SaveTopologyReport #2: %v", err)
+	}
+	sh24 := store.GetSensorHistory24h("n1")
+	if len(sh24) != 2 {
+		t.Fatalf("expected 2 points in 24h sensor history, got %d", len(sh24))
+	}
+
+	// Verify 24h node resource/disk/net metrics history is rolled up and queryable via sinceTS
+	tBase := time.Now().Unix() + 10
+	if err := store.UpdateHeartbeat("n1", protocol.HeartbeatPayload{
+		NodeID:        "n1",
+		TimestampUnix: tBase,
+		CPUUsagePct:   25.0,
+		MemUsedBytes:  512 * 1024 * 1024,
+		NetRxBps:      1000,
+		DiskReadBps:   4096,
+	}); err != nil {
+		t.Fatalf("UpdateHeartbeat #1: %v", err)
+	}
+	if err := store.UpdateHeartbeat("n1", protocol.HeartbeatPayload{
+		NodeID:        "n1",
+		TimestampUnix: tBase + 5,
+		CPUUsagePct:   35.0,
+		MemUsedBytes:  512 * 1024 * 1024,
+		NetRxBps:      3000,
+		DiskReadBps:   8192,
+	}); err != nil {
+		t.Fatalf("UpdateHeartbeat #2: %v", err)
+	}
+	mhAll := store.GetNodeMetricsHistory("n1", 0)
+	if len(mhAll) < 2 {
+		t.Fatalf("expected >= 2 metric history points, got %d", len(mhAll))
+	}
+	mhInc := store.GetNodeMetricsHistory("n1", tBase)
+	if len(mhInc) != 1 || mhInc[0].DiskReadBps != 8192 {
+		t.Fatalf("expected 1 incremental point with DiskReadBps=8192, got %+v", mhInc)
+	}
+}
+
+func TestMergeKernelLogEntriesAndPersistence(t *testing.T) {
+	e1 := protocol.DmesgEntry{Level: "info", Time: "t1", Message: "boot step 1"}
+	e2 := protocol.DmesgEntry{Level: "warn", Time: "t2", Message: "step 2"}
+	e3 := protocol.DmesgEntry{Level: "err", Time: "t3", Message: "step 3"}
+	e4 := protocol.DmesgEntry{Level: "info", Time: "t4", Message: "step 4"}
+
+	// First batch: e1, e2, e3; second snapshot wraps e1 out and adds e4: e2, e3, e4
+	merged := master.MergeKernelLogEntries(
+		[]protocol.DmesgEntry{e1, e2, e3},
+		[]protocol.DmesgEntry{e2, e3, e4},
+	)
+	if len(merged) != 4 || merged[0].Message != "boot step 1" || merged[3].Message != "step 4" {
+		t.Fatalf("unexpected merged logs: %+v", merged)
+	}
+
+	dir := t.TempDir()
+	store, err := master.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{ID: "n1", Secret: "sec", Status: graph.StatusOnline}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	if _, err := store.MergeNodeKernelLogs("n1", []protocol.DmesgEntry{e1, e2, e3}); err != nil {
+		t.Fatalf("MergeNodeKernelLogs #1: %v", err)
+	}
+	out, err := store.MergeNodeKernelLogs("n1", []protocol.DmesgEntry{e2, e3, e4})
+	if err != nil {
+		t.Fatalf("MergeNodeKernelLogs #2: %v", err)
+	}
+	if len(out) != 4 {
+		t.Fatalf("expected 4 merged entries, got %d", len(out))
+	}
+
+	reloaded, err := master.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("reload FileStore: %v", err)
+	}
+	persisted := reloaded.GetNodeKernelLogs("n1")
+	if len(persisted) != 4 || persisted[0].Message != "boot step 1" || persisted[3].Message != "step 4" {
+		t.Fatalf("unexpected reloaded kernel logs: %+v", persisted)
+	}
 }
 
 func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, timeout time.Duration) string {

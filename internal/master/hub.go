@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"sync"
 	"time"
 
@@ -161,12 +163,12 @@ func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.Co
 	session := h.sessions[nodeID]
 	h.mu.RUnlock()
 	if session == nil || session.IsClosed() {
-		return nil, errors.New("agent session is offline or disconnected")
+		return nil, errors.New("节点 Agent 离线或连接已断开")
 	}
 
 	stream, err := session.OpenStream()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("打开与节点 Agent 的指令通道失败: %w", err)
 	}
 	defer stream.Close()
 
@@ -178,22 +180,32 @@ func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.Co
 
 	reqFrame, err := protocol.NewFrame(protocol.FrameCommandReq, uint64(time.Now().UnixNano()), req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("构造远程指令请求失败: %w", err)
 	}
 	if err := protocol.WriteFrame(stream, reqFrame); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("发送指令到节点失败: %w", err)
 	}
 
 	respFrame, err := protocol.ReadFrame(stream)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errors.New("等待节点执行指令超时")
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, errors.New("等待节点执行指令超时")
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("节点指令连接意外中断")
+		}
+		return nil, fmt.Errorf("接收节点指令响应失败: %w", err)
 	}
 	if respFrame.Type == protocol.FrameError {
 		return &protocol.CommandResponse{OK: false, Error: respFrame.Error}, nil
 	}
 	var resp protocol.CommandResponse
 	if err := json.Unmarshal(respFrame.Payload, &resp); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("解析节点响应失败: %w", err)
 	}
 	return &resp, nil
 }

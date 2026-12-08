@@ -71,6 +71,10 @@ func main() {
 	logger.Printf("enrollment token (reusable=%v): %s", *reusable, token)
 
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = store.Close()
 		logger.Fatalf("http server failed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		logger.Printf("flush store on shutdown error: %v", err)
 	}
 }

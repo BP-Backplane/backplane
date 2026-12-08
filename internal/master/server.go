@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -108,6 +109,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
@@ -380,7 +383,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rec, ok := s.store.GetNode(id)
 	if !ok {
-		writeJSONError(w, http.StatusNotFound, "node not found")
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
 		return
 	}
 	writeJSON(w, http.StatusOK, rec.PublicView())
@@ -390,7 +393,7 @@ func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	nodeRec, ok := s.store.GetNode(id)
 	if !ok {
-		writeJSONError(w, http.StatusNotFound, "node not found")
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
 		return
 	}
 	rep, ok := s.store.GetTopologyReport(id)
@@ -405,6 +408,10 @@ func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 		rep = &repCopy
 	}
 	s.mergeBoundRedfishSensors(nodeRec, rep)
+	sensorHist := s.store.GetSensorHistory(id)
+	if r.URL.Query().Get("history") == "24h" {
+		sensorHist = s.store.GetSensorHistory24h(id)
+	}
 	writeJSON(w, http.StatusOK, struct {
 		*protocol.NodeTopologyReport
 		Layout        map[string]NodeLayoutOverride `json:"layout,omitempty"`
@@ -412,7 +419,38 @@ func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 	}{
 		NodeTopologyReport: rep,
 		Layout:             s.store.GetNodeLayout(id),
-		SensorHistory:      s.store.GetSensorHistory(id),
+		SensorHistory:      sensorHist,
+	})
+}
+
+func (s *Server) handleGetNodeMetricsHistory(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.store.GetNode(id); !ok {
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+		return
+	}
+	var sinceTS int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("since_ts")); raw != "" {
+		sinceTS, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id": id,
+		"history": s.store.GetNodeMetricsHistory(id, sinceTS),
+	})
+}
+
+func (s *Server) handleGetNodeKernelLogs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.store.GetNode(id); !ok {
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+		return
+	}
+	entries := s.store.GetNodeKernelLogs(id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"node_id": id,
+		"entries": entries,
+		"total":   len(entries),
 	})
 }
 
@@ -492,12 +530,12 @@ func (s *Server) mergeBoundRedfishSensors(nodeRec *NodeRecord, rep *protocol.Nod
 func (s *Server) handleSaveNodeLayout(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, ok := s.store.GetNode(id); !ok {
-		writeJSONError(w, http.StatusNotFound, "node not found")
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
 		return
 	}
 	var layout map[string]NodeLayoutOverride
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&layout); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid layout body")
+		writeJSONError(w, http.StatusBadRequest, "拓扑布局请求格式无效")
 		return
 	}
 	if err := s.store.SaveNodeLayout(id, layout); err != nil {
@@ -511,7 +549,7 @@ func (s *Server) handleSPA(webFS fs.FS) http.Handler {
 	fileServer := http.FileServerFS(webFS)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			writeJSONError(w, http.StatusNotFound, "not found")
+			writeJSONError(w, http.StatusNotFound, "未找到目标接口")
 			return
 		}
 		cleanPath := strings.TrimPrefix(r.URL.Path, "/")
@@ -867,22 +905,38 @@ func ipv4Slash24(ip string) string {
 func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
 	if _, ok := s.store.GetNode(nodeID); !ok {
-		writeJSONError(w, http.StatusNotFound, "node not found")
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
 		return
 	}
 	var req protocol.CommandRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid command json")
+		writeJSONError(w, http.StatusBadRequest, "远程指令请求格式无效")
 		return
 	}
 	if req.Action == "" {
-		writeJSONError(w, http.StatusBadRequest, "action is required")
+		writeJSONError(w, http.StatusBadRequest, "缺少指令动作参数 (action)")
 		return
 	}
 	resp, err := s.hub.ExecuteCommand(r.Context(), nodeID, req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
 		return
+	}
+	if req.Action == "dmesg_logs" && resp != nil && resp.OK && resp.Data != nil {
+		if rawBytes, mErr := json.Marshal(resp.Data); mErr == nil {
+			var payload struct {
+				Entries []protocol.DmesgEntry `json:"entries"`
+			}
+			if json.Unmarshal(rawBytes, &payload) == nil {
+				if merged, storeErr := s.store.MergeNodeKernelLogs(nodeID, payload.Entries); storeErr == nil {
+					resp.Output = fmt.Sprintf("已加载并保存 %d 条完整内核日志", len(merged))
+					resp.Data = map[string]any{
+						"entries": merged,
+						"total":   len(merged),
+					}
+				}
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -897,12 +951,12 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 		Community string `json:"community"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid probe json")
+		writeJSONError(w, http.StatusBadRequest, "探测请求格式无效")
 		return
 	}
 	targetIP := strings.TrimSpace(body.TargetIP)
 	if targetIP == "" {
-		writeJSONError(w, http.StatusBadRequest, "target_ip is required")
+		writeJSONError(w, http.StatusBadRequest, "请提供目标 IP 地址")
 		return
 	}
 
@@ -911,7 +965,7 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 		viaID = s.selectProxyForTarget(targetIP)
 	}
 	if viaID == "" {
-		writeJSONError(w, http.StatusServiceUnavailable, "no online agent node available to proxy probe")
+		writeJSONError(w, http.StatusServiceUnavailable, "当前没有在线节点可用于代理探测")
 		return
 	}
 
@@ -1106,7 +1160,7 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 		Clear    bool   `json:"clear"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid credentials json")
+		writeJSONError(w, http.StatusBadRequest, "凭证请求格式无效")
 		return
 	}
 	scope := strings.TrimSpace(strings.ToLower(body.Scope))
@@ -1114,12 +1168,12 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 		scope = "default"
 	}
 	if scope != "default" && scope != "host" {
-		writeJSONError(w, http.StatusBadRequest, "scope must be default or host")
+		writeJSONError(w, http.StatusBadRequest, "作用域必须为 default 或 host")
 		return
 	}
 	targetIP := strings.TrimSpace(body.TargetIP)
 	if scope == "host" && targetIP == "" {
-		writeJSONError(w, http.StatusBadRequest, "target_ip is required for host scope")
+		writeJSONError(w, http.StatusBadRequest, "独立凭证必须指定目标 IP 地址")
 		return
 	}
 
@@ -1135,7 +1189,7 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 	} else {
 		username := strings.TrimSpace(body.Username)
 		if username == "" {
-			writeJSONError(w, http.StatusBadRequest, "username is required")
+			writeJSONError(w, http.StatusBadRequest, "请输入用户名")
 			return
 		}
 		password := body.Password
@@ -1147,7 +1201,7 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		if password == "" {
-			writeJSONError(w, http.StatusBadRequest, "password is required")
+			writeJSONError(w, http.StatusBadRequest, "请输入密码")
 			return
 		}
 		cred := BmcCredential{Username: username, Password: password}
@@ -1159,7 +1213,7 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := s.saveBMCStateLocked(); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save credentials: %v", err))
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存凭证失败: %v", err))
 		return
 	}
 
@@ -1338,7 +1392,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength > 0 {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid request body")
+			writeJSONError(w, http.StatusBadRequest, "请求体格式无效")
 			return
 		}
 	}
@@ -1348,7 +1402,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.store.CreateToken(body.Reusable, ttl)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to create token")
+		writeJSONError(w, http.StatusInternalServerError, "生成注册口令失败")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
