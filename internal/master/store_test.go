@@ -1,6 +1,7 @@
 package master_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -428,24 +429,31 @@ func TestUpdateNodeMetaPersistsAndIsolates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("UpdateNodeMeta: %v", err)
 		}
+		// Mutating the returned view's tags must not touch the stored slice.
 		view.Meta.Tags[0] = "mutated"
-		after, err := store.UpdateNodeMeta("n-meta", view.Meta)
-		if err != nil {
-			t.Fatalf("UpdateNodeMeta #2: %v", err)
-		}
-		// The first view's slice must be independent of the stored slice, so
-		// mutating it never silently rewrites what we just persisted.
-		_ = after
-		reloaded, err := master.NewFileStore(dir)
-		if err != nil {
-			t.Fatalf("reload: %v", err)
-		}
-		rec, ok := reloaded.GetNode("n-meta")
+		rec, ok := store.GetNode("n-meta")
 		if !ok {
-			t.Fatal("node missing after reload")
+			t.Fatal("node missing")
 		}
-		if len(rec.Meta.Tags) != 2 || rec.Meta.Tags[0] != "mutated" {
-			t.Fatalf("second write should store the mutated copy, got %+v", rec.Meta.Tags)
+		if len(rec.Meta.Tags) != 2 || rec.Meta.Tags[0] != "t1" {
+			t.Fatalf("stored tags mutated via returned view: %+v", rec.Meta.Tags)
+		}
+	})
+
+	t.Run("input tags are deep-copied", func(t *testing.T) {
+		// The caller keeps its own slice; mutating it after the call must not
+		// rewrite what was persisted inside the store.
+		srcTags := []string{"keep1", "keep2"}
+		if _, err := store.UpdateNodeMeta("n-meta", master.NodeMeta{Tags: srcTags}); err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+		srcTags[0] = "tampered"
+		rec, ok := store.GetNode("n-meta")
+		if !ok {
+			t.Fatal("node missing")
+		}
+		if len(rec.Meta.Tags) != 2 || rec.Meta.Tags[0] != "keep1" {
+			t.Fatalf("stored tags changed via caller mutation: %+v", rec.Meta.Tags)
 		}
 	})
 }
@@ -467,58 +475,120 @@ func TestDeleteNodeSemantics(t *testing.T) {
 	t.Run("offline node cascade delete", func(t *testing.T) {
 		dir := t.TempDir()
 		store := newStoreWithNode(t, dir, "n-gone")
-		if err := store.SetNodeStatus("n-gone", graph.StatusOffline); err != nil {
-			t.Fatalf("SetNodeStatus: %v", err)
-		}
 		hb := protocol.HeartbeatPayload{TimestampUnix: time.Now().Unix(), Load1: 0.1, Load5: 0.1, Load15: 0.1}
 		if err := store.UpdateHeartbeat("n-gone", hb); err != nil {
 			t.Fatalf("UpdateHeartbeat: %v", err)
 		}
-		if err := store.SetNodeStatus("n-gone", graph.StatusOffline); err != nil {
-			t.Fatalf("SetNodeStatus #2: %v", err)
+		// Seed a temperature sample so sensor_history.json carries an entry.
+		if err := store.SaveTopologyReport("n-gone", protocol.NodeTopologyReport{
+			CollectedAt: time.Now().Unix(),
+			Sensors:     []protocol.SensorReading{{Name: "coretemp", Kind: "temp", Value: 55}},
+		}); err != nil {
+			t.Fatalf("SaveTopologyReport seed: %v", err)
 		}
-		if err := store.SaveTopologyReport("n-gone", protocol.NodeTopologyReport{CollectedAt: time.Now().Unix()}); err != nil {
-			t.Fatalf("SaveTopologyReport: %v", err)
+		if err := store.SetNodeStatus("n-gone", graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
 		}
 		if err := store.SaveNodeLayout("n-gone", map[string]master.NodeLayoutOverride{"x": {X: 1, Y: 2}}); err != nil {
 			t.Fatalf("SaveNodeLayout: %v", err)
 		}
+		// Flush archives through Close so both the in-memory maps and the
+		// sensor_history.json / metrics_history.json files carry n-gone entries.
 		if _, err := store.MergeNodeKernelLogs("n-gone", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "bye"}}); err != nil {
 			t.Fatalf("MergeNodeKernelLogs: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close seed: %v", err)
 		}
 		logPath := filepath.Join(dir, "kernel_logs", "n-gone.json")
 		if _, err := os.Stat(logPath); err != nil {
 			t.Fatalf("kernel log file should exist before delete: %v", err)
 		}
+		for _, name := range []string{"sensor_history.json", "metrics_history.json"} {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("read %s before delete: %v", name, err)
+			}
+			if !bytes.Contains(raw, []byte("n-gone")) {
+				t.Fatalf("%s should contain the node before delete: %s", name, raw)
+			}
+		}
+		// Reopen through a fresh store so DeleteNode operates on the
+		// reloaded state and archives.
+		reopened, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reopen seed: %v", err)
+		}
 
-		if err := store.DeleteNode("n-gone"); err != nil {
+		if err := reopened.DeleteNode("n-gone"); err != nil {
 			t.Fatalf("DeleteNode: %v", err)
 		}
 
-		if _, ok := store.GetNode("n-gone"); ok {
+		if _, ok := reopened.GetNode("n-gone"); ok {
 			t.Fatal("GetNode still finds deleted node")
 		}
-		if _, ok := store.GetTopologyReport("n-gone"); ok {
+		if _, ok := reopened.GetTopologyReport("n-gone"); ok {
 			t.Fatal("GetTopologyReport still finds deleted topology")
 		}
-		if got := store.GetNodeLayout("n-gone"); got != nil {
+		if got := reopened.GetNodeLayout("n-gone"); got != nil {
 			t.Fatalf("GetNodeLayout still finds deleted layout: %+v", got)
 		}
-		if got := store.GetSensorHistory("n-gone"); got != nil {
+		if got := reopened.GetSensorHistory("n-gone"); got != nil {
 			t.Fatalf("sensor history survived delete: %+v", got)
 		}
-		if got := store.GetNodeKernelLogs("n-gone"); got != nil {
+		if got := reopened.GetNodeKernelLogs("n-gone"); got != nil {
 			t.Fatalf("kernel logs survived delete: %+v", got)
 		}
 		if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("kernel log file not removed: %v", err)
 		}
+
+		// Whole-file rewrite: persisted archives must not keep deleted-node entries.
+		for _, name := range []string{"sensor_history.json", "metrics_history.json"} {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				// Absent or emptied file is fine; only real read errors fail.
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("read %s: %v", name, err)
+				}
+				continue
+			}
+			if bytes.Contains(raw, []byte("n-gone")) {
+				t.Fatalf("%s still contains deleted node entry: %s", name, raw)
+			}
+		}
+
 		reloaded, err := master.NewFileStore(dir)
 		if err != nil {
 			t.Fatalf("reload: %v", err)
 		}
 		if _, ok := reloaded.GetNode("n-gone"); ok {
 			t.Fatal("state.json still contains deleted node after reload")
+		}
+		if got := reloaded.GetSensorHistory24h("n-gone"); got != nil {
+			t.Fatalf("reloaded sensor archive resurrected: %+v", got)
+		}
+		if got := reloaded.GetNodeMetricsHistory("n-gone", 0); len(got) != 0 {
+			t.Fatalf("reloaded metric archive resurrected: %+v", got)
+		}
+	})
+
+	t.Run("merge after delete is rejected", func(t *testing.T) {
+		// B1 race guard: a merge issued after (or racing with) DeleteNode must
+		// fail with an unknown-node error and never re-create the kernel log file.
+		dir := t.TempDir()
+		store := newStoreWithNode(t, dir, "n-race")
+		if err := store.SetNodeStatus("n-race", graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
+		}
+		if err := store.DeleteNode("n-race"); err != nil {
+			t.Fatalf("DeleteNode: %v", err)
+		}
+		if _, err := store.MergeNodeKernelLogs("n-race", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "ghost"}}); err == nil {
+			t.Fatal("expected unknown-node error for merge after delete")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "kernel_logs", "n-race.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("kernel log file resurrected after delete: %v", err)
 		}
 	})
 

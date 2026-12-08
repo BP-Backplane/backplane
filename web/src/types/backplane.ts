@@ -1125,7 +1125,7 @@ export interface AlertEvent {
 export type WebhookKind = "generic" | "feishu" | "dingtalk" | "slack";
 
 // 内部持久化形态（含 secret）：仅 Store/内部逻辑使用，HTTP 层严禁直接序列化
-export interface WebhookTargetConfig {
+export interface WebhookTarget {
   id: string;
   name: string;
   kind: WebhookKind;

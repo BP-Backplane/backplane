@@ -76,6 +76,7 @@ type AlertEvent struct {
 }
 
 // WebhookTarget stores the internal persisted webhook configuration including secrets.
+// TS counterpart: WebhookTarget in web/src/types/backplane.ts.
 type WebhookTarget struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
