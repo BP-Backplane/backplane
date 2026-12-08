@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -54,7 +53,7 @@ type ARPNeighbor struct {
 
 // CollectLLDPNeighbors runs `lldpctl -f json` when available and parses switch neighbors.
 func CollectLLDPNeighbors() []LLDPNeighbor {
-	out, err := exec.Command("lldpctl", "-f", "json").Output()
+	out, err := runCmdWithTimeout(5*time.Second, "lldpctl", "-f", "json")
 	if err != nil {
 		return nil
 	}
@@ -193,7 +192,8 @@ func CollectIBDevices() []IBPort {
 	return ports
 }
 
-// CollectARPNeighbors reads /proc/net/arp, detects default gateways, and fingerprints neighbors.
+// CollectARPNeighbors reads /proc/net/arp, detects default gateways, and classifies neighbors.
+// Active TCP/HTTP port probing is opt-in via BACKPLANE_ACTIVE_ARP_PROBE=1 to avoid unsolicited LAN scans.
 func CollectARPNeighbors() []ARPNeighbor {
 	raw, err := os.ReadFile("/proc/net/arp")
 	if err != nil {
@@ -201,7 +201,8 @@ func CollectARPNeighbors() []ARPNeighbor {
 	}
 	neighbors := ParseProcNetARP(string(raw))
 	gateways := CollectDefaultGateways()
-	return EnrichARPNeighbors(neighbors, gateways, true)
+	activeProbe := strings.TrimSpace(os.Getenv("BACKPLANE_ACTIVE_ARP_PROBE")) == "1"
+	return EnrichARPNeighbors(neighbors, gateways, activeProbe)
 }
 
 // CollectDefaultGateways parses /proc/net/route for IPv4 default gateway addresses.
@@ -285,8 +286,17 @@ type cachedFingerprint struct {
 }
 
 var (
-	fpCacheMu sync.Mutex
-	fpCache   = make(map[string]cachedFingerprint)
+	fpCacheMu     sync.Mutex
+	fpCache       = make(map[string]cachedFingerprint)
+	arpHTTPClient = &http.Client{
+		Timeout: 500 * time.Millisecond,
+		Transport: &http.Transport{
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
 )
 
 // EnrichARPNeighbors classifies discovered ARP entries using gateway flags, OUI vendor prefixes,
@@ -379,13 +389,7 @@ func probeHostFingerprint(ip string) ([]int, bool, string, string) {
 		if !has443 {
 			scheme = "http"
 		}
-		client := &http.Client{
-			Timeout: 500 * time.Millisecond,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			},
-		}
-		if resp, err := client.Get(fmt.Sprintf("%s://%s/redfish/v1", scheme, ip)); err == nil {
+		if resp, err := arpHTTPClient.Get(fmt.Sprintf("%s://%s/redfish/v1", scheme, ip)); err == nil {
 			httpSrv = strings.TrimSpace(resp.Header.Get("Server"))
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			_ = resp.Body.Close()
@@ -397,8 +401,15 @@ func probeHostFingerprint(ip string) ([]int, bool, string, string) {
 	}
 
 	fpCacheMu.Lock()
+	if len(fpCache) > 256 {
+		for k, v := range fpCache {
+			if now.After(v.expiresAt) {
+				delete(fpCache, k)
+			}
+		}
+	}
 	fpCache[ip] = cachedFingerprint{
-		expiresAt: now.Add(90 * time.Second),
+		expiresAt: now.Add(10 * time.Minute),
 		openPorts: open,
 		isRedfish: isRedfish,
 		sshBanner: sshBanner,

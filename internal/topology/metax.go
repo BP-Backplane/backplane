@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -21,7 +22,7 @@ func collectMetaX() ([]protocol.GPUDynamicMetric, []GPUTopoLink) {
 		return nil, nil
 	}
 
-	out, err := exec.Command("mx-smi").Output()
+	out, err := runCmdWithTimeout(8*time.Second, "mx-smi")
 	if err != nil {
 		return nil, nil
 	}
@@ -30,12 +31,12 @@ func collectMetaX() ([]protocol.GPUDynamicMetric, []GPUTopoLink) {
 		return nil, nil
 	}
 
-	if jsonOut, err := exec.Command("mx-smi", "-j").Output(); err == nil {
+	if jsonOut, err := runCmdWithTimeout(8*time.Second, "mx-smi", "-j"); err == nil {
 		MergeMXSMIJSON(metrics, string(jsonOut))
 	}
 
 	var links []GPUTopoLink
-	if topoOut, err := exec.Command("mx-smi", "topo", "-m").Output(); err == nil {
+	if topoOut, err := runCmdWithTimeout(8*time.Second, "mx-smi", "topo", "-m"); err == nil {
 		links = tagLinkVendor(ParseNvidiaTopoMatrix(string(topoOut)), "metax")
 	}
 	return tagVendor(metrics, "metax"), links

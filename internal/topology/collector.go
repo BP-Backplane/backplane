@@ -1,19 +1,59 @@
 package topology
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
+
+const slowTopologyCacheTTL = 2 * time.Minute
+
+type cachedSlowTopology struct {
+	collectedAt   time.Time
+	cpuSockets    []int
+	numaToSocket  map[int]int
+	pciDevices    []PCIDevice
+	pcieSlots     []PCIeSlot
+	dimmSlots     []DIMMSlot
+	disks         []DiskDevice
+	lldpNeighbors []LLDPNeighbor
+	ibPorts       []IBPort
+	arpNeighbors  []ARPNeighbor
+	raidArrays    []protocol.RAIDArray
+}
+
+var (
+	slowTopoMu    sync.Mutex
+	slowTopoCache cachedSlowTopology
+)
+
+// InvalidateTopologyCache clears cached static/slow hardware discovery so the next snapshot re-scans everything.
+func InvalidateTopologyCache() {
+	slowTopoMu.Lock()
+	slowTopoCache = cachedSlowTopology{}
+	slowTopoMu.Unlock()
+}
+
+func runCmdWithTimeout(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	return cmd.Output()
+}
 
 // HardwareSnapshot aggregates raw discovered subsystems before graph projection.
 type HardwareSnapshot struct {
@@ -46,20 +86,44 @@ func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.Node
 	}
 
 	if runtime.GOOS == "linux" {
-		snap.CPUSockets, snap.NUMAToSocket = CollectCPUTopology()
-		snap.PCIDevices = CollectPCIDevices()
-		snap.PCIeSlots = CollectDMISlots()
-		snap.DIMMSlots = CollectDMIDIMMs()
+		slowTopoMu.Lock()
+		stale := slowTopoCache.collectedAt.IsZero() || time.Since(slowTopoCache.collectedAt) >= slowTopologyCacheTTL
+		cached := slowTopoCache
+		slowTopoMu.Unlock()
+
+		if stale {
+			cached.cpuSockets, cached.numaToSocket = CollectCPUTopology()
+			cached.pciDevices = CollectPCIDevices()
+			cached.pcieSlots = CollectDMISlots()
+			cached.dimmSlots = CollectDMIDIMMs()
+			cached.disks = CollectDisks()
+			cached.lldpNeighbors = CollectLLDPNeighbors()
+			cached.ibPorts = CollectIBDevices()
+			cached.arpNeighbors = CollectARPNeighbors()
+			cached.raidArrays = CollectRAIDArrays()
+			cached.collectedAt = time.Now()
+
+			slowTopoMu.Lock()
+			slowTopoCache = cached
+			slowTopoMu.Unlock()
+		}
+
+		snap.CPUSockets = cached.cpuSockets
+		snap.NUMAToSocket = cached.numaToSocket
+		snap.PCIDevices = cached.pciDevices
+		snap.PCIeSlots = cached.pcieSlots
+		snap.DIMMSlots = cached.dimmSlots
+		snap.Disks = cached.disks
+		snap.LLDPNeighbors = cached.lldpNeighbors
+		snap.IBPorts = cached.ibPorts
+		snap.ARPNeighbors = cached.arpNeighbors
+		snap.RAIDArrays = cached.raidArrays
+
 		snap.GPUMetrics, snap.GPULinks, snap.KernelAlert = CollectGPUInfo()
-		snap.Disks = CollectDisks()
 		snap.NICs = CollectPhysicalNICs()
 		snap.Ports = CollectListeningPorts()
 		snap.Guests = CollectPVEGuests()
 		snap.Sensors = CollectHwmonSensors()
-		snap.LLDPNeighbors = CollectLLDPNeighbors()
-		snap.IBPorts = CollectIBDevices()
-		snap.ARPNeighbors = CollectARPNeighbors()
-		snap.RAIDArrays = CollectRAIDArrays()
 		snap.SystemdServiceCount = CollectSystemdServiceCount()
 	}
 

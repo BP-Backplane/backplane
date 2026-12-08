@@ -35,6 +35,13 @@ func (b *EventBroadcaster) Publish(evtType, nodeID string, payload any) {
 	if b == nil {
 		return
 	}
+	b.mu.RLock()
+	if len(b.clients) == 0 {
+		b.mu.RUnlock()
+		return
+	}
+	b.mu.RUnlock()
+
 	raw, err := json.Marshal(Event{
 		Type:      evtType,
 		NodeID:    nodeID,
@@ -77,6 +84,7 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	ws.SetReadLimit(64 * 1024)
 
 	ch := s.events.subscribe()
 	defer s.events.unsubscribe(ch)

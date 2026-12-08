@@ -412,6 +412,50 @@ func TestMergeKernelLogEntriesAndPersistence(t *testing.T) {
 	if len(persisted) != 4 || persisted[0].Message != "boot step 1" || persisted[3].Message != "step 4" {
 		t.Fatalf("unexpected reloaded kernel logs: %+v", persisted)
 	}
+
+	// Single-line match with different timestamp must NOT be deduplicated as overlap.
+	a := protocol.DmesgEntry{Level: "info", Time: "100.0", Message: "link up"}
+	b := protocol.DmesgEntry{Level: "info", Time: "200.0", Message: "link up"}
+	noOverlap := master.MergeKernelLogEntries([]protocol.DmesgEntry{a}, []protocol.DmesgEntry{b})
+	if len(noOverlap) != 2 {
+		t.Fatalf("expected 2 entries when timestamps differ, got %d", len(noOverlap))
+	}
+
+	// Verify incremental GET /api/v1/nodes/{id}/kernel-logs?since_idx=2 and /api/v1/health counts
+	hub := master.NewHub(reloaded, log.Default())
+	srv := master.NewServer(master.Config{}, reloaded, hub, log.Default())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	hResp, err := http.Get(ts.URL + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("GET /api/v1/health: %v", err)
+	}
+	defer hResp.Body.Close()
+	var health map[string]any
+	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	if int(health["online_nodes"].(float64)) != 1 || int(health["total_nodes"].(float64)) != 1 {
+		t.Fatalf("unexpected health counts: %+v", health)
+	}
+
+	kResp, err := http.Get(ts.URL + "/api/v1/nodes/n1/kernel-logs?since_idx=2")
+	if err != nil {
+		t.Fatalf("GET /api/v1/nodes/n1/kernel-logs?since_idx=2: %v", err)
+	}
+	defer kResp.Body.Close()
+	var kBody struct {
+		Entries     []protocol.DmesgEntry `json:"entries"`
+		Total       int                   `json:"total"`
+		Incremental bool                  `json:"incremental"`
+	}
+	if err := json.NewDecoder(kResp.Body).Decode(&kBody); err != nil {
+		t.Fatalf("decode kernel logs: %v", err)
+	}
+	if !kBody.Incremental || kBody.Total != 4 || len(kBody.Entries) != 2 || kBody.Entries[0].Message != "step 3" {
+		t.Fatalf("unexpected incremental kernel logs response: %+v", kBody)
+	}
 }
 
 func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, timeout time.Duration) string {

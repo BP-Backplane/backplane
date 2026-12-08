@@ -3,12 +3,12 @@ package topology
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -36,7 +36,7 @@ type PhysicalNIC struct {
 
 // CollectDisks invokes `lsblk -J` and resolves each disk's backing PCIe controller BDF.
 func CollectDisks() []DiskDevice {
-	out, err := exec.Command("lsblk", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,TRAN").Output()
+	out, err := runCmdWithTimeout(5*time.Second, "lsblk", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,TRAN")
 	if err != nil {
 		return nil
 	}
@@ -112,7 +112,7 @@ func CollectPhysicalNICs() []PhysicalNIC {
 
 // CollectListeningPorts runs `ss -tulnpH` and parses listening sockets.
 func CollectListeningPorts() []protocol.PortBinding {
-	out, err := exec.Command("ss", "-tulnpH").Output()
+	out, err := runCmdWithTimeout(5*time.Second, "ss", "-tulnp")
 	if err != nil {
 		return nil
 	}
@@ -215,8 +215,8 @@ func extractNearestBDF(sysfsPath string) string {
 
 // CollectSystemdServiceCount counts unique loaded/installed systemd .service units on Linux.
 func CollectSystemdServiceCount() int {
-	unitsOut, _ := exec.Command("systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain").Output()
-	filesOut, _ := exec.Command("systemctl", "list-unit-files", "--type=service", "--no-pager", "--no-legend", "--plain").Output()
+	unitsOut, _ := runCmdWithTimeout(5*time.Second, "systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain")
+	filesOut, _ := runCmdWithTimeout(5*time.Second, "systemctl", "list-unit-files", "--type=service", "--no-pager", "--no-legend", "--plain")
 	return CountSystemdServices(string(unitsOut), string(filesOut))
 }
 

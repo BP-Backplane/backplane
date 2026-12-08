@@ -122,6 +122,7 @@ type Store interface {
 	GetNode(id string) (*NodeRecord, bool)
 	VerifyNodeSecret(id, secret string) bool
 	ListNodes() []NodeRecord
+	NodeCounts() (total, online int)
 	UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) error
 	UpdateHost(nodeID string, host protocol.HostSummary) error
 	SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error
@@ -149,10 +150,12 @@ type persistedState struct {
 // When filePath is empty, it operates purely in memory (useful for unit tests).
 type FileStore struct {
 	mu                 sync.RWMutex
+	persistMu          sync.Mutex
 	filePath           string
 	sensorPath         string
 	metricsPath        string
 	kernelLogsDir      string
+	lastStatePersist   time.Time
 	lastSensorPersist  time.Time
 	lastMetricsPersist time.Time
 	state              persistedState
@@ -355,13 +358,27 @@ func (s *FileStore) ListNodes() []NodeRecord {
 	return out
 }
 
+// NodeCounts returns total and currently online node counts without allocating or sorting records.
+func (s *FileStore) NodeCounts() (total, online int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	total = len(s.state.Nodes)
+	for _, rec := range s.state.Nodes {
+		if rec.Status == graph.StatusOnline {
+			online++
+		}
+	}
+	return total, online
+}
+
 // UpdateHeartbeat updates a node's liveness timestamp, status, and runtime heartbeat metrics.
 func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	rec, ok := s.state.Nodes[nodeID]
 	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	now := time.Now().UTC()
@@ -379,30 +396,44 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	}
 	recordStatusBucketLocked(rec, now, true)
 	s.recordNodeMetricLocked(nodeID, rec, hb, now.Unix())
-	return s.persistLocked()
+
+	stateData := s.maybeMarshalStateLocked(60 * time.Second)
+	metricsData := s.maybeMarshalMetricsLocked()
+	s.mu.Unlock()
+
+	if len(stateData) > 0 {
+		_ = s.writeBytesAtomic(s.filePath, stateData)
+	}
+	if len(metricsData) > 0 {
+		_ = s.writeBytesAtomic(s.metricsPath, metricsData)
+	}
+	return nil
 }
 
 // UpdateHost refreshes static host identity metadata for a connected node.
 func (s *FileStore) UpdateHost(nodeID string, host protocol.HostSummary) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	rec, ok := s.state.Nodes[nodeID]
 	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	rec.Host = host
 	rec.LastSeen = time.Now().UTC()
-	return s.persistLocked()
+	data, err := s.marshalStateLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.writeBytesAtomic(s.filePath, data)
 }
 
 // SaveTopologyReport stores the latest hardware and virtualization topology report for nodeID.
 func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	rec, ok := s.state.Nodes[nodeID]
 	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	report.NodeID = nodeID
@@ -410,7 +441,18 @@ func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolo
 	s.state.Topologies[nodeID] = &copyRep
 	rec.LastSeen = time.Now().UTC()
 	s.recordSensorSampleLocked(nodeID, report)
-	return s.persistLocked()
+
+	stateData := s.maybeMarshalStateLocked(60 * time.Second)
+	sensorData := s.maybeMarshalSensorLocked()
+	s.mu.Unlock()
+
+	if len(stateData) > 0 {
+		_ = s.writeBytesAtomic(s.filePath, stateData)
+	}
+	if len(sensorData) > 0 {
+		_ = s.writeBytesAtomic(s.sensorPath, sensorData)
+	}
+	return nil
 }
 
 func (s *FileStore) recordSensorSampleLocked(nodeID string, report protocol.NodeTopologyReport) {
@@ -463,17 +505,17 @@ func (s *FileStore) recordSensorSampleLocked(nodeID string, report protocol.Node
 	} else {
 		arch = append(arch, snap)
 	}
-	var pruned []SensorSnapshot
-	for _, item := range arch {
-		if item.TimestampUnix >= cutoff {
-			pruned = append(pruned, item)
-		}
+	drop := 0
+	for drop < len(arch) && arch[drop].TimestampUnix < cutoff {
+		drop++
 	}
-	if len(pruned) > maxSensorBuckets24h {
-		pruned = pruned[len(pruned)-maxSensorBuckets24h:]
+	if len(arch)-drop > maxSensorBuckets24h {
+		drop = len(arch) - maxSensorBuckets24h
 	}
-	s.sensorArchive[nodeID] = pruned
-	s.maybePersistSensorArchiveLocked()
+	if drop > 0 {
+		arch = append([]SensorSnapshot(nil), arch[drop:]...)
+	}
+	s.sensorArchive[nodeID] = arch
 }
 
 // GetSensorHistory returns recent in-memory temperature snapshots for nodeID.
@@ -558,12 +600,16 @@ func (s *FileStore) loadSensorArchive() {
 	}
 }
 
-func (s *FileStore) maybePersistSensorArchiveLocked() {
+func (s *FileStore) maybeMarshalSensorLocked() []byte {
 	if s.sensorPath == "" || time.Since(s.lastSensorPersist) < 120*time.Second {
-		return
+		return nil
+	}
+	data, err := json.Marshal(s.sensorArchive)
+	if err != nil {
+		return nil
 	}
 	s.lastSensorPersist = time.Now()
-	writeCompactJSONAtomic(s.sensorPath, s.sensorArchive)
+	return data
 }
 
 func (s *FileStore) recordNodeMetricLocked(nodeID string, rec *NodeRecord, hb protocol.HeartbeatPayload, nowUnix int64) {
@@ -643,17 +689,17 @@ func (s *FileStore) recordNodeMetricLocked(nodeID string, rec *NodeRecord, hb pr
 	} else {
 		arch = append(arch, rolled)
 	}
-	var prunedArch []HostMetricSample
-	for _, item := range arch {
-		if item.TS >= cutoff {
-			prunedArch = append(prunedArch, item)
-		}
+	drop := 0
+	for drop < len(arch) && arch[drop].TS < cutoff {
+		drop++
 	}
-	if len(prunedArch) > maxArchiveMetricBuckets {
-		prunedArch = prunedArch[len(prunedArch)-maxArchiveMetricBuckets:]
+	if len(arch)-drop > maxArchiveMetricBuckets {
+		drop = len(arch) - maxArchiveMetricBuckets
 	}
-	s.metricArchive[nodeID] = prunedArch
-	s.maybePersistMetricsArchiveLocked()
+	if drop > 0 {
+		arch = append([]HostMetricSample(nil), arch[drop:]...)
+	}
+	s.metricArchive[nodeID] = arch
 }
 
 // GetNodeMetricsHistory returns merged 24-hour CPU/mem/net/disk history for nodeID after sinceTS.
@@ -724,41 +770,59 @@ func (s *FileStore) loadMetricsArchive() {
 	}
 }
 
-func (s *FileStore) maybePersistMetricsArchiveLocked() {
+func (s *FileStore) maybeMarshalMetricsLocked() []byte {
 	if s.metricsPath == "" || time.Since(s.lastMetricsPersist) < 60*time.Second {
-		return
+		return nil
+	}
+	data, err := json.Marshal(s.metricArchive)
+	if err != nil {
+		return nil
 	}
 	s.lastMetricsPersist = time.Now()
-	writeCompactJSONAtomic(s.metricsPath, s.metricArchive)
+	return data
 }
 
 // Close flushes state and 24-hour sensor/metrics archives synchronously on graceful shutdown.
 func (s *FileStore) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	err := s.persistLocked()
+	stateData, err := s.marshalStateLocked()
+	var sensorData, metricsData []byte
 	if s.sensorPath != "" {
-		writeCompactJSONAtomic(s.sensorPath, s.sensorArchive)
+		sensorData, _ = json.Marshal(s.sensorArchive)
 	}
 	if s.metricsPath != "" {
-		writeCompactJSONAtomic(s.metricsPath, s.metricArchive)
+		metricsData, _ = json.Marshal(s.metricArchive)
+	}
+	s.mu.Unlock()
+
+	if err == nil && len(stateData) > 0 {
+		err = s.writeBytesAtomic(s.filePath, stateData)
+	}
+	if len(sensorData) > 0 {
+		_ = s.writeBytesAtomic(s.sensorPath, sensorData)
+	}
+	if len(metricsData) > 0 {
+		_ = s.writeBytesAtomic(s.metricsPath, metricsData)
 	}
 	return err
 }
 
-func writeCompactJSONAtomic(path string, v any) {
-	if path == "" {
-		return
+func (s *FileStore) writeBytesAtomic(path string, data []byte) error {
+	if path == "" || len(data) == 0 {
+		return nil
 	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
 	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err == nil {
-		_ = os.Rename(tmpPath, path)
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return fmt.Errorf("write temp file %s: %w", path, err)
 	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename file %s: %w", path, err)
+	}
+	return nil
 }
 
 func (s *FileStore) kernelLogFilePath(nodeID string) string {
@@ -794,36 +858,64 @@ func (s *FileStore) loadKernelLogsLocked(nodeID string) []protocol.DmesgEntry {
 
 // GetNodeKernelLogs returns the persisted complete kernel log lines for nodeID.
 func (s *FileStore) GetNodeKernelLogs(nodeID string) []protocol.DmesgEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	src := s.loadKernelLogsLocked(nodeID)
-	if len(src) == 0 {
-		return nil
+	s.mu.RLock()
+	if src, ok := s.kernelLogs[nodeID]; ok {
+		out := make([]protocol.DmesgEntry, len(src))
+		copy(out, src)
+		s.mu.RUnlock()
+		return out
 	}
-	out := make([]protocol.DmesgEntry, len(src))
-	copy(out, src)
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	src := s.loadKernelLogsLocked(nodeID)
+	var out []protocol.DmesgEntry
+	if len(src) > 0 {
+		out = make([]protocol.DmesgEntry, len(src))
+		copy(out, src)
+	}
+	s.mu.Unlock()
 	return out
 }
 
 // MergeNodeKernelLogs deduplicates overlapping suffix/prefix lines, appends new entries,
-// and persists the full kernel log archive for nodeID.
+// and persists the full kernel log archive for nodeID only when entries changed (outside s.mu).
 func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.DmesgEntry) ([]protocol.DmesgEntry, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if _, ok := s.state.Nodes[nodeID]; !ok {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("unknown node %q", nodeID)
 	}
-	existing := s.loadKernelLogsLocked(nodeID)
-	merged := MergeKernelLogEntries(existing, incoming)
-	s.kernelLogs[nodeID] = merged
+	existingSrc := s.loadKernelLogsLocked(nodeID)
+	existing := make([]protocol.DmesgEntry, len(existingSrc))
+	copy(existing, existingSrc)
+	logPath := s.kernelLogFilePath(nodeID)
+	logsDir := s.kernelLogsDir
+	s.mu.Unlock()
 
-	if p := s.kernelLogFilePath(nodeID); p != "" {
-		if err := os.MkdirAll(s.kernelLogsDir, 0o700); err != nil {
+	// Run O(M+K) KMP merge outside s.mu so other API/heartbeat traffic is never blocked.
+	merged := MergeKernelLogEntries(existing, incoming)
+	changed := len(merged) != len(existing)
+	if !changed && len(merged) > 0 {
+		changed = merged[len(merged)-1] != existing[len(existing)-1] || merged[0] != existing[0]
+	}
+
+	var diskBytes []byte
+	if changed && logPath != "" {
+		diskBytes, _ = json.Marshal(merged)
+	}
+
+	s.mu.Lock()
+	if changed || s.kernelLogs[nodeID] == nil {
+		s.kernelLogs[nodeID] = merged
+	}
+	s.mu.Unlock()
+
+	if len(diskBytes) > 0 {
+		if err := os.MkdirAll(logsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create kernel logs dir: %w", err)
 		}
-		writeCompactJSONAtomic(p, merged)
+		_ = s.writeBytesAtomic(logPath, diskBytes)
 	}
 
 	out := make([]protocol.DmesgEntry, len(merged))
@@ -832,7 +924,7 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 }
 
 // MergeKernelLogEntries combines existing stored dmesg entries with a fresh snapshot
-// by matching the largest suffix-prefix overlap without dropping earlier wrapped lines.
+// in O(M+K) time via KMP suffix-prefix matching without dropping earlier wrapped lines.
 func MergeKernelLogEntries(existing, incoming []protocol.DmesgEntry) []protocol.DmesgEntry {
 	if len(existing) == 0 {
 		if len(incoming) > maxStoredKernelLogLines {
@@ -846,49 +938,70 @@ func MergeKernelLogEntries(existing, incoming []protocol.DmesgEntry) []protocol.
 
 	m := len(existing)
 	k := len(incoming)
-	startPos := m - k
-	if startPos < 0 {
-		startPos = 0
+	maxOverlap := m
+	if k < maxOverlap {
+		maxOverlap = k
 	}
 
-	overlap := 0
-	for pos := startPos; pos < m; pos++ {
-		l := m - pos
-		if existing[pos].Level != incoming[0].Level || existing[pos].Message != incoming[0].Message {
-			continue
+	entryEq := func(a, b protocol.DmesgEntry) bool {
+		return a.Level == b.Level && a.Message == b.Message
+	}
+
+	// Build KMP prefix function over incoming[:maxOverlap].
+	pi := make([]int, maxOverlap)
+	for i := 1; i < maxOverlap; i++ {
+		j := pi[i-1]
+		for j > 0 && !entryEq(incoming[i], incoming[j]) {
+			j = pi[j-1]
 		}
-		if existing[m-1].Level != incoming[l-1].Level || existing[m-1].Message != incoming[l-1].Message {
-			continue
+		if entryEq(incoming[i], incoming[j]) {
+			j++
 		}
-		if l < 3 && (existing[pos].Time != incoming[0].Time || existing[m-1].Time != incoming[l-1].Time) {
-			continue
+		pi[i] = j
+	}
+
+	// Scan existing[m-maxOverlap : m] to find the longest suffix matching a prefix of incoming.
+	q := 0
+	for i := m - maxOverlap; i < m; i++ {
+		for q > 0 && (q == maxOverlap || !entryEq(existing[i], incoming[q])) {
+			q = pi[q-1]
 		}
-		mid := l / 2
-		if existing[pos+mid].Level != incoming[mid].Level || existing[pos+mid].Message != incoming[mid].Message {
-			continue
+		if q < maxOverlap && entryEq(existing[i], incoming[q]) {
+			q++
 		}
-		allMatch := true
-		for i := 0; i < l; i++ {
-			if existing[pos+i].Level != incoming[i].Level || existing[pos+i].Message != incoming[i].Message {
-				allMatch = false
+	}
+
+	// Guard against accidental 1-2 line coincidence when timestamps do not match.
+	for q > 0 && q < 3 {
+		timeMatch := true
+		for i := 0; i < q; i++ {
+			if existing[m-q+i].Time != incoming[i].Time {
+				timeMatch = false
 				break
 			}
-			if l < 3 && existing[pos+i].Time != incoming[i].Time {
-				allMatch = false
-				break
-			}
 		}
-		if allMatch {
-			overlap = l
+		if timeMatch {
 			break
 		}
+		q = pi[q-1]
 	}
 
-	merged := make([]protocol.DmesgEntry, 0, m+k-overlap)
-	merged = append(merged, existing...)
-	merged = append(merged, incoming[overlap:]...)
-	if len(merged) > maxStoredKernelLogLines {
-		merged = merged[len(merged)-maxStoredKernelLogLines:]
+	totalLen := m + (k - q)
+	if totalLen <= maxStoredKernelLogLines {
+		merged := make([]protocol.DmesgEntry, 0, totalLen)
+		merged = append(merged, existing...)
+		merged = append(merged, incoming[q:]...)
+		return merged
+	}
+	// Trim oldest lines into a freshly sized slice so old backing arrays are freed.
+	drop := totalLen - maxStoredKernelLogLines
+	merged := make([]protocol.DmesgEntry, 0, maxStoredKernelLogLines)
+	if drop < m {
+		merged = append(merged, existing[drop:]...)
+		merged = append(merged, incoming[q:]...)
+	} else {
+		inStart := q + (drop - m)
+		merged = append(merged, incoming[inStart:]...)
 	}
 	return merged
 }
@@ -941,22 +1054,25 @@ func (s *FileStore) GetNodeLayout(nodeID string) map[string]NodeLayoutOverride {
 // SetNodeStatus updates the connectivity state of a node.
 func (s *FileStore) SetNodeStatus(nodeID string, status graph.NodeStatus) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	rec, ok := s.state.Nodes[nodeID]
 	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	rec.Status = status
 	recordStatusBucketLocked(rec, time.Now().UTC(), status == graph.StatusOnline)
-	return s.persistLocked()
+	data, err := s.marshalStateLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.writeBytesAtomic(s.filePath, data)
 }
 
 // MarkOfflineIfExpired transitions online nodes whose LastSeen precedes cutoff to offline,
 // and advances minute-level status buckets for offline nodes.
 func (s *FileStore) MarkOfflineIfExpired(cutoff time.Time) []string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	now := time.Now().UTC()
 	var expired []string
@@ -974,8 +1090,16 @@ func (s *FileStore) MarkOfflineIfExpired(cutoff time.Time) []string {
 			}
 		}
 	}
-	if len(expired) > 0 || changed {
-		_ = s.persistLocked()
+	var stateData []byte
+	if len(expired) > 0 {
+		stateData, _ = s.marshalStateLocked()
+	} else if changed {
+		stateData = s.maybeMarshalStateLocked(60 * time.Second)
+	}
+	s.mu.Unlock()
+
+	if len(stateData) > 0 {
+		_ = s.writeBytesAtomic(s.filePath, stateData)
 	}
 	return expired
 }
@@ -1007,22 +1131,35 @@ func recordStatusBucketLocked(rec *NodeRecord, ts time.Time, up bool) bool {
 	return true
 }
 
-func (s *FileStore) persistLocked() error {
+func (s *FileStore) marshalStateLocked() ([]byte, error) {
 	if s.filePath == "" {
+		return nil, nil
+	}
+	data, err := json.Marshal(s.state)
+	if err != nil {
+		return nil, fmt.Errorf("marshal state: %w", err)
+	}
+	s.lastStatePersist = time.Now()
+	return data, nil
+}
+
+func (s *FileStore) maybeMarshalStateLocked(minInterval time.Duration) []byte {
+	if s.filePath == "" || time.Since(s.lastStatePersist) < minInterval {
 		return nil
 	}
-	data, err := json.MarshalIndent(s.state, "", "  ")
+	data, err := s.marshalStateLocked()
 	if err != nil {
-		return fmt.Errorf("marshal state: %w", err)
+		return nil
 	}
-	tmpPath := s.filePath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return fmt.Errorf("write temp state: %w", err)
+	return data
+}
+
+func (s *FileStore) persistLocked() error {
+	data, err := s.marshalStateLocked()
+	if err != nil || len(data) == 0 {
+		return err
 	}
-	if err := os.Rename(tmpPath, s.filePath); err != nil {
-		return fmt.Errorf("rename state file: %w", err)
-	}
-	return nil
+	return s.writeBytesAtomic(s.filePath, data)
 }
 
 func randomHex(numBytes int) (string, error) {

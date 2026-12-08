@@ -106,7 +106,9 @@ export function BmcManagerView() {
 
   useEffect(() => {
     fetchBMCs();
-    const timer = window.setInterval(fetchBMCs, 20000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchBMCs();
+    }, 20000);
     return () => window.clearInterval(timer);
   }, [fetchBMCs]);
 

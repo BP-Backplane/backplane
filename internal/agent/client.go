@@ -92,9 +92,13 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
+		startedAt := time.Now()
 		err := c.connectAndServe(ctx, creds, hbInterval)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if time.Since(startedAt) >= 30*time.Second {
+			backoff = time.Second
 		}
 
 		c.logger.Printf("tunnel disconnected (%v); reconnecting in %s", err, backoff)
@@ -181,10 +185,16 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return fmt.Errorf("websocket dial failed (status %d): %w", resp.StatusCode, err)
 		}
 		return fmt.Errorf("websocket dial failed: %w", err)
 	}
+
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
 
 	session, err := yamux.Client(protocol.NewWSNetConn(ws), protocol.DefaultYamuxConfig())
 	if err != nil {
@@ -201,26 +211,29 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 
 	c.logger.Printf("connected to master %s as node_id=%s", c.cfg.MasterURL, creds.NodeID)
 
-	// Send fresh host summary, hardware topology snapshot, and initial heartbeat upon connect.
+	// Send initial host summary, hardware topology snapshot, and heartbeat without holding sendMu during collection.
 	var sendMu sync.Mutex
 	summary := hostinfo.CollectSummary()
 	lastBMC := summary.BMC
+	initReport := topology.CollectNodeSnapshot(creds.NodeID, summary)
+	initHB := c.collectHeartbeatPayload(creds.NodeID)
+
 	sendMu.Lock()
 	if err := c.sendHostUpdate(stream, summary); err != nil {
 		sendMu.Unlock()
 		return err
 	}
-	if err := c.sendTopologyReport(stream, creds.NodeID, summary); err != nil {
+	if err := c.writeTopologyReport(stream, initReport); err != nil {
 		sendMu.Unlock()
 		return err
 	}
-	if err := c.sendHeartbeat(stream, creds.NodeID); err != nil {
+	if err := c.writeHeartbeat(stream, initHB); err != nil {
 		sendMu.Unlock()
 		return err
 	}
 	sendMu.Unlock()
 
-	go c.acceptMasterCommands(ctx, session, creds, stream, &sendMu)
+	go c.acceptMasterCommands(connCtx, session, creds, stream, &sendMu)
 
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -236,40 +249,64 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 		}
 	}()
 
+	// Dedicated background goroutine for periodic topology/sensor refreshes (every 30s)
+	// so heavy hardware probes never block the 5s heartbeat loop or hold sendMu.
+	topoErrCh := make(chan error, 1)
+	go func() {
+		topoTicker := time.NewTicker(30 * time.Second)
+		defer topoTicker.Stop()
+		lastBMCState := lastBMC
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-topoTicker.C:
+				snapSummary := hostinfo.CollectSummary()
+				report := topology.CollectNodeSnapshot(creds.NodeID, snapSummary)
+				if connCtx.Err() != nil {
+					return
+				}
+				sendMu.Lock()
+				var sendErr error
+				if snapSummary.BMC != lastBMCState {
+					sendErr = c.sendHostUpdate(stream, snapSummary)
+					if sendErr == nil {
+						lastBMCState = snapSummary.BMC
+					}
+				}
+				if sendErr == nil {
+					sendErr = c.writeTopologyReport(stream, report)
+				}
+				sendMu.Unlock()
+				if sendErr != nil {
+					select {
+					case topoErrCh <- sendErr:
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+
 	ticker := time.NewTicker(hbInterval)
 	defer ticker.Stop()
 
-	topoTick := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-readErrCh:
 			return fmt.Errorf("control stream closed: %w", err)
+		case err := <-topoErrCh:
+			return fmt.Errorf("send topology report: %w", err)
 		case <-ticker.C:
+			hb := c.collectHeartbeatPayload(creds.NodeID)
 			sendMu.Lock()
-			err := c.sendHeartbeat(stream, creds.NodeID)
+			err := c.writeHeartbeat(stream, hb)
 			sendMu.Unlock()
 			if err != nil {
 				return fmt.Errorf("send heartbeat: %w", err)
-			}
-			topoTick++
-			if topoTick >= 2 {
-				topoTick = 0
-				snapSummary := hostinfo.CollectSummary()
-				sendMu.Lock()
-				if snapSummary.BMC != lastBMC {
-					if err := c.sendHostUpdate(stream, snapSummary); err != nil {
-						sendMu.Unlock()
-						return fmt.Errorf("send host update: %w", err)
-					}
-					lastBMC = snapSummary.BMC
-				}
-				err := c.sendTopologyReport(stream, creds.NodeID, snapSummary)
-				sendMu.Unlock()
-				if err != nil {
-					return fmt.Errorf("send topology report: %w", err)
-				}
 			}
 		}
 	}
@@ -283,8 +320,7 @@ func (c *Client) sendHostUpdate(w io.Writer, summary protocol.HostSummary) error
 	return protocol.WriteFrame(w, frame)
 }
 
-func (c *Client) sendTopologyReport(w io.Writer, nodeID string, summary protocol.HostSummary) error {
-	report := topology.CollectNodeSnapshot(nodeID, summary)
+func (c *Client) writeTopologyReport(w io.Writer, report protocol.NodeTopologyReport) error {
 	frame, err := protocol.NewFrame(protocol.FrameTopologyReport, c.seq.Add(1), report)
 	if err != nil {
 		return err
@@ -292,10 +328,10 @@ func (c *Client) sendTopologyReport(w io.Writer, nodeID string, summary protocol
 	return protocol.WriteFrame(w, frame)
 }
 
-func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
+func (c *Client) collectHeartbeatPayload(nodeID string) protocol.HeartbeatPayload {
 	stats := hostinfo.CollectRuntimeStats()
 	diskReadBps, diskWriteBps, diskIOPS := CollectDiskThroughputDelta()
-	hb := protocol.HeartbeatPayload{
+	return protocol.HeartbeatPayload{
 		NodeID:            nodeID,
 		TimestampUnix:     time.Now().UTC().Unix(),
 		UptimeSec:         stats.UptimeSec,
@@ -315,6 +351,9 @@ func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
 		Load5:             stats.Load5,
 		Load15:            stats.Load15,
 	}
+}
+
+func (c *Client) writeHeartbeat(w io.Writer, hb protocol.HeartbeatPayload) error {
 	seq := c.seq.Add(1)
 	frame, err := protocol.NewFrame(protocol.FrameHeartbeat, seq, hb)
 	if err != nil {

@@ -58,8 +58,11 @@ export function HardwareTwinCanvas({
     () => topo.layout ?? {}
   );
   const [undoStack, setUndoStack] = useState<Array<Record<string, NodeLayoutOverride>>>([]);
+  const editModeRef = useRef(editMode);
+  editModeRef.current = editMode;
 
   useEffect(() => {
+    if (editModeRef.current) return;
     setDraftOverrides(topo.layout ?? {});
     setUndoStack([]);
   }, [topo.node_id, topo.layout]);
@@ -67,6 +70,7 @@ export function HardwareTwinCanvas({
   useEffect(() => {
     setSelectedId(null);
     setEditMode(false);
+    setDraftOverrides(topo.layout ?? {});
     setUndoStack([]);
   }, [topo.node_id]);
 
@@ -123,11 +127,20 @@ export function HardwareTwinCanvas({
     origX: number;
     origY: number;
   } | null>(null);
+  const inspectorCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      inspectorCleanupRef.current?.();
+      inspectorCleanupRef.current = null;
+    };
+  }, []);
 
   const handleInspectorPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest("button")) return;
     e.preventDefault();
     e.stopPropagation();
+    inspectorCleanupRef.current?.();
     inspectorDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -144,16 +157,20 @@ export function HardwareTwinCanvas({
       });
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       inspectorDragRef.current = null;
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (inspectorCleanupRef.current === cleanup) {
+        inspectorCleanupRef.current = null;
+      }
     };
 
+    inspectorCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
   const justDraggedRef = useRef(false);

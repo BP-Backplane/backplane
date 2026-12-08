@@ -2,6 +2,7 @@
 package hostinfo
 
 import (
+	"context"
 	"math"
 	"net"
 	"os"
@@ -91,14 +92,18 @@ func CollectSummary() protocol.HostSummary {
 		summary.UptimeSec = ParseUptime(string(b))
 	}
 
-	// Warm up CPU and network byte baselines so the next tick produces an accurate delta.
-	_ = sampleCPUUsagePct()
-	_, _, _ = sampleNetThroughputBps()
-
 	summary.DMI = collectLinuxDMI()
 	summary.Virtualization = detectVirtualization()
 	summary.BMC = CachedLocalBMC()
 	return summary
+}
+
+func runHostCmd(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	return cmd.Output()
 }
 
 // CollectRuntimeStats samples current uptime, memory, CPU%, storage, network throughput, and load averages.
@@ -151,12 +156,12 @@ func ParseCPUModel(content string) string {
 }
 
 func detectCPUModelFallback() string {
-	if out, err := exec.Command("lscpu").Output(); err == nil {
+	if out, err := runHostCmd(4*time.Second, "lscpu"); err == nil {
 		if m := ParseCPUModel(string(out)); m != "" {
 			return m
 		}
 	}
-	if out, err := exec.Command("dmidecode", "-s", "processor-version").Output(); err == nil {
+	if out, err := runHostCmd(4*time.Second, "dmidecode", "-s", "processor-version"); err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			if s := strings.TrimSpace(line); s != "" && !strings.EqualFold(s, "Not Specified") {
 				return s
@@ -238,7 +243,7 @@ func collectLinuxDMI() protocol.DMIInfo {
 func detectVirtualization() protocol.VirtPlatformInfo {
 	if _, err := os.Stat("/etc/pve"); err == nil {
 		ver := ""
-		if out, err := exec.Command("pveversion").Output(); err == nil {
+		if out, err := runHostCmd(4*time.Second, "pveversion"); err == nil {
 			ver = strings.TrimSpace(string(out))
 		}
 		return protocol.VirtPlatformInfo{Platform: "pve", Version: ver}

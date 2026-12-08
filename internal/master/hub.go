@@ -43,11 +43,17 @@ func NewHub(store Store, logger *log.Logger, events ...*EventBroadcaster) *Hub {
 	}
 }
 
-// ActiveCount returns the number of currently connected Yamux agent sessions.
+// ActiveCount returns the number of currently live (non-closed) Yamux agent sessions.
 func (h *Hub) ActiveCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return len(h.sessions)
+	count := 0
+	for _, s := range h.sessions {
+		if s != nil && !s.IsClosed() {
+			count++
+		}
+	}
+	return count
 }
 
 // ServeSession registers session for nodeID and handles incoming streams until disconnect.
@@ -64,13 +70,17 @@ func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
 	h.logger.Printf("agent connected: node_id=%s", nodeID)
 
 	defer func() {
+		removed := false
 		h.mu.Lock()
 		if cur, ok := h.sessions[nodeID]; ok && cur == session {
 			delete(h.sessions, nodeID)
+			removed = true
+		}
+		h.mu.Unlock()
+		if removed {
 			_ = h.store.SetNodeStatus(nodeID, graph.StatusOffline)
 			h.events.Publish("node_offline", nodeID, nil)
 		}
-		h.mu.Unlock()
 		_ = session.Close()
 		h.logger.Printf("agent disconnected: node_id=%s", nodeID)
 	}()
@@ -238,6 +248,16 @@ func (h *Hub) StartReaper(ctx context.Context, timeout time.Duration) {
 			cutoff := time.Now().UTC().Add(-timeout)
 			expired := h.store.MarkOfflineIfExpired(cutoff)
 			for _, id := range expired {
+				var stale *yamux.Session
+				h.mu.Lock()
+				if cur, ok := h.sessions[id]; ok {
+					stale = cur
+					delete(h.sessions, id)
+				}
+				h.mu.Unlock()
+				if stale != nil {
+					_ = stale.Close()
+				}
 				h.logger.Printf("node marked offline (heartbeat timeout): node_id=%s", id)
 				if h.events != nil {
 					h.events.Publish("node_offline", id, nil)

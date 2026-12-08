@@ -4,12 +4,12 @@ package topology
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 )
@@ -73,7 +73,7 @@ func CollectPCIDevices() []PCIDevice {
 	}
 
 	lspciMap := make(map[string]lspciEntry)
-	if out, err := exec.Command("lspci", "-Dmm").Output(); err == nil {
+	if out, err := runCmdWithTimeout(5*time.Second, "lspci", "-Dmm"); err == nil {
 		lspciMap = ParseLspciMM(string(out))
 	}
 
@@ -179,7 +179,7 @@ func parseQuotedFields(s string) []string {
 
 // CollectDMISlots invokes `dmidecode -t 9` when available and parses SMBIOS Type 9 slots.
 func CollectDMISlots() []PCIeSlot {
-	out, err := exec.Command("dmidecode", "-t", "9").Output()
+	out, err := runCmdWithTimeout(5*time.Second, "dmidecode", "-t", "9")
 	if err != nil {
 		return nil
 	}
@@ -236,7 +236,7 @@ func ParseDMISlots(output string) []PCIeSlot {
 
 // CollectDMIDIMMs invokes `dmidecode -t 17` when available and parses memory DIMM slots.
 func CollectDMIDIMMs() []DIMMSlot {
-	out, err := exec.Command("dmidecode", "-t", "17").Output()
+	out, err := runCmdWithTimeout(5*time.Second, "dmidecode", "-t", "17")
 	if err != nil {
 		return nil
 	}

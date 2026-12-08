@@ -244,6 +244,8 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
   const [logLiveRefresh, setLogLiveRefresh] = useState(false);
   const [logAutoScroll, setLogAutoScroll] = useState(true);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const snapInFlightRef = useRef(false);
+  const logsInFlightRef = useRef(false);
 
   // Resources sub-tab state
   const [procSort, setProcSort] = useState<SortState<ProcessSortKey>>({ key: "cpu", dir: "desc" });
@@ -262,10 +264,14 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
 
   const fetchSnapshot = useCallback(
     async (quiet = false) => {
+      if (quiet && (document.hidden || snapInFlightRef.current)) {
+        return;
+      }
       if (node.status !== "online") {
         setSnapError("主机当前离线，无法获取实时服务与性能指标（监听端口展示最近一次上报快照）");
         return;
       }
+      snapInFlightRef.current = true;
       if (!quiet) setSnapLoading(true);
       setSnapError(null);
       try {
@@ -290,6 +296,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       } catch (err) {
         setSnapError(`请求服务快照异常: ${String(err)}`);
       } finally {
+        snapInFlightRef.current = false;
         if (!quiet) setSnapLoading(false);
       }
     },
@@ -355,7 +362,11 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
 
   const fetchServiceLogs = useCallback(
     async (unit: string, quiet = false) => {
+      if (quiet && (document.hidden || logsInFlightRef.current)) {
+        return;
+      }
       if (node.status !== "online") return;
+      logsInFlightRef.current = true;
       if (!quiet) setLogsLoading(true);
       setLogsError(null);
       try {
@@ -377,6 +388,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       } catch (err) {
         setLogsError(`读取日志异常: ${String(err)}`);
       } finally {
+        logsInFlightRef.current = false;
         if (!quiet) setLogsLoading(false);
       }
     },

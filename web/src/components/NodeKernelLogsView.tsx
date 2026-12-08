@@ -67,21 +67,42 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   const [autoScroll, setAutoScroll] = useState(true);
   const [renderLimit, setRenderLimit] = useState(800);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const entriesCountRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    entriesCountRef.current = entries.length;
+  }, [entries.length]);
 
   const fetchLogs = useCallback(
     async (silent = false) => {
+      if (silent && (document.hidden || inFlightRef.current)) {
+        return;
+      }
+      const seq = ++requestSeqRef.current;
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
-        // Hydrate Master-persisted full logs first (instant & works even if node is offline)
-        let hasStored = false;
-        const histResp = await fetch(`/api/v1/nodes/${node.id}/kernel-logs`);
-        if (histResp.ok) {
-          const histJson = await histResp.json();
-          const stored = (histJson.entries as DmesgEntry[] | undefined) ?? [];
-          if (stored.length > 0) {
-            hasStored = true;
-            setEntries(stored);
-            setErrorMsg(null);
+        // On silent live ticks, skip re-downloading the entire Master archive and fetch only delta lines.
+        let hasStored = entriesCountRef.current > 0;
+        let sinceIdx = entriesCountRef.current;
+        if (!silent) {
+          const histResp = await fetch(`/api/v1/nodes/${node.id}/kernel-logs`);
+          if (seq !== requestSeqRef.current) return;
+          if (histResp.ok) {
+            const histJson = await histResp.json();
+            if (seq !== requestSeqRef.current) return;
+            const stored = (histJson.entries as DmesgEntry[] | undefined) ?? [];
+            if (stored.length > 0) {
+              hasStored = true;
+              sinceIdx = stored.length;
+              entriesCountRef.current = stored.length;
+              setEntries(stored);
+              setErrorMsg(null);
+            } else {
+              sinceIdx = 0;
+            }
           }
         }
         if (node.status !== "online") {
@@ -93,9 +114,14 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
         const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "dmesg_logs", params: { limit: 0 } }),
+          body: JSON.stringify({
+            action: "dmesg_logs",
+            params: { limit: 0, since_idx: sinceIdx },
+          }),
         });
+        if (seq !== requestSeqRef.current) return;
         const json = await resp.json();
+        if (seq !== requestSeqRef.current) return;
         if (!resp.ok || !json.ok) {
           if (!hasStored) {
             setErrorMsg(json.error || `读取内核日志失败 (HTTP ${resp.status})`);
@@ -106,17 +132,36 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
         }
         setErrorMsg(null);
         const list = (json.data?.entries as DmesgEntry[] | undefined) ?? [];
-        setEntries(list);
+        const isIncremental = Boolean(json.data?.incremental);
+        if (isIncremental) {
+          if (list.length > 0) {
+            setEntries((prev) => {
+              const next = [...prev, ...list];
+              entriesCountRef.current = next.length;
+              return next;
+            });
+          }
+        } else {
+          entriesCountRef.current = list.length;
+          setEntries(list);
+        }
       } catch (err) {
-        setErrorMsg(String(err));
+        if (seq === requestSeqRef.current && !silent) {
+          setErrorMsg(String(err));
+        }
       } finally {
-        if (!silent) setLoading(false);
+        if (seq === requestSeqRef.current) {
+          inFlightRef.current = false;
+          if (!silent) setLoading(false);
+        }
       }
     },
     [node.id, node.status]
   );
 
   useEffect(() => {
+    entriesCountRef.current = 0;
+    inFlightRef.current = false;
     setEntries([]);
     setErrorMsg(null);
     setRenderLimit(800);

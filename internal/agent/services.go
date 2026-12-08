@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/topology"
@@ -113,7 +114,52 @@ func normalizeAndValidateUnitName(raw string) (string, error) {
 	return unit, nil
 }
 
+type snapFlight struct {
+	done chan struct{}
+	res  map[string]any
+}
+
+var (
+	snapFlightMu sync.Mutex
+	snapInFlight *snapFlight
+	snapCached   map[string]any
+	snapCachedAt time.Time
+)
+
 func collectServicesSnapshot(ctx context.Context) map[string]any {
+	snapFlightMu.Lock()
+	if snapCached != nil && time.Since(snapCachedAt) < 1500*time.Millisecond {
+		cached := snapCached
+		snapFlightMu.Unlock()
+		return cached
+	}
+	if snapInFlight != nil {
+		f := snapInFlight
+		snapFlightMu.Unlock()
+		select {
+		case <-f.done:
+			return f.res
+		case <-ctx.Done():
+			return map[string]any{}
+		}
+	}
+	f := &snapFlight{done: make(chan struct{})}
+	snapInFlight = f
+	snapFlightMu.Unlock()
+
+	res := collectServicesSnapshotOnce(ctx)
+
+	snapFlightMu.Lock()
+	f.res = res
+	snapCached = res
+	snapCachedAt = time.Now()
+	snapInFlight = nil
+	close(f.done)
+	snapFlightMu.Unlock()
+	return res
+}
+
+func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 	blockDevs := listMonitoredBlockDevices()
 
 	defaultMetricsTracker.mu.Lock()

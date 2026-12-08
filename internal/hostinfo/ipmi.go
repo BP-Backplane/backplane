@@ -36,8 +36,8 @@ func CachedLocalBMC() protocol.BMCInfo {
 	return cachedBMC
 }
 
-// InitBMCDiscovery runs asynchronous local IPMI discovery (auto-installing ipmitool if absent,
-// and uninstalling it if confirmed that the host has no BMC). Cached state prevents package churn.
+// InitBMCDiscovery runs asynchronous local IPMI discovery when ipmitool is already installed.
+// Cached state hydrates the last known BMC immediately on startup.
 func InitBMCDiscovery(stateDir string, logger *log.Logger) {
 	if runtime.GOOS != "linux" {
 		return
@@ -89,33 +89,19 @@ func discoverLocalBMC(stateDir string, logger *log.Logger) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	st, hasState := loadIPMIState(stateDir)
 
-	_, lookErr := exec.LookPath("ipmitool")
-	hasTool := lookErr == nil
-	if hasState && st.Checked && !st.HasBMC && !hasTool && !hasIPMIDevice() {
-		// Previously confirmed no BMC hardware and uninstalled ipmitool; do not churn apt/dnf.
+	// Only probe local IPMI when ipmitool is already installed; never auto-install or remove OS packages.
+	if _, lookErr := exec.LookPath("ipmitool"); lookErr != nil {
 		return
 	}
 
-	// Load Linux IPMI kernel modules best-effort in case /dev/ipmi0 is not yet bound.
+	// Load Linux IPMI kernel modules best-effort in case /dev/ipmi* is not yet bound.
 	if !hasIPMIDevice() {
-		for _, mod := range []string{"ipmi_devintf", "ipmi_si"} {
+		for _, mod := range []string{"ipmi_devintf", "ipmi_si", "ipmi_ssif"} {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = exec.CommandContext(ctx, "modprobe", "-q", mod).Run()
 			cancel()
 		}
-	}
-
-	autoInstalledMgr := ""
-	if !hasTool {
-		mgr, ok := installIPMITool()
-		if !ok {
-			logger.Printf("ipmitool not installed and auto-install skipped/failed")
-			return
-		}
-		autoInstalledMgr = mgr
-		logger.Printf("auto-installed ipmitool via %s to probe local BMC", mgr)
 	}
 
 	info, ok := probeLocalIPMI()
@@ -132,11 +118,6 @@ func discoverLocalBMC(stateDir string, logger *log.Logger) {
 		return
 	}
 
-	// Confirmed no local BMC responds via IPMI. Clean up auto-installed ipmitool.
-	if autoInstalledMgr != "" {
-		removeIPMITool(autoInstalledMgr)
-		logger.Printf("confirmed no local BMC on host; uninstalled auto-installed ipmitool via %s", autoInstalledMgr)
-	}
 	saveIPMIState(stateDir, ipmiProbeState{
 		Checked: true,
 		HasBMC:  false,
@@ -212,52 +193,6 @@ func ParseIPMILanPrint(content string) (ip, mac string) {
 		}
 	}
 	return ip, mac
-}
-
-func installIPMITool() (string, bool) {
-	if _, err := exec.LookPath("apt-get"); err == nil {
-		ctxUpd, cancelUpd := context.WithTimeout(context.Background(), 45*time.Second)
-		cmdUpd := exec.CommandContext(ctxUpd, "apt-get", "update", "-qq")
-		cmdUpd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		_ = cmdUpd.Run()
-		cancelUpd()
-
-		ctxInst, cancelInst := context.WithTimeout(context.Background(), 60*time.Second)
-		cmdInst := exec.CommandContext(ctxInst, "apt-get", "install", "-y", "-qq", "ipmitool")
-		cmdInst.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		err := cmdInst.Run()
-		cancelInst()
-		return "apt-get", err == nil
-	}
-	for _, mgr := range []string{"dnf", "yum"} {
-		if _, err := exec.LookPath(mgr); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			err := exec.CommandContext(ctx, mgr, "install", "-y", "-q", "ipmitool").Run()
-			cancel()
-			return mgr, err == nil
-		}
-	}
-	return "", false
-}
-
-func removeIPMITool(mgr string) {
-	switch mgr {
-	case "apt-get":
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "apt-get", "purge", "-y", "-qq", "ipmitool")
-		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		_ = cmd.Run()
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel2()
-		cmd2 := exec.CommandContext(ctx2, "apt-get", "autoremove", "-y", "-qq")
-		cmd2.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		_ = cmd2.Run()
-	case "dnf", "yum":
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		_ = exec.CommandContext(ctx, mgr, "remove", "-y", "-q", "ipmitool").Run()
-	}
 }
 
 func ipmiStatePath(stateDir string) string {

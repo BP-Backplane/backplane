@@ -36,10 +36,10 @@ func CollectPVEGuests() []GuestInstance {
 		return nil
 	}
 	var guests []GuestInstance
-	if out, err := exec.Command("qm", "list").Output(); err == nil {
+	if out, err := runCmdWithTimeout(5*time.Second, "qm", "list"); err == nil {
 		guests = append(guests, ParseQMList(string(out))...)
 	}
-	if out, err := exec.Command("pct", "list").Output(); err == nil {
+	if out, err := runCmdWithTimeout(5*time.Second, "pct", "list"); err == nil {
 		guests = append(guests, ParsePCTList(string(out))...)
 	}
 	for i := range guests {

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -24,23 +25,24 @@ type GPUTopoLink struct {
 // tools are present, plus kernel Xid/GPU error lines from dmesg.
 func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink, alerts []string) {
 	if _, err := exec.LookPath("nvidia-smi"); err == nil {
-		out, err := exec.Command(
+		out, err := runCmdWithTimeout(
+			8*time.Second,
 			"nvidia-smi",
 			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total",
 			"--format=csv,noheader,nounits",
-		).Output()
+		)
 		if err == nil {
 			metrics = append(metrics, tagVendor(ParseNvidiaSMIQuery(string(out)), "nvidia")...)
 		}
 
-		topoOut, err := exec.Command("nvidia-smi", "topo", "-m").Output()
+		topoOut, err := runCmdWithTimeout(8*time.Second, "nvidia-smi", "topo", "-m")
 		if err == nil {
 			links = append(links, tagLinkVendor(ParseNvidiaTopoMatrix(string(topoOut)), "nvidia")...)
 		}
 	}
 
 	if _, err := exec.LookPath("npu-smi"); err == nil {
-		if out, err := exec.Command("npu-smi", "info").Output(); err == nil {
+		if out, err := runCmdWithTimeout(8*time.Second, "npu-smi", "info"); err == nil {
 			metrics = append(metrics, tagVendor(ParseNPUSMIInfo(string(out)), "huawei")...)
 		}
 	}
@@ -264,9 +266,9 @@ func IsAcceleratorPCI(dev PCIDevice) (isAccel bool, isBMCVGA bool) {
 }
 
 func collectGPUKernelAlerts() []string {
-	out, err := exec.Command("dmesg", "-T", "--level=err,crit,alert,emerg").Output()
+	out, err := runCmdWithTimeout(5*time.Second, "dmesg", "-T", "--level=err,crit,alert,emerg")
 	if err != nil {
-		out, err = exec.Command("dmesg").Output()
+		out, err = runCmdWithTimeout(5*time.Second, "dmesg")
 		if err != nil {
 			return nil
 		}

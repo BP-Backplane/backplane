@@ -277,12 +277,10 @@ func WriteFrame(w io.Writer, f *Frame) error {
 		return fmt.Errorf("frame size %d exceeds max %d", len(body), MaxFrameSize)
 	}
 
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(body)))
-	if _, err := w.Write(lenBuf[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(body)
+	pkt := make([]byte, 4+len(body))
+	binary.BigEndian.PutUint32(pkt[:4], uint32(len(body)))
+	copy(pkt[4:], body)
+	_, err = w.Write(pkt)
 	return err
 }
 

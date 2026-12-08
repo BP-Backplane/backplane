@@ -31,4 +31,13 @@ daemon:notice: [Mon Dec  7 22:00:04 2026] systemd-udevd[123]: renamed eth0`
 	if len(unlimited) != 4 {
 		t.Fatalf("expected all 4 entries when limit=0, got %d", len(unlimited))
 	}
+
+	delta, matched := SliceDmesgAfterAnchor(unlimited, unlimited[1].Level, unlimited[1].Time, unlimited[1].Message)
+	if !matched || len(delta) != 2 || delta[0].Level != "err" {
+		t.Fatalf("expected 2 incremental delta entries after index 1, got matched=%v delta=%+v", matched, delta)
+	}
+	emptyDelta, matchedEnd := SliceDmesgAfterAnchor(unlimited, unlimited[3].Level, unlimited[3].Time, unlimited[3].Message)
+	if !matchedEnd || len(emptyDelta) != 0 {
+		t.Fatalf("expected 0 delta entries at tail, got matched=%v len=%d", matchedEnd, len(emptyDelta))
+	}
 }

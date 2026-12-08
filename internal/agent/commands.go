@@ -35,6 +35,10 @@ func (c *Client) acceptMasterCommands(ctx context.Context, session *yamux.Sessio
 func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWriteCloser, creds *Credentials, controlStream io.Writer, sendMu *sync.Mutex) {
 	defer stream.Close()
 
+	if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = dl.SetDeadline(time.Now().Add(75 * time.Second))
+	}
+
 	frame, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return
@@ -73,8 +77,24 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	resp := c.executeCommand(cmdCtx, req, creds, controlStream, sendMu)
 
 	respFrame, err := protocol.NewFrame(protocol.FrameCommandResp, frame.Seq, resp)
-	if err == nil {
-		_ = protocol.WriteFrame(stream, respFrame)
+	if err != nil {
+		errFrame, _ := protocol.NewFrame(protocol.FrameCommandResp, frame.Seq, protocol.CommandResponse{
+			OK:    false,
+			Error: "构造指令响应帧失败: " + err.Error(),
+		})
+		if errFrame != nil {
+			_ = protocol.WriteFrame(stream, errFrame)
+		}
+		return
+	}
+	if wErr := protocol.WriteFrame(stream, respFrame); wErr != nil {
+		errFrame, _ := protocol.NewFrame(protocol.FrameCommandResp, frame.Seq, protocol.CommandResponse{
+			OK:    false,
+			Error: "响应数据过大或写入失败: " + wErr.Error(),
+		})
+		if errFrame != nil {
+			_ = protocol.WriteFrame(stream, errFrame)
+		}
 	}
 }
 
@@ -144,18 +164,30 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			}
 		}
 		entries := ParseDmesgOutput(string(out), decoded, limit)
+		incremental := false
+		if anchor, ok := req.Params["tail_anchor"].(map[string]any); ok {
+			aLvl, _ := anchor["level"].(string)
+			aTime, _ := anchor["time"].(string)
+			aMsg, _ := anchor["message"].(string)
+			if delta, matched := SliceDmesgAfterAnchor(entries, aLvl, aTime, aMsg); matched {
+				entries = delta
+				incremental = true
+			}
+		}
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("已加载 %d 条内核日志", len(entries)),
-			Data:   map[string]any{"entries": entries, "total": len(entries)},
+			Data:   map[string]any{"entries": entries, "total": len(entries), "incremental": incremental},
 		}
 
 	case "self_refresh":
 		hostinfo.RefreshLocalBMC()
+		topology.InvalidateTopologyCache()
 		summary := hostinfo.CollectSummary()
+		report := topology.CollectNodeSnapshot(creds.NodeID, summary)
 		sendMu.Lock()
 		err1 := c.sendHostUpdate(controlStream, summary)
-		err2 := c.sendTopologyReport(controlStream, creds.NodeID, summary)
+		err2 := c.writeTopologyReport(controlStream, report)
 		sendMu.Unlock()
 		if err1 != nil || err2 != nil {
 			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("刷新上报失败: %v / %v", err1, err2)}
@@ -415,6 +447,25 @@ func ParseDmesgOutput(output string, decoded bool, limit int) []DmesgEntry {
 		out = out[len(out)-limit:]
 	}
 	return out
+}
+
+// SliceDmesgAfterAnchor returns entries strictly following the last entry matching (level, time, message).
+// When the anchor is found, only the incremental delta is sent over Yamux instead of the full ring buffer.
+func SliceDmesgAfterAnchor(entries []DmesgEntry, level, timeStr, message string) ([]DmesgEntry, bool) {
+	if message == "" || len(entries) == 0 {
+		return nil, false
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Level == level && entries[i].Message == message && (timeStr == "" || entries[i].Time == timeStr) {
+			if i == len(entries)-1 {
+				return []DmesgEntry{}, true
+			}
+			delta := make([]DmesgEntry, len(entries)-1-i)
+			copy(delta, entries[i+1:])
+			return delta, true
+		}
+	}
+	return nil, false
 }
 
 func parseDmesgLine(line string, decoded bool, prevFac, prevLvl string) DmesgEntry {

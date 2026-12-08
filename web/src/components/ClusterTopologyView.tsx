@@ -260,7 +260,9 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
 
   useEffect(() => {
     fetchTopo();
-    const timer = window.setInterval(fetchTopo, 15000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchTopo();
+    }, 15000);
     return () => window.clearInterval(timer);
   }, [fetchTopo]);
 

@@ -125,10 +125,12 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	totalNodes, onlineNodes := s.store.NodeCounts()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"active_sessions": s.hub.ActiveCount(),
-		"total_nodes":     len(s.store.ListNodes()),
+		"online_nodes":    onlineNodes,
+		"total_nodes":     totalNodes,
 	})
 }
 
@@ -446,11 +448,20 @@ func (s *Server) handleGetNodeKernelLogs(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	entries := s.store.GetNodeKernelLogs(id)
+	total := len(entries)
+	incremental := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("since_idx")); raw != "" {
+		if sinceIdx, err := strconv.Atoi(raw); err == nil && sinceIdx > 0 && sinceIdx <= total {
+			entries = entries[sinceIdx:]
+			incremental = true
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"node_id": id,
-		"entries": entries,
-		"total":   len(entries),
+		"ok":          true,
+		"node_id":     id,
+		"entries":     entries,
+		"total":       total,
+		"incremental": incremental,
 	})
 }
 
@@ -666,9 +677,10 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				if subNode.Kind == graph.KindVM || subNode.Kind == graph.KindLXC {
 					if _, dup := seenNodeIDs[subNode.ID]; !dup {
 						idx := len(topo.Nodes)
-						addNode(subNode)
-						if subNode.Metadata != nil {
-							switch macList := subNode.Metadata["macs"].(type) {
+						cloned := cloneGraphNode(subNode)
+						addNode(cloned)
+						if cloned.Metadata != nil {
+							switch macList := cloned.Metadata["macs"].(type) {
 							case []string:
 								for _, mc := range macList {
 									guestIdxByMAC[strings.ToLower(mc)] = idx
@@ -796,10 +808,26 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				gNode.Metadata = make(map[string]any)
 			}
 			var ips []string
-			if existing, ok := gNode.Metadata["ips"].([]string); ok {
-				ips = existing
+			switch existing := gNode.Metadata["ips"].(type) {
+			case []string:
+				ips = append(ips, existing...)
+			case []any:
+				for _, item := range existing {
+					if s, ok := item.(string); ok {
+						ips = append(ips, s)
+					}
+				}
 			}
-			ips = append(ips, ip)
+			dupIP := false
+			for _, cur := range ips {
+				if cur == ip {
+					dupIP = true
+					break
+				}
+			}
+			if !dupIP {
+				ips = append(ips, ip)
+			}
 			gNode.Metadata["ips"] = ips
 			gNode.Metadata["ip"] = ips[0]
 			continue
@@ -917,6 +945,26 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "缺少指令动作参数 (action)")
 		return
 	}
+	var dmesgSinceIdx int
+	if req.Action == "dmesg_logs" {
+		if req.Params != nil {
+			if v, ok := req.Params["since_idx"].(float64); ok && v > 0 {
+				dmesgSinceIdx = int(v)
+			}
+		}
+		// Attach last persisted log anchor so Agent can return only newly appended delta lines over Yamux.
+		if existing := s.store.GetNodeKernelLogs(nodeID); len(existing) > 0 {
+			last := existing[len(existing)-1]
+			if req.Params == nil {
+				req.Params = make(map[string]any)
+			}
+			req.Params["tail_anchor"] = map[string]any{
+				"level":   last.Level,
+				"time":    last.Time,
+				"message": last.Message,
+			}
+		}
+	}
 	resp, err := s.hub.ExecuteCommand(r.Context(), nodeID, req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
@@ -925,20 +973,47 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	if req.Action == "dmesg_logs" && resp != nil && resp.OK && resp.Data != nil {
 		if rawBytes, mErr := json.Marshal(resp.Data); mErr == nil {
 			var payload struct {
-				Entries []protocol.DmesgEntry `json:"entries"`
+				Entries     []protocol.DmesgEntry `json:"entries"`
+				Incremental bool                  `json:"incremental"`
 			}
 			if json.Unmarshal(rawBytes, &payload) == nil {
 				if merged, storeErr := s.store.MergeNodeKernelLogs(nodeID, payload.Entries); storeErr == nil {
+					respEntries := merged
+					respIncremental := false
+					if dmesgSinceIdx > 0 && dmesgSinceIdx <= len(merged) {
+						respEntries = merged[dmesgSinceIdx:]
+						respIncremental = true
+					}
 					resp.Output = fmt.Sprintf("已加载并保存 %d 条完整内核日志", len(merged))
 					resp.Data = map[string]any{
-						"entries": merged,
-						"total":   len(merged),
+						"entries":     respEntries,
+						"total":       len(merged),
+						"incremental": respIncremental,
 					}
 				}
 			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func cloneGraphNode(n graph.Node) graph.Node {
+	if len(n.Metadata) == 0 {
+		return n
+	}
+	cp := make(map[string]any, len(n.Metadata))
+	for k, v := range n.Metadata {
+		switch tv := v.(type) {
+		case []string:
+			cp[k] = append([]string(nil), tv...)
+		case []any:
+			cp[k] = append([]any(nil), tv...)
+		default:
+			cp[k] = v
+		}
+	}
+	n.Metadata = cp
+	return n
 }
 
 func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {

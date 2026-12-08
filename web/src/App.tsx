@@ -35,6 +35,8 @@ export function App() {
     return "overview";
   });
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
+  const selectedTopoHashRef = useRef<string | null>(null);
+  const lastTopoFetchAtRef = useRef<number>(0);
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
@@ -112,9 +114,12 @@ export function App() {
 
   const fetchNodeTopo = useCallback(async (id: string) => {
     try {
+      lastTopoFetchAtRef.current = Date.now();
       const res = await fetch(`/api/v1/nodes/${id}/topology`);
       if (!res.ok) return;
       const data: NodeTopologyResponse = await res.json();
+      if (selectedNodeIdRef.current !== id) return;
+      selectedTopoHashRef.current = data.topology_hash || null;
       setSelectedTopo(data);
     } catch {
       // ignore transient errors
@@ -123,11 +128,28 @@ export function App() {
 
   useEffect(() => {
     fetchNodes();
-    const timer = window.setInterval(fetchNodes, 30000);
-    return () => window.clearInterval(timer);
-  }, [fetchNodes]);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchNodes();
+    }, 30000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void fetchNodes();
+        const curId = selectedNodeIdRef.current;
+        if (curId && Date.now() - lastTopoFetchAtRef.current >= 25_000) {
+          void fetchNodeTopo(curId);
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [fetchNodes, fetchNodeTopo]);
 
   useEffect(() => {
+    selectedTopoHashRef.current = null;
+    lastTopoFetchAtRef.current = 0;
     if (selectedNodeId) {
       fetchNodeTopo(selectedNodeId);
     } else {
@@ -139,7 +161,17 @@ export function App() {
   useEffect(() => {
     let ws: WebSocket | null = null;
     let timer: number | undefined;
+    let nodesDebounceTimer: number | undefined;
     let closed = false;
+
+    const scheduleFetchNodes = () => {
+      window.clearTimeout(nodesDebounceTimer);
+      nodesDebounceTimer = window.setTimeout(() => {
+        if (!closed && !document.hidden) {
+          void fetchNodes();
+        }
+      }, 500);
+    };
 
     const connect = () => {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -178,10 +210,18 @@ export function App() {
               })
             );
           } else if (evt.type === "node_online" || evt.type === "node_offline" || evt.type === "host_updated") {
-            fetchNodes();
+            scheduleFetchNodes();
           } else if (evt.type === "topology_updated") {
-            if (evt.node_id && evt.node_id === selectedNodeIdRef.current) {
-              fetchNodeTopo(evt.node_id);
+            if (evt.node_id && evt.node_id === selectedNodeIdRef.current && !document.hidden) {
+              const incomingHash =
+                typeof (evt.payload as { topology_hash?: unknown } | undefined)?.topology_hash === "string"
+                  ? (evt.payload as { topology_hash: string }).topology_hash
+                  : "";
+              const hashChanged = Boolean(incomingHash && incomingHash !== selectedTopoHashRef.current);
+              const staleEnough = Date.now() - lastTopoFetchAtRef.current >= 25_000;
+              if (hashChanged || staleEnough) {
+                void fetchNodeTopo(evt.node_id);
+              }
             }
           }
         } catch {
@@ -194,6 +234,7 @@ export function App() {
     return () => {
       closed = true;
       window.clearTimeout(timer);
+      window.clearTimeout(nodesDebounceTimer);
       ws?.close();
     };
   }, [fetchNodes, fetchNodeTopo]);

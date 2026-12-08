@@ -25,7 +25,9 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
   useEffect(() => {
     fetchSummary();
-    const timer = window.setInterval(fetchSummary, 15000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchSummary();
+    }, 15000);
     return () => window.clearInterval(timer);
   }, [fetchSummary]);
 
