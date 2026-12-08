@@ -1,8 +1,8 @@
 package master_test
 
 import (
-	"context"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -50,7 +50,7 @@ func (f *bmcPowerFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string
 }
 
 func (f *bmcPowerFakeExecutor) HasSession(nodeID string) bool { return true }
-func (f *bmcPowerFakeExecutor) ActiveCount() int             { return 1 }
+func (f *bmcPowerFakeExecutor) ActiveCount() int              { return 1 }
 
 func (f *bmcPowerFakeExecutor) lastCall(t *testing.T) bmcPowerCall {
 	t.Helper()

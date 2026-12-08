@@ -2,9 +2,9 @@ package topology
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"encoding/json"
 	"io"
 	"math/rand"
 	"net"
@@ -385,7 +385,7 @@ func ResetRedfishPower(ctx context.Context, targetIP, username, password, operat
 		bestLink, bestID, bestResetType string
 		bestScore                       = -1
 		authErr                         error
-		authFailed                     bool
+		authFailed                      bool
 	)
 	for _, sysLink := range memberLinks {
 		sysDoc, sc2, err2 := cli.getJSON(ctx, username, password, sysLink, 15*time.Second)
