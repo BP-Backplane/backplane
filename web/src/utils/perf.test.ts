@@ -123,6 +123,16 @@ describe("summarizeSaturatedDisks", () => {
     ]);
     expect(summary[0].top_io).toEqual([]);
   });
+
+  it("coerces non-finite metrics before building reasons and keeps sorting stable", () => {
+    // 后端正常不会下发 NaN（in_flight 为 uint64），此处防御极端脏数据：
+    // NaN 参与比较恒为 false，不会命中阈值，也不会漏进 "NaN%" 脏文案。
+    const summary = summarizeSaturatedDisks([
+      disk({ name: "sdx", util_pct: NaN, await_ms: NaN, in_flight: NaN }),
+      disk({ name: "sdy", util_pct: 96 }),
+    ]);
+    expect(summary.map((s) => s.disk.name)).toEqual(["sdy"]);
+  });
 });
 
 describe("CPU anomaly labels", () => {

@@ -17,8 +17,9 @@ import {
 
 /**
  * CpuCoreHeatmap：整机 CPU 8 维堆叠条 + 每核热力格子图。
- * 支持按模式高亮（综合 Busy / IO-Wait / SoftIRQ / Steal），
- * 选中核心后展示该核 8 维占比、/proc/softirqs 关键类型速率与异常原因。
+ * 支持按模式高亮（综合 Busy / IO-Wait / SoftIRQ / Steal）；
+ * 未锁定核心时详情面板跟随悬停（hoveredCore），点击锁定后（selectedCoreId）
+ * 悬停其他格子不再覆盖已锁定核心的详情展示。
  */
 interface CpuCoreHeatmapProps {
   aggregate: CoreCPUStat | null;
@@ -30,11 +31,18 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
   const [mode, setMode] = useState<CoreHeatmapMode>("busy");
   // "cpu" 表示整机组件行（aggregate）
   const [selectedCoreId, setSelectedCoreId] = useState<string | null>(null);
+  const [hoveredCoreId, setHoveredCoreId] = useState<string | null>(null);
 
   const selectedCore = useMemo(
     () => perCore.find((c) => c.core_id === selectedCoreId) ?? null,
     [perCore, selectedCoreId]
   );
+  // 详情面板展示优先级：已锁定核心 > 悬停核心；锁定后悬停其他格子不覆盖
+  const hoveredCore = useMemo(
+    () => perCore.find((c) => c.core_id === hoveredCoreId) ?? null,
+    [perCore, hoveredCoreId]
+  );
+  const detailCore = selectedCore ?? hoveredCore;
 
   if (perCore.length === 0) {
     return (
@@ -117,7 +125,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
           ))}
         </div>
         <span className="text-[10px] tabular-nums text-zinc-500">
-          色阶 0 → {scaleMax}% · 点击核心查看详情
+          色阶 0 → {scaleMax}% · 悬停预览 · 点击锁定核心详情
         </span>
       </div>
 
@@ -131,7 +139,8 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
               key={c.core_id}
               type="button"
               onClick={() => setSelectedCoreId(selected ? null : c.core_id)}
-              onMouseEnter={() => setSelectedCoreId(c.core_id)}
+              onMouseEnter={() => setHoveredCoreId(c.core_id)}
+              onMouseLeave={() => setHoveredCoreId(null)}
               title={
                 `${c.core_id} · ${modeMeta.label} ${formatTimeSlicePct(pct)}` +
                 (anomalous ? `\n异常：${c.anomalies!.map(cpuAnomalyLabel).join("、")}` : "")
@@ -161,21 +170,41 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
         })}
       </div>
 
-      {/* 选中核心详情：8 维占比 + softirqs 速率 + 异常原因 */}
-      {selectedCore && (
-        <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
+      {/* 核心详情：8 维占比 + softirqs 速率 + 异常原因（锁定时悬停不覆盖） */}
+      {detailCore && (
+        <div
+          className={clsx(
+            "rounded-lg border bg-zinc-950/70 p-3",
+            selectedCore ? "border-sky-500/40" : "border-zinc-800"
+          )}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-zinc-100">
-              {selectedCore.core_id} 详情
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+              {detailCore.core_id} 详情
+              {!selectedCore && (
+                <span className="rounded border border-zinc-700 bg-zinc-900 px-1 py-0.2 text-[10px] font-normal text-zinc-400">
+                  悬停预览 · 点击锁定
+                </span>
+              )}
+              {selectedCore && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedCoreId(null)}
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-1 py-0.2 text-[10px] font-normal text-sky-300 hover:bg-sky-500/20"
+                  title="取消锁定"
+                >
+                  已锁定 · 点击解锁
+                </button>
+              )}
             </span>
             <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-              {formatCpuSlices(selectedCore)}
+              {formatCpuSlices(detailCore)}
             </span>
           </div>
 
-          {(selectedCore.anomalies?.length ?? 0) > 0 && (
+          {(detailCore.anomalies?.length ?? 0) > 0 && (
             <div className="mt-2 flex flex-wrap gap-1.5">
-              {selectedCore.anomalies!.map((a) => (
+              {detailCore.anomalies!.map((a) => (
                 <span
                   key={a}
                   className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-300"
@@ -188,7 +217,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
 
           <div className="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] sm:grid-cols-4">
             {CPU_SLICE_KEYS.map((s) => {
-              const v = selectedCore[s.key] as number;
+              const v = detailCore[s.key] as number;
               return (
                 <div key={s.key} className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-zinc-400">
@@ -203,8 +232,8 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
             })}
           </div>
 
-          {softirqByCore && softirqByCore[selectedCore.core_id] ? (
-            <SoftirqRateRow stat={softirqByCore[selectedCore.core_id]} />
+          {softirqByCore && softirqByCore[detailCore.core_id] ? (
+            <SoftirqRateRow stat={softirqByCore[detailCore.core_id]} />
           ) : (
             <div className="mt-2 text-[11px] text-zinc-500">
               该核 /proc/softirqs 速率未采集

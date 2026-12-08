@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Activity, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
@@ -9,10 +9,21 @@ import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
+import { NodePerfAnalysisView } from "./NodePerfAnalysisView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
+import { NodeWebServicesView } from "./NodeWebServicesView";
 
-export type NodeTab = "topology" | "ai" | "sensors" | "disks" | "services" | "kernel" | "pkg";
+export type NodeTab =
+  | "topology"
+  | "ai"
+  | "sensors"
+  | "disks"
+  | "services"
+  | "webservices"
+  | "perf"
+  | "kernel"
+  | "pkg";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -29,7 +40,15 @@ function readTabFromURL(): NodeTab {
   if (t === "pkg" || t === "apt") {
     return "pkg";
   }
-  if (t === "ai" || t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
+  if (
+    t === "ai" ||
+    t === "sensors" ||
+    t === "services" ||
+    t === "webservices" ||
+    t === "perf" ||
+    t === "kernel" ||
+    t === "topology"
+  ) {
     return t;
   }
   return "topology";
@@ -200,6 +219,18 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             onClick={() => switchTab("services")}
           />
           <TabButton
+            active={effectiveTab === "webservices"}
+            icon={<Activity className="h-3.5 w-3.5" />}
+            label="Web 服务"
+            onClick={() => switchTab("webservices")}
+          />
+          <TabButton
+            active={effectiveTab === "perf"}
+            icon={<Cpu className="h-3.5 w-3.5" />}
+            label="性能分析"
+            onClick={() => switchTab("perf")}
+          />
+          <TabButton
             active={effectiveTab === "kernel"}
             icon={<Terminal className="h-3.5 w-3.5" />}
             label="内核日志"
@@ -224,7 +255,11 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       ) : effectiveTab === "disks" ? (
         <NodeDisksView node={node} topo={topo} />
       ) : effectiveTab === "services" ? (
-        <NodeServicesView node={node} topo={topo} />
+        <NodeServicesView node={node} topo={topo} onOpenPerf={() => switchTab("perf")} />
+      ) : effectiveTab === "webservices" ? (
+        <NodeWebServicesView node={node} topo={topo} />
+      ) : effectiveTab === "perf" ? (
+        <NodePerfAnalysisView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
       ) : effectiveTab === "pkg" ? (

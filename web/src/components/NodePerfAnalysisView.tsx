@@ -433,19 +433,19 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                         )}
                       </div>
                       <div className="mt-1.5 grid grid-cols-3 gap-2 text-[11px] tabular-nums">
-                        <span className={clsx(s.disk.util_pct >= 95 ? "text-red-300" : s.disk.util_pct >= 80 ? "text-amber-300" : "text-zinc-300")}>
-                          util {s.disk.util_pct.toFixed(1)}%
+                        <span className={clsx((s.disk.util_pct ?? 0) >= 95 ? "text-red-300" : (s.disk.util_pct ?? 0) >= 80 ? "text-amber-300" : "text-zinc-300")}>
+                          util {(s.disk.util_pct ?? 0).toFixed(1)}%
                         </span>
-                        <span className={clsx(s.disk.await_ms >= 50 ? "text-red-300" : s.disk.await_ms >= 20 ? "text-amber-300" : "text-zinc-300")}>
-                          await {s.disk.await_ms.toFixed(1)}ms
+                        <span className={clsx((s.disk.await_ms ?? 0) >= 50 ? "text-red-300" : (s.disk.await_ms ?? 0) >= 20 ? "text-amber-300" : "text-zinc-300")}>
+                          await {(s.disk.await_ms ?? 0).toFixed(1)}ms
                         </span>
-                        <span className={s.disk.in_flight >= 32 ? "text-amber-300" : "text-zinc-300"}>
-                          in_flight {Math.round(s.disk.in_flight)}
+                        <span className={(s.disk.in_flight ?? 0) >= 32 ? "text-amber-300" : "text-zinc-300"}>
+                          in_flight {Math.round(s.disk.in_flight ?? 0)}
                         </span>
-                        <span className="text-sky-300">R {formatThroughput(s.disk.read_bps)}</span>
-                        <span className="text-amber-300">W {formatThroughput(s.disk.write_bps)}</span>
+                        <span className="text-sky-300">R {formatThroughput(s.disk.read_bps ?? 0)}</span>
+                        <span className="text-amber-300">W {formatThroughput(s.disk.write_bps ?? 0)}</span>
                         <span className="text-zinc-400">
-                          IOPS {s.disk.read_iops.toFixed(0)}/{s.disk.write_iops.toFixed(0)}
+                          IOPS {(s.disk.read_iops ?? 0).toFixed(0)}/{(s.disk.write_iops ?? 0).toFixed(0)}
                         </span>
                       </div>
                       {s.top_io.length > 0 && (

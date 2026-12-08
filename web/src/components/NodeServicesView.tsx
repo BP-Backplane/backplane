@@ -9,6 +9,7 @@ import {
   ArrowUpDown,
   Copy,
   FileCode2,
+  Gauge,
   HardDrive,
   Network,
   Pause,
@@ -35,6 +36,7 @@ import type {
   ServicesSnapshot,
 } from "../types/backplane";
 import { copyTextToClipboard, formatBytes } from "../utils/thermal";
+import { summarizeSaturatedDisks, DISK_SATURATION_LABELS } from "../utils/perf";
 import {
   isBackplaneCoreUnit,
   isPlatformUnsupported,
@@ -61,6 +63,8 @@ import { SystemdUnitEditorModal } from "./SystemdUnitEditorModal";
 interface NodeServicesViewProps {
   node: NodeRecord;
   topo: NodeTopologyResponse;
+  /** 可选：一键跳转主机「性能分析」页（磁盘 IO 吃满告警条使用） */
+  onOpenPerf?: () => void;
 }
 
 type ServicesSubTab = "services" | "resources" | "disk" | "network";
@@ -189,7 +193,7 @@ function serviceStateBadge(u: ServiceUnit): { label: string; cls: string } {
   };
 }
 
-export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
+export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewProps) {
   const [subTab, setSubTab] = useState<ServicesSubTab>("services");
   const [snapshot, setSnapshot] = useState<ServicesSnapshot | null>(null);
   const [metricHistory, setMetricHistory] = useState<HostMetricSample[]>([]);
@@ -801,6 +805,12 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
     }));
   }, [metricHistory]);
 
+  // 磁盘 IO 吃满告警：复用 perf 工具集阈值判定，仅关注 high/critical 级块设备
+  const saturatedDiskSummaries = useMemo(
+    () => summarizeSaturatedDisks(disks).filter((s) => s.level !== "none"),
+    [disks]
+  );
+
   const netChartData = useMemo<ChartDataPoint[]>(() => {
     return metricHistory.map((m) => ({
       ts: m.ts,
@@ -943,6 +953,58 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
         <div className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>{snapError}</span>
+        </div>
+      )}
+
+      {/* 磁盘 IO 吃满告警条：命中 high/critical 阈值时醒目提示，可一键跳转性能分析页 */}
+      {saturatedDiskSummaries.length > 0 && (
+        <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-red-300">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                磁盘 IO 吃满告警：{saturatedDiskSummaries.length} 个块设备高压/饱和，可能拖慢整机与关联服务
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {saturatedDiskSummaries.map((s) => {
+                const levelMeta = DISK_SATURATION_LABELS[s.level];
+                const util = s.disk.util_pct ?? 0;
+                const awaitMs = s.disk.await_ms ?? 0;
+                const inFlight = s.disk.in_flight ?? 0;
+                return (
+                  <div key={s.disk.name} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-red-200/90">
+                    <span className="font-mono font-medium text-red-200">{s.disk.name}</span>
+                    <span
+                      className={clsx(
+                        "inline-block rounded border px-1 py-0.5 text-[10px] font-medium",
+                        levelMeta.cls
+                      )}
+                    >
+                    {levelMeta.label}
+                    </span>
+                    <span className="tabular-nums text-zinc-400">
+                      util {util.toFixed(1)}% · await {awaitMs.toFixed(1)}ms · 队列 {Math.round(inFlight)}
+                    </span>
+                    {s.reasons.length > 0 && (
+                      <span className="text-red-300/80">（{s.reasons.join("，")}）</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          {onOpenPerf && (
+            <button
+              type="button"
+              onClick={onOpenPerf}
+              title="跳转主机「性能分析」页查看磁盘 IO 诊断与归因"
+              className="bp-btn inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-red-500/50 bg-red-500/15 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/25"
+            >
+              <Gauge className="h-3.5 w-3.5" />
+              查看性能分析
+            </button>
+          )}
         </div>
       )}
 
@@ -1648,6 +1710,25 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       {/* Sub-tab 3: Disk IO Status + Trend Chart + Per-Service Disk IO */}
       {subTab === "disk" && (
         <div className="space-y-4">
+          {saturatedDiskSummaries.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2 text-[11px] text-red-300">
+              <span className="inline-flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                检测到 {saturatedDiskSummaries.length} 个块设备 IO 吃满：
+                {saturatedDiskSummaries.map((s) => `${s.disk.name}（${DISK_SATURATION_LABELS[s.level].label}）`).join("、")}
+              </span>
+              {onOpenPerf && (
+                <button
+                  type="button"
+                  onClick={onOpenPerf}
+                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-red-500/45 bg-red-500/15 px-2 py-1 text-[11px] text-red-200 hover:bg-red-500/25"
+                >
+                  <Gauge className="h-3 w-3" />
+                  查看性能分析
+                </button>
+              )}
+            </div>
+          )}
           <MultiLineChart
             title="物理磁盘总读写吞吐趋势"
             subtitle="近 24 小时历史 · 支持时间段切换与滚轮缩放"
