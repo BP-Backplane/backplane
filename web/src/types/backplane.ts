@@ -212,6 +212,8 @@ export interface DmesgEntry {
   level: string;
   time?: string;
   message: string;
+  /** 日志来源（如 dmesg / journal / kmsg），旧版 Agent 可能缺省 */
+  source?: string;
 }
 
 export interface RAIDMember {
@@ -268,6 +270,10 @@ export interface ServiceUnit {
   net_rx_bps?: number;
   net_tx_bps?: number;
   tcp_conns?: number;
+  /** 兼容字段：单元启动方式（如 enabled/disabled/static） */
+  start_mode?: string;
+  /** 兼容字段：人类可读的单元显示名 */
+  display_name?: string;
 }
 
 export interface ProcessMetric {
@@ -340,6 +346,38 @@ export interface ServicesSnapshot {
   ports: PortBinding[];
   interfaces: NetInterfaceStat[];
   disks: DiskIOStat[];
+  /** 服务管理器类型（如 systemd / openrc / launchd / sc） */
+  service_manager?: string;
+  /** 当前平台是否支持服务采集 */
+  platform_supported?: boolean;
+  /** 平台能力开关表（如 redfish、smartctl 是否可用） */
+  capabilities?: Record<string, boolean>;
+}
+
+/** 远程 BMC 电源操作请求（on/off/cycle） */
+export interface BmcPowerRequest {
+  target_ip: string;
+  username?: string;
+  password?: string;
+  operation: "on" | "off" | "cycle" | string;
+  confirm?: boolean;
+}
+
+/** BMC 批量探测失败归一化分类 */
+export type BmcErrorKind = "timeout" | "auth" | "unreachable" | "tls" | "other";
+
+/** 单个 BMC IP 的批量探测结果 */
+export interface BmcBatchProbeItem {
+  ip: string;
+  ok: boolean;
+  error?: string;
+  error_kind?: BmcErrorKind;
+  elapsed_ms: number;
+}
+
+/** POST /api/v1/bmc/probe-batch 响应（results 与请求 IP 顺序一致） */
+export interface BmcBatchProbeResponse {
+  results: BmcBatchProbeItem[];
 }
 
 export interface NodeTopologyResponse {

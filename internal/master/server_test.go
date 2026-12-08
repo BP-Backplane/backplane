@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -463,6 +464,206 @@ func TestMergeKernelLogEntriesAndPersistence(t *testing.T) {
 	}
 }
 
+func TestBatchProbeBMCConcurrencyLimitAndOverLimit(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 无在线代理时所有目标直接失败，用于验证超限拒绝与空列表拒绝。
+	post := func(body string) *http.Response {
+		resp, err := http.Post(ts.URL+"/api/v1/bmc/probe-batch", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST probe-batch: %v", err)
+		}
+		return resp
+	}
+
+	// IP 超限（65 个）必须返回 400。
+	ips := make([]string, 0, 65)
+	for i := range 65 {
+		ips = append(ips, fmt.Sprintf("10.9.%d.%d", i/256, i%256))
+	}
+	overBody, _ := json.Marshal(map[string]any{"ips": ips})
+	overResp := post(string(overBody))
+	defer overResp.Body.Close()
+	if overResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >64 IPs, got %d", overResp.StatusCode)
+	}
+
+	// 空/全空白 IP 列表也必须拒绝。
+	emptyResp := post(`{"ips":["", "  "]}`)
+	defer emptyResp.Body.Close()
+	if emptyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty IP list, got %d", emptyResp.StatusCode)
+	}
+
+	// 20 个 IP 全部在线可代理：验证结果完整性与并发上限 ≤8。
+	fake := &fakeExecutor{delay: 60 * time.Millisecond}
+	srv2 := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	batchIPs := make([]string, 0, 20)
+	for i := range 20 {
+		batchIPs = append(batchIPs, fmt.Sprintf("10.8.0.%d", i+1))
+	}
+	batchBody, _ := json.Marshal(map[string]any{"ips": batchIPs})
+	bResp, err := http.Post(ts2.URL+"/api/v1/bmc/probe-batch", "application/json", strings.NewReader(string(batchBody)))
+	if err != nil {
+		t.Fatalf("POST probe-batch #2: %v", err)
+	}
+	defer bResp.Body.Close()
+	if bResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", bResp.StatusCode)
+	}
+	var batch protocol.BmcBatchProbeResponse
+	if err := json.NewDecoder(bResp.Body).Decode(&batch); err != nil {
+		t.Fatalf("decode batch response: %v", err)
+	}
+	if len(batch.Results) != len(batchIPs) {
+		t.Fatalf("expected %d results, got %d", len(batchIPs), len(batch.Results))
+	}
+	for i, item := range batch.Results {
+		if item.IP != batchIPs[i] {
+			t.Fatalf("result %d IP mismatch: got %s want %s", i, item.IP, batchIPs[i])
+		}
+		if item.ElapsedMs <= 0 {
+			t.Fatalf("item %d missing elapsed_ms: %+v", i, item)
+		}
+		// 以 .9 结尾的假目标返回 401，应被分类为 auth；其余成功。
+		if strings.HasSuffix(item.IP, ".9") {
+			if item.OK || item.ErrorKind != protocol.BmcErrorAuth {
+				t.Fatalf("expected auth failure for %s, got %+v", item.IP, item)
+			}
+		} else if !item.OK || item.ErrorKind != "" {
+			t.Fatalf("unexpected item %+v", item)
+		}
+	}
+	fake.mu.Lock()
+	maxConc := fake.maxConc
+	callCount := fake.calls
+	fake.mu.Unlock()
+	if maxConc > 8 || maxConc < 2 {
+		t.Fatalf("expected concurrency within (1, 8], got max %d", maxConc)
+	}
+	if callCount != 20 {
+		t.Fatalf("expected 20 executor calls, got %d", callCount)
+	}
+}
+
+func TestClassifyBMCProbeError(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want protocol.BmcErrorKind
+	}{
+		{"等待节点执行指令超时: context deadline exceeded", protocol.BmcErrorTimeout},
+		{"probe failed: context deadline exceeded", protocol.BmcErrorTimeout},
+		{"dial tcp 10.0.0.9:443: i/o timeout", protocol.BmcErrorTimeout},
+		{"redfish login failed: HTTP 401 Unauthorized", protocol.BmcErrorAuth},
+		{"authentication failed for user root", protocol.BmcErrorAuth},
+		{"dial tcp 10.0.0.9:443: connect: connection refused", protocol.BmcErrorUnreachable},
+		{"no route to host", protocol.BmcErrorUnreachable},
+		{"target unreachable", protocol.BmcErrorUnreachable},
+		{"tls: failed to verify certificate: x509: certificate signed by unknown authority", protocol.BmcErrorTLS},
+		{"unexpected EOF from redfish service", protocol.BmcErrorOther},
+		{"", protocol.BmcErrorOther},
+	}
+	for _, c := range cases {
+		if got := master.ClassifyBMCProbeError(c.msg); got != c.want {
+			t.Errorf("classify(%q) = %q, want %q", c.msg, got, c.want)
+		}
+	}
+}
+
+func TestParseAgentDownloadFilename(t *testing.T) {
+	cases := []struct {
+		filename string
+		osName   string
+		arch     string
+		wantSHA  bool
+		ok       bool
+	}{
+		// 新命名：6 平台组合
+		{"bp-agent-linux-amd64", "linux", "amd64", false, true},
+		{"bp-agent-linux-arm64", "linux", "arm64", false, true},
+		{"bp-agent-darwin-amd64", "darwin", "amd64", false, true},
+		{"bp-agent-darwin-arm64", "darwin", "arm64", false, true},
+		{"bp-agent-windows-amd64.exe", "windows", "amd64", false, true},
+		{"bp-agent-windows-arm64.exe", "windows", "arm64", false, true},
+		// .sha256 后缀
+		{"bp-agent-linux-amd64.sha256", "linux", "amd64", true, true},
+		{"bp-agent-darwin-arm64.sha256", "darwin", "arm64", true, true},
+		{"bp-agent-windows-amd64.exe.sha256", "windows", "amd64", true, true},
+		// 非法名拒绝
+		{"bp-agent-linux-ppc64", "", "", false, false},
+		{"bp-agent-freebsd-amd64", "", "", false, false},
+		{"bp-agent-linux-amd64.exe", "", "", false, false},
+		{"bp-agent-darwin-amd64.exe", "", "", false, false},
+		{"bp-agent-linux-riscv64", "", "", false, false},
+		{"bp-agent-windows-riscv64.exe", "", "", false, false},
+		{"bp-agent.exe", "", "", false, false},
+		{"bp-agent", "", "", false, false},
+		{"evil-agent-linux-amd64", "", "", false, false},
+		{"bp-agent-linux-amd64.sha256.exe", "", "", false, false},
+	}
+	for _, c := range cases {
+		gotOS, gotArch, gotSHA, gotOK := master.ParseAgentDownloadFilename(c.filename)
+		if gotOK != c.ok || gotOS != c.osName || gotArch != c.arch || gotSHA != c.wantSHA {
+			t.Errorf("ParseAgentDownloadFilename(%q) = (%q, %q, %v, %v), want (%q, %q, %v, %v)",
+				c.filename, gotOS, gotArch, gotSHA, gotOK, c.osName, c.arch, c.wantSHA, c.ok)
+		}
+	}
+}
+
+func TestDownloadAgentBinaryCrossPlatformNames(t *testing.T) {
+	binDir := t.TempDir()
+	winPayload := []byte("fake-windows-amd64-binary")
+	winPath := filepath.Join(binDir, "bp-agent-windows-amd64.exe")
+	if err := os.WriteFile(winPath, winPayload, 0o755); err != nil {
+		t.Fatalf("write fake windows agent bin: %v", err)
+	}
+
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{AgentBinDir: binDir}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 新命名直接命中
+	bResp, err := http.Get(ts.URL + "/downloads/bp-agent-windows-amd64.exe")
+	if err != nil {
+		t.Fatalf("GET windows bin: %v", err)
+	}
+	defer bResp.Body.Close()
+	gotBin, _ := io.ReadAll(bResp.Body)
+	if bResp.StatusCode != http.StatusOK || !bytes.Equal(gotBin, winPayload) {
+		t.Fatalf("windows bin download mismatch: status=%d body=%q", bResp.StatusCode, string(gotBin))
+	}
+
+	// 旧命名 bp-agent-linux-amd64 在仅托管 windows 二进制时应 404（不同平台不得误匹配）
+	legacyResp, err := http.Get(ts.URL + "/downloads/bp-agent-linux-amd64")
+	if err != nil {
+		t.Fatalf("GET legacy linux bin: %v", err)
+	}
+	defer legacyResp.Body.Close()
+	if legacyResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for legacy linux name when only windows bin exists, got %d", legacyResp.StatusCode)
+	}
+}
+
 func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	binDir := t.TempDir()
 	amdPayload := []byte("fake-elf-amd64-binary")
@@ -631,3 +832,44 @@ func TestTopologyNon24CIDRAndProxySelection(t *testing.T) {
 		t.Fatalf("expected shared /22 hub 10.20.0.0/22 across 10.20.0.5 and 10.20.3.9, got nodes: %+v", g.Nodes)
 	}
 }
+
+// fakeExecutor 实现 master.CommandExecutor，用于在不拉起真实 Agent 会话的情况下
+// 验证批量探测的并发上限、失败分类与缓存回写行为。
+type fakeExecutor struct {
+	mu       sync.Mutex
+	delay    time.Duration
+	calls    int
+	inFlight int
+	maxConc  int
+}
+
+func (f *fakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	f.mu.Lock()
+	f.calls++
+	f.inFlight++
+	if f.inFlight > f.maxConc {
+		f.maxConc = f.inFlight
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.inFlight--
+		f.mu.Unlock()
+	}()
+
+	select {
+	case <-time.After(f.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	targetIP, _ := req.Params["target_ip"].(string)
+	if strings.HasSuffix(targetIP, ".9") {
+		return &protocol.CommandResponse{OK: false, Error: "HTTP 401 Unauthorized"}, nil
+	}
+	return &protocol.CommandResponse{OK: true, Data: map[string]any{"redfish": map[string]any{"model": "fake"}}}, nil
+}
+
+func (f *fakeExecutor) HasSession(nodeID string) bool { return true }
+
+func (f *fakeExecutor) ActiveCount() int { return 1 }

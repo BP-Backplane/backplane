@@ -175,20 +175,61 @@ type DmesgEntry struct {
 	Level    string `json:"level"`
 	Time     string `json:"time,omitempty"`
 	Message  string `json:"message"`
+	// Source marks where the entry originated (e.g. "dmesg", "journal", "kmsg"); empty for legacy producers.
+	Source string `json:"source,omitempty"`
+}
+
+// BmcPowerRequest 携带远程 BMC 电源操作指令（on/off/cycle）。
+type BmcPowerRequest struct {
+	TargetIP  string `json:"target_ip"`
+	Username  string `json:"username,omitempty"`
+	Password  string `json:"password,omitempty"`
+	Operation string `json:"operation"` // "on", "off", "cycle"
+	Confirm   bool   `json:"confirm,omitempty"`
+}
+
+// BmcErrorKind 对批量探测失败原因做归一化分类。
+type BmcErrorKind string
+
+const (
+	BmcErrorTimeout     BmcErrorKind = "timeout"
+	BmcErrorAuth        BmcErrorKind = "auth"
+	BmcErrorUnreachable BmcErrorKind = "unreachable"
+	BmcErrorTLS         BmcErrorKind = "tls"
+	BmcErrorOther       BmcErrorKind = "other"
+)
+
+// BmcBatchProbeRequest 请求 Master 对一批 BMC IP 做有界并发 Redfish 探测。
+type BmcBatchProbeRequest struct {
+	IPs []string `json:"ips"`
+}
+
+// BmcBatchProbeItem 汇总单个 BMC IP 的探测结果与失败分类。
+type BmcBatchProbeItem struct {
+	IP        string       `json:"ip"`
+	OK        bool         `json:"ok"`
+	Error     string       `json:"error,omitempty"`
+	ErrorKind BmcErrorKind `json:"error_kind,omitempty"`
+	ElapsedMs int64        `json:"elapsed_ms"`
+}
+
+// BmcBatchProbeResponse 按请求顺序返回全部 IP 的批量探测结果。
+type BmcBatchProbeResponse struct {
+	Results []BmcBatchProbeItem `json:"results"`
 }
 
 // NodeTopologyReport carries a node's hardware/virtualization subgraph, sensors, and ports.
 type NodeTopologyReport struct {
-	NodeID         string              `json:"node_id"`
-	CollectedAt    int64               `json:"collected_at_unix"`
-	TopologyHash   string              `json:"topology_hash"`
-	Graph          graph.TopologyGraph `json:"graph"`
-	Sensors        []SensorReading     `json:"sensors,omitempty"`
-	ListeningPorts      []PortBinding      `json:"listening_ports,omitempty"`
-	SystemdServiceCount int                `json:"systemd_service_count,omitempty"`
-	GPUMetrics          []GPUDynamicMetric `json:"gpu_metrics,omitempty"`
-	KernelAlerts   []string            `json:"kernel_alerts,omitempty"`
-	RAIDArrays     []RAIDArray         `json:"raid_arrays,omitempty"`
+	NodeID              string              `json:"node_id"`
+	CollectedAt         int64               `json:"collected_at_unix"`
+	TopologyHash        string              `json:"topology_hash"`
+	Graph               graph.TopologyGraph `json:"graph"`
+	Sensors             []SensorReading     `json:"sensors,omitempty"`
+	ListeningPorts      []PortBinding       `json:"listening_ports,omitempty"`
+	SystemdServiceCount int                 `json:"systemd_service_count,omitempty"`
+	GPUMetrics          []GPUDynamicMetric  `json:"gpu_metrics,omitempty"`
+	KernelAlerts        []string            `json:"kernel_alerts,omitempty"`
+	RAIDArrays          []RAIDArray         `json:"raid_arrays,omitempty"`
 }
 
 // EnrollRequest is sent by an unconfigured agent to register with a one-time or reusable token.

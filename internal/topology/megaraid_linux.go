@@ -552,18 +552,3 @@ func sanitizeASCII(b []byte) string {
 	}
 	return strings.Join(strings.Fields(out.String()), " ")
 }
-
-func formatHumanBytes(b uint64) string {
-	if b == 0 {
-		return ""
-	}
-	const unit = 1024.0
-	val := float64(b)
-	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB"}
-	idx := 0
-	for val >= unit && idx < len(units)-1 {
-		val /= unit
-		idx++
-	}
-	return fmt.Sprintf("%.2f %s", val, units[idx])
-}

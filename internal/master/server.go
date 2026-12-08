@@ -39,11 +39,19 @@ type Config struct {
 	WebFS             fs.FS
 }
 
+// CommandExecutor 抽象 Master 通过在线节点 Agent 下发指令的能力，便于批量探测注入假实现做单测。
+type CommandExecutor interface {
+	ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error)
+	HasSession(nodeID string) bool
+	ActiveCount() int
+}
+
 // Server exposes Master's control plane REST API, UI WebSocket events, and agent tunnel endpoint.
 type Server struct {
 	cfg            Config
 	store          Store
 	hub            *Hub
+	executor       CommandExecutor
 	events         *EventBroadcaster
 	logger         *log.Logger
 	upgrader       websocket.Upgrader
@@ -79,11 +87,12 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		eb = events[0]
 	}
 	s := &Server{
-		cfg:    cfg,
-		store:  store,
-		hub:    hub,
-		events: eb,
-		logger: logger,
+		cfg:      cfg,
+		store:    store,
+		hub:      hub,
+		executor: hub,
+		events:   eb,
+		logger:   logger,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -95,8 +104,20 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 			LastProbedAt: make(map[string]int64),
 		},
 	}
+	if s.executor == nil {
+		s.executor = s.hub
+	}
 	s.loadBMCState()
 	s.registerRoutes()
+	return s
+}
+
+// NewServerWithExecutor 与 NewServer 一致，但允许注入自定义指令执行器（如批量探测单测中的假 Hub 实现）。
+func NewServerWithExecutor(cfg Config, store Store, hub *Hub, executor CommandExecutor, logger *log.Logger, events ...*EventBroadcaster) *Server {
+	s := NewServer(cfg, store, hub, logger, events...)
+	if executor != nil {
+		s.executor = executor
+	}
 	return s
 }
 
@@ -119,6 +140,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
+	s.mux.HandleFunc("POST /api/v1/bmc/probe-batch", s.handleBatchProbeBMC)
 	s.mux.HandleFunc("GET /api/v1/bmc", s.handleListBMCs)
 	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
@@ -135,7 +157,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	totalNodes, onlineNodes := s.store.NodeCounts()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
-		"active_sessions": s.hub.ActiveCount(),
+		"active_sessions": s.executor.ActiveCount(),
 		"online_nodes":    onlineNodes,
 		"total_nodes":     totalNodes,
 	})
@@ -660,12 +682,12 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 			Name:   n.Host.Hostname,
 			Status: n.Status,
 			Metadata: map[string]any{
-				"os":    n.Host.OSPretty,
-				"arch":  n.Host.Arch,
+				"os":        n.Host.OSPretty,
+				"arch":      n.Host.Arch,
 				"cpu_cores": n.Host.CPUCores,
-				"dmi":   n.Host.DMI,
-				"ips":   n.Host.PrimaryIPs,
-				"cidrs": n.Host.PrimaryCIDRs,
+				"dmi":       n.Host.DMI,
+				"ips":       n.Host.PrimaryIPs,
+				"cidrs":     n.Host.PrimaryCIDRs,
 			},
 		})
 
@@ -1123,10 +1145,114 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	action := "probe_redfish"
 	username := strings.TrimSpace(body.Username)
 	password := body.Password
-	if !strings.EqualFold(body.Protocol, "snmp") {
+
+	protocolName := "redfish"
+	community := ""
+	if strings.EqualFold(body.Protocol, "snmp") {
+		protocolName = "snmp"
+		community = body.Community
+	}
+	resp := s.probeBMCTarget(r.Context(), viaID, targetIP, protocolName, username, password, community)
+
+	// 单目标探测保持旧接口语义：无代理节点回 503，探测失败回 502，成功回 200，避免影响现有前端调用方。
+	if !resp.OK {
+		status := http.StatusBadGateway
+		if strings.Contains(resp.Error, "没有在线节点") {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// MaxBatchProbeIPs 限制单次批量 BMC 探测的 IP 数量上限，防止放大代理探测负载。
+const MaxBatchProbeIPs = 64
+
+// maxBatchProbeConcurrency 限制批量探测同时下发到 Agent 的并发指令数。
+const maxBatchProbeConcurrency = 8
+
+// handleBatchProbeBMC 接受 IP 列表并做有界并发 Redfish 探测，复用单目标探测的核心链路
+// （凭据解析 resolveBMCCredentialLocked、selectProxyForTarget 选代理、ExecuteCommand 分发 probe_redfish、
+// applianceCache 缓存更新与 saveBMCStateLocked 持久化）。
+func (s *Server) handleBatchProbeBMC(w http.ResponseWriter, r *http.Request) {
+	var req protocol.BmcBatchProbeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "批量探测请求格式无效")
+		return
+	}
+	ips := make([]string, 0, len(req.IPs))
+	seen := make(map[string]struct{}, len(req.IPs))
+	for _, raw := range req.IPs {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		ips = append(ips, ip)
+	}
+	if len(ips) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请至少提供一个目标 IP 地址")
+		return
+	}
+	if len(ips) > MaxBatchProbeIPs {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("单次批量探测最多 %d 个 IP（当前 %d）", MaxBatchProbeIPs, len(ips)))
+		return
+	}
+
+	results := make([]protocol.BmcBatchProbeItem, len(ips))
+	sem := make(chan struct{}, maxBatchProbeConcurrency)
+	var wg sync.WaitGroup
+	for i, ip := range ips {
+		wg.Add(1)
+		go func(idx int, targetIP string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				results[idx] = protocol.BmcBatchProbeItem{IP: targetIP, Error: "请求已取消", ErrorKind: protocol.BmcErrorOther}
+				return
+			}
+			start := time.Now()
+			resp := s.probeBMCTarget(r.Context(), "", targetIP, "redfish", "", "", "")
+			item := protocol.BmcBatchProbeItem{
+				IP:        targetIP,
+				OK:        resp.OK,
+				ElapsedMs: time.Since(start).Milliseconds(),
+			}
+			if !item.OK {
+				item.Error = strings.TrimSpace(resp.Error)
+				if item.Error == "" {
+					item.Error = "probe failed without telemetry"
+				}
+				item.ErrorKind = ClassifyBMCProbeError(item.Error)
+			}
+			results[idx] = item
+		}(i, ip)
+	}
+	wg.Wait()
+
+	writeJSON(w, http.StatusOK, protocol.BmcBatchProbeResponse{Results: results})
+}
+
+// probeBMCTarget 复用单目标探测核心逻辑：选代理节点、解析缓存凭据、经 Agent 执行 probe_redfish，
+// 并在 applianceMu 锁语义下更新缓存与持久化错误状态。viaID 为空时自动选择代理。
+func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolName, username, password, community string) *protocol.CommandResponse {
+	viaID = strings.TrimSpace(viaID)
+	if viaID == "" {
+		viaID = s.selectProxyForTarget(targetIP)
+	}
+	if viaID == "" {
+		return &protocol.CommandResponse{OK: false, Error: "当前没有在线节点可用于代理探测"}
+	}
+
+	if !strings.EqualFold(protocolName, "snmp") {
 		s.applianceMu.RLock()
 		savedUser, savedPass, _ := s.resolveBMCCredentialLocked(targetIP)
 		s.applianceMu.RUnlock()
@@ -1138,22 +1264,23 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	action := "probe_redfish"
 	params := map[string]any{
 		"target_ip": targetIP,
 		"username":  username,
 		"password":  password,
 	}
-	if strings.EqualFold(body.Protocol, "snmp") {
+	if strings.EqualFold(protocolName, "snmp") {
 		action = "probe_snmp"
 		params = map[string]any{
 			"target_ip": targetIP,
-			"community": body.Community,
+			"community": community,
 		}
 	}
 
-	cmdCtx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
+	cmdCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
-	resp, err := s.hub.ExecuteCommand(cmdCtx, viaID, protocol.CommandRequest{
+	resp, err := s.executor.ExecuteCommand(cmdCtx, viaID, protocol.CommandRequest{
 		Action: action,
 		Params: params,
 	})
@@ -1164,8 +1291,7 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 		s.bmcAuth.LastProbedAt[targetIP] = nowUnix
 		_ = s.saveBMCStateLocked()
 		s.applianceMu.Unlock()
-		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
-		return
+		return &protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
 
 	s.applianceMu.Lock()
@@ -1189,14 +1315,33 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 			"data":      resp.Data,
 		})
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
+}
+
+// ClassifyBMCProbeError 将探测失败信息归一化为 timeout/auth/unreachable/tls/other 五类，便于前端按类提示与重试。
+func ClassifyBMCProbeError(errMsg string) protocol.BmcErrorKind {
+	lower := strings.ToLower(errMsg)
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") || strings.Contains(lower, "超时"):
+		return protocol.BmcErrorTimeout
+	case strings.Contains(lower, "x509") || strings.Contains(lower, "tls") || strings.Contains(lower, "certificate"):
+		return protocol.BmcErrorTLS
+	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "authentication") || strings.Contains(lower, "forbidden"):
+		return protocol.BmcErrorAuth
+	case strings.Contains(lower, "no route") || strings.Contains(lower, "unreachable") ||
+		strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "i/o timeout"):
+		return protocol.BmcErrorUnreachable
+	default:
+		return protocol.BmcErrorOther
+	}
 }
 
 func (s *Server) selectProxyForTarget(targetIP string) string {
 	nodes := s.store.ListNodes()
 	liveOnline := make([]NodeRecord, 0, len(nodes))
 	for _, n := range nodes {
-		if n.Status == graph.StatusOnline && s.hub.HasSession(n.ID) {
+		if n.Status == graph.StatusOnline && s.executor.HasSession(n.ID) {
 			liveOnline = append(liveOnline, n)
 		}
 	}
@@ -1594,8 +1739,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) resolveAgentBinaryPath(arch string) string {
-	fileName := "bp-agent-linux-" + arch
+func (s *Server) resolveAgentBinaryPath(fileName string, fallbackNames ...string) string {
 	var dirs []string
 	if strings.TrimSpace(s.cfg.AgentBinDir) != "" {
 		dirs = append(dirs, strings.TrimSpace(s.cfg.AgentBinDir))
@@ -1615,37 +1759,91 @@ func (s *Server) resolveAgentBinaryPath(arch string) string {
 			continue
 		}
 		seen[cleanDir] = struct{}{}
-		cand := filepath.Join(cleanDir, fileName)
-		if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() {
-			return cand
+		for _, cand := range append([]string{fileName}, fallbackNames...) {
+			p := filepath.Join(cleanDir, cand)
+			if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+				return p
+			}
 		}
 	}
 	return ""
 }
 
-func parseAgentDownloadFilename(filename string) (arch string, wantSHA bool, ok bool) {
+// parseAgentDownloadFilename 解析受托管的 Agent 二进制文件名。
+// 支持 bp-agent-{linux,darwin,windows}-{amd64,arm64}[.exe][.sha256] 组合；
+// 同时兼容旧命名 bp-agent-linux-{amd64,arm64}（等价于 linux 平台且无 .exe 后缀）。
+func ParseAgentDownloadFilename(filename string) (osName, arch string, wantSHA bool, ok bool) {
 	if strings.HasSuffix(filename, ".sha256") {
 		wantSHA = true
 		filename = strings.TrimSuffix(filename, ".sha256")
 	}
-	switch filename {
-	case "bp-agent-linux-amd64":
-		return "amd64", wantSHA, true
-	case "bp-agent-linux-arm64":
-		return "arm64", wantSHA, true
-	default:
-		return "", false, false
+	exe := false
+	if strings.HasSuffix(filename, ".exe") {
+		exe = true
+		filename = strings.TrimSuffix(filename, ".exe")
 	}
+
+	const prefix = "bp-agent-"
+	if !strings.HasPrefix(filename, prefix) {
+		return "", "", false, false
+	}
+	rest := strings.TrimPrefix(filename, prefix)
+
+	// 旧名兼容：bp-agent-linux-{amd64,arm64} 等价 linux 平台；旧 Linux 名不允许携带 .exe（Windows 目标必须走 bp-agent-windows-* 命名）。
+	const legacyPrefix = "linux-"
+	if strings.HasPrefix(rest, legacyPrefix) {
+		switch arch := strings.TrimPrefix(rest, legacyPrefix); arch {
+		case "amd64", "arm64":
+			if exe {
+				return "", "", false, false
+			}
+			return "linux", arch, wantSHA, true
+		default:
+			return "", "", false, false
+		}
+	}
+
+	parts := strings.SplitN(rest, "-", 2)
+	if len(parts) != 2 {
+		return "", "", false, false
+	}
+	osName, arch = parts[0], parts[1]
+	switch osName {
+	case "linux", "darwin", "windows":
+	default:
+		return "", "", false, false
+	}
+	switch arch {
+	case "amd64", "arm64":
+	default:
+		return "", "", false, false
+	}
+	if exe && osName != "windows" {
+		return "", "", false, false
+	}
+	return osName, arch, wantSHA, true
+}
+
+// agentBinaryCandidates 返回某平台/架构二进制的磁盘候选文件名：
+// 首选新命名（如 bp-agent-darwin-arm64），并回退旧命名（bp-agent-linux-*）保证升级兼容。
+func agentBinaryCandidates(osName, arch string) []string {
+	prefix := "bp-agent-"
+	suffix := ""
+	if osName == "windows" {
+		suffix = ".exe"
+	}
+	return []string{prefix + osName + "-" + arch + suffix, "bp-agent-linux-" + arch}
 }
 
 func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Request) {
 	filename := r.PathValue("filename")
-	arch, wantSHA, ok := parseAgentDownloadFilename(filename)
+	osName, arch, wantSHA, ok := ParseAgentDownloadFilename(filename)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "不支持的 Agent 二进制文件名")
 		return
 	}
-	binPath := s.resolveAgentBinaryPath(arch)
+	candidates := agentBinaryCandidates(osName, arch)
+	binPath := s.resolveAgentBinaryPath(candidates[0], candidates[1:]...)
 	if binPath == "" {
 		hintDir := "/var/lib/backplane/master/agents"
 		if strings.TrimSpace(s.cfg.AgentBinDir) != "" {
@@ -1653,7 +1851,7 @@ func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Reques
 		} else if strings.TrimSpace(s.cfg.DataDir) != "" {
 			hintDir = filepath.Join(s.cfg.DataDir, "agents")
 		}
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Master 尚未托管 bp-agent-linux-%s（请将对应架构二进制放置到 %s）", arch, hintDir))
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Master 尚未托管 bp-agent-%s-%s（请将对应架构二进制放置到 %s）", osName, arch, hintDir))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -1670,11 +1868,11 @@ func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = fmt.Fprintf(w, "%s  bp-agent-linux-%s\n", hex.EncodeToString(h.Sum(nil)), arch)
+		_, _ = fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(h.Sum(nil)), candidates[0])
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"bp-agent-linux-%s\"", arch))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", candidates[0]))
 	http.ServeFile(w, r, binPath)
 }
 
