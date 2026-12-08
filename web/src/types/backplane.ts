@@ -253,6 +253,62 @@ export interface RAIDArray {
   controller_disks?: number;
 }
 
+export interface DiskPartitionDetail {
+  device: string;
+  mount_point: string;
+  fs_type: string;
+  total_bytes: number;
+  used_bytes: number;
+  used_pct: number;
+  backing_disks?: string[];
+  backing_summary?: string;
+  media_type?: string;
+  temp_c?: number;
+  temp_range?: string;
+}
+
+export interface SMARTAttribute {
+  id: string;
+  name: string;
+  label: string;
+  current_display: string;
+  raw_value: number;
+  norm_value?: number;
+  worst_value?: number;
+  thresh_value?: number;
+  healthy_range: string;
+  unhealthy_rule: string;
+  status: "healthy" | "warn" | "critical" | "info" | string;
+}
+
+export interface PhysicalDiskDetail {
+  id: string;
+  device: string;
+  slot?: string;
+  model?: string;
+  serial?: string;
+  firmware?: string;
+  size_text?: string;
+  protocol?: string;
+  rpm?: number;
+  temp_c?: number;
+  power_on_hours?: number;
+  health_status: string;
+  source?: string;
+  controller?: string;
+  raid_array?: string;
+  smart_supported: boolean;
+  attributes?: SMARTAttribute[];
+  note?: string;
+}
+
+export interface DiskManagementReport {
+  collected_at_unix: number;
+  has_smartctl: boolean;
+  partitions: DiskPartitionDetail[];
+  physical_disks: PhysicalDiskDetail[];
+}
+
 export interface ServiceUnit {
   name: string;
   description?: string;

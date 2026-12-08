@@ -352,7 +352,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
 
   zones.push({
     id: "zone-motherboard",
-    label: "SYSTEM BOARD · CPU & MEMORY CHANNELS",
+    label: "系统主板",
     x: boardX,
     y: 22,
     w: boardContentRight - boardX,
@@ -420,7 +420,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
 
     zones.push({
       id: "zone-gpu-baseboard",
-      label: `ACCELERATOR BASEBOARD · ${gpus.length}× GPU/NPU`,
+      label: "加速卡基板",
       x: bbX,
       y: curY,
       w: bbW,
@@ -483,7 +483,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     const ioZoneW = Math.min(ioCols, Math.max(1, ioCards.length)) * ioW + Math.max(0, Math.min(ioCols, ioCards.length) - 1) * ioGapX + 44;
     zones.push({
       id: "zone-io-riser",
-      label: "I/O RISER & STORAGE BACKPLANE",
+      label: "I/O 与存储扩展",
       x: ioX,
       y: curY,
       w: Math.max(460, ioZoneW),
@@ -539,7 +539,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     });
     zones.push({
       id: "zone-virt",
-      label: `HYPERVISOR GUESTS · ${guests.length}`,
+      label: "虚拟实例",
       x: gx,
       y: 22,
       w: 242,
@@ -741,12 +741,13 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     const busY = busYBase + (sourceIdx % 4) * 12;
     const gutterX =
       sourceIdx === 0
-        ? gpuZone.x + 18
-        : gpuZone.x + gpuZone.w - 18 - (sourceIdx - 1) * 12;
+        ? gpuZone.x - 10
+        : gpuZone.x + gpuZone.w + 10 + (sourceIdx - 1) * 12;
 
     for (const gpuItem of ownedGPUs) {
       const pos = gpuGridPos[gpuItem.node.id];
-      const targetX = gpuItem.x + gpuItem.w * 0.22;
+      // Land on the right-center of each card's top edge so GPU 0 never intersects the top-left zone badge.
+      const targetX = gpuItem.x + gpuItem.w * 0.68;
       const targetY = gpuItem.y;
       let pts: Array<[number, number]>;
 
@@ -811,7 +812,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
         if (firstIO) {
           const startX = cpuItem.x + cpuItem.w / 2;
           const startY = cpuItem.y + cpuItem.h;
-          const targetX = firstIO.x + firstIO.w / 2;
+          const targetX = firstIO.x + firstIO.w * 0.68;
           const midY = startY + 18 + (idx % 4) * 10;
           const pts: Array<[number, number]> = [
             [startX, startY],

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Layers, Menu } from "lucide-react";
+import { Activity, Menu } from "lucide-react";
 import { Toaster } from "sonner";
+import { BackplaneMark } from "./components/BackplaneLogo";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
@@ -245,102 +246,111 @@ export function App() {
   const onlineCount = nodes.filter((n) => n.status === "online").length;
 
   return (
-    <div className="flex min-h-screen bg-zinc-950 text-zinc-100">
+    <div className="flex min-h-screen bg-[#0d0d10] text-zinc-100">
       <Toaster theme="dark" position="bottom-right" />
 
       <Sidebar
         activeView={routeView}
-        hasSelectedNode={Boolean(selectedNodeId)}
+        nodes={nodes}
+        selectedNodeId={selectedNodeId}
         collapsed={sidebarCollapsed}
         mobileOpen={mobileMenuOpen}
         onlineCount={onlineCount}
         totalCount={nodes.length}
         onToggleCollapse={toggleSidebar}
         onNavigate={navigateView}
+        onSelectNode={(id) => selectNode(id)}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
-          <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(true)}
-                aria-label="打开菜单"
-                className="bp-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900/80 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 md:hidden"
-              >
-                <Menu className="h-4 w-4" />
-              </button>
+      <div className="flex min-w-0 flex-1 flex-col md:py-2 md:pr-2">
+        <div className="flex min-w-0 flex-1 flex-col bg-[#131317] md:rounded-2xl md:border md:border-white/[0.07]">
+          <header className="sticky top-0 z-30 border-b border-white/[0.06] bg-[#131317]/85 backdrop-blur-md md:rounded-t-2xl">
+            <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(true)}
+                  aria-label="打开菜单"
+                  className="bp-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08] hover:text-zinc-100 md:hidden"
+                >
+                  <Menu className="h-4 w-4" />
+                </button>
 
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-blue-600/20 text-blue-400 md:hidden">
-                <Layers className="h-4 w-4" />
+                <button
+                  type="button"
+                  onClick={() => navigateView("overview")}
+                  aria-label="Backplane"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center md:hidden"
+                >
+                  <BackplaneMark className="h-7 w-7" />
+                </button>
+
+                <div className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-zinc-300 sm:text-base">
+                  {selectedNodeId ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => selectNode(null)}
+                        className="text-zinc-400 hover:text-zinc-100"
+                      >
+                        概览
+                      </button>
+                      <span className="text-zinc-600">/</span>
+                      <span className="truncate font-semibold text-zinc-100">
+                        {selectedNode?.host.hostname || selectedNodeId}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="truncate font-semibold text-zinc-100">{VIEW_TITLES[routeView]}</span>
+                  )}
+                </div>
               </div>
 
-              <div className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-zinc-300 sm:text-base">
-                {selectedNodeId ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => selectNode(null)}
-                      className="text-zinc-400 hover:text-zinc-100"
-                    >
-                      概览
-                    </button>
-                    <span className="text-zinc-600">/</span>
-                    <span className="truncate font-semibold text-zinc-100">
-                      {selectedNode?.host.hostname || selectedNodeId}
-                    </span>
-                  </>
-                ) : (
-                  <span className="truncate font-semibold text-zinc-100">{VIEW_TITLES[routeView]}</span>
-                )}
+              <div className="flex shrink-0 items-center gap-3 text-xs text-zinc-400 sm:text-sm">
+                <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />
+                <div className="flex items-center gap-2">
+                  <span
+                    className={
+                      wsConnected
+                        ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
+                        : "inline-block h-2 w-2 rounded-full bg-zinc-500"
+                    }
+                  />
+                  <Activity className={wsConnected ? "h-4 w-4 text-emerald-400" : "h-4 w-4 text-zinc-500"} />
+                  <span className="hidden sm:inline">
+                    {wsConnected
+                      ? lastEventTime
+                        ? `实时流已连接 · ${lastEventTime}`
+                        : "实时流已连接"
+                      : "重连中..."}
+                  </span>
+                </div>
               </div>
             </div>
+          </header>
 
-            <div className="flex shrink-0 items-center gap-3 text-xs text-zinc-400 sm:text-sm">
-              <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />
-              <div className="flex items-center gap-2">
-                <span
-                  className={
-                    wsConnected
-                      ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
-                      : "inline-block h-2 w-2 rounded-full bg-zinc-500"
+          <main className="min-w-0 flex-1">
+            <div className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
+              {selectedNode && selectedTopo ? (
+                <NodeWorkspace
+                  node={selectedNode}
+                  topo={selectedTopo}
+                  onBack={() => selectNode(null)}
+                  onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
+                    setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
                   }
                 />
-                <Activity className={wsConnected ? "h-4 w-4 text-emerald-400" : "h-4 w-4 text-zinc-500"} />
-                <span className="hidden sm:inline">
-                  {wsConnected
-                    ? lastEventTime
-                      ? `实时流已连接 · ${lastEventTime}`
-                      : "实时流已连接"
-                    : "重连中..."}
-                </span>
-              </div>
+              ) : routeView === "bmc" ? (
+                <BmcManagerView />
+              ) : routeView === "topology" ? (
+                <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
+              ) : (
+                <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
+              )}
             </div>
-          </div>
-        </header>
-
-        <main className="min-w-0 flex-1">
-          <div className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
-            {selectedNode && selectedTopo ? (
-              <NodeWorkspace
-                node={selectedNode}
-                topo={selectedTopo}
-                onBack={() => selectNode(null)}
-                onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
-                  setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
-                }
-              />
-            ) : routeView === "bmc" ? (
-              <BmcManagerView />
-            ) : routeView === "topology" ? (
-              <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
-            ) : (
-              <ClusterOverview nodes={nodes} onSelectNode={(id) => selectNode(id)} />
-            )}
-          </div>
-        </main>
+          </main>
+        </div>
       </div>
       <EnrollAgentModal open={enrollModalOpen} onClose={() => setEnrollModalOpen(false)} />
     </div>

@@ -70,3 +70,9 @@ func collectStorageUsage() (totalBytes, usedBytes uint64, partitions []protocol.
 	})
 	return totalBytes, usedBytes, partitions
 }
+
+// CollectStoragePartitions returns deduplicated mounted local storage partitions and capacity stats.
+func CollectStoragePartitions() []protocol.StoragePartition {
+	_, _, parts := collectStorageUsage()
+	return parts
+}

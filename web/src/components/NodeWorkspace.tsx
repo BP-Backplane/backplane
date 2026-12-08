@@ -6,12 +6,12 @@ import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../ty
 import { formatBytes } from "../utils/thermal";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodeAptSourcesView } from "./NodeAptSourcesView";
+import { NodeDisksView } from "./NodeDisksView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
-import { NodeRaidView } from "./NodeRaidView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
 
-export type NodeTab = "topology" | "sensors" | "raid" | "services" | "kernel" | "apt";
+export type NodeTab = "topology" | "sensors" | "disks" | "services" | "kernel" | "apt";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -22,7 +22,10 @@ interface NodeWorkspaceProps {
 
 function readTabFromURL(): NodeTab {
   const t = new URLSearchParams(window.location.search).get("tab");
-  if (t === "sensors" || t === "raid" || t === "services" || t === "kernel" || t === "apt" || t === "topology") {
+  if (t === "disks" || t === "raid") {
+    return "disks";
+  }
+  if (t === "sensors" || t === "services" || t === "kernel" || t === "apt" || t === "topology") {
     return t;
   }
   return "topology";
@@ -74,10 +77,11 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
 
   const sensorCount = (topo.sensors?.length ?? 0) + (topo.gpu_metrics?.length ?? 0);
   const raidArrays = topo.raid_arrays ?? [];
-  const hasRaid = raidArrays.length > 0;
+  const partitionCount =
+    (node.last_heartbeat?.storage_partitions ?? node.host.storage_partitions)?.length ?? 0;
   const systemdServiceCount = topo.systemd_service_count ?? 0;
   const kernelAlertCount = topo.kernel_alerts?.length ?? 0;
-  const effectiveTab: NodeTab = activeTab === "raid" && !hasRaid ? "topology" : activeTab;
+  const effectiveTab: NodeTab = activeTab;
 
   return (
     <div className="space-y-4">
@@ -161,15 +165,19 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             badge={sensorCount > 0 ? String(sensorCount) : undefined}
             onClick={() => switchTab("sensors")}
           />
-          {hasRaid && (
-            <TabButton
-              active={effectiveTab === "raid"}
-              icon={<Disc3 className="h-3.5 w-3.5" />}
-              label="RAID 阵列"
-              badge={String(raidArrays.length)}
-              onClick={() => switchTab("raid")}
-            />
-          )}
+          <TabButton
+            active={effectiveTab === "disks"}
+            icon={<Disc3 className="h-3.5 w-3.5" />}
+            label="磁盘管理"
+            badge={
+              raidArrays.length > 0
+                ? `${raidArrays.length} RAID`
+                : partitionCount > 0
+                  ? String(partitionCount)
+                  : undefined
+            }
+            onClick={() => switchTab("disks")}
+          />
           <TabButton
             active={effectiveTab === "services"}
             icon={<ServerCog className="h-3.5 w-3.5" />}
@@ -197,8 +205,8 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       {/* Active sub-view */}
       {effectiveTab === "sensors" ? (
         <NodeSensorsView topo={topo} />
-      ) : effectiveTab === "raid" ? (
-        <NodeRaidView arrays={raidArrays} />
+      ) : effectiveTab === "disks" ? (
+        <NodeDisksView node={node} topo={topo} />
       ) : effectiveTab === "services" ? (
         <NodeServicesView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (

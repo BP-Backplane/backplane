@@ -106,6 +106,7 @@ func init() {
 	registerCommand("self_refresh", handleSelfRefresh)
 	registerCommand("probe_redfish", handleProbeRedfish)
 	registerCommand("probe_snmp", handleProbeSNMP)
+	registerCommand("disk_smart", handleDiskSmart)
 	// NOTE: service_* handlers live in command_service_linux.go / command_service_other.go,
 	// dmesg_* in command_kernellog_linux.go / command_kernellog_other.go, and apt_* in command_apt.go.
 }
@@ -186,6 +187,15 @@ func handleProbeSNMP(ctx context.Context, req protocol.CommandRequest, _ *Comman
 		OK:     true,
 		Output: fmt.Sprintf("SNMP 采集成功: %s (%d/%d 端口在线)", tel.SysName, tel.PortsUp, tel.PortsTotal),
 		Data:   map[string]any{"snmp": tel},
+	}
+}
+
+func handleDiskSmart(_ context.Context, _ protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
+	report := topology.CollectDiskManagement(hostinfo.CollectStoragePartitions())
+	return protocol.CommandResponse{
+		OK:     true,
+		Output: fmt.Sprintf("已采集 %d 个分区与 %d 块物理盘 SMART 状态", len(report.Partitions), len(report.PhysicalDisks)),
+		Data:   map[string]any{"disk_management": report},
 	}
 }
 

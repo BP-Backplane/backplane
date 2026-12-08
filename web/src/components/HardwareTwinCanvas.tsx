@@ -590,6 +590,11 @@ export function HardwareTwinCanvas({
               })}
             </svg>
 
+            {/* Zone title badges rendered above traces so wires never slice through letters */}
+            {layout.zones.map((zone) => (
+              <ZoneBadge key={`${zone.id}:label`} zone={zone} />
+            ))}
+
             {/* Hardware & Virtualization Node Cards */}
             {layout.items.map((item) => (
               <HardwareCard
@@ -1137,21 +1142,32 @@ function ZoneFrame({ zone }: { zone: PCBZone }) {
       : zone.tone === "virt"
         ? "border-teal-500/20 bg-teal-950/10"
         : "border-zinc-800/80 bg-zinc-900/25";
-  const labelColor =
-    zone.tone === "baseboard"
-      ? "text-emerald-400/80"
-      : zone.tone === "virt"
-        ? "text-teal-400/80"
-        : "text-zinc-500";
 
   return (
     <div
       style={{ left: zone.x, top: zone.y, width: zone.w, height: zone.h }}
       className={clsx("pointer-events-none absolute rounded-xl border", toneClass)}
+    />
+  );
+}
+
+function ZoneBadge({ zone }: { zone: PCBZone }) {
+  const badgeClass =
+    zone.tone === "baseboard"
+      ? "border-emerald-500/35 bg-zinc-950/95 text-emerald-400"
+      : zone.tone === "virt"
+        ? "border-teal-500/30 bg-zinc-950/95 text-teal-400"
+        : "border-zinc-800 bg-zinc-950/95 text-zinc-400";
+
+  return (
+    <div
+      style={{ left: zone.x + 12, top: zone.y - 9 }}
+      className={clsx(
+        "pointer-events-none absolute rounded border px-2 py-0.5 text-[10px] font-medium tracking-wide",
+        badgeClass
+      )}
     >
-      <div className={clsx("px-3 pt-1.5 font-mono text-[10px] tracking-wider uppercase", labelColor)}>
-        {zone.label}
-      </div>
+      {zone.label}
     </div>
   );
 }

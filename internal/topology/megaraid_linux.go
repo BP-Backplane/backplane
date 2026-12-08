@@ -56,32 +56,66 @@ func findMegaRAIDHostNumbers() []int {
 	return hosts
 }
 
+// MegaRAIDPDTarget identifies one physical drive behind a MegaRAID controller along with decoded baseline metadata.
+type MegaRAIDPDTarget struct {
+	HostNo     int
+	DeviceID   uint16
+	Controller string
+	ArrayID    string
+	Member     protocol.RAIDMember
+}
+
 func collectMegaRAIDIoctl() []protocol.RAIDArray {
-	if _, err := os.Stat(megaraidIoctlDev); err != nil {
+	f, hostNos := openMegaRAIDIoctl()
+	if f == nil {
 		return nil
-	}
-	hostNos := findMegaRAIDHostNumbers()
-	if len(hostNos) == 0 {
-		return nil
-	}
-	f, err := os.OpenFile(megaraidIoctlDev, os.O_RDWR, 0)
-	if err != nil {
-		f, err = os.OpenFile(megaraidIoctlDev, os.O_RDONLY, 0)
-		if err != nil {
-			return nil
-		}
 	}
 	defer f.Close()
 
 	fd := f.Fd()
 	var all []protocol.RAIDArray
 	for idx, hostNo := range hostNos {
-		all = append(all, collectMegaRAIDController(fd, hostNo, idx, len(hostNos))...)
+		arrays, _ := collectMegaRAIDControllerAndTargets(fd, hostNo, idx, len(hostNos))
+		all = append(all, arrays...)
 	}
 	return all
 }
 
-func collectMegaRAIDController(fd uintptr, hostNo, ctrlIdx, ctrlCount int) []protocol.RAIDArray {
+func collectMegaRAIDPDTargets() []MegaRAIDPDTarget {
+	f, hostNos := openMegaRAIDIoctl()
+	if f == nil {
+		return nil
+	}
+	defer f.Close()
+
+	fd := f.Fd()
+	var targets []MegaRAIDPDTarget
+	for idx, hostNo := range hostNos {
+		_, ctrlTargets := collectMegaRAIDControllerAndTargets(fd, hostNo, idx, len(hostNos))
+		targets = append(targets, ctrlTargets...)
+	}
+	return targets
+}
+
+func openMegaRAIDIoctl() (*os.File, []int) {
+	if _, err := os.Stat(megaraidIoctlDev); err != nil {
+		return nil, nil
+	}
+	hostNos := findMegaRAIDHostNumbers()
+	if len(hostNos) == 0 {
+		return nil, nil
+	}
+	f, err := os.OpenFile(megaraidIoctlDev, os.O_RDWR, 0)
+	if err != nil {
+		f, err = os.OpenFile(megaraidIoctlDev, os.O_RDONLY, 0)
+		if err != nil {
+			return nil, nil
+		}
+	}
+	return f, hostNos
+}
+
+func collectMegaRAIDControllerAndTargets(fd uintptr, hostNo, ctrlIdx, ctrlCount int) ([]protocol.RAIDArray, []MegaRAIDPDTarget) {
 	dcmd := func(opcode uint32, bufSize int, mbox [12]byte) ([]byte, byte, error) {
 		buf := make([]byte, bufSize)
 		var pkt [megasasIocSize]byte
@@ -126,7 +160,7 @@ func collectMegaRAIDController(fd uintptr, hostNo, ctrlIdx, ctrlCount int) []pro
 	ctrlBuf, _, _ := dcmd(mrDcmdCtrlGetInfo, 2048, emptyMbox)
 	ldListBuf, _, err := dcmd(mrDcmdLDGetList, 4096, emptyMbox)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	pdListBuf, _, _ := dcmd(mrDcmdPDGetList, 8192, emptyMbox)
 	cfgBuf, _, _ := dcmd(mrDcmdCfgRead, 65536, emptyMbox)
@@ -167,7 +201,24 @@ func collectMegaRAIDController(fd uintptr, hostNo, ctrlIdx, ctrlCount int) []pro
 		}
 	}
 
-	return DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount, ctrlBuf, ldListBuf, cfgBuf, ldInfos, pdInfos)
+	arrays, pdArrays := decodeMegaRAIDWithPDMap(ctrlIdx, ctrlCount, ctrlBuf, ldListBuf, cfgBuf, ldInfos, pdInfos)
+	ctrlName := extractMegaRAIDProduct(ctrlBuf)
+	targets := make([]MegaRAIDPDTarget, 0, len(pdArrays.all))
+	for _, dpd := range pdArrays.all {
+		targets = append(targets, MegaRAIDPDTarget{
+			HostNo:     hostNo,
+			DeviceID:   dpd.devID,
+			Controller: ctrlName,
+			ArrayID:    pdArrays.devToArray[dpd.devID],
+			Member:     dpd.member,
+		})
+	}
+	return arrays, targets
+}
+
+type megaRAIDDecodeExtra struct {
+	all        []decodedMegaRAIDPD
+	devToArray map[uint16]string
 }
 
 type decodedMegaRAIDPD struct {
@@ -200,12 +251,18 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 
 // DecodeMegaRAIDBuffersWithConfig decodes MegaRAID controller, LD list, MR_DCMD_CFG_READ spans, and PD info payloads.
 func DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount int, ctrlBuf, ldListBuf, cfgBuf []byte, ldInfos map[uint8][]byte, pdInfos map[uint16][]byte) []protocol.RAIDArray {
+	arrays, _ := decodeMegaRAIDWithPDMap(ctrlIdx, ctrlCount, ctrlBuf, ldListBuf, cfgBuf, ldInfos, pdInfos)
+	return arrays
+}
+
+func decodeMegaRAIDWithPDMap(ctrlIdx, ctrlCount int, ctrlBuf, ldListBuf, cfgBuf []byte, ldInfos map[uint8][]byte, pdInfos map[uint16][]byte) ([]protocol.RAIDArray, megaRAIDDecodeExtra) {
+	extra := megaRAIDDecodeExtra{devToArray: make(map[uint16]string)}
 	if len(ldListBuf) < 8 {
-		return nil
+		return nil, extra
 	}
 	ldCount := int(binary.LittleEndian.Uint32(ldListBuf[0:4]))
 	if ldCount <= 0 {
-		return nil
+		return nil, extra
 	}
 
 	ctrlName := extractMegaRAIDProduct(ctrlBuf)
@@ -271,6 +328,7 @@ func DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount int, ctrlBuf, ldListBuf,
 		}
 		return allPDs[i].devID < allPDs[j].devID
 	})
+	extra.all = allPDs
 
 	var arrays []protocol.RAIDArray
 	for i := 0; i < ldCount && 8+(i+1)*24 <= len(ldListBuf); i++ {
@@ -349,6 +407,9 @@ func DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount int, ctrlBuf, ldListBuf,
 		if ctrlCount > 1 {
 			devIDStr = fmt.Sprintf("megaraid:c%d:vd%d", ctrlIdx, targetID)
 		}
+		for _, dpd := range vdPDs {
+			extra.devToArray[dpd.devID] = devIDStr
+		}
 
 		arr := protocol.RAIDArray{
 			Device:      devIDStr,
@@ -367,7 +428,7 @@ func DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount int, ctrlBuf, ldListBuf,
 		}
 		arrays = append(arrays, arr)
 	}
-	return arrays
+	return arrays, extra
 }
 
 // parseMegaRAIDConfigVDMembers parses MR_CONFIG_DATA returned by MR_DCMD_CFG_READ (0x04010000)
