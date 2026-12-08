@@ -41,10 +41,10 @@ type Config struct {
 
 // Server exposes Master's control plane REST API, UI WebSocket events, and agent tunnel endpoint.
 type Server struct {
-	cfg      Config
-	store    Store
-	hub      *Hub
-	events   *EventBroadcaster
+	cfg            Config
+	store          Store
+	hub            *Hub
+	events         *EventBroadcaster
 	logger         *log.Logger
 	upgrader       websocket.Upgrader
 	mux            *http.ServeMux
@@ -1010,7 +1010,7 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.CommandRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "远程指令请求格式无效")
 		return
 	}
@@ -1038,7 +1038,13 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	resp, err := s.hub.ExecuteCommand(r.Context(), nodeID, req)
+	cmdCtx := r.Context()
+	if req.Action == "apt_update" || req.Action == "apt_mirror_apply" || req.Action == "apt_sources_save" {
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 125*time.Second)
+		defer cancel()
+	}
+	resp, err := s.hub.ExecuteCommand(cmdCtx, nodeID, req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
 		return

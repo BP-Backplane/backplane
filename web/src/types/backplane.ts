@@ -357,6 +357,78 @@ export interface NodeTopologyResponse {
   layout?: Record<string, NodeLayoutOverride>;
 }
 
+export interface AptOSInfo {
+  id: string;
+  id_like?: string;
+  version_id?: string;
+  codename?: string;
+  pretty_name?: string;
+  arch: string;
+  is_pve?: boolean;
+  has_ubuntu_ports?: boolean;
+}
+
+export interface AptSourceEntry {
+  line: number;
+  format: "list" | "sources" | string;
+  enabled: boolean;
+  types: string[];
+  options?: string;
+  uris: string[];
+  suites: string[];
+  components?: string[];
+  signed_by?: string;
+  raw?: string;
+}
+
+export interface AptSourceFile {
+  path: string;
+  name: string;
+  format: "list" | "sources";
+  is_main: boolean;
+  exists: boolean;
+  content: string;
+  entries: AptSourceEntry[];
+}
+
+export interface AptMirrorPreset {
+  id: string;
+  name: string;
+  host: string;
+  description: string;
+  supports_tls: boolean;
+  supports_proxmox?: boolean;
+}
+
+export interface AptDiagnostic {
+  line?: number;
+  severity: "error" | "warning";
+  message: string;
+}
+
+export interface AptSourcesSnapshot {
+  supported: boolean;
+  unsupported_msg?: string;
+  os: AptOSInfo;
+  files: AptSourceFile[];
+  active_mirrors: string[];
+  presets: AptMirrorPreset[];
+}
+
+export interface AptPlannedFileChange {
+  path: string;
+  action: "update" | "create" | "unchanged" | string;
+  before_content: string;
+  after_content: string;
+  changed: boolean;
+  summary?: string;
+}
+
+export interface AptMirrorPlan {
+  changes: AptPlannedFileChange[];
+  warnings?: string[];
+}
+
 export interface MasterEvent {
   type: "node_online" | "node_offline" | "heartbeat" | "host_updated" | "topology_updated";
   node_id?: string;

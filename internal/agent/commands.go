@@ -37,7 +37,7 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	defer stream.Close()
 
 	if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
-		_ = dl.SetDeadline(time.Now().Add(75 * time.Second))
+		_ = dl.SetDeadline(time.Now().Add(130 * time.Second))
 	}
 
 	frame, err := protocol.ReadFrame(stream)
@@ -68,10 +68,13 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	}
 
 	timeout := 15 * time.Second
-	if req.Action == "probe_redfish" || req.Action == "probe_snmp" {
+	switch req.Action {
+	case "probe_redfish", "probe_snmp":
 		timeout = 70 * time.Second
-	} else if req.Action == "dmesg_logs" {
+	case "dmesg_logs":
 		timeout = 30 * time.Second
+	case "apt_update", "apt_mirror_apply", "apt_sources_save":
+		timeout = 120 * time.Second
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -276,6 +279,99 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 		op = strings.ToLower(strings.TrimSpace(op))
 		switch op {
 		case "start", "stop", "restart", "reload", "enable", "disable":
+		case "apt_sources_list":
+			snap := CollectAptSourcesSnapshot(ctx)
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: "已读取节点 APT 软件源配置",
+				Data:   map[string]any{"snapshot": snap},
+			}
+
+		case "apt_sources_save":
+			path, _ := req.Params["path"].(string)
+			content, _ := req.Params["content"].(string)
+			runUpdate, _ := req.Params["run_update"].(bool)
+			rollbackOnErr := true
+			if v, ok := req.Params["rollback_on_error"].(bool); ok {
+				rollbackOnErr = v
+			}
+			res, err := SaveAptSourceFile(ctx, defaultAptEnv(), path, content, runUpdate, rollbackOnErr)
+			if err != nil {
+				return protocol.CommandResponse{OK: false, Error: err.Error(), Data: res}
+			}
+			msg := fmt.Sprintf("已保存 %s", path)
+			if runUpdate {
+				msg = fmt.Sprintf("已保存 %s 并完成 apt-get update", path)
+			}
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: msg,
+				Data:   res,
+			}
+
+		case "apt_sources_delete":
+			path, _ := req.Params["path"].(string)
+			res, err := DeleteAptSourceFile(ctx, defaultAptEnv(), path)
+			if err != nil {
+				return protocol.CommandResponse{OK: false, Error: err.Error()}
+			}
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: fmt.Sprintf("已删除源文件 %s", path),
+				Data:   res,
+			}
+
+		case "apt_mirror_preview":
+			var mirrorReq AptMirrorRequest
+			if rawBytes, err := json.Marshal(req.Params); err == nil {
+				_ = json.Unmarshal(rawBytes, &mirrorReq)
+			}
+			env := defaultAptEnv()
+			snap := collectAptSourcesSnapshotWithEnv(ctx, env)
+			plan, err := BuildMirrorPlan(snap, mirrorReq, env.aptDir)
+			if err != nil {
+				return protocol.CommandResponse{OK: false, Error: err.Error()}
+			}
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: fmt.Sprintf("已生成换源预览（涉及 %d 个文件）", len(plan.Changes)),
+				Data:   map[string]any{"plan": plan},
+			}
+
+		case "apt_mirror_apply":
+			var mirrorReq AptMirrorRequest
+			if rawBytes, err := json.Marshal(req.Params); err == nil {
+				_ = json.Unmarshal(rawBytes, &mirrorReq)
+			}
+			res, err := ApplyMirrorPlan(ctx, defaultAptEnv(), mirrorReq)
+			if err != nil {
+				return protocol.CommandResponse{OK: false, Error: err.Error(), Data: res}
+			}
+			msg := "已应用 APT 镜像源配置"
+			if mirrorReq.RunUpdate {
+				msg = "已应用 APT 镜像源配置并完成 apt-get update"
+			}
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: msg,
+				Data:   res,
+			}
+
+		case "apt_update":
+			out, durationMs, err := RunAptUpdate(ctx)
+			if err != nil {
+				return protocol.CommandResponse{
+					OK:    false,
+					Error: err.Error(),
+					Data:  map[string]any{"command_output": out, "duration_ms": durationMs},
+				}
+			}
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: fmt.Sprintf("apt-get update 执行成功 (耗时 %.1fs)", float64(durationMs)/1000.0),
+				Data:   map[string]any{"command_output": out, "duration_ms": durationMs},
+			}
+
 		default:
 			return protocol.CommandResponse{OK: false, Error: "不支持的服务操作: " + op}
 		}
@@ -394,6 +490,99 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			OK:     true,
 			Output: msg,
 			Data:   res,
+		}
+
+	case "apt_sources_list":
+		snap := CollectAptSourcesSnapshot(ctx)
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: "已读取节点 APT 软件源配置",
+			Data:   map[string]any{"snapshot": snap},
+		}
+
+	case "apt_sources_save":
+		path, _ := req.Params["path"].(string)
+		content, _ := req.Params["content"].(string)
+		runUpdate, _ := req.Params["run_update"].(bool)
+		rollbackOnErr := true
+		if v, ok := req.Params["rollback_on_error"].(bool); ok {
+			rollbackOnErr = v
+		}
+		res, err := SaveAptSourceFile(ctx, defaultAptEnv(), path, content, runUpdate, rollbackOnErr)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error(), Data: res}
+		}
+		msg := fmt.Sprintf("已保存 %s", path)
+		if runUpdate {
+			msg = fmt.Sprintf("已保存 %s 并完成 apt-get update", path)
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: msg,
+			Data:   res,
+		}
+
+	case "apt_sources_delete":
+		path, _ := req.Params["path"].(string)
+		res, err := DeleteAptSourceFile(ctx, defaultAptEnv(), path)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("已删除源文件 %s", path),
+			Data:   res,
+		}
+
+	case "apt_mirror_preview":
+		var mirrorReq AptMirrorRequest
+		if rawBytes, err := json.Marshal(req.Params); err == nil {
+			_ = json.Unmarshal(rawBytes, &mirrorReq)
+		}
+		env := defaultAptEnv()
+		snap := collectAptSourcesSnapshotWithEnv(ctx, env)
+		plan, err := BuildMirrorPlan(snap, mirrorReq, env.aptDir)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("已生成换源预览（涉及 %d 个文件）", len(plan.Changes)),
+			Data:   map[string]any{"plan": plan},
+		}
+
+	case "apt_mirror_apply":
+		var mirrorReq AptMirrorRequest
+		if rawBytes, err := json.Marshal(req.Params); err == nil {
+			_ = json.Unmarshal(rawBytes, &mirrorReq)
+		}
+		res, err := ApplyMirrorPlan(ctx, defaultAptEnv(), mirrorReq)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error(), Data: res}
+		}
+		msg := "已应用 APT 镜像源配置"
+		if mirrorReq.RunUpdate {
+			msg = "已应用 APT 镜像源配置并完成 apt-get update"
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: msg,
+			Data:   res,
+		}
+
+	case "apt_update":
+		out, durationMs, err := RunAptUpdate(ctx)
+		if err != nil {
+			return protocol.CommandResponse{
+				OK:    false,
+				Error: err.Error(),
+				Data:  map[string]any{"command_output": out, "duration_ms": durationMs},
+			}
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("apt-get update 执行成功 (耗时 %.1fs)", float64(durationMs)/1000.0),
+			Data:   map[string]any{"command_output": out, "duration_ms": durationMs},
 		}
 
 	default:

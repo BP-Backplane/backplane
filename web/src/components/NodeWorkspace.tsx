@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Disc3, Lightbulb, RefreshCw, ServerCog, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
+import { NodeAptSourcesView } from "./NodeAptSourcesView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
 import { NodeRaidView } from "./NodeRaidView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
 
-export type NodeTab = "topology" | "sensors" | "raid" | "services" | "kernel";
+export type NodeTab = "topology" | "sensors" | "raid" | "services" | "kernel" | "apt";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -21,7 +22,7 @@ interface NodeWorkspaceProps {
 
 function readTabFromURL(): NodeTab {
   const t = new URLSearchParams(window.location.search).get("tab");
-  if (t === "sensors" || t === "raid" || t === "services" || t === "kernel" || t === "topology") {
+  if (t === "sensors" || t === "raid" || t === "services" || t === "kernel" || t === "apt" || t === "topology") {
     return t;
   }
   return "topology";
@@ -184,6 +185,12 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             badgeTone="amber"
             onClick={() => switchTab("kernel")}
           />
+          <TabButton
+            active={effectiveTab === "apt"}
+            icon={<Package className="h-3.5 w-3.5" />}
+            label="APT 源"
+            onClick={() => switchTab("apt")}
+          />
         </nav>
       </div>
 
@@ -196,6 +203,8 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         <NodeServicesView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
+      ) : effectiveTab === "apt" ? (
+        <NodeAptSourcesView node={node} />
       ) : (
         <HardwareTwinCanvas
           node={node}
