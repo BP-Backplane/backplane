@@ -978,6 +978,9 @@ func (s *FileStore) GetNodeKernelLogs(nodeID string) []protocol.DmesgEntry {
 
 // MergeNodeKernelLogs deduplicates overlapping suffix/prefix lines, appends new entries,
 // and persists the full kernel log archive for nodeID only when entries changed (outside s.mu).
+// Race guard: node existence is re-checked under the second lock, so a DeleteNode that
+// lands between the two locked sections makes this call fail with an unknown-node error
+// instead of writing merged entries back to memory or the kernel_logs file.
 func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.DmesgEntry) ([]protocol.DmesgEntry, error) {
 	s.mu.Lock()
 	if _, ok := s.state.Nodes[nodeID]; !ok {
@@ -1007,6 +1010,12 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 	}
 
 	s.mu.Lock()
+	// Re-check under the lock: a concurrent DeleteNode must not be resurrected
+	// by an in-flight merge writing kernel logs (or the file) back to disk.
+	if _, ok := s.state.Nodes[nodeID]; !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("unknown node %q", nodeID)
+	}
 	if changed || s.kernelLogs[nodeID] == nil {
 		s.kernelLogs[nodeID] = merged
 	}
