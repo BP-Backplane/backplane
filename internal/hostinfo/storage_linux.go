@@ -4,7 +4,9 @@ package hostinfo
 
 import (
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -16,10 +18,31 @@ func collectStorageUsage() (totalBytes, usedBytes uint64, partitions []protocol.
 		return 0, 0, nil
 	}
 	mounts := ParseProcMounts(string(raw))
+	seenRealDev := make(map[string]struct{})
+	seenFSID := make(map[[2]int32]struct{})
 	for _, m := range mounts {
+		realDev := m.Device
+		if strings.HasPrefix(m.Device, "/dev/") {
+			if resolved, err := filepath.EvalSymlinks(m.Device); err == nil {
+				realDev = resolved
+			}
+			if _, dup := seenRealDev[realDev]; dup {
+				continue
+			}
+		}
 		var st syscall.Statfs_t
 		if err := syscall.Statfs(m.MountPoint, &st); err != nil || st.Blocks == 0 || st.Bsize <= 0 {
 			continue
+		}
+		fsid := [2]int32{st.Fsid.X__val[0], st.Fsid.X__val[1]}
+		if fsid != ([2]int32{}) {
+			if _, dup := seenFSID[fsid]; dup {
+				continue
+			}
+			seenFSID[fsid] = struct{}{}
+		}
+		if strings.HasPrefix(m.Device, "/dev/") {
+			seenRealDev[realDev] = struct{}{}
 		}
 		bsize := uint64(st.Bsize)
 		total := st.Blocks * bsize

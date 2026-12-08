@@ -145,7 +145,7 @@ func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.Node
 // BuildNodeGraph constructs a validated single-node hardware and virtualization TopologyGraph.
 func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 	hostKind := graph.KindHost
-	if snap.Host.Virtualization.Platform == "pve" {
+	if snap.Host.Virtualization.Platform == "pve" || snap.Host.Virtualization.Platform == "libvirt" {
 		hostKind = graph.KindHypervisor
 	}
 

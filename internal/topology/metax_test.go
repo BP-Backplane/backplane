@@ -128,3 +128,35 @@ func TestPeerLinksDoNotCrossVendors(t *testing.T) {
 		t.Fatalf("expected a single NVIDIA-only NV2 peer edge, got %+v", peers)
 	}
 }
+
+func TestGPUInterconnectsROCmAndVirtualVGA(t *testing.T) {
+	// MetaXLink MX* and AMD XGMI* links must be preserved alongside NV*/PIX/PXB.
+	mxTopo := `Device link type matrix
+        GPU0    GPU1    GPU2
+GPU0    X       MX4     SYS
+GPU1    MX4     X       XGMI2
+GPU2    SYS     XGMI2   X
+`
+	links := ParseNvidiaTopoMatrix(mxTopo)
+	if len(links) != 2 || links[0].LinkType != "MX4" || links[1].LinkType != "XGMI2" {
+		t.Fatalf("expected MX4 and XGMI2 peer links preserved, got %+v", links)
+	}
+
+	// Virtual hypervisor VGAs must be classified as non-accelerators (isBMCVGA=true).
+	for _, dev := range []PCIDevice{
+		{Class: "0x030000", VendorID: "0x1b36", DeviceID: "0x0100"}, // QXL
+		{Class: "0x030000", VendorID: "0x1af4", DeviceID: "0x1050"}, // Virtio GPU
+		{Class: "0x030000", VendorID: "0x15ad", DeviceID: "0x0405"}, // VMware SVGA II
+	} {
+		accel, vga := IsAcceleratorPCI(dev)
+		if accel || !vga {
+			t.Fatalf("expected virtual VGA excluded from GPUs: %+v -> accel=%v vga=%v", dev, accel, vga)
+		}
+	}
+
+	rocmJSON := []byte(`{"card0":{"PCI Bus":"0000:c1:00.0","Card Series":"AMD Instinct MI250X","Temperature (Sensor edge) (C)":"42.0","Average Graphics Package Power (W)":"110.5","GPU use (%)":"65","VRAM Total Memory (B)":"68719476736","VRAM Total Used Memory (B)":"17179869184"}}`)
+	amd := ParseROCmSMIJSON(rocmJSON)
+	if len(amd) != 1 || amd[0].BDF != "0000:c1:00.0" || amd[0].TempC != 42 || amd[0].PowerW != 110.5 || amd[0].MemTotalMB != 65536 || amd[0].MemUsedMB != 16384 {
+		t.Fatalf("unexpected ROCm parse: %+v", amd)
+	}
+}

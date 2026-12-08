@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,7 +135,8 @@ func collectSCSIHostRAID() []protocol.RAIDArray {
 			sgPath = "/dev/" + sgName
 		}
 
-		if procName == "smartpqi" && sgPath != "" && stateSource == "" {
+		isCISS := procName == "smartpqi" || procName == "hpsa" || procName == "cciss"
+		if isCISS && sgPath != "" && stateSource == "" {
 			if lvState := queryCISSVPDLVStatus(sgPath); lvState != "" {
 				state = lvState
 				stateSource = "controller"
@@ -183,7 +185,7 @@ func collectSCSIHostRAID() []protocol.RAIDArray {
 		if len(vols) == 0 {
 			continue
 		}
-		if vols[0].procName == "smartpqi" {
+		if vols[0].procName == "smartpqi" || vols[0].procName == "hpsa" || vols[0].procName == "cciss" {
 			physDisks := querySmartPQIPhysicalDisks(hostNum)
 			raidMaps := make([]*smartPQIRaidMap, len(vols))
 			for i := range vols {
@@ -649,9 +651,10 @@ func execSGRead(sgPath string, cdb []byte, bufSize int) ([]byte, bool) {
 		uintptr(sgIOCtl),
 		uintptr(unsafe.Pointer(&hdr)),
 	)
-	_ = buf[0]
-	_ = cdb[0]
-	_ = sense[0]
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(cdb)
+	runtime.KeepAlive(sense)
+	runtime.KeepAlive(&hdr)
 	if errno != 0 || hdr.Status != 0 || hdr.HostStatus != 0 {
 		return nil, false
 	}

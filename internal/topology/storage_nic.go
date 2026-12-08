@@ -64,7 +64,7 @@ func ParseLSBLK(rawJSON string) []DiskDevice {
 	}
 	var out []DiskDevice
 	for _, dev := range parsed.BlockDevices {
-		if dev.Type != "disk" {
+		if dev.Type != "disk" || isVirtualBlockName(dev.Name) {
 			continue
 		}
 		out = append(out, DiskDevice{
@@ -76,6 +76,16 @@ func ParseLSBLK(rawJSON string) []DiskDevice {
 		})
 	}
 	return out
+}
+
+func isVirtualBlockName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"zram", "nbd", "rbd", "loop", "sr", "fd", "drbd", "dm-"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // CollectPhysicalNICs inspects /sys/class/net for PCI-backed or physical Ethernet interfaces.

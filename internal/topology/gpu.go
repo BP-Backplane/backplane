@@ -1,8 +1,11 @@
 package topology
 
 import (
+	"encoding/json"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +54,21 @@ func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink,
 		metrics = append(metrics, mxMetrics...)
 		links = append(links, mxLinks...)
 	}
+
+	if amdMetrics, amdLinks := collectAMDGPU(); len(amdMetrics) > 0 {
+		metrics = append(metrics, amdMetrics...)
+		links = append(links, amdLinks...)
+	}
+
+	// Generic Linux /sys/class/drm fallback for discrete accelerators not already covered by a vendor CLI
+	// (e.g. Intel Arc/Max/Gaudi, Hygon DCU, Cambricon, or AMD GPUs without rocm-smi).
+	seenBDFs := make(map[string]bool, len(metrics))
+	for _, m := range metrics {
+		if m.BDF != "" {
+			seenBDFs[graph.NormalizeBDF(m.BDF)] = true
+		}
+	}
+	metrics = append(metrics, collectDRMGPUFallback(seenBDFs)...)
 
 	alerts = collectGPUKernelAlerts()
 	return metrics, links, alerts
@@ -236,10 +254,14 @@ func ParseNvidiaTopoMatrix(output string) []GPUTopoLink {
 }
 
 func isInterestingPeerLink(linkType string) bool {
-	if strings.HasPrefix(linkType, "NV") {
+	u := strings.ToUpper(strings.TrimSpace(linkType))
+	if strings.HasPrefix(u, "NV") ||
+		strings.HasPrefix(u, "MX") ||
+		strings.HasPrefix(u, "XGMI") ||
+		strings.HasPrefix(u, "HCCS") {
 		return true
 	}
-	switch linkType {
+	switch u {
 	case "PIX", "PXB":
 		return true
 	default:
@@ -248,14 +270,23 @@ func isInterestingPeerLink(linkType string) bool {
 }
 
 // IsAcceleratorPCI checks whether a PCI device is a discrete GPU or compute accelerator,
-// filtering out onboard BMC VGA controllers (ASPEED 0x1a03, Matrox 0x102b, Huawei Hi171x 0x19e5:0x1711).
+// filtering out onboard BMC VGA controllers and virtualized VM display adapters (QXL/Virtio/VMware/Bochs).
 func IsAcceleratorPCI(dev PCIDevice) (isAccel bool, isBMCVGA bool) {
 	cls := strings.ToLower(dev.Class)
 	vendor := strings.ToLower(dev.VendorID)
 	device := strings.ToLower(dev.DeviceID)
 
-	// Onboard server BMC VGA adapters
-	if vendor == "0x1a03" || vendor == "0x102b" || (vendor == "0x19e5" && device == "0x1711") {
+	// Onboard server BMC & hypervisor virtual VGA adapters
+	if vendor == "0x1a03" || // ASPEED BMC
+		vendor == "0x102b" || // Matrox BMC
+		vendor == "0x1013" || // Cirrus Logic emulated VGA
+		vendor == "0x126f" || // Silicon Motion BMC
+		(vendor == "0x19e5" && device == "0x1711") || // Huawei Hi171x BMC
+		(vendor == "0x1af4" && (device == "0x1050" || device == "0x1040")) || // Virtio GPU
+		(vendor == "0x1b36" && device == "0x0100") || // Red Hat QXL
+		(vendor == "0x15ad" && device == "0x0405") || // VMware SVGA II
+		(vendor == "0x1234" && device == "0x1111") || // QEMU Bochs VGA
+		(vendor == "0x1414" && device == "0x5353") { // Hyper-V Synthetic Video
 		return false, true
 	}
 	// Class 0x03* (Display / VGA / 3D) or Class 0x12* (Processing accelerators e.g. Ascend NPU)
@@ -263,6 +294,187 @@ func IsAcceleratorPCI(dev PCIDevice) (isAccel bool, isBMCVGA bool) {
 		return true, false
 	}
 	return false, false
+}
+
+func collectAMDGPU() ([]protocol.GPUDynamicMetric, []GPUTopoLink) {
+	if _, err := exec.LookPath("rocm-smi"); err != nil {
+		return nil, nil
+	}
+	out, err := runCmdWithTimeout(8*time.Second, "rocm-smi", "--showid", "--showbus", "--showtemp", "--showpower", "--showuse", "--showmeminfo", "vram", "--json")
+	if err != nil || len(out) == 0 {
+		return nil, nil
+	}
+	metrics := ParseROCmSMIJSON(out)
+	return tagVendor(metrics, "amd"), nil
+}
+
+// ParseROCmSMIJSON parses `rocm-smi ... --json` per-card dictionary output into GPUDynamicMetric records.
+func ParseROCmSMIJSON(raw []byte) []protocol.GPUDynamicMetric {
+	start := strings.IndexByte(string(raw), '{')
+	if start < 0 {
+		return nil
+	}
+	var root map[string]map[string]any
+	if err := json.Unmarshal(raw[start:], &root); err != nil {
+		return nil
+	}
+	var metrics []protocol.GPUDynamicMetric
+	for cardKey, fields := range root {
+		if !strings.HasPrefix(strings.ToLower(cardKey), "card") {
+			continue
+		}
+		idx, _ := strconv.Atoi(strings.TrimPrefix(strings.ToLower(cardKey), "card"))
+		bdf := ""
+		name := "AMD Instinct / Radeon"
+		var tempC, powerW, utilGPU float64
+		var vramUsed, vramTotal uint64
+		for k, v := range fields {
+			lk := strings.ToLower(k)
+			sv := strings.TrimSpace(asString(v))
+			switch {
+			case strings.Contains(lk, "pci bus"):
+				bdf = graph.NormalizeBDF(sv)
+			case strings.Contains(lk, "card series") || strings.Contains(lk, "card model"):
+				if sv != "" && !strings.EqualFold(sv, "N/A") {
+					name = sv
+				}
+			case strings.Contains(lk, "temperature (sensor edge)") || (tempC == 0 && strings.Contains(lk, "temperature")):
+				if val := parseFloatSafe(sv); val > 0 {
+					tempC = val
+				}
+			case strings.Contains(lk, "average graphics package power") || strings.Contains(lk, "current socket graphics package power"):
+				if val := parseFloatSafe(sv); val > 0 {
+					powerW = val
+				}
+			case strings.Contains(lk, "gpu use"):
+				utilGPU = parseFloatSafe(strings.TrimSuffix(sv, "%"))
+			case strings.Contains(lk, "vram total used memory"):
+				vramUsed = parseUintSafe(sv) / (1024 * 1024)
+			case strings.Contains(lk, "vram total memory"):
+				vramTotal = parseUintSafe(sv) / (1024 * 1024)
+			}
+		}
+		var utilMem float64
+		if vramTotal > 0 {
+			utilMem = float64(vramUsed) * 100 / float64(vramTotal)
+		}
+		metrics = append(metrics, protocol.GPUDynamicMetric{
+			Index:      idx,
+			BDF:        bdf,
+			Name:       name,
+			UtilGPU:    utilGPU,
+			UtilMem:    utilMem,
+			MemUsedMB:  vramUsed,
+			MemTotalMB: vramTotal,
+			TempC:      tempC,
+			PowerW:     powerW,
+		})
+	}
+	sort.Slice(metrics, func(i, j int) bool { return metrics[i].Index < metrics[j].Index })
+	return metrics
+}
+
+func asString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return strconv.FormatFloat(asFloat(v), 'f', -1, 64)
+}
+
+func asFloat(v any) float64 {
+	if f, ok := v.(float64); ok {
+		return f
+	}
+	return 0
+}
+
+func collectDRMGPUFallback(seenBDFs map[string]bool) []protocol.GPUDynamicMetric {
+	cards, err := filepath.Glob("/sys/class/drm/card[0-9]*")
+	if err != nil || len(cards) == 0 {
+		return nil
+	}
+	sort.Strings(cards)
+	var out []protocol.GPUDynamicMetric
+	for _, cardPath := range cards {
+		base := filepath.Base(cardPath)
+		if strings.Contains(base, "-") {
+			continue // skip card0-VGA-1 connector symlinks
+		}
+		devDir, err := filepath.EvalSymlinks(filepath.Join(cardPath, "device"))
+		if err != nil {
+			continue
+		}
+		bdf := graph.NormalizeBDF(filepath.Base(devDir))
+		if bdf == "" || seenBDFs[bdf] {
+			continue
+		}
+		pciDev := PCIDevice{
+			BDF:      bdf,
+			Class:    readTrimmed(filepath.Join(devDir, "class")),
+			VendorID: readTrimmed(filepath.Join(devDir, "vendor")),
+			DeviceID: readTrimmed(filepath.Join(devDir, "device")),
+		}
+		isAccel, isBMC := IsAcceleratorPCI(pciDev)
+		if !isAccel || isBMC {
+			continue
+		}
+		idx, _ := strconv.Atoi(strings.TrimPrefix(base, "card"))
+		var memUsedMB, memTotalMB uint64
+		if tot, err := strconv.ParseUint(readTrimmed(filepath.Join(devDir, "mem_info_vram_total")), 10, 64); err == nil {
+			memTotalMB = tot / (1024 * 1024)
+		}
+		if used, err := strconv.ParseUint(readTrimmed(filepath.Join(devDir, "mem_info_vram_used")), 10, 64); err == nil {
+			memUsedMB = used / (1024 * 1024)
+		}
+		var tempC float64
+		if hwmons, _ := filepath.Glob(filepath.Join(devDir, "hwmon/hwmon*/temp1_input")); len(hwmons) > 0 {
+			if milli, err := strconv.Atoi(readTrimmed(hwmons[0])); err == nil && milli > 0 {
+				tempC = float64(milli) / 1000.0
+			}
+		}
+		var powerW float64
+		if pwrs, _ := filepath.Glob(filepath.Join(devDir, "hwmon/hwmon*/power1_average")); len(pwrs) > 0 {
+			if microwatt, err := strconv.ParseFloat(readTrimmed(pwrs[0]), 64); err == nil && microwatt > 0 {
+				powerW = microwatt / 1e6
+			}
+		}
+		// Only emit if we actually read at least one hardware telemetry counter (VRAM, temp, or power).
+		if memTotalMB == 0 && tempC == 0 && powerW == 0 {
+			continue
+		}
+		seenBDFs[bdf] = true
+		out = append(out, protocol.GPUDynamicMetric{
+			Index:      idx,
+			BDF:        bdf,
+			Vendor:     pciVendorShortName(pciDev.VendorID),
+			MemUsedMB:  memUsedMB,
+			MemTotalMB: memTotalMB,
+			TempC:      tempC,
+			PowerW:     powerW,
+		})
+	}
+	return out
+}
+
+func pciVendorShortName(vendorHex string) string {
+	switch strings.ToLower(vendorHex) {
+	case "0x10de":
+		return "nvidia"
+	case "0x1002":
+		return "amd"
+	case "0x8086":
+		return "intel"
+	case "0x9999":
+		return "metax"
+	case "0x19e5":
+		return "huawei"
+	case "0x1d94":
+		return "hygon"
+	case "0xcabc":
+		return "cambricon"
+	default:
+		return "drm"
+	}
 }
 
 func collectGPUKernelAlerts() []string {

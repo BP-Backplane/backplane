@@ -5,6 +5,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,14 +55,15 @@ var (
 // CollectSummary gathers static and baseline dynamic host attributes.
 func CollectSummary() protocol.HostSummary {
 	hostname, _ := os.Hostname()
-	primaryIPs, tunnelIPs := collectIPv4s()
+	primaryIPs, primaryCIDRs, tunnelIPs := collectNetworkAddrs()
 	summary := protocol.HostSummary{
-		Hostname:   hostname,
-		OS:         runtime.GOOS,
-		Arch:       runtime.GOARCH,
-		CPUCores:   runtime.NumCPU(),
-		PrimaryIPs: primaryIPs,
-		TunnelIPs:  tunnelIPs,
+		Hostname:     hostname,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		CPUCores:     runtime.NumCPU(),
+		PrimaryIPs:   primaryIPs,
+		PrimaryCIDRs: primaryCIDRs,
+		TunnelIPs:    tunnelIPs,
 	}
 
 	if runtime.GOOS != "linux" {
@@ -168,6 +170,9 @@ func detectCPUModelFallback() string {
 			}
 		}
 	}
+	if model := strings.TrimRight(readTrimmed("/proc/device-tree/model"), "\x00 \r\n"); model != "" {
+		return model
+	}
 	return ""
 }
 
@@ -248,6 +253,30 @@ func detectVirtualization() protocol.VirtPlatformInfo {
 		}
 		return protocol.VirtPlatformInfo{Platform: "pve", Version: ver}
 	}
+	if _, err := exec.LookPath("virsh"); err == nil {
+		if out, err := runHostCmd(3*time.Second, "virsh", "version", "--daemon"); err == nil {
+			ver := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+			return protocol.VirtPlatformInfo{Platform: "libvirt", Version: ver}
+		}
+		if _, err := os.Stat("/var/run/libvirt/libvirt-sock"); err == nil {
+			return protocol.VirtPlatformInfo{Platform: "libvirt"}
+		}
+	}
+	if _, err := exec.LookPath("docker"); err == nil {
+		if out, err := runHostCmd(3*time.Second, "docker", "version", "--format", "{{.Server.Version}}"); err == nil {
+			return protocol.VirtPlatformInfo{Platform: "docker", Version: strings.TrimSpace(string(out))}
+		}
+	}
+	if _, err := exec.LookPath("podman"); err == nil {
+		if out, err := runHostCmd(3*time.Second, "podman", "version", "--format", "{{.Version}}"); err == nil {
+			return protocol.VirtPlatformInfo{Platform: "podman", Version: strings.TrimSpace(string(out))}
+		}
+	}
+	if _, err := exec.LookPath("ctr"); err == nil {
+		if _, err := os.Stat("/run/containerd/containerd.sock"); err == nil {
+			return protocol.VirtPlatformInfo{Platform: "containerd"}
+		}
+	}
 	return protocol.VirtPlatformInfo{Platform: "none"}
 }
 
@@ -259,10 +288,10 @@ func readTrimmed(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func collectIPv4s() (primaryIPs, tunnelIPs []string) {
+func collectNetworkAddrs() (primaryIPs, primaryCIDRs, tunnelIPs []string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	for _, iface := range ifaces {
@@ -281,22 +310,42 @@ func collectIPv4s() (primaryIPs, tunnelIPs []string) {
 			if !ok {
 				continue
 			}
-			v4 := ipNet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			ones, bits := ipNet.Mask.Size()
+			if bits == 0 {
 				continue
 			}
-			if isTunnelInterface(iface.Name) || isBenchmarkNet(v4) {
-				tunnelIPs = append(tunnelIPs, v4.String())
-			} else {
-				primaryIPs = append(primaryIPs, v4.String())
+			if v4 := ipNet.IP.To4(); v4 != nil {
+				if v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+					continue
+				}
+				if isTunnelInterface(iface.Name) || isBenchmarkNet(v4) {
+					tunnelIPs = append(tunnelIPs, v4.String())
+				} else {
+					primaryIPs = append(primaryIPs, v4.String())
+					if addr4, err := netip.ParseAddr(v4.String()); err == nil {
+						primaryCIDRs = append(primaryCIDRs, netip.PrefixFrom(addr4, ones).String())
+					}
+				}
+				continue
+			}
+			// Global-unicast IPv6 addresses
+			if len(ipNet.IP) == net.IPv6len && !ipNet.IP.IsLoopback() && !ipNet.IP.IsLinkLocalUnicast() && !ipNet.IP.IsLinkLocalMulticast() {
+				if addr6, ok := netip.AddrFromSlice(ipNet.IP); ok {
+					cidr := netip.PrefixFrom(addr6.Unmap(), ones).String()
+					if isTunnelInterface(iface.Name) {
+						tunnelIPs = append(tunnelIPs, addr6.String())
+					} else {
+						primaryCIDRs = append(primaryCIDRs, cidr)
+					}
+				}
 			}
 		}
 	}
-	return primaryIPs, tunnelIPs
+	return primaryIPs, primaryCIDRs, tunnelIPs
 }
 
 func isIgnoredInterface(name string) bool {
-	prefixes := []string{"docker", "veth", "tap", "fwbr", "fwpr", "fwln", "vxlan"}
+	prefixes := []string{"docker", "veth", "tap", "fwbr", "fwpr", "fwln", "vxlan", "virbr", "cni", "flannel", "cali", "weave", "podman", "kube"}
 	for _, p := range prefixes {
 		if strings.HasPrefix(name, p) {
 			return true

@@ -83,6 +83,7 @@ type HostSummary struct {
 	Virtualization    VirtPlatformInfo   `json:"virtualization,omitempty"`
 	BMC               BMCInfo            `json:"bmc,omitempty"`
 	PrimaryIPs        []string           `json:"primary_ips,omitempty"`
+	PrimaryCIDRs      []string           `json:"primary_cidrs,omitempty"`
 	TunnelIPs         []string           `json:"tunnel_ips,omitempty"`
 }
 

@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -628,9 +629,13 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		for _, ip := range n.Host.PrimaryIPs {
 			managedIPs[ip] = n.ID
 		}
+		for _, pfx := range parseHostCIDRs(n.Host) {
+			managedIPs[pfx.Addr().String()] = n.ID
+		}
 	}
 
 	subnetHosts := make(map[string][]string)
+	subnetPrefixes := make(map[string]netip.Prefix)
 	type discoveredEntry struct {
 		ip            string
 		mac           string
@@ -646,7 +651,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 
 	for _, n := range nodes {
 		kind := graph.KindHost
-		if n.Host.Virtualization.Platform == "pve" {
+		if n.Host.Virtualization.Platform == "pve" || n.Host.Virtualization.Platform == "libvirt" {
 			kind = graph.KindHypervisor
 		}
 		addNode(graph.Node{
@@ -655,18 +660,25 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 			Name:   n.Host.Hostname,
 			Status: n.Status,
 			Metadata: map[string]any{
-				"os":        n.Host.OSPretty,
-				"arch":      n.Host.Arch,
+				"os":    n.Host.OSPretty,
+				"arch":  n.Host.Arch,
 				"cpu_cores": n.Host.CPUCores,
-				"dmi":       n.Host.DMI,
-				"ips":       n.Host.PrimaryIPs,
+				"dmi":   n.Host.DMI,
+				"ips":   n.Host.PrimaryIPs,
+				"cidrs": n.Host.PrimaryCIDRs,
 			},
 		})
 
-		for _, ip := range n.Host.PrimaryIPs {
-			if prefix := ipv4Slash24(ip); prefix != "" {
-				subnetHosts[prefix] = append(subnetHosts[prefix], n.ID)
+		seenNodeSubnets := make(map[string]struct{})
+		for _, pfx := range parseHostCIDRs(n.Host) {
+			netPfx := pfx.Masked()
+			cidrStr := netPfx.String()
+			if _, dup := seenNodeSubnets[cidrStr]; dup {
+				continue
 			}
+			seenNodeSubnets[cidrStr] = struct{}{}
+			subnetHosts[cidrStr] = append(subnetHosts[cidrStr], n.ID)
+			subnetPrefixes[cidrStr] = netPfx
 		}
 
 		if rep, ok := s.store.GetTopologyReport(n.ID); ok {
@@ -774,19 +786,19 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Emit shared L2/L3 subnet hubs when >=2 hosts share a /24 or discovered neighbors exist.
-	for prefix, hostIDs := range subnetHosts {
+	// Emit shared L2/L3 subnet hubs using real CIDR prefixes when >=2 hosts share a subnet.
+	for cidrStr, hostIDs := range subnetHosts {
 		if len(hostIDs) < 2 {
 			continue
 		}
-		hubID := "subnet:" + prefix
+		hubID := "subnet:" + cidrStr
 		addNode(graph.Node{
 			ID:     hubID,
 			Kind:   graph.KindVirtualHub,
-			Name:   prefix + ".0/24",
+			Name:   cidrStr,
 			Status: graph.StatusOnline,
 			Metadata: map[string]any{
-				"cidr":       prefix + ".0/24",
+				"cidr":       cidrStr,
 				"host_count": len(hostIDs),
 			},
 		})
@@ -796,7 +808,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				From:     hid,
 				To:       hubID,
 				Relation: graph.RelConnectsTo,
-				Metadata: map[string]any{"cidr": prefix + ".0/24"},
+				Metadata: map[string]any{"cidr": cidrStr},
 			})
 		}
 	}
@@ -838,16 +850,22 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		if discCount >= 24 {
 			break
 		}
-		prefix := ipv4Slash24(ip)
-		hubID := "subnet:" + prefix
+		// Match discovered IP against known host CIDRs (longest prefix first) before falling back to /24.
+		cidrStr := longestPrefixMatchCIDR(ip, subnetPrefixes)
+		if cidrStr == "" {
+			if p := ipv4Slash24(ip); p != "" {
+				cidrStr = p + ".0/24"
+			}
+		}
+		hubID := "subnet:" + cidrStr
 		if _, hasHub := seenNodeIDs[hubID]; !hasHub {
 			addNode(graph.Node{
 				ID:     hubID,
 				Kind:   graph.KindVirtualHub,
-				Name:   prefix + ".0/24",
+				Name:   cidrStr,
 				Status: graph.StatusOnline,
 				Metadata: map[string]any{
-					"cidr":       prefix + ".0/24",
+					"cidr":       cidrStr,
 					"discovered": true,
 				},
 			})
@@ -859,7 +877,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 							From:     n.ID,
 							To:       hubID,
 							Relation: graph.RelConnectsTo,
-							Metadata: map[string]any{"cidr": prefix + ".0/24"},
+							Metadata: map[string]any{"cidr": cidrStr},
 						})
 					}
 				}
@@ -874,15 +892,22 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		nodeKind := graph.KindHost
 		nodeID := "unmanaged:" + ip
 		nodeStatus := graph.StatusUnknown
+		s.applianceMu.RLock()
+		cached, hasTelemetry := s.applianceCache[ip]
+		s.applianceMu.RUnlock()
 		switch ent.role {
 		case "ROUTER":
 			nodeKind = graph.KindRouter
 			nodeID = "router:" + ip
-			nodeStatus = graph.StatusOnline
+			if ent.isGateway || hasTelemetry {
+				nodeStatus = graph.StatusOnline
+			}
 		case "SWITCH":
 			nodeKind = graph.KindSwitch
 			nodeID = "switch:arp:" + ip
-			nodeStatus = graph.StatusOnline
+			if hasTelemetry {
+				nodeStatus = graph.StatusOnline
+			}
 		}
 
 		meta := map[string]any{
@@ -897,11 +922,9 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 			"mac":            ent.mac,
 			"seen_by":        seenList,
 		}
-		s.applianceMu.RLock()
-		if cached, ok := s.applianceCache[ip]; ok {
+		if hasTelemetry {
 			meta["appliance_telemetry"] = cached
 		}
-		s.applianceMu.RUnlock()
 
 		addNode(graph.Node{
 			ID:       nodeID,
@@ -920,6 +943,53 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, topo)
+}
+
+func parseHostCIDRs(host protocol.HostSummary) []netip.Prefix {
+	var out []netip.Prefix
+	seen := make(map[netip.Prefix]bool)
+	for _, raw := range host.PrimaryCIDRs {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || pfx.Addr().IsLoopback() || pfx.Addr().IsLinkLocalUnicast() {
+			continue
+		}
+		if !seen[pfx] {
+			seen[pfx] = true
+			out = append(out, pfx)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	// Backwards-compatible fallback for older agents that only send primary_ips.
+	for _, raw := range host.PrimaryIPs {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || !addr.Is4() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+			continue
+		}
+		pfx := netip.PrefixFrom(addr, 24)
+		if !seen[pfx] {
+			seen[pfx] = true
+			out = append(out, pfx)
+		}
+	}
+	return out
+}
+
+func longestPrefixMatchCIDR(ipStr string, known map[string]netip.Prefix) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return ""
+	}
+	bestStr := ""
+	bestBits := -1
+	for cidrStr, pfx := range known {
+		if pfx.Contains(addr) && pfx.Bits() > bestBits {
+			bestBits = pfx.Bits()
+			bestStr = cidrStr
+		}
+	}
+	return bestStr
 }
 
 func ipv4Slash24(ip string) string {
@@ -1118,11 +1188,27 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) selectProxyForTarget(targetIP string) string {
 	nodes := s.store.ListNodes()
-	// 1. Prefer an online node that observed targetIP in its ARP table
+	liveOnline := make([]NodeRecord, 0, len(nodes))
 	for _, n := range nodes {
-		if n.Status != graph.StatusOnline {
-			continue
+		if n.Status == graph.StatusOnline && s.hub.HasSession(n.ID) {
+			liveOnline = append(liveOnline, n)
 		}
+	}
+	if len(liveOnline) == 0 {
+		// Fall back to StatusOnline if Hub has no live sessions tracked (e.g. unit tests with mocked Hub).
+		for _, n := range nodes {
+			if n.Status == graph.StatusOnline {
+				liveOnline = append(liveOnline, n)
+			}
+		}
+	}
+	if len(liveOnline) == 0 {
+		return ""
+	}
+	sort.Slice(liveOnline, func(i, j int) bool { return liveOnline[i].ID < liveOnline[j].ID })
+
+	// 1. Prefer an active node that observed targetIP in its ARP table.
+	for _, n := range liveOnline {
 		if rep, ok := s.store.GetTopologyReport(n.ID); ok {
 			for _, subNode := range rep.Graph.Nodes {
 				if subNode.ID != n.ID || subNode.Metadata == nil {
@@ -1138,13 +1224,26 @@ func (s *Server) selectProxyForTarget(targetIP string) string {
 			}
 		}
 	}
-	// 2. Fallback to any online node
-	for _, n := range nodes {
-		if n.Status == graph.StatusOnline {
-			return n.ID
+
+	// 2. Next, prefer an active node on a matching CIDR subnet (longest prefix first).
+	if targetAddr, err := netip.ParseAddr(strings.TrimSpace(targetIP)); err == nil {
+		bestID := ""
+		bestBits := -1
+		for _, n := range liveOnline {
+			for _, pfx := range parseHostCIDRs(n.Host) {
+				if pfx.Contains(targetAddr) && pfx.Bits() > bestBits {
+					bestBits = pfx.Bits()
+					bestID = n.ID
+				}
+			}
+		}
+		if bestID != "" {
+			return bestID
 		}
 	}
-	return ""
+
+	// 3. Deterministic fallback to first active node.
+	return liveOnline[0].ID
 }
 
 // BmcDeviceRecord combines auto-discovered BMC ARP/port metadata with cached Redfish telemetry, credential status, and owning host mapping.

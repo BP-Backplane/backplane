@@ -139,8 +139,8 @@ func probeLocalIPMI() (protocol.BMCInfo, bool) {
 	mcOut, err := exec.CommandContext(ctxMC, "ipmitool", "mc", "info").CombinedOutput()
 	mcOK := err == nil && strings.Contains(string(mcOut), "Device ID")
 
-	// Try default channel, plus common dedicated/shared channels (1, 8, 2).
-	for _, ch := range []int{0, 1, 8, 2} {
+	// Try default channel, plus common dedicated/shared channels (1, 8, 2, 3).
+	for _, ch := range []int{0, 1, 8, 2, 3} {
 		args := []string{"lan", "print"}
 		if ch > 0 {
 			args = append(args, strconv.Itoa(ch))

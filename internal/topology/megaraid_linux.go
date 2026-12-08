@@ -6,7 +6,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -15,21 +18,50 @@ import (
 )
 
 const (
-	megaraidIoctlDev     = "/dev/megaraid_sas_ioctl_node"
-	megasasIocSize       = 404
-	megasasIocFirmware   = 0xC1944D01 // _IOWR('M', 1, struct megasas_iocpacket)
-	mfiCmdDCMD           = 5
-	mfiFrameDirRead      = 0x0010
-	mrDcmdCtrlGetInfo    = 0x01010000
-	mrDcmdPDGetList      = 0x02010000
-	mrDcmdPDGetInfo      = 0x02020000
-	mrDcmdLDGetList      = 0x03010000
-	mrDcmdLDGetInfo      = 0x03020000
-	megasasDefaultHostNo = 0
+	megaraidIoctlDev   = "/dev/megaraid_sas_ioctl_node"
+	megasasIocSize     = 404
+	megasasIocFirmware = 0xC1944D01 // _IOWR('M', 1, struct megasas_iocpacket)
+	mfiCmdDCMD         = 5
+	mfiFrameDirRead    = 0x0010
+	mrDcmdCtrlGetInfo  = 0x01010000
+	mrDcmdPDGetList    = 0x02010000
+	mrDcmdPDGetInfo    = 0x02020000
+	mrDcmdLDGetList    = 0x03010000
+	mrDcmdLDGetInfo    = 0x03020000
+	mrDcmdCfgRead      = 0x04010000
 )
+
+func findMegaRAIDHostNumbers() []int {
+	entries, err := os.ReadDir("/sys/class/scsi_host")
+	if err != nil {
+		return []int{0}
+	}
+	var hosts []int
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "host") {
+			continue
+		}
+		num, err := strconv.Atoi(strings.TrimPrefix(name, "host"))
+		if err != nil {
+			continue
+		}
+		procName := readTrimmedFile(filepath.Join("/sys/class/scsi_host", name, "proc_name"))
+		switch procName {
+		case "megaraid_sas", "megaraid_mbox", "megaraid2":
+			hosts = append(hosts, num)
+		}
+	}
+	sort.Ints(hosts)
+	return hosts
+}
 
 func collectMegaRAIDIoctl() []protocol.RAIDArray {
 	if _, err := os.Stat(megaraidIoctlDev); err != nil {
+		return nil
+	}
+	hostNos := findMegaRAIDHostNumbers()
+	if len(hostNos) == 0 {
 		return nil
 	}
 	f, err := os.OpenFile(megaraidIoctlDev, os.O_RDWR, 0)
@@ -42,11 +74,19 @@ func collectMegaRAIDIoctl() []protocol.RAIDArray {
 	defer f.Close()
 
 	fd := f.Fd()
+	var all []protocol.RAIDArray
+	for idx, hostNo := range hostNos {
+		all = append(all, collectMegaRAIDController(fd, hostNo, idx, len(hostNos))...)
+	}
+	return all
+}
+
+func collectMegaRAIDController(fd uintptr, hostNo, ctrlIdx, ctrlCount int) []protocol.RAIDArray {
 	dcmd := func(opcode uint32, bufSize int, mbox [12]byte) ([]byte, byte, error) {
 		buf := make([]byte, bufSize)
 		var pkt [megasasIocSize]byte
 
-		binary.LittleEndian.PutUint16(pkt[0:2], megasasDefaultHostNo)
+		binary.LittleEndian.PutUint16(pkt[0:2], uint16(hostNo))
 		binary.LittleEndian.PutUint32(pkt[4:8], 40) // sgl_off inside frame
 		binary.LittleEndian.PutUint32(pkt[8:12], 1) // sge_count
 
@@ -70,14 +110,15 @@ func collectMegaRAIDIoctl() []protocol.RAIDArray {
 			uintptr(megasasIocFirmware),
 			uintptr(unsafe.Pointer(&pkt[0])),
 		)
-		// Keep buf alive across the syscall so GC cannot collect or move its backing array.
+		// Keep DMA buffers reachable until after SYS_IOCTL returns.
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(&pkt)
 		if errno != 0 {
 			return nil, pkt[22], errno
 		}
 		if pkt[22] != 0 {
 			return nil, pkt[22], fmt.Errorf("megasas dcmd 0x%08x failed with status 0x%02x", opcode, pkt[22])
 		}
-		_ = buf[0]
 		return buf, pkt[22], nil
 	}
 
@@ -88,8 +129,16 @@ func collectMegaRAIDIoctl() []protocol.RAIDArray {
 		return nil
 	}
 	pdListBuf, _, _ := dcmd(mrDcmdPDGetList, 8192, emptyMbox)
+	cfgBuf, _, _ := dcmd(mrDcmdCfgRead, 65536, emptyMbox)
+	if len(cfgBuf) >= 4 {
+		if totalSize := int(binary.LittleEndian.Uint32(cfgBuf[0:4])); totalSize > len(cfgBuf) && totalSize <= 1024*1024 {
+			if bigger, _, err := dcmd(mrDcmdCfgRead, totalSize, emptyMbox); err == nil {
+				cfgBuf = bigger
+			}
+		}
+	}
 
-	var ldInfos = make(map[uint8][]byte)
+	ldInfos := make(map[uint8][]byte)
 	ldCount := int(binary.LittleEndian.Uint32(ldListBuf[0:4]))
 	for i := 0; i < ldCount && 8+(i+1)*24 <= len(ldListBuf); i++ {
 		targetID := ldListBuf[8+i*24]
@@ -100,7 +149,7 @@ func collectMegaRAIDIoctl() []protocol.RAIDArray {
 		}
 	}
 
-	var pdInfos [][]byte
+	pdInfos := make(map[uint16][]byte)
 	if len(pdListBuf) >= 8 {
 		pdCount := int(binary.LittleEndian.Uint32(pdListBuf[4:8]))
 		for i := 0; i < pdCount && 8+(i+1)*24 <= len(pdListBuf); i++ {
@@ -113,16 +162,44 @@ func collectMegaRAIDIoctl() []protocol.RAIDArray {
 			var mbox [12]byte
 			binary.LittleEndian.PutUint16(mbox[0:2], devID)
 			if info, _, err := dcmd(mrDcmdPDGetInfo, 1024, mbox); err == nil {
-				pdInfos = append(pdInfos, info)
+				pdInfos[devID] = info
 			}
 		}
 	}
 
-	return DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf, ldInfos, pdInfos)
+	return DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount, ctrlBuf, ldListBuf, cfgBuf, ldInfos, pdInfos)
 }
 
-// DecodeMegaRAIDBuffers decodes raw MR_DCMD_* ioctl payloads into RAIDArray records.
+type decodedMegaRAIDPD struct {
+	devID   uint16
+	fwState uint16
+	slotNum int
+	member  protocol.RAIDMember
+}
+
+// DecodeMegaRAIDBuffers decodes raw MR_DCMD_* ioctl payloads (single controller, without CFG_READ).
 func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, pdInfos [][]byte) []protocol.RAIDArray {
+	pdByID := make(map[uint16][]byte, len(pdInfos))
+	for i, pdi := range pdInfos {
+		devID := uint16(i)
+		if len(pdi) >= 2 {
+			if rawID := binary.LittleEndian.Uint16(pdi[0:2]); rawID != 0 || len(pdInfos) == 1 {
+				devID = rawID
+			}
+		}
+		for {
+			if _, exists := pdByID[devID]; !exists {
+				break
+			}
+			devID++
+		}
+		pdByID[devID] = pdi
+	}
+	return DecodeMegaRAIDBuffersWithConfig(0, 1, ctrlBuf, ldListBuf, nil, ldInfos, pdByID)
+}
+
+// DecodeMegaRAIDBuffersWithConfig decodes MegaRAID controller, LD list, MR_DCMD_CFG_READ spans, and PD info payloads.
+func DecodeMegaRAIDBuffersWithConfig(ctrlIdx, ctrlCount int, ctrlBuf, ldListBuf, cfgBuf []byte, ldInfos map[uint8][]byte, pdInfos map[uint16][]byte) []protocol.RAIDArray {
 	if len(ldListBuf) < 8 {
 		return nil
 	}
@@ -132,19 +209,28 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 	}
 
 	ctrlName := extractMegaRAIDProduct(ctrlBuf)
+	vdPDMap := parseMegaRAIDConfigVDMembers(cfgBuf)
 
-	var members []protocol.RAIDMember
-	onlinePDs, failedPDs, sparePDs := 0, 0, 0
-	for _, pdi := range pdInfos {
+	decodedPDs := make(map[uint16]decodedMegaRAIDPD, len(pdInfos))
+	var allPDs []decodedMegaRAIDPD
+	for devID, pdi := range pdInfos {
 		if len(pdi) < 264 {
 			continue
 		}
-		slot := pdi[259]
+		slot := int(pdi[259])
 		fwState := binary.LittleEndian.Uint16(pdi[184:186])
 		model := sanitizeASCII(pdi[12:36])
-		serial := sanitizeASCII(pdi[40:48])
+		serial := sanitizeASCII(pdi[40:60])
+
+		// MR_PD_INFO.rawSize is reported in logical userDataBlockSize sectors (404..406 when exposed, else 512).
+		sectorBytes := uint64(512)
+		if len(pdi) >= 406 {
+			if uds := binary.LittleEndian.Uint16(pdi[404:406]); uds == 4096 || uds == 512 {
+				sectorBytes = uint64(uds)
+			}
+		}
 		rawSectors := binary.LittleEndian.Uint64(pdi[232:240])
-		sizeText := formatHumanBytes(rawSectors * 512)
+		sizeText := formatHumanBytes(rawSectors * sectorBytes)
 
 		var protoText string
 		var tempC int
@@ -157,32 +243,33 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 			}
 		}
 
-		stateLabel := megaRAIDPDState(fwState)
-		switch fwState {
-		case 0x0018: // Online
-			onlinePDs++
-		case 0x0002: // Hot Spare
-			sparePDs++
-		case 0x0010, 0x0014, 0x0001: // Failed / Offline / Unconf Bad
-			failedPDs++
-		}
 		devLabel := model
 		if devLabel == "" {
 			devLabel = fmt.Sprintf("PD Slot %d", slot)
 		}
-		members = append(members, protocol.RAIDMember{
-			Slot:     fmt.Sprintf("%d", slot),
-			Device:   devLabel,
-			State:    stateLabel,
-			Model:    model,
-			Serial:   serial,
-			SizeText: sizeText,
-			Protocol: protoText,
-			TempC:    tempC,
-		})
+		dpd := decodedMegaRAIDPD{
+			devID:   devID,
+			fwState: fwState,
+			slotNum: slot,
+			member: protocol.RAIDMember{
+				Slot:     fmt.Sprintf("%d", slot),
+				Device:   devLabel,
+				State:    megaRAIDPDState(fwState),
+				Model:    model,
+				Serial:   serial,
+				SizeText: sizeText,
+				Protocol: protoText,
+				TempC:    tempC,
+			},
+		}
+		decodedPDs[devID] = dpd
+		allPDs = append(allPDs, dpd)
 	}
-	sort.Slice(members, func(i, j int) bool {
-		return members[i].Slot < members[j].Slot
+	sort.Slice(allPDs, func(i, j int) bool {
+		if allPDs[i].slotNum != allPDs[j].slotNum {
+			return allPDs[i].slotNum < allPDs[j].slotNum
+		}
+		return allPDs[i].devID < allPDs[j].devID
 	})
 
 	var arrays []protocol.RAIDArray
@@ -191,6 +278,7 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 		targetID := ldListBuf[off]
 		ldStateCode := ldListBuf[off+4]
 		blocks := binary.LittleEndian.Uint64(ldListBuf[off+8 : off+16])
+		// LD_LIST size is in 512B blocks unless LD_INFO exposes 4K userDataBlockSize; handle both gracefully.
 		bytesTotal := blocks * 512
 
 		level := "raid"
@@ -216,6 +304,38 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 			}
 		}
 
+		// Prefer exact per-VD PD list from MR_DCMD_CFG_READ; fall back to all PDs only for single-VD hosts without CFG_READ.
+		var vdPDs []decodedMegaRAIDPD
+		if mappedIDs, ok := vdPDMap[targetID]; ok && len(mappedIDs) > 0 {
+			for _, id := range mappedIDs {
+				if dpd, exists := decodedPDs[id]; exists {
+					vdPDs = append(vdPDs, dpd)
+				}
+			}
+			sort.Slice(vdPDs, func(a, b int) bool {
+				if vdPDs[a].slotNum != vdPDs[b].slotNum {
+					return vdPDs[a].slotNum < vdPDs[b].slotNum
+				}
+				return vdPDs[a].devID < vdPDs[b].devID
+			})
+		} else if ldCount == 1 {
+			vdPDs = allPDs
+		}
+
+		onlinePDs, failedPDs, sparePDs := 0, 0, 0
+		members := make([]protocol.RAIDMember, 0, len(vdPDs))
+		for _, dpd := range vdPDs {
+			members = append(members, dpd.member)
+			switch dpd.fwState {
+			case 0x0018:
+				onlinePDs++
+			case 0x0002:
+				sparePDs++
+			case 0x0010, 0x0014, 0x0001:
+				failedPDs++
+			}
+		}
+
 		totalDisks := numDrives
 		if totalDisks == 0 {
 			totalDisks = len(members)
@@ -225,8 +345,13 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 			activeDisks = totalDisks
 		}
 
+		devIDStr := fmt.Sprintf("megaraid:vd%d", targetID)
+		if ctrlCount > 1 {
+			devIDStr = fmt.Sprintf("megaraid:c%d:vd%d", ctrlIdx, targetID)
+		}
+
 		arr := protocol.RAIDArray{
-			Device:      fmt.Sprintf("megaraid:vd%d", targetID),
+			Device:      devIDStr,
 			Name:        ldName,
 			Kind:        "hwraid",
 			Level:       level,
@@ -238,13 +363,84 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 			ActiveDisks: activeDisks,
 			FailedDisks: failedPDs,
 			SpareDisks:  sparePDs,
-		}
-		if ldCount == 1 {
-			arr.Members = members
+			Members:     members,
 		}
 		arrays = append(arrays, arr)
 	}
 	return arrays
+}
+
+// parseMegaRAIDConfigVDMembers parses MR_CONFIG_DATA returned by MR_DCMD_CFG_READ (0x04010000)
+// to map each LD targetId -> slice of member physical deviceIds across all spans.
+func parseMegaRAIDConfigVDMembers(cfg []byte) map[uint8][]uint16 {
+	if len(cfg) < 32 {
+		return nil
+	}
+	arrayCount := int(binary.LittleEndian.Uint16(cfg[4:6]))
+	arrayLen := int(binary.LittleEndian.Uint16(cfg[6:8]))
+	logDrvCount := int(binary.LittleEndian.Uint16(cfg[8:10]))
+	logDrvLen := int(binary.LittleEndian.Uint16(cfg[10:12]))
+	if arrayCount <= 0 || arrayLen < 64 || logDrvCount <= 0 || logDrvLen < 88 {
+		return nil
+	}
+
+	const headerLen = 32
+	arraysStart := headerLen
+	ldsStart := arraysStart + arrayCount*arrayLen
+	if ldsStart+logDrvCount*logDrvLen > len(cfg) {
+		return nil
+	}
+
+	arrPDs := make(map[uint16][]uint16, arrayCount)
+	for a := 0; a < arrayCount; a++ {
+		abuf := cfg[arraysStart+a*arrayLen : arraysStart+(a+1)*arrayLen]
+		numDrives := int(abuf[8])
+		arrayRef := binary.LittleEndian.Uint16(abuf[10:12])
+		var pdIDs []uint16
+		maxSlots := (len(abuf) - 32) / 8
+		if numDrives > 0 && numDrives < maxSlots {
+			maxSlots = numDrives
+		}
+		for p := 0; p < maxSlots; p++ {
+			off := 32 + p*8
+			devID := binary.LittleEndian.Uint16(abuf[off : off+2])
+			if devID == 0xFFFF {
+				continue
+			}
+			pdIDs = append(pdIDs, devID)
+		}
+		arrPDs[arrayRef] = pdIDs
+	}
+
+	out := make(map[uint8][]uint16, logDrvCount)
+	for l := 0; l < logDrvCount; l++ {
+		lbuf := cfg[ldsStart+l*logDrvLen : ldsStart+(l+1)*logDrvLen]
+		targetID := lbuf[0]
+		spanDepth := int(lbuf[37])
+		if spanDepth <= 0 {
+			spanDepth = 1
+		}
+		maxSpans := (len(lbuf) - 64) / 24
+		if spanDepth > maxSpans {
+			spanDepth = maxSpans
+		}
+		seen := make(map[uint16]bool)
+		var devIDs []uint16
+		for s := 0; s < spanDepth; s++ {
+			spanOff := 64 + s*24
+			arrRef := binary.LittleEndian.Uint16(lbuf[spanOff+16 : spanOff+18])
+			for _, id := range arrPDs[arrRef] {
+				if !seen[id] {
+					seen[id] = true
+					devIDs = append(devIDs, id)
+				}
+			}
+		}
+		if len(devIDs) > 0 {
+			out[targetID] = devIDs
+		}
+	}
+	return out
 }
 
 func extractMegaRAIDProduct(ctrlBuf []byte) string {

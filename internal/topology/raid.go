@@ -68,9 +68,17 @@ func CollectRAIDArrays() []protocol.RAIDArray {
 	foundStorCLI := false
 	for _, tool := range []string{"storcli64", "storcli", "perccli64", "perccli"} {
 		if _, err := exec.LookPath(tool); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			out, err := exec.CommandContext(ctx, tool, "/cALL", "show", "J").Output()
-			cancel()
+			// Try `/cALL/vall show all J` first for full PD member mapping per VD, falling back to `/cALL show J`.
+			out, err := runCmdWithTimeout(6*time.Second, tool, "/cALL/vall", "show", "all", "J")
+			if err == nil && len(out) > 0 {
+				hw := ParseStorCLIJSON(out)
+				if len(hw) > 0 {
+					foundStorCLI = true
+					arrays = append(arrays, hw...)
+					break
+				}
+			}
+			out, err = runCmdWithTimeout(6*time.Second, tool, "/cALL", "show", "J")
 			if err == nil && len(out) > 0 {
 				hw := ParseStorCLIJSON(out)
 				if len(hw) > 0 {
@@ -85,6 +93,8 @@ func CollectRAIDArrays() []protocol.RAIDArray {
 		arrays = append(arrays, collectMegaRAIDIoctl()...)
 	}
 	arrays = append(arrays, collectSCSIHostRAID()...)
+	arrays = append(arrays, collectBtrfsRAIDArrays()...)
+	arrays = append(arrays, collectLVMRaidArrays()...)
 
 	sort.Slice(arrays, func(i, j int) bool {
 		return arrays[i].Device < arrays[j].Device
@@ -133,16 +143,36 @@ func ParseMdstat(content string) []protocol.RAIDArray {
 			e := mdstatEntry{
 				dev:   "/dev/" + devName,
 				state: fields[0],
-				level: fields[1],
 			}
-			for _, tok := range fields[2:] {
+			idx := 1
+			// Skip parenthesized kernel state modifiers like "(auto-read-only)" between state and RAID level.
+			for idx < len(fields) && strings.HasPrefix(fields[idx], "(") {
+				e.state += " " + fields[idx]
+				idx++
+			}
+			if idx < len(fields) {
+				e.level = fields[idx]
+				idx++
+			}
+			for _, tok := range fields[idx:] {
 				disk := tok
-				if idx := strings.IndexByte(tok, '['); idx > 0 {
-					disk = tok[:idx]
+				if br := strings.IndexByte(tok, '['); br > 0 {
+					disk = tok[:br]
+				}
+				// Strip trailing "(F)" / "(S)" role suffix from disk name when present.
+				if strings.HasPrefix(disk, "(") || disk == "" {
+					continue
+				}
+				memberState := e.state
+				switch {
+				case strings.Contains(tok, "(F)"):
+					memberState = "faulty"
+				case strings.Contains(tok, "(S)"):
+					memberState = "spare"
 				}
 				e.members = append(e.members, protocol.RAIDMember{
 					Device: "/dev/" + disk,
-					State:  fields[0],
+					State:  memberState,
 				})
 			}
 			cur = &e
@@ -198,11 +228,15 @@ func ParseMdadmDetail(dev, output string) protocol.RAIDArray {
 				continue
 			}
 			devPath := fields[len(fields)-1]
-			if !strings.HasPrefix(devPath, "/") {
-				continue
-			}
 			slot := fields[3]
-			state := strings.Join(fields[4:len(fields)-1], " ")
+			var state string
+			if strings.HasPrefix(devPath, "/") {
+				state = strings.Join(fields[4:len(fields)-1], " ")
+			} else {
+				// Removed / missing slots have no trailing /dev/... column (e.g. "- 0 0 2 removed").
+				devPath = fmt.Sprintf("missing (slot %s)", slot)
+				state = strings.Join(fields[4:], " ")
+			}
 			arr.Members = append(arr.Members, protocol.RAIDMember{
 				Slot:   slot,
 				Device: devPath,
@@ -257,10 +291,14 @@ func ParseMdadmDetail(dev, output string) protocol.RAIDArray {
 		case "UUID":
 			arr.UUID = val
 		case "Rebuild Status", "Resync Status", "Check Status":
-			pctStr := strings.TrimSuffix(strings.Fields(val)[0], "%")
-			if pct, err := strconv.ParseFloat(pctStr, 64); err == nil {
-				arr.SyncAction = strings.ToLower(strings.Fields(key)[0])
-				arr.SyncProgress = pct
+			if flds := strings.Fields(val); len(flds) > 0 {
+				pctStr := strings.TrimSuffix(flds[0], "%")
+				if pct, err := strconv.ParseFloat(pctStr, 64); err == nil {
+					if keyFlds := strings.Fields(key); len(keyFlds) > 0 {
+						arr.SyncAction = strings.ToLower(keyFlds[0])
+					}
+					arr.SyncProgress = pct
+				}
 			}
 		}
 	}
@@ -295,13 +333,16 @@ func ParseZpoolList(output string) []protocol.RAIDArray {
 	return pools
 }
 
-// EnrichZpoolStatus extracts ZFS vdev RAID level and member disk states from `zpool status`.
+// EnrichZpoolStatus extracts ZFS vdev RAID level and member disk states from `zpool status`,
+// separating data vdevs from `spares`, `logs`, `cache`, `special`, and `dedup` subsections.
 func EnrichZpoolStatus(pool *protocol.RAIDArray, statusOut string) {
 	inConfig := false
+	section := "data"
 	for _, rawLine := range strings.Split(strings.ReplaceAll(statusOut, "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(trimmed, "config:") {
 			inConfig = true
+			section = "data"
 			continue
 		}
 		if inConfig && strings.HasPrefix(trimmed, "errors:") {
@@ -311,28 +352,68 @@ func EnrichZpoolStatus(pool *protocol.RAIDArray, statusOut string) {
 			continue
 		}
 		fields := strings.Fields(trimmed)
-		if len(fields) < 2 {
+		if len(fields) < 1 {
 			continue
 		}
 		name := fields[0]
-		state := fields[1]
+		state := ""
+		if len(fields) >= 2 {
+			state = fields[1]
+		}
 		if name == pool.Name {
+			section = "data"
 			continue
 		}
 		lower := strings.ToLower(name)
-		if strings.HasPrefix(lower, "mirror") || strings.HasPrefix(lower, "raidz") || strings.HasPrefix(lower, "draid") {
-			pool.Level = strings.SplitN(lower, "-", 2)[0]
+		switch lower {
+		case "spares", "logs", "cache", "special", "dedup":
+			section = lower
 			continue
 		}
-		if lower == "logs" || lower == "cache" || lower == "spares" {
+		// Skip indirect vdev group headers; only record data section's RAID level.
+		if strings.HasPrefix(lower, "mirror") || strings.HasPrefix(lower, "raidz") || strings.HasPrefix(lower, "draid") {
+			if section == "data" && (pool.Level == "" || pool.Level == "zfs") {
+				pool.Level = strings.SplitN(lower, "-", 2)[0]
+			}
 			continue
+		}
+		upperState := strings.ToUpper(state)
+		if section == "spares" {
+			switch upperState {
+			case "AVAIL", "ONLINE":
+				pool.SpareDisks++
+				pool.Members = append(pool.Members, protocol.RAIDMember{
+					Device: name,
+					Role:   "spare",
+					State:  "Spare",
+				})
+			case "INUSE":
+				pool.SpareDisks++
+				pool.Members = append(pool.Members, protocol.RAIDMember{
+					Device: name,
+					Role:   "spare (inuse)",
+					State:  "Rebuilding",
+				})
+			default:
+				pool.FailedDisks++
+				pool.Members = append(pool.Members, protocol.RAIDMember{
+					Device: name,
+					Role:   "spare",
+					State:  state,
+				})
+			}
+			continue
+		}
+		if state == "" {
+			state = "UNKNOWN"
 		}
 		pool.Members = append(pool.Members, protocol.RAIDMember{
 			Device: name,
+			Role:   section,
 			State:  state,
 		})
 		pool.TotalDisks++
-		if strings.EqualFold(state, "ONLINE") {
+		if upperState == "ONLINE" {
 			pool.ActiveDisks++
 		} else {
 			pool.FailedDisks++
@@ -340,43 +421,330 @@ func EnrichZpoolStatus(pool *protocol.RAIDArray, statusOut string) {
 	}
 }
 
-// ParseStorCLIJSON parses `storcli64 /cALL show J` virtual drive summaries when present.
+// ParseStorCLIJSON parses both `/cALL show J` and `/cALL/vall show all J` JSON payloads.
 func ParseStorCLIJSON(raw []byte) []protocol.RAIDArray {
 	var doc struct {
 		Controllers []struct {
-			ResponseData struct {
-				Controller int    `json:"Controller"`
-				Product    string `json:"Product Name"`
-				VDList     []struct {
-					DGVD  string `json:"DG/VD"`
-					Type  string `json:"TYPE"`
-					State string `json:"State"`
-					Size  string `json:"Size"`
-					Name  string `json:"Name"`
-				} `json:"VD LIST"`
-			} `json:"Response Data"`
+			ResponseData map[string]json.RawMessage `json:"Response Data"`
 		} `json:"Controllers"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil
 	}
+
 	var out []protocol.RAIDArray
-	for _, c := range doc.Controllers {
-		for _, vd := range c.ResponseData.VDList {
+	for idx, c := range doc.Controllers {
+		rd := c.ResponseData
+		if len(rd) == 0 {
+			continue
+		}
+		ctrlIdx := idx
+		if b, ok := rd["Controller"]; ok {
+			var n int
+			if json.Unmarshal(b, &n) == nil {
+				ctrlIdx = n
+			}
+		}
+		product := ""
+		if b, ok := rd["Product Name"]; ok {
+			_ = json.Unmarshal(b, &product)
+		}
+
+		var vdList []struct {
+			DGVD  string `json:"DG/VD"`
+			Type  string `json:"TYPE"`
+			State string `json:"State"`
+			Size  string `json:"Size"`
+			Name  string `json:"Name"`
+		}
+		if b, ok := rd["VD LIST"]; ok {
+			_ = json.Unmarshal(b, &vdList)
+		}
+		// `/cALL/vall show all J` emits "/cX/vY" blocks + "PDs for VD Y" + "VD Y Properties" instead of "VD LIST".
+		vdProps := make(map[string]map[string]any)
+		pdsForVD := make(map[string][]protocol.RAIDMember)
+		for k, v := range rd {
+			if strings.HasPrefix(k, "/c") && strings.Contains(k, "/v") {
+				var rows []map[string]any
+				if json.Unmarshal(v, &rows) == nil {
+					for _, row := range rows {
+						dgvd, _ := row["DG/VD"].(string)
+						if dgvd == "" {
+							continue
+						}
+						vdList = append(vdList, struct {
+							DGVD  string `json:"DG/VD"`
+							Type  string `json:"TYPE"`
+							State string `json:"State"`
+							Size  string `json:"Size"`
+							Name  string `json:"Name"`
+						}{
+							DGVD:  dgvd,
+							Type:  fmt.Sprint(row["TYPE"]),
+							State: fmt.Sprint(row["State"]),
+							Size:  fmt.Sprint(row["Size"]),
+							Name:  stringVal(row["Name"]),
+						})
+					}
+				}
+			} else if strings.HasPrefix(k, "PDs for VD ") {
+				vdID := strings.TrimSpace(strings.TrimPrefix(k, "PDs for VD "))
+				var rows []map[string]any
+				if json.Unmarshal(v, &rows) == nil {
+					for _, row := range rows {
+						eidSlt := stringVal(row["EID:Slt"])
+						state := stringVal(row["State"])
+						model := stringVal(row["Model"])
+						size := stringVal(row["Size"])
+						intf := strings.TrimSpace(stringVal(row["Intf"]) + " " + stringVal(row["Med"]))
+						dev := model
+						if dev == "" {
+							dev = "PD " + eidSlt
+						}
+						pdsForVD[vdID] = append(pdsForVD[vdID], protocol.RAIDMember{
+							Slot:     eidSlt,
+							Device:   dev,
+							State:    storcliPDStateLabel(state),
+							Model:    model,
+							SizeText: size,
+							Protocol: intf,
+						})
+					}
+				}
+			} else if strings.HasPrefix(k, "VD") && strings.HasSuffix(k, " Properties") {
+				vdID := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(k, "VD"), " Properties"))
+				var m map[string]any
+				if json.Unmarshal(v, &m) == nil {
+					vdProps[vdID] = m
+				}
+			}
+		}
+
+		for _, vd := range vdList {
+			vdID := vd.DGVD
+			if _, after, ok := strings.Cut(vd.DGVD, "/"); ok {
+				vdID = after
+			}
 			name := vd.Name
 			if name == "" {
-				name = fmt.Sprintf("c%d:%s", c.ResponseData.Controller, vd.DGVD)
+				name = fmt.Sprintf("c%d:%s", ctrlIdx, vd.DGVD)
+			}
+			members := pdsForVD[vdID]
+			active, failed := 0, 0
+			for _, m := range members {
+				switch strings.ToLower(m.State) {
+				case "online":
+					active++
+				case "failed", "offline":
+					failed++
+				}
+			}
+			chunkSize := ""
+			if props, ok := vdProps[vdID]; ok {
+				if ss := stringVal(props["Strip Size"]); ss != "" {
+					chunkSize = ss
+				}
 			}
 			out = append(out, protocol.RAIDArray{
-				Device:   fmt.Sprintf("hwraid:c%d:%s", c.ResponseData.Controller, vd.DGVD),
-				Name:     name,
-				Kind:     "hwraid",
-				Level:    vd.Type,
-				State:    vd.State,
-				SizeText: vd.Size,
-				Layout:   c.ResponseData.Product,
+				Device:      fmt.Sprintf("hwraid:c%d:%s", ctrlIdx, vd.DGVD),
+				Name:        name,
+				Kind:        "hwraid",
+				Level:       vd.Type,
+				State:       vd.State,
+				SizeText:    vd.Size,
+				ChunkSize:   chunkSize,
+				Layout:      product,
+				TotalDisks:  len(members),
+				ActiveDisks: active,
+				FailedDisks: failed,
+				Members:     members,
 			})
 		}
+	}
+	return out
+}
+
+func stringVal(v any) string {
+	if v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+func storcliPDStateLabel(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "onln":
+		return "Online"
+	case "dhs", "ghs":
+		return "Hot Spare"
+	case "offln":
+		return "Offline"
+	case "failed", "bad", "ubad":
+		return "Failed"
+	case "rbld":
+		return "Rebuild"
+	default:
+		return s
+	}
+}
+
+var btrfsDevSizeRe = regexp.MustCompile(`devid\s+\d+\s+size\s+(\S+)\s+used\s+\S+\s+path\s+(\S+)`)
+
+// collectBtrfsRAIDArrays discovers multi-device Btrfs RAID volumes via `btrfs filesystem show`.
+func collectBtrfsRAIDArrays() []protocol.RAIDArray {
+	if _, err := exec.LookPath("btrfs"); err != nil {
+		return nil
+	}
+	out, err := runCmdWithTimeout(4*time.Second, "btrfs", "filesystem", "show")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return ParseBtrfsFilesystemShow(string(out))
+}
+
+// ParseBtrfsFilesystemShow parses `btrfs filesystem show` and returns filesystems backed by multiple devices.
+func ParseBtrfsFilesystemShow(output string) []protocol.RAIDArray {
+	var arrays []protocol.RAIDArray
+	var cur *protocol.RAIDArray
+
+	flush := func() {
+		if cur != nil && len(cur.Members) >= 2 {
+			cur.TotalDisks = len(cur.Members)
+			cur.ActiveDisks = len(cur.Members)
+			if cur.Name == "" {
+				cur.Name = cur.UUID
+			}
+			arrays = append(arrays, *cur)
+		}
+		cur = nil
+	}
+
+	for _, raw := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, "Label:") {
+			flush()
+			arr := protocol.RAIDArray{Kind: "btrfs", Level: "btrfs-raid", State: "active"}
+			if _, afterUUID, ok := strings.Cut(line, "uuid:"); ok {
+				arr.UUID = strings.TrimSpace(afterUUID)
+				arr.Device = "btrfs:" + arr.UUID
+			}
+			if beforeUUID, _, ok := strings.Cut(line, "uuid:"); ok {
+				lbl := strings.TrimSpace(strings.TrimPrefix(beforeUUID, "Label:"))
+				if lbl != "none" && lbl != "''" {
+					arr.Name = strings.Trim(lbl, "'")
+				}
+			}
+			cur = &arr
+			continue
+		}
+		if cur != nil {
+			if m := btrfsDevSizeRe.FindStringSubmatch(line); len(m) == 3 {
+				mem := protocol.RAIDMember{
+					Device:   m[2],
+					SizeText: m[1],
+					State:    "Online",
+				}
+				enrichRAIDMemberFromSysfs(&mem)
+				cur.Members = append(cur.Members, mem)
+			}
+		}
+	}
+	flush()
+	return arrays
+}
+
+func collectLVMRaidArrays() []protocol.RAIDArray {
+	if _, err := exec.LookPath("lvs"); err != nil {
+		return nil
+	}
+	out, err := runCmdWithTimeout(4*time.Second, "lvs", "--noheadings", "--separator", "|", "--units", "b", "--nosuffix", "-o", "vg_name,lv_name,segtype,lv_size,lv_attr,devices")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return ParseLVSRaidOutput(string(out))
+}
+
+// ParseLVSRaidOutput extracts LVM dm-raid / mirror logical volumes from `lvs --separator |`.
+func ParseLVSRaidOutput(output string) []protocol.RAIDArray {
+	type lvAgg struct {
+		arr     protocol.RAIDArray
+		seenDev map[string]bool
+	}
+	byKey := make(map[string]*lvAgg)
+	var order []string
+
+	for _, raw := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) < 6 {
+			continue
+		}
+		vg := strings.TrimSpace(parts[0])
+		lv := strings.TrimSpace(parts[1])
+		seg := strings.ToLower(strings.TrimSpace(parts[2]))
+		sizeBytes, _ := strconv.ParseUint(strings.TrimSpace(parts[3]), 10, 64)
+		attr := strings.TrimSpace(parts[4])
+		devicesRaw := strings.TrimSpace(parts[5])
+
+		if !strings.HasPrefix(seg, "raid") && seg != "mirror" {
+			continue
+		}
+		key := vg + "/" + lv
+		agg, exists := byKey[key]
+		if !exists {
+			state := "active"
+			if len(attr) >= 9 && attr[8] == 'p' {
+				state = "degraded"
+			} else if len(attr) >= 5 && attr[4] != 'a' {
+				state = "inactive"
+			}
+			agg = &lvAgg{
+				arr: protocol.RAIDArray{
+					Device:   fmt.Sprintf("/dev/%s/%s", vg, lv),
+					Name:     key,
+					Kind:     "lvm-raid",
+					Level:    seg,
+					State:    state,
+					SizeText: formatHumanBytes(sizeBytes),
+				},
+				seenDev: make(map[string]bool),
+			}
+			byKey[key] = agg
+			order = append(order, key)
+		}
+		for _, tok := range strings.Split(devicesRaw, ",") {
+			dev := strings.TrimSpace(tok)
+			if p := strings.IndexByte(dev, '('); p > 0 {
+				dev = dev[:p]
+			}
+			if !strings.HasPrefix(dev, "/dev/") || agg.seenDev[dev] {
+				continue
+			}
+			agg.seenDev[dev] = true
+			agg.arr.Members = append(agg.arr.Members, protocol.RAIDMember{
+				Device: dev,
+				State:  agg.arr.State,
+			})
+		}
+	}
+
+	out := make([]protocol.RAIDArray, 0, len(order))
+	for _, key := range order {
+		agg := byKey[key]
+		agg.arr.TotalDisks = len(agg.arr.Members)
+		agg.arr.ActiveDisks = len(agg.arr.Members)
+		out = append(out, agg.arr)
 	}
 	return out
 }

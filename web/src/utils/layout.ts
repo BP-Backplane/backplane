@@ -232,48 +232,60 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   const dimmBuckets: GraphNode[][] = cpuSockets.map(() => []);
 
   const matchCpuIndex = (name: string, count: number): number | null => {
-    const cpuMatch = name.match(/(?:CPU|PROC|SOCKET)[_-]?(\d+)/i);
+    const trimmed = name.trim();
+    // HPE / Lenovo: "PROC 1 DIMM 1A" (1-based) vs "CPU0_DIMM1" (0-based)
+    const procMatch = trimmed.match(/\bPROC[\s_-]?(\d+)/i);
+    if (procMatch) {
+      const n = Number(procMatch[1]) - 1;
+      if (n >= 0 && n < count) return n;
+    }
+    const cpuMatch = trimmed.match(/(?:CPU|SOCKET)[\s_-]?(\d+)/i);
     if (cpuMatch) {
       const n = Number(cpuMatch[1]);
       if (n >= 0 && n < count) return n;
     }
-    const pMatch = name.match(/^P(\d+)(?:[_-]|DIMM)/i);
+    const pMatch = trimmed.match(/^P(\d+)(?:[_-]|DIMM)/i);
     if (pMatch) {
-      const n = Number(pMatch[1]) - 1; // P1 -> 0, P2 -> 1
+      const n = Number(pMatch[1]) - 1;
       if (n >= 0 && n < count) return n;
+    }
+    // Huawei: DIMM000 / DIMM100 (first digit = socket 0/1/...)
+    const hwMatch = trimmed.match(/^DIMM(\d)\d{2}$/i);
+    if (hwMatch) {
+      const n = Number(hwMatch[1]);
+      if (n >= 0 && n < count) return n;
+    }
+    // Dell PowerEdge / Supermicro: A1..A12 -> CPU0, B1..B12 -> CPU1
+    const bankMatch = trimmed.match(/^([A-D])\d+$/i);
+    if (bankMatch && count >= 2) {
+      const code = bankMatch[1].toUpperCase().charCodeAt(0) - 65;
+      if (code >= 0 && code < count) return code;
     }
     return null;
   };
 
   if (cpuSockets.length > 0 && sortedDimms.length > 0) {
-    let allMatched = true;
-    const tentative: number[] = [];
+    const unmatched: GraphNode[] = [];
     for (const d of sortedDimms) {
       const parentId = cpuParentByNode[d.id];
       if (parentId) {
         const idx = cpuSockets.findIndex((c) => c.id === parentId);
         if (idx >= 0) {
-          tentative.push(idx);
+          dimmBuckets[idx].push(d);
           continue;
         }
       }
       const hint = matchCpuIndex(d.name, cpuSockets.length);
       if (hint !== null) {
-        tentative.push(hint);
+        dimmBuckets[hint].push(d);
       } else {
-        allMatched = false;
-        break;
+        unmatched.push(d);
       }
     }
-
-    if (allMatched && tentative.length === sortedDimms.length) {
-      sortedDimms.forEach((d, i) => dimmBuckets[tentative[i]].push(d));
-    } else {
-      sortedDimms.forEach((d, i) => {
-        const idx = Math.floor((i * cpuSockets.length) / sortedDimms.length);
-        dimmBuckets[idx].push(d);
-      });
-    }
+    unmatched.forEach((d, i) => {
+      const idx = Math.floor((i * cpuSockets.length) / unmatched.length);
+      dimmBuckets[idx].push(d);
+    });
   }
 
   const cpuItems: PositionedNode[] = [];
@@ -373,8 +385,9 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   const gpuGridPos: Record<string, { row: number; col: number }> = {};
 
   if (gpus.length > 0) {
-    // Group GPUs into 2 rows (max 4 per row) matching real 8-GPU HGX/SXM2 or 4x4 PCIe switch banks
-    const perRow = gpus.length <= 4 ? gpus.length : 4;
+    // Group GPUs into 2 balanced rows (4 cols up to 8 GPUs; up to 8 cols for 10-16 GPU servers).
+    const perRow =
+      gpus.length <= 4 ? gpus.length : gpus.length <= 8 ? 4 : Math.min(8, Math.ceil(gpus.length / 2));
     const numRows = Math.ceil(gpus.length / perRow);
 
     // Sort GPUs by gpu_index if present, else by BDF
@@ -594,8 +607,13 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
 
     const posA = gpuGridPos[edge.from];
     const posB = gpuGridPos[edge.to];
-    const linkType = String(edge.metadata?.link_type ?? "P2P");
-    const kind: SemanticLinkKind = linkType.startsWith("NV") ? "nvlink" : "p2p";
+    const linkType = String(edge.metadata?.link_type ?? "P2P").toUpperCase();
+    const isHighSpeed =
+      linkType.startsWith("NV") ||
+      linkType.startsWith("MX") ||
+      linkType.startsWith("XGMI") ||
+      linkType.startsWith("HCCS");
+    const kind: SemanticLinkKind = isHighSpeed ? "nvlink" : "p2p";
 
     if (!posA || !posB) continue;
 

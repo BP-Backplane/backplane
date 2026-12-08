@@ -32,15 +32,19 @@ const (
 )
 
 // NormalizeBDF converts PCI bus-device-function strings (e.g. "00000000:1C:00.0")
-// into canonical lowercase "dddd:bb:dd.f" form ("0000:1c:00.0").
+// into canonical lowercase "dddd:bb:dd.f" form ("0000:1c:00.0"), preserving >4-hex domains such as Intel VMD.
 func NormalizeBDF(bdf string) string {
 	s := strings.ToLower(strings.TrimSpace(bdf))
 	if s == "" {
 		return ""
 	}
 	parts := strings.Split(s, ":")
-	if len(parts) == 3 && len(parts[0]) > 4 {
-		parts[0] = parts[0][len(parts[0])-4:]
+	if len(parts) == 3 {
+		dom := strings.TrimLeft(parts[0], "0")
+		if len(dom) < 4 {
+			dom = strings.Repeat("0", 4-len(dom)) + dom
+		}
+		parts[0] = dom
 		return strings.Join(parts, ":")
 	}
 	if len(parts) == 2 {

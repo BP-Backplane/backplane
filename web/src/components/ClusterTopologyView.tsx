@@ -157,11 +157,47 @@ function roleDisplay(node: GraphNode): { label: string; tone: string } {
   return { label: "已纳管服务器", tone: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" };
 }
 
+function ipMatchesCIDR(ip: string, cidr: string): boolean {
+  const cleanIP = ip.trim();
+  const slash = cidr.indexOf("/");
+  if (slash <= 0) return false;
+  const netStr = cidr.slice(0, slash).trim();
+  const prefixLen = Number(cidr.slice(slash + 1));
+  if (!Number.isInteger(prefixLen) || prefixLen < 0) return false;
+
+  const parseV4 = (s: string): number | null => {
+    const parts = s.split(".");
+    if (parts.length !== 4) return null;
+    let out = 0;
+    for (const p of parts) {
+      const n = Number(p);
+      if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+      out = (out << 8) | n;
+    }
+    return out >>> 0;
+  };
+
+  const ipV4 = parseV4(cleanIP);
+  const netV4 = parseV4(netStr);
+  if (ipV4 !== null && netV4 !== null && prefixLen <= 32) {
+    const mask = prefixLen === 0 ? 0 : (0xffffffff << (32 - prefixLen)) >>> 0;
+    return (ipV4 & mask) === (netV4 & mask);
+  }
+  // Basic IPv6 prefix fallback comparison
+  if (cleanIP.includes(":") && netStr.includes(":")) {
+    const bareNet = netStr.replace(/::.*$/, "");
+    return bareNet !== "" && cleanIP.toLowerCase().startsWith(bareNet.toLowerCase());
+  }
+  return false;
+}
+
 function ipInBranch(node: GraphNode, branchCidr: string): string {
-  const prefix = branchCidr.replace(/\.0\/24$/, ".");
   const ips = Array.isArray(node.metadata?.ips) ? (node.metadata?.ips as string[]) : [];
-  const match = ips.find((ip) => ip.startsWith(prefix));
+  const match = ips.find((ip) => ipMatchesCIDR(ip, branchCidr));
   if (match) return match;
+  if (typeof node.metadata?.ip === "string" && ipMatchesCIDR(node.metadata.ip, branchCidr)) {
+    return node.metadata.ip;
+  }
   if (typeof node.metadata?.ip === "string") return node.metadata.ip;
   return ips[0] ?? node.name;
 }
@@ -336,10 +372,13 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
       return true;
     });
 
+    const UNGROUPED_HUB_ID = "__ungrouped__";
+    const isolatedLeaves: GraphNode[] = [];
+
     for (const leaf of leafNodes) {
       const hubs = nodeSubnets[leaf.id] ?? [];
-      if (hubs.length === 0 && subnets[0]) {
-        branchLeaves[subnets[0].id].push(leaf);
+      if (hubs.length === 0) {
+        isolatedLeaves.push(leaf);
         continue;
       }
       for (const hubId of hubs) {
@@ -347,6 +386,18 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
           branchLeaves[hubId].push(leaf);
         }
       }
+    }
+    if (isolatedLeaves.length > 0) {
+      const isolatedHub: GraphNode = {
+        id: UNGROUPED_HUB_ID,
+        kind: "VIRTUAL_HUB",
+        name: "独立网段 / 未归属",
+        status: "unknown",
+        metadata: { cidr: "" },
+      };
+      subnets.push(isolatedHub);
+      subnetColorIdx[UNGROUPED_HUB_ID] = subnets.length % SUBNET_PALETTE.length;
+      branchLeaves[UNGROUPED_HUB_ID] = isolatedLeaves;
     }
 
     for (const hubId of Object.keys(branchLeaves)) {
@@ -1024,62 +1075,89 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                   {/* Trigger Redfish / SNMP Read-only Probe */}
                   {(actionNode.metadata?.role === "BMC" || actionNode.kind === "SWITCH" || actionNode.kind === "ROUTER") ? (
                     <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
-                      {actionNode.metadata?.role === "BMC" ? (
-                        <>
-                          <div className="text-xs font-medium text-zinc-200">
-                            Redfish 只读采集（经在线节点代理访问 https://{actionNode.name}）
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            <input
-                              type="text"
-                              placeholder="BMC 只读用户名"
-                              value={rfUser}
-                              onChange={(e) => setRfUser(e.target.value)}
-                              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-                            />
-                            <input
-                              type="password"
-                              placeholder="BMC 密码"
-                              value={rfPass}
-                              onChange={(e) => setRfPass(e.target.value)}
-                              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-                            />
-                          </div>
-                          <div className="flex justify-end">
-                            <button
-                              type="button"
-                              disabled={probing}
-                              onClick={() => probeAppliance(actionNode.name, "redfish")}
-                              className="bp-btn rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
-                            >
-                              {probing ? "采集中..." : "立即采集 Redfish"}
-                            </button>
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <div className="text-xs font-medium text-zinc-200">
-                            SNMPv2c 只读采集（读取系统信息与交换机端口表）
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="text"
-                              placeholder="Community (默认 public)"
-                              value={snmpComm}
-                              onChange={(e) => setSnmpComm(e.target.value)}
-                              className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              disabled={probing}
-                              onClick={() => probeAppliance(actionNode.name, "snmp")}
-                              className="bp-btn rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
-                            >
-                              {probing ? "采集中..." : "立即采集 SNMP"}
-                            </button>
-                          </div>
-                        </>
-                      )}
+                      {(() => {
+                        const probeIP = String(actionNode.metadata?.mgmt_ip || actionNode.metadata?.ip || "").trim();
+                        const isIB =
+                          String(actionNode.metadata?.link_layer ?? "").toLowerCase() === "infiniband" ||
+                          actionNode.id.startsWith("switch:ib");
+
+                        if (actionNode.metadata?.role === "BMC") {
+                          return (
+                            <>
+                              <div className="text-xs font-medium text-zinc-200">
+                                Redfish 只读采集（经在线节点代理访问 https://{probeIP || actionNode.name}）
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  placeholder="BMC 只读用户名"
+                                  value={rfUser}
+                                  onChange={(e) => setRfUser(e.target.value)}
+                                  className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                                />
+                                <input
+                                  type="password"
+                                  placeholder="BMC 密码"
+                                  value={rfPass}
+                                  onChange={(e) => setRfPass(e.target.value)}
+                                  className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                                />
+                              </div>
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  disabled={probing || !probeIP}
+                                  onClick={() => probeAppliance(probeIP, "redfish")}
+                                  className="bp-btn rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                                >
+                                  {probing ? "采集中..." : "立即采集 Redfish"}
+                                </button>
+                              </div>
+                            </>
+                          );
+                        }
+
+                        if (isIB) {
+                          return (
+                            <div className="text-xs text-zinc-400">
+                              InfiniBand Subnet Manager 设备通过主机 HCA Sysfs 自动识别，不支持 Ethernet SNMPv2c 采集。
+                            </div>
+                          );
+                        }
+
+                        if (!probeIP) {
+                          return (
+                            <div className="text-xs text-zinc-400">
+                              该交换机未通过 LLDP 通告管理 IP（<code className="font-mono">mgmt_ip</code>），无法发起 SNMP 采集。
+                            </div>
+                          );
+                        }
+
+                        return (
+                          <>
+                            <div className="text-xs font-medium text-zinc-200">
+                              SNMPv2c 只读采集（目标：{probeIP}）
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                placeholder="Community (默认 public)"
+                                value={snmpComm}
+                                onChange={(e) => setSnmpComm(e.target.value)}
+                                className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={probing}
+                                onClick={() => probeAppliance(probeIP, "snmp")}
+                                className="bp-btn rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
+                              >
+                                {probing ? "采集中..." : "立即采集 SNMP"}
+                              </button>
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                   ) : (
                     <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-zinc-400">

@@ -43,6 +43,14 @@ func NewHub(store Store, logger *log.Logger, events ...*EventBroadcaster) *Hub {
 	}
 }
 
+// HasSession reports whether nodeID currently holds a live, non-closed Yamux session.
+func (h *Hub) HasSession(nodeID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	s := h.sessions[nodeID]
+	return s != nil && !s.IsClosed()
+}
+
 // ActiveCount returns the number of currently live (non-closed) Yamux agent sessions.
 func (h *Hub) ActiveCount() int {
 	h.mu.RLock()

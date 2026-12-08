@@ -502,7 +502,7 @@ export function HardwareTwinCanvas({
           {layout.links.some((l) => l.kind === "upi") && (
             <LegendItem color="#64748b" label="CPU 互联" />
           )}
-          <LegendItem color="#10b981" label="NVLink 互联" />
+          <LegendItem color="#10b981" label="卡间直连 (NVLink / MetaXLink / xGMI)" />
           <LegendItem color="#a855f7" label="PCIe P2P (PIX/PXB)" />
           <LegendItem color="#14b8a6" dashed label="虚拟化 (VM/LXC)" />
         </div>

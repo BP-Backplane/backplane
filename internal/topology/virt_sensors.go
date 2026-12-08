@@ -2,6 +2,7 @@ package topology
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,29 +31,126 @@ type GuestInstance struct {
 	MACs       []string       `json:"macs,omitempty"`
 }
 
-// CollectPVEGuests queries QEMU VMs and LXC containers on Proxmox VE hosts.
+// CollectPVEGuests collects VMs and containers across PVE (`qm`/`pct`), libvirt (`virsh`), and Docker/Podman.
 func CollectPVEGuests() []GuestInstance {
-	if _, err := os.Stat("/etc/pve"); err != nil {
-		return nil
-	}
 	var guests []GuestInstance
-	if out, err := runCmdWithTimeout(5*time.Second, "qm", "list"); err == nil {
-		guests = append(guests, ParseQMList(string(out))...)
-	}
-	if out, err := runCmdWithTimeout(5*time.Second, "pct", "list"); err == nil {
-		guests = append(guests, ParsePCTList(string(out))...)
-	}
-	for i := range guests {
-		subDir := "qemu-server"
-		if guests[i].Kind == graph.KindLXC {
-			subDir = "lxc"
+	if _, err := os.Stat("/etc/pve"); err == nil {
+		if out, err := runCmdWithTimeout(5*time.Second, "qm", "list"); err == nil {
+			guests = append(guests, ParseQMList(string(out))...)
 		}
-		confPath := filepath.Join("/etc/pve/local", subDir, guests[i].VMID+".conf")
-		if raw, err := os.ReadFile(confPath); err == nil {
-			guests[i].MACs = ParsePVEGuestMACs(string(raw))
+		if out, err := runCmdWithTimeout(5*time.Second, "pct", "list"); err == nil {
+			guests = append(guests, ParsePCTList(string(out))...)
+		}
+		for i := range guests {
+			subDir := "qemu-server"
+			if guests[i].Kind == graph.KindLXC {
+				subDir = "lxc"
+			}
+			confPath := filepath.Join("/etc/pve/local", subDir, guests[i].VMID+".conf")
+			if raw, err := os.ReadFile(confPath); err == nil {
+				guests[i].MACs = ParsePVEGuestMACs(string(raw))
+			}
+		}
+		return guests
+	}
+
+	if _, err := exec.LookPath("virsh"); err == nil {
+		if out, err := runCmdWithTimeout(4*time.Second, "virsh", "list", "--all"); err == nil {
+			lvGuests := ParseVirshList(string(out))
+			for i := range lvGuests {
+				if macOut, err := runCmdWithTimeout(2*time.Second, "virsh", "domiflist", lvGuests[i].Name); err == nil {
+					for _, m := range macAddressPattern.FindAllString(string(macOut), -1) {
+						lvGuests[i].MACs = append(lvGuests[i].MACs, strings.ToLower(m))
+					}
+				}
+			}
+			guests = append(guests, lvGuests...)
+		}
+	}
+
+	for _, tool := range []string{"docker", "podman"} {
+		if _, err := exec.LookPath(tool); err == nil {
+			if out, err := runCmdWithTimeout(4*time.Second, tool, "ps", "-a", "--format", "{{json .}}"); err == nil {
+				guests = append(guests, ParseContainerPSJSON(string(out))...)
+			}
 		}
 	}
 	return guests
+}
+
+// ParseVirshList parses `virsh list --all` output into VM GuestInstance entries.
+func ParseVirshList(output string) []GuestInstance {
+	var out []GuestInstance
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "Id") || strings.HasPrefix(line, "--") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		idOrDash := fields[0]
+		name := fields[1]
+		state := strings.ToLower(strings.Join(fields[2:], " "))
+		vmid := idOrDash
+		if vmid == "-" {
+			vmid = name
+		}
+		if state == "shut off" {
+			state = "stopped"
+		}
+		out = append(out, GuestInstance{
+			Kind:   graph.KindVM,
+			VMID:   vmid,
+			Name:   name,
+			Status: state,
+		})
+	}
+	return out
+}
+
+// ParseContainerPSJSON parses newline-delimited JSON objects emitted by `docker/podman ps -a --format '{{json .}}'`.
+func ParseContainerPSJSON(output string) []GuestInstance {
+	var out []GuestInstance
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var doc struct {
+			ID    string `json:"ID"`
+			Names any    `json:"Names"`
+			State string `json:"State"`
+		}
+		if err := json.Unmarshal([]byte(line), &doc); err != nil {
+			continue
+		}
+		name := doc.ID
+		switch v := doc.Names.(type) {
+		case string:
+			if v != "" {
+				name = v
+			}
+		case []any:
+			if len(v) > 0 {
+				if s, ok := v[0].(string); ok && s != "" {
+					name = s
+				}
+			}
+		}
+		status := strings.ToLower(strings.TrimSpace(doc.State))
+		if status == "" {
+			status = "unknown"
+		}
+		out = append(out, GuestInstance{
+			Kind:   graph.KindLXC,
+			VMID:   doc.ID,
+			Name:   name,
+			Status: status,
+		})
+	}
+	return out
 }
 
 // ParsePVEGuestMACs extracts normalized lowercase MAC addresses from PVE VM/LXC config `netN:` lines.

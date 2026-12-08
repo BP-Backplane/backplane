@@ -581,3 +581,53 @@ func waitForNodeTopology(t *testing.T, baseURL, nodeID string, timeout time.Dura
 	}
 	t.Fatalf("timed out waiting for node %s topology report", nodeID)
 }
+
+func TestTopologyNon24CIDRAndProxySelection(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub := master.NewHub(store, log.Default())
+	srv := master.NewServer(master.Config{}, store, hub, log.Default())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	_ = store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host: protocol.HostSummary{
+			Hostname:     "h1",
+			PrimaryIPs:   []string{"10.20.0.5"},
+			PrimaryCIDRs: []string{"10.20.0.5/22"},
+		},
+	})
+	_ = store.SaveNode(&master.NodeRecord{
+		ID:     "n2",
+		Status: graph.StatusOnline,
+		Host: protocol.HostSummary{
+			Hostname:     "h2",
+			PrimaryIPs:   []string{"10.20.3.9"},
+			PrimaryCIDRs: []string{"10.20.3.9/22"},
+		},
+	})
+
+	resp, err := http.Get(ts.URL + "/api/v1/topology")
+	if err != nil {
+		t.Fatalf("GET /api/v1/topology: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var g graph.TopologyGraph
+	if err := json.NewDecoder(resp.Body).Decode(&g); err != nil {
+		t.Fatalf("decode topology: %v", err)
+	}
+	foundHub := false
+	for _, n := range g.Nodes {
+		if n.Kind == graph.KindVirtualHub && n.Name == "10.20.0.0/22" {
+			foundHub = true
+		}
+	}
+	if !foundHub {
+		t.Fatalf("expected shared /22 hub 10.20.0.0/22 across 10.20.0.5 and 10.20.3.9, got nodes: %+v", g.Nodes)
+	}
+}

@@ -58,6 +58,7 @@ func TestTopologyGraphValidate(t *testing.T) {
 func TestNormalizeBDF(t *testing.T) {
 	cases := map[string]string{
 		"00000000:1C:00.0": "0000:1c:00.0",
+		"10000:00:01.0":    "10000:00:01.0",
 		"0000:81:00.0":     "0000:81:00.0",
 		"34:00.0":          "0000:34:00.0",
 		"  ":               "",

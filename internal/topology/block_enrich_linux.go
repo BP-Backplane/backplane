@@ -16,7 +16,8 @@ func enrichRAIDMemberFromSysfs(m *protocol.RAIDMember) {
 	if m == nil || !strings.HasPrefix(m.Device, "/dev/") {
 		return
 	}
-	base := resolveBaseBlockDev(strings.TrimPrefix(m.Device, "/dev/"))
+	devName := strings.TrimPrefix(m.Device, "/dev/")
+	base := resolveBaseBlockDev(devName)
 	if base == "" {
 		return
 	}
@@ -25,7 +26,13 @@ func enrichRAIDMemberFromSysfs(m *protocol.RAIDMember) {
 		return
 	}
 
-	if sectorsStr := readTrimmedFile(filepath.Join(blockDir, "size")); sectorsStr != "" {
+	// Read partition size first (/sys/class/block/<dev>/size) so partition RAID members (e.g. /dev/sda1)
+	// report the member's actual size rather than the whole physical disk's size.
+	sizePath := filepath.Join("/sys/class/block", devName, "size")
+	if _, err := os.Stat(sizePath); err != nil {
+		sizePath = filepath.Join(blockDir, "size")
+	}
+	if sectorsStr := readTrimmedFile(sizePath); sectorsStr != "" {
 		if sectors, err := strconv.ParseUint(sectorsStr, 10, 64); err == nil && sectors > 0 {
 			m.SizeText = formatHumanBytes(sectors * 512)
 		}
