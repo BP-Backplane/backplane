@@ -49,6 +49,7 @@ import {
   resolveCapabilities,
   resolveServiceManager,
   rowControlAccess,
+  serviceDisplayTitle,
   serviceMatchesSearch,
   SERVICE_MANAGER_LABELS,
   startModeLabel,
@@ -456,13 +457,13 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
     }
   };
 
-  // 能力驱动的服务管理器解析（缺省回退 systemd，保证旧版 Agent 向后兼容）
+  // 能力驱动的服务管理器解析（未收到快照时先按 node.host.os 推断，缺省回退 systemd 兼容旧版 Agent）
   const managerKind = useMemo(
-    () => (snapshot ? resolveServiceManager(snapshot) : "systemd"),
-    [snapshot]
+    () => resolveServiceManager(snapshot, node.host?.os),
+    [snapshot, node.host?.os]
   );
   const caps = useMemo(
-    () => (snapshot ? resolveCapabilities(snapshot, managerKind) : resolveCapabilities({})),
+    () => resolveCapabilities(snapshot ?? { services: [], processes: [], ports: [], interfaces: [], disks: [] }, managerKind),
     [snapshot, managerKind]
   );
   const platformUnsupported = useMemo(
@@ -836,7 +837,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
             )}
           >
             <ServerCog className="h-3.5 w-3.5" />
-            <span>系统服务</span>
+            <span>{managerMeta.tabTitle}</span>
             {snapshot && !platformUnsupported && (
               <span
                 className={clsx(
@@ -1022,7 +1023,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                   <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
                     <tr>
                       <SortableTh
-                        label={managerKind === "scm" ? "服务 (名称 / 服务名)" : managerKind === "launchd" ? "Label / DisplayName" : "服务单元"}
+                        label={managerMeta.columnLabel}
                         sortKey="name"
                         sort={svcSort}
                         defaultDir="asc"
@@ -1053,6 +1054,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                       const selected = selectedUnit === svc.name;
                       const hasIO = (svc.disk_read_bps ?? 0) + (svc.disk_write_bps ?? 0) > 0;
                       const hasNet = (svc.net_rx_bps ?? 0) + (svc.net_tx_bps ?? 0) > 0;
+                      const titlePair = serviceDisplayTitle(managerKind, svc);
 
                       return (
                         <tr
@@ -1065,20 +1067,26 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                         >
                           <td className="px-3 py-2">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-medium text-zinc-100">{svc.name}</span>
+                              <span
+                                className={clsx(
+                                  "font-medium text-zinc-100",
+                                  managerKind !== "scm" && !svc.display_name && "font-mono",
+                                  managerKind !== "scm" && svc.display_name && titlePair.primary === svc.name && "font-mono"
+                                )}
+                              >
+                                {titlePair.primary}
+                              </span>
                               {isProtected && (
                                 <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 text-[10px] text-amber-300">
                                   核心
                                 </span>
                               )}
                             </div>
-                            {(managerKind === "scm" || managerKind === "launchd") &&
-                              svc.display_name &&
-                              svc.display_name !== svc.name && (
-                                <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
-                                  {svc.display_name}
-                                </div>
-                              )}
+                            {titlePair.secondary && (
+                              <div className="mt-0.5 line-clamp-1 font-mono text-[11px] text-zinc-400">
+                                {titlePair.secondary}
+                              </div>
+                            )}
                             {svc.description && (
                               <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">
                                 {svc.description}
@@ -1294,14 +1302,17 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                   <div className="flex items-center gap-2">
                     <Terminal className="h-4 w-4 shrink-0 text-sky-400" />
                     <h3 className="truncate font-mono text-sm font-semibold text-zinc-100">
-                      {selectedUnit}
+                      {selectedServiceObj
+                        ? serviceDisplayTitle(managerKind, selectedServiceObj).primary
+                        : selectedUnit}
                     </h3>
                   </div>
-                  {selectedServiceObj?.display_name && selectedServiceObj.display_name !== selectedUnit && (
-                    <div className="mt-0.5 truncate text-[11px] text-zinc-400">
-                      {selectedServiceObj.display_name}
-                    </div>
-                  )}
+                  {selectedServiceObj &&
+                    serviceDisplayTitle(managerKind, selectedServiceObj).secondary && (
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-400">
+                        {serviceDisplayTitle(managerKind, selectedServiceObj).secondary}
+                      </div>
+                    )}
                   <div className="mt-1 text-[10px] text-zinc-500">{logSourceHint(managerKind)}</div>
                   {selectedServiceObj && (
                     <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-400 tabular-nums">
@@ -1494,7 +1505,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
           {topMemServices.length > 0 && (
             <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
               <div className="mb-2.5 text-xs font-semibold text-zinc-200">
-                {managerKind === "systemd" ? "Systemd 服务内存占用排行（MemoryCurrent）" : "服务内存占用排行"}
+                {managerKind === "systemd" ? "Systemd 服务内存占用排行（MemoryCurrent）" : `${managerMeta.tabTitle}内存占用排行`}
               </div>
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 {topMemServices.map((s) => (
@@ -1726,7 +1737,11 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
 
           <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
             <div className="mb-2.5 flex items-center justify-between text-xs font-semibold text-zinc-200">
-              <span>各服务硬盘 IO 占用（按 /proc/&lt;pid&gt;/io 聚合 cgroup 服务）</span>
+              <span>
+                {managerKind === "systemd"
+                  ? "各服务硬盘 IO 占用（按 /proc/<pid>/io 聚合 cgroup 服务）"
+                  : `${managerMeta.tabTitle}硬盘 IO 占用`}
+              </span>
               <span className="font-normal text-[11px] text-zinc-500">点击服务可查看日志</span>
             </div>
             <div className="max-h-[420px] overflow-auto rounded-lg border border-zinc-800/80 bg-zinc-950/70">
@@ -1736,7 +1751,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                 <table className="w-full border-collapse text-left text-xs tabular-nums">
                   <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
                     <tr>
-                      <SortableTh label="服务单元" sortKey="name" sort={svcDiskSort} defaultDir="asc" onSort={(k, d) => setSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
+                      <SortableTh label={managerMeta.unitTerm} sortKey="name" sort={svcDiskSort} defaultDir="asc" onSort={(k, d) => setSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
                       <SortableTh label="PID" sortKey="pid" sort={svcDiskSort} defaultDir="asc" onSort={(k, d) => setSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
                       <SortableTh label="读取速率" sortKey="read" sort={svcDiskSort} defaultDir="desc" onSort={(k, d) => setSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
                       <SortableTh label="写入速率" sortKey="write" sort={svcDiskSort} defaultDir="desc" onSort={(k, d) => setSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
@@ -1818,7 +1833,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                 <table className="w-full border-collapse text-left text-xs tabular-nums">
                   <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
                     <tr>
-                      <SortableTh label="服务单元" sortKey="name" sort={svcNetSort} defaultDir="asc" onSort={(k, d) => setSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />
+                      <SortableTh label={managerMeta.unitTerm} sortKey="name" sort={svcNetSort} defaultDir="asc" onSort={(k, d) => setSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />
                       <SortableTh label="活跃 TCP 连接" sortKey="conns" sort={svcNetSort} defaultDir="desc" onSort={(k, d) => setSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />
                       <SortableTh label="下行速率 RX" sortKey="rx" sort={svcNetSort} defaultDir="desc" onSort={(k, d) => setSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />
                       <SortableTh label="上行速率 TX" sortKey="tx" sort={svcNetSort} defaultDir="desc" onSort={(k, d) => setSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />

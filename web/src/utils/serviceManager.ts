@@ -20,20 +20,86 @@ export interface ServiceCapabilityFlags {
   logs: boolean;
 }
 
-/** manager 缺省/未知时回退 systemd（旧版 Agent 无 service_manager 字段）。 */
-export function resolveServiceManager(snapshot: Pick<ServicesSnapshot, "service_manager">): ServiceManagerKind {
-  const raw = snapshot.service_manager;
-  if (raw === "openrc" || raw === "launchd" || raw === "scm" || raw === "unsupported") return raw;
+/** 根据主机 OS（node.host.os）在 snapshot 尚未到达前推断默认服务管理器。 */
+export function inferServiceManagerFromOS(os?: string): ServiceManagerKind {
+  const norm = (os ?? "").trim().toLowerCase();
+  if (norm === "windows" || norm.startsWith("win")) return "scm";
+  if (norm === "darwin" || norm.includes("mac")) return "launchd";
   return "systemd";
 }
 
-export const SERVICE_MANAGER_LABELS: Record<ServiceManagerKind, { badge: string; name: string; cls: string }> = {
-  systemd: { badge: "systemd", name: "systemd", cls: "border-sky-500/35 bg-sky-500/10 text-sky-300" },
-  openrc: { badge: "OpenRC", name: "OpenRC", cls: "border-teal-500/35 bg-teal-500/10 text-teal-300" },
-  launchd: { badge: "launchd", name: "launchd", cls: "border-violet-500/35 bg-violet-500/10 text-violet-300" },
-  scm: { badge: "SCM", name: "Windows 服务 (SCM)", cls: "border-indigo-500/35 bg-indigo-500/10 text-indigo-300" },
-  unsupported: { badge: "不支持", name: "不支持的平台", cls: "border-zinc-700 bg-zinc-800/70 text-zinc-400" },
+/** manager 缺省/未知时按 hostOS 或回退 systemd（旧版 Agent 无 service_manager 字段）。 */
+export function resolveServiceManager(
+  snapshot?: Pick<ServicesSnapshot, "service_manager"> | null,
+  hostOS?: string
+): ServiceManagerKind {
+  const raw = snapshot?.service_manager;
+  if (raw === "systemd" || raw === "openrc" || raw === "launchd" || raw === "scm" || raw === "unsupported") {
+    return raw;
+  }
+  return inferServiceManagerFromOS(hostOS);
+}
+
+export const SERVICE_MANAGER_LABELS: Record<
+  ServiceManagerKind,
+  { badge: string; name: string; tabTitle: string; columnLabel: string; unitTerm: string; cls: string }
+> = {
+  systemd: {
+    badge: "systemd",
+    name: "systemd",
+    tabTitle: "Systemd 服务",
+    columnLabel: "服务单元",
+    unitTerm: "服务单元",
+    cls: "border-sky-500/35 bg-sky-500/10 text-sky-300",
+  },
+  openrc: {
+    badge: "OpenRC",
+    name: "OpenRC",
+    tabTitle: "OpenRC 服务",
+    columnLabel: "OpenRC 服务",
+    unitTerm: "OpenRC 服务",
+    cls: "border-teal-500/35 bg-teal-500/10 text-teal-300",
+  },
+  launchd: {
+    badge: "launchd",
+    name: "macOS launchd",
+    tabTitle: "macOS launchd 服务",
+    columnLabel: "Launchd 服务 (Label)",
+    unitTerm: "Launchd 服务",
+    cls: "border-violet-500/35 bg-violet-500/10 text-violet-300",
+  },
+  scm: {
+    badge: "SCM",
+    name: "Windows 服务 (SCM)",
+    tabTitle: "Windows 服务",
+    columnLabel: "Windows 服务 (显示名 / 服务名)",
+    unitTerm: "Windows 服务",
+    cls: "border-indigo-500/35 bg-indigo-500/10 text-indigo-300",
+  },
+  unsupported: {
+    badge: "不支持",
+    name: "不支持的平台",
+    tabTitle: "系统服务",
+    columnLabel: "服务名称",
+    unitTerm: "服务名称",
+    cls: "border-zinc-700 bg-zinc-800/70 text-zinc-400",
+  },
 };
+
+/** 结合平台管理器返回列表与详情中服务的主展示名与副标识。 */
+export function serviceDisplayTitle(
+  manager: ServiceManagerKind,
+  unit: Pick<ServiceUnit, "name" | "display_name">
+): { primary: string; secondary?: string } {
+  const disp = (unit.display_name ?? "").trim();
+  if ((manager === "scm" || manager === "launchd") && disp && disp !== unit.name) {
+    return { primary: disp, secondary: unit.name };
+  }
+  return {
+    primary: unit.name,
+    secondary: disp && disp !== unit.name ? disp : undefined,
+  };
+}
 
 /** 各 manager 的默认能力表（与 Agent 端 capabilities 冻结值一致，供 capabilities 缺省时回退）。 */
 const DEFAULT_CAPABILITIES: Record<ServiceManagerKind, ServiceCapabilityFlags> = {

@@ -16,7 +16,9 @@ import {
   resolveCapabilities,
   resolveServiceManager,
   rowControlAccess,
+  serviceDisplayTitle,
   serviceMatchesSearch,
+  SERVICE_MANAGER_LABELS,
   startModeLabel,
   unsupportedBannerMessage,
 } from "./serviceManager";
@@ -56,6 +58,30 @@ describe("resolveServiceManager", () => {
     for (const m of ["systemd", "openrc", "launchd", "scm", "unsupported"] as const) {
       expect(resolveServiceManager(snap({ service_manager: m }))).toBe(m);
     }
+  });
+
+  it("infers scm/launchd from hostOS before snapshot arrives", () => {
+    expect(resolveServiceManager(null, "windows")).toBe("scm");
+    expect(resolveServiceManager(null, "darwin")).toBe("launchd");
+    expect(resolveServiceManager(null, "linux")).toBe("systemd");
+    expect(resolveServiceManager(snap({}), "windows")).toBe("scm");
+    expect(resolveServiceManager(snap({ service_manager: "openrc" }), "windows")).toBe("openrc");
+  });
+
+  it("exposes manager-specific tabTitle and serviceDisplayTitle", () => {
+    expect(SERVICE_MANAGER_LABELS.scm.tabTitle).toBe("Windows 服务");
+    expect(SERVICE_MANAGER_LABELS.launchd.tabTitle).toBe("macOS launchd 服务");
+    expect(SERVICE_MANAGER_LABELS.openrc.tabTitle).toBe("OpenRC 服务");
+    expect(SERVICE_MANAGER_LABELS.systemd.tabTitle).toBe("Systemd 服务");
+
+    expect(serviceDisplayTitle("scm", { name: "wuauserv", display_name: "Windows Update" })).toEqual({
+      primary: "Windows Update",
+      secondary: "wuauserv",
+    });
+    expect(serviceDisplayTitle("systemd", { name: "nginx.service", display_name: "A high performance web server" })).toEqual({
+      primary: "nginx.service",
+      secondary: "A high performance web server",
+    });
   });
 });
 
