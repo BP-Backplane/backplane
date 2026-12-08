@@ -1,10 +1,21 @@
 //go:build windows
 
+// Windows 真机验证清单（本环境无 Windows，以下项需真机复核）：
+//  1. 非 SCM 直接拉起：bp-agent.exe -service
+//     预期：log 输出 "not started by the SCM (...code=87.../1062)"，回退前台模式，
+//     日志注明真实错误码（Go runtime 提前消费 SCM 候选标志，87 与 1062 均可能）。
+//  2. 安装并启动服务：bp-agent.exe -install-service && sc start bp-agent
+//     预期：不出现 Error 1053（serviceMain 立即报告 SERVICE_RUNNING），
+//     sc query bp-agent 显示 RUNNING。
+//  3. 停止服务：sc stop bp-agent（以及系统 shutdown 事件）
+//     预期：干净停止，日志 "service control dispatcher finished"，状态 STOPPED。
+//  4. 核对故障自愈：sc qc bp-agent
+//     预期：FAILURE COMMANDS 为 restart/5000 restart/5000（空第三段表示放弃），
+//     RESET FAILURE COUNT 60000ms。
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -29,7 +40,6 @@ const (
 	serviceStoppedState    = 1          // SERVICE_STOPPED
 	serviceStartPending    = 2          // SERVICE_START_PENDING
 	serviceRunningState    = 4          // SERVICE_RUNNING
-	errorServiceNotActive  = 1062       // ERROR_SERVICE_NOT_ACTIVE
 	noError                = 0          // NO_ERROR / ERROR_SUCCESS
 	infiniteWait           = 0xFFFFFFFF
 )
@@ -68,10 +78,6 @@ var (
 // attempts reuse the same event.
 var stopEvent uintptr
 
-// errServiceNotActive marks the ERROR_SERVICE_NOT_ACTIVE dispatcher failure so
-// setupContext can fall back to foreground mode.
-var errServiceNotActive = errors.New("scm reports ERROR_SERVICE_NOT_ACTIVE (1062)")
-
 // setupContext returns the agent runtime context and its cancel function.
 //
 // When runService is false (foreground mode, the historical default) it behaves
@@ -85,26 +91,21 @@ func setupContext(runService bool, logger *log.Logger) (context.Context, context
 	return scmContext(logger)
 }
 
-// scmContext attaches the process to the SCM control dispatcher.
-//
-// StartServiceCtrlDispatcherW takes over the calling thread for the service's
-// lifetime; when the service stops it returns. If it fails with
-// ERROR_SERVICE_NOT_ACTIVE (1062) the process was started outside the SCM — we
-// log and fall back to a signal-driven foreground context instead of exiting
-// fatally. When the dispatcher succeeds it means the service already stopped
-// (serviceMain only returns on STOP/SHUTDOWN); in that case the agent is done
-// and we return a cancelled context so client.Run exits immediately.
+// scmContext attaches the process to the SCM control dispatcher and applies the
+// decideContext decision. Failures proving the process was not SCM-launched
+// (87/1062) degrade gracefully to a signal-driven foreground context instead of
+// exiting fatally; the real error code is always included in the log.
 func scmContext(logger *log.Logger) (context.Context, context.CancelFunc) {
 	err := dispatchToScm()
-	if err == nil {
+	switch decideContext(dispatcherFailure(err)).mode {
+	case "":
 		logger.Println("service control dispatcher finished; agent stopping")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		return ctx, cancel
-	}
-	if errors.Is(err, errServiceNotActive) {
+	case "not-scm-launched":
 		logger.Printf("-service passed but process was not started by the SCM (%v); falling back to foreground mode", err)
-	} else {
+	default:
 		logger.Printf("service dispatcher failed (%v); falling back to foreground mode", err)
 	}
 	ctx, stop := signalNotifyContext()
@@ -146,8 +147,9 @@ func dispatchToScm() error {
 
 	r, _, derr := procStartServiceCtrlDispatcherW.Call(uintptr(unsafe.Pointer(&table[0])))
 	if r == 0 {
-		if derr == syscall.Errno(errorServiceNotActive) {
-			return errServiceNotActive
+		if dispatcherFailure(derr) == outcomeNotSCMLaunched {
+			// Preserve the real Win32 code in the wrapped message for logging.
+			return fmt.Errorf("%w (win32 code %d)", errServiceNotActive, uint32(derr.(syscall.Errno)))
 		}
 		return fmt.Errorf("StartServiceCtrlDispatcherW: %w", derr)
 	}
@@ -279,10 +281,13 @@ func buildScDeleteArgs() []string {
 
 // buildScConfigArgs returns the sc.exe failure-recovery argument vector so the
 // SCM restarts the agent on crash (twice, then give up; counter reset after 60s).
+//
+// sc.exe splits the failure= value on spaces, so the value is wrapped in literal
+// double quotes (the form sc.exe's own documentation uses) to survive parsing.
 func buildScConfigArgs() []string {
 	return []string{"config", serviceName,
 		"start=", "auto",
-		"failure=", "reset= 60/ actions= restart/5000/restart/5000/",
+		`failure="reset= 60/ actions= restart/5000/restart/5000/"`,
 	}
 }
 

@@ -60,7 +60,9 @@ func main() {
 		logger.Fatalf("init agent: %v", err)
 	}
 
-	// On platforms without the service flag, setupContext only observes SIGINT/SIGTERM.
+	// Foreground mode (no -service, or Windows fallback) observes SIGINT/SIGTERM;
+	// on Windows with -service attached, setupContext routes through the SCM
+	// control dispatcher instead (see service_windows.go).
 	ctx, stop := setupContext(*runService, logger)
 	defer stop()
 

@@ -1,14 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"git.itouc.cn/Backplane/backplane/internal/agent"
 )
 
 func TestGetStateDirDefaultNonWindows(t *testing.T) {
@@ -111,38 +119,34 @@ func TestAgentRunsForegroundAndStopsOnSignal(t *testing.T) {
 	}
 
 	stateDir := t.TempDir()
-	// Pre-seed credentials so the agent skips enrollment and enters its
-	// reconnect loop (master is unreachable on port 1) — the state a running
-	// agent lives in and the state SIGINT must interrupt cleanly.
-	creds := ` {
-		"master_url": "http://127.0.0.1:1",
-		"node_id": "test-node",
-		"node_secret": "test-secret",
-		"heartbeat_interval_sec": 1
-	}`
-	if err := os.WriteFile(filepath.Join(stateDir, "credentials.json"), []byte(creds), 0o600); err != nil {
+	// Pre-seed credentials using the exact JSON shape internal/agent's
+	// CredentialStore persists (see TestCredentialsFileFormatMatchesAgentStore
+	// below), so the agent skips enrollment and enters its reconnect loop
+	// (master is unreachable on port 1) — the state a running agent lives in
+	// and the state SIGINT must interrupt cleanly.
+	creds, err := json.Marshal(map[string]any{
+		"master_url":             "http://127.0.0.1:1",
+		"node_id":                "test-node",
+		"node_secret":            "test-secret",
+		"heartbeat_interval_sec": 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "credentials.json"), creds, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(bin, "-master", "http://127.0.0.1:1", "-state-dir", stateDir,
 		"-heartbeat-interval", "1s")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	var logBuf bytes.Buffer
+	cmd.Stdout = &safeBuffer{w: &logBuf}
+	cmd.Stderr = &safeBuffer{w: &logBuf}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 
-	buf := make([]byte, 512)
-	_ = stdout // drain concurrently to avoid pipe deadlock
-	done := make(chan []byte, 1)
-	go func() {
-		n, _ := stdout.Read(buf)
-		done <- buf[:n]
-	}()
-
-	// Give the agent time to start, attempt enrollment and enter the reconnect
-	// loop, then interrupt it like Ctrl-C.
+	// Give the agent time to load credentials and enter the reconnect loop,
+	// then interrupt it like Ctrl-C.
 	time.Sleep(1500 * time.Millisecond)
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatalf("signal agent: %v", err)
@@ -153,10 +157,131 @@ func TestAgentRunsForegroundAndStopsOnSignal(t *testing.T) {
 	select {
 	case err := <-waitCh:
 		if err != nil {
-			t.Fatalf("agent should exit cleanly on SIGINT, got: %v", err)
+			t.Fatalf("agent should exit cleanly on SIGINT, got: %v\nlog:\n%s", err, logBuf.String())
 		}
 	case <-time.After(10 * time.Second):
 		_ = cmd.Process.Kill()
-		t.Fatal("agent did not exit within 10s after SIGINT")
+		t.Fatalf("agent did not exit within 10s after SIGINT\nlog:\n%s", logBuf.String())
+	}
+
+	// Assert the seeded credentials were actually consumed: the agent must
+	// log "loaded existing credentials" (reconnect loop), never an enroll
+	// attempt, before shutting down.
+	logText := logBuf.String()
+	if !strings.Contains(logText, "loaded existing credentials") {
+		t.Errorf("expected reconnect loop (loaded existing credentials), log:\n%s", logText)
+	}
+	if strings.Contains(logText, "enroll") {
+		t.Errorf("agent should not attempt enrollment with seeded credentials, log:\n%s", logText)
+	}
+}
+
+// safeBuffer serialises concurrent Write calls from the exec'd process pipes.
+type safeBuffer struct {
+	mu sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.w.Write(p)
+}
+
+// TestCredentialsFileFormatMatchesAgentStore pins the credentials.json shape
+// the test harness writes to the shape internal/agent's CredentialStore
+// actually persists and loads. If the agent store format changes, this test
+// (and the SIGINT test above) must be updated in lockstep.
+func TestCredentialsFileFormatMatchesAgentStore(t *testing.T) {
+	dir := t.TempDir()
+	creds := &agent.Credentials{
+		MasterURL:            "http://127.0.0.1:8080",
+		NodeID:               "node-1",
+		NodeSecret:           "secret-1",
+		HeartbeatIntervalSec: 7,
+	}
+	store := agent.NewCredentialStore(dir)
+	if err := store.Save(creds); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	// The file the SIGINT test writes by hand must round-trip identically.
+	raw, err := os.ReadFile(filepath.Join(dir, "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromFile map[string]any
+	if err := json.Unmarshal(raw, &fromFile); err != nil {
+		t.Fatalf("credentials.json is not valid JSON (%q): %v", raw, err)
+	}
+	for key, want := range map[string]any{
+		"master_url":             creds.MasterURL,
+		"node_id":                creds.NodeID,
+		"node_secret":            creds.NodeSecret,
+		"heartbeat_interval_sec": float64(creds.HeartbeatIntervalSec),
+	} {
+		if got, ok := fromFile[key]; !ok || got != want {
+			t.Errorf("credentials.json[%q] = %v (%T), want %v (%T)", key, got, got, want, want)
+		}
+	}
+
+	// And the store must load it back.
+	loaded, err := store.Load()
+	if err != nil || loaded == nil {
+		t.Fatalf("store.Load: creds=%v err=%v", loaded, err)
+	}
+	if *loaded != *creds {
+		t.Errorf("round-trip mismatch: got %+v want %+v", loaded, creds)
+	}
+}
+
+// TestDispatcherDecisionLogic covers the pure decision function behind the
+// Windows SCM context setup: dispatcher failure must yield a usable fallback
+// context, dispatcher success a cancelled one. Lives here (not behind the
+// windows build tag) because the logic is platform-independent.
+func TestDispatcherDecisionLogic(t *testing.T) {
+	// Success (dispatcher returned) → cancelled context, no fallback mode.
+	if d := decideContext(outcomeDispatched); !d.cancelled || d.mode != "" {
+		t.Errorf("outcomeDispatched: got %+v, want cancelled with empty mode", d)
+	}
+	// Not-SCM-launched (87/1062) → foreground fallback, not cancelled.
+	if d := decideContext(outcomeNotSCMLaunched); d.cancelled || d.mode != "not-scm-launched" {
+		t.Errorf("outcomeNotSCMLaunched: got %+v, want not-scm-launched fallback", d)
+	}
+	// Any other failure → generic fallback, still usable.
+	if d := decideContext(outcomeGeneric); d.cancelled || d.mode != "generic-error" {
+		t.Errorf("outcomeGeneric: got %+v, want generic-error fallback", d)
+	}
+	// The fallback contexts must actually be usable (cancellable).
+	for _, outcome := range []dispatcherOutcome{outcomeNotSCMLaunched, outcomeGeneric} {
+		if decideContext(outcome).cancelled {
+			t.Fatalf("%v fallback must not be pre-cancelled", outcome)
+		}
+	}
+}
+
+// TestDispatcherFailureClassification covers the Win32 error-code mapping used
+// to detect "not started by the SCM". syscall.Errno exists on all platforms,
+// so this is testable anywhere.
+func TestDispatcherFailureClassification(t *testing.T) {
+	if got := dispatcherFailure(nil); got != outcomeDispatched {
+		t.Errorf("nil error should classify as dispatched, got %v", got)
+	}
+	// 87 ERROR_INVALID_PARAMETER: the Go-runtime-consumed-SCM-flags case.
+	if got := dispatcherFailure(fmt.Errorf("wrap: %w", syscall.Errno(87))); got != outcomeNotSCMLaunched {
+		t.Errorf("errno 87 should classify as not-scm-launched, got %v", got)
+	}
+	// 1062 ERROR_SERVICE_NOT_ACTIVE: the documented case.
+	if got := dispatcherFailure(syscall.Errno(1062)); got != outcomeNotSCMLaunched {
+		t.Errorf("errno 1062 should classify as not-scm-launched, got %v", got)
+	}
+	// Other codes stay generic.
+	if got := dispatcherFailure(syscall.Errno(5)); got != outcomeGeneric {
+		t.Errorf("errno 5 should classify as generic, got %v", got)
+	}
+	// The sentinel error itself must be recognisable via the wrapped code.
+	wrapped := fmt.Errorf("%w (win32 code 87)", errServiceNotActive)
+	if !errors.Is(wrapped, errServiceNotActive) {
+		t.Error("wrapped errServiceNotActive must satisfy errors.Is")
 	}
 }

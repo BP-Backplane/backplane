@@ -78,9 +78,25 @@ func TestBuildScConfigArgs(t *testing.T) {
 	if args[0] != "config" || args[1] != serviceName {
 		t.Fatalf("config args must target the service, got %#v", args)
 	}
-	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "restart/5000") {
-		t.Errorf("failure recovery should restart after 5s, got %#v", args)
+	// sc.exe splits the failure= value on spaces, so the whole value must be
+	// wrapped in literal double quotes as a single argv element. Pin the exact
+	// escaping so a regression here silently disables failure recovery.
+	want := `failure="reset= 60/ actions= restart/5000/restart/5000/"`
+	var found bool
+	for _, a := range args {
+		if a == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("args must contain quoted failure= value %q, got %#v", want, args)
+	}
+	// The quoted value must not be split across argv elements.
+	for _, a := range args {
+		if strings.Contains(a, "actions=") && a != want && !strings.HasPrefix(a, "failure=") {
+			t.Errorf("failure recovery value leaked into separate argv element %q", a)
+		}
 	}
 }
 
