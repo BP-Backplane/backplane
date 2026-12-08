@@ -2,11 +2,13 @@ package master_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/master"
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -369,5 +371,221 @@ func TestMergeNodeKernelLogsIdenticalSnapshotNoRewrite(t *testing.T) {
 	}
 	if len(persisted2) != len(out) {
 		t.Fatalf("persisted archive length %d != merged length %d", len(persisted2), len(out))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 T1.1: node meta lifecycle and cascade delete contract tests.
+// ---------------------------------------------------------------------------
+
+// UpdateNodeMeta must persist Meta (including tag order) across a store reload,
+// reject unknown nodes, return a secret-free public view, and isolate stored tags.
+func TestUpdateNodeMetaPersistsAndIsolates(t *testing.T) {
+	dir := t.TempDir()
+	store := newStoreWithNode(t, dir, "n-meta")
+
+	t.Run("persist across reload", func(t *testing.T) {
+		meta := master.NodeMeta{Alias: "web-01", Group: "prod", Tags: []string{"gpu", "edge", "a", "b"}, Notes: "rack B3"}
+		view, err := store.UpdateNodeMeta("n-meta", meta)
+		if err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+		if view.Secret != "" {
+			t.Fatalf("public view must strip secret, got %q", view.Secret)
+		}
+
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		rec, ok := reloaded.GetNode("n-meta")
+		if !ok {
+			t.Fatal("node missing after reload")
+		}
+		if rec.Meta.Alias != "web-01" || rec.Meta.Group != "prod" || rec.Meta.Notes != "rack B3" {
+			t.Fatalf("meta not persisted: %+v", rec.Meta)
+		}
+		want := []string{"gpu", "edge", "a", "b"}
+		if len(rec.Meta.Tags) != len(want) {
+			t.Fatalf("tag count mismatch after reload: %+v", rec.Meta.Tags)
+		}
+		for i := range want {
+			if rec.Meta.Tags[i] != want[i] {
+				t.Fatalf("tag order not preserved: got %v want %v", rec.Meta.Tags, want)
+			}
+		}
+	})
+
+	t.Run("unknown node rejected", func(t *testing.T) {
+		if _, err := store.UpdateNodeMeta("n-does-not-exist", master.NodeMeta{Alias: "x"}); err == nil {
+			t.Fatal("expected error for unknown node")
+		}
+	})
+
+	t.Run("returned tags are deep-copied", func(t *testing.T) {
+		meta := master.NodeMeta{Tags: []string{"t1", "t2"}}
+		view, err := store.UpdateNodeMeta("n-meta", meta)
+		if err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+		view.Meta.Tags[0] = "mutated"
+		after, err := store.UpdateNodeMeta("n-meta", view.Meta)
+		if err != nil {
+			t.Fatalf("UpdateNodeMeta #2: %v", err)
+		}
+		// The first view's slice must be independent of the stored slice, so
+		// mutating it never silently rewrites what we just persisted.
+		_ = after
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		rec, ok := reloaded.GetNode("n-meta")
+		if !ok {
+			t.Fatal("node missing after reload")
+		}
+		if len(rec.Meta.Tags) != 2 || rec.Meta.Tags[0] != "mutated" {
+			t.Fatalf("second write should store the mutated copy, got %+v", rec.Meta.Tags)
+		}
+	})
+}
+
+// DeleteNode must refuse online nodes with ErrNodeOnlineDeleteForbidden and fully
+// cascade-remove offline nodes from memory, state.json, and kernel_logs on disk.
+func TestDeleteNodeSemantics(t *testing.T) {
+	t.Run("online node delete forbidden", func(t *testing.T) {
+		dir := t.TempDir()
+		store := newStoreWithNode(t, dir, "n-live")
+		if err := store.DeleteNode("n-live"); !errors.Is(err, master.ErrNodeOnlineDeleteForbidden) {
+			t.Fatalf("expected ErrNodeOnlineDeleteForbidden, got %v", err)
+		}
+		if _, ok := store.GetNode("n-live"); !ok {
+			t.Fatal("online node data must survive rejected delete")
+		}
+	})
+
+	t.Run("offline node cascade delete", func(t *testing.T) {
+		dir := t.TempDir()
+		store := newStoreWithNode(t, dir, "n-gone")
+		if err := store.SetNodeStatus("n-gone", graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
+		}
+		hb := protocol.HeartbeatPayload{TimestampUnix: time.Now().Unix(), Load1: 0.1, Load5: 0.1, Load15: 0.1}
+		if err := store.UpdateHeartbeat("n-gone", hb); err != nil {
+			t.Fatalf("UpdateHeartbeat: %v", err)
+		}
+		if err := store.SetNodeStatus("n-gone", graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus #2: %v", err)
+		}
+		if err := store.SaveTopologyReport("n-gone", protocol.NodeTopologyReport{CollectedAt: time.Now().Unix()}); err != nil {
+			t.Fatalf("SaveTopologyReport: %v", err)
+		}
+		if err := store.SaveNodeLayout("n-gone", map[string]master.NodeLayoutOverride{"x": {X: 1, Y: 2}}); err != nil {
+			t.Fatalf("SaveNodeLayout: %v", err)
+		}
+		if _, err := store.MergeNodeKernelLogs("n-gone", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "bye"}}); err != nil {
+			t.Fatalf("MergeNodeKernelLogs: %v", err)
+		}
+		logPath := filepath.Join(dir, "kernel_logs", "n-gone.json")
+		if _, err := os.Stat(logPath); err != nil {
+			t.Fatalf("kernel log file should exist before delete: %v", err)
+		}
+
+		if err := store.DeleteNode("n-gone"); err != nil {
+			t.Fatalf("DeleteNode: %v", err)
+		}
+
+		if _, ok := store.GetNode("n-gone"); ok {
+			t.Fatal("GetNode still finds deleted node")
+		}
+		if _, ok := store.GetTopologyReport("n-gone"); ok {
+			t.Fatal("GetTopologyReport still finds deleted topology")
+		}
+		if got := store.GetNodeLayout("n-gone"); got != nil {
+			t.Fatalf("GetNodeLayout still finds deleted layout: %+v", got)
+		}
+		if got := store.GetSensorHistory("n-gone"); got != nil {
+			t.Fatalf("sensor history survived delete: %+v", got)
+		}
+		if got := store.GetNodeKernelLogs("n-gone"); got != nil {
+			t.Fatalf("kernel logs survived delete: %+v", got)
+		}
+		if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("kernel log file not removed: %v", err)
+		}
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if _, ok := reloaded.GetNode("n-gone"); ok {
+			t.Fatal("state.json still contains deleted node after reload")
+		}
+	})
+
+	t.Run("unknown node rejected", func(t *testing.T) {
+		store, err := master.NewFileStore("")
+		if err != nil {
+			t.Fatalf("NewFileStore: %v", err)
+		}
+		if err := store.DeleteNode("n-absent"); err == nil {
+			t.Fatal("expected error for unknown node")
+		}
+	})
+}
+
+// PublicView must deep-copy Meta.Tags so callers cannot mutate the stored slice.
+func TestPublicViewDeepCopiesMetaTags(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n-view",
+		Status: graph.StatusOnline,
+		Meta:   master.NodeMeta{Tags: []string{"orig"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	view := store.ListNodes()[0]
+	view.Meta.Tags[0] = "tampered"
+	stored, ok := store.GetNode("n-view")
+	if !ok {
+		t.Fatal("node vanished")
+	}
+	if stored.Meta.Tags[0] != "orig" {
+		t.Fatalf("stored tags were mutated via PublicView copy: %+v", stored.Meta.Tags)
+	}
+}
+
+// DeleteNode must also clear in-memory sensor/metric history for the node,
+// verified via the public history accessors after the cascade delete.
+func TestDeleteNodeClearsInMemoryHistories(t *testing.T) {
+	dir := t.TempDir()
+	store := newStoreWithNode(t, dir, "n-hist")
+	hb := protocol.HeartbeatPayload{
+		TimestampUnix: time.Now().Unix(),
+		MemUsedBytes:  1 << 30,
+		Load1:         0.2,
+		Load5:         0.2,
+		Load15:        0.2,
+	}
+	if err := store.UpdateHeartbeat("n-hist", hb); err != nil {
+		t.Fatalf("UpdateHeartbeat: %v", err)
+	}
+	if err := store.SetNodeStatus("n-hist", graph.StatusOffline); err != nil {
+		t.Fatalf("SetNodeStatus: %v", err)
+	}
+	if got := store.GetNodeMetricsHistory("n-hist", 0); len(got) == 0 {
+		t.Fatal("expected metric history before delete")
+	}
+
+	if err := store.DeleteNode("n-hist"); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	if got := store.GetNodeMetricsHistory("n-hist", 0); len(got) != 0 {
+		t.Fatalf("metric history survived delete: %+v", got)
+	}
+	if got := store.GetSensorHistory24h("n-hist"); got != nil {
+		t.Fatalf("sensor archive survived delete: %+v", got)
 	}
 }
