@@ -7,9 +7,9 @@ package master
 //   - 投递前解析 URL host 的 DNS（net.LookupIP，IPv4+IPv6），任一解析结果命中
 //     回环/link-local/私网段即拒绝（默认策略）；allowPrivateForTest 白名单跳过私网拦截，
 //     仅供 httptest 单测真实 HTTP 往返使用，仍拒绝非 http/https scheme；
-//   - 防 DNS rebinding（解析通过但连接时 IP 变化）本轮不做——投递使用系统默认
-//     dialer 由 URL 重新解析，存在 TOCTOU 窗口；后续可在 http.Client 的
-//     Transport.DialContext 中复用已校验 IP 收口；
+//   - 防 DNS rebinding：校验阶段解析出的已放行 IP 列表直接注入 doRequest 的
+//     自定义 Transport.DialContext 闭包，连接时直连已校验 IP 不再二次解析，
+//     消除「校验时解析」与「连接时解析」之间的 TOCTOU 窗口（M1 修复）；
 //   - 本轮不做失败重试队列：投递失败仅 fmt.Printf 记日志；告警事件量级有 1000 上限，
 //     丢一次投递可由下次触发/人工处理兜底；
 //   - DispatchAlert 异步：每目标一 goroutine，semaphore 有界并发（默认 8），不阻塞调用方；
@@ -74,25 +74,30 @@ func alertIPBlocked(ip net.IP) bool {
 	return false
 }
 
-// alertLookupIP 解析 host 为全部 IP 并逐个校验黑名单；host 为字面量 IP 时直接校验。
-// 返回首个命中黑名单的 IP 描述（未命中返回空串，ok=true 表示放行）。
-func alertLookupIP(host string) (blockedIP string, ok bool) {
+// alertResolveIPs 解析 host 为全部 IP；host 为字面量 IP 时直接返回单元素。
+// 解析失败或无结果返回错误。
+func alertResolveIPs(host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
-		if alertIPBlocked(ip) {
-			return ip.String(), false
-		}
-		return "", true
+		return []net.IP{ip}, nil
 	}
 	ips, err := net.LookupIP(host)
 	if err != nil {
-		return "", false
+		return nil, fmt.Errorf("Webhook 目标域名解析失败: %w", err)
 	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("Webhook 目标域名 %q 无解析结果", host)
+	}
+	return ips, nil
+}
+
+// alertBlockedIP 返回 ips 中首个命中黑名单的 IP 描述；全部放行返回空串。
+func alertBlockedIP(ips []net.IP) string {
 	for _, ip := range ips {
 		if alertIPBlocked(ip) {
-			return ip.String(), false
+			return ip.String()
 		}
 	}
-	return "", true
+	return ""
 }
 
 // WebhookDispatchMaxConcurrent 异步投递的有界并发上限（semaphore 容量）。
@@ -110,78 +115,79 @@ type WebhookDispatcher struct {
 	allowedCIDRs []*net.IPNet
 	// nowFn 时间注入点（钉钉/飞书签名需要毫秒时间戳）；默认 time.Now。
 	nowFn func() time.Time
+	// lookupFn DNS 解析注入点（单测 mock DNS 用）；默认 net.LookupIP。
+	lookupFn func(host string) ([]net.IP, error)
 
 	sem chan struct{} // 异步投递并发闸门
 }
 
+// alertWebhookSignatureHeaderKey 把 generic 渠道签名密钥从渲染中间态传递到
+// 投递阶段的临时 header key（仅包内使用，发出前必须删除，绝不外泄到请求头）。
+const alertWebhookSignatureHeaderKey = "X-Backplane-Signature-key"
+
 // newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步并发上限 8。
 func newWebhookDispatcher(store *AlertStore) *WebhookDispatcher {
 	return &WebhookDispatcher{
-		store:  store,
-		client: &http.Client{Timeout: 5 * time.Second},
-		sem:    make(chan struct{}, WebhookDispatchMaxConcurrent),
-		nowFn:  time.Now,
+		store:    store,
+		client:   &http.Client{Timeout: 5 * time.Second},
+		sem:      make(chan struct{}, WebhookDispatchMaxConcurrent),
+		nowFn:    time.Now,
+		lookupFn: net.LookupIP,
 	}
 }
 
 // webhookTargetAllowed 校验目标 URL：scheme 必须 http/https；默认拒绝解析结果命中
 // SSRF 黑名单的目标（allowPrivateForTest 或命中 allowedCIDRs 白名单时跳过）。
-// 返回可投递的 *url.URL 或错误。
-func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, error) {
+// 返回可投递的 *url.URL、已通过黑名单校验的解析 IP 列表（供 dialer 直连防
+// DNS rebinding）或错误。
+// 注：不限制端口——任意端口放行（SSRF 黑名单已兜底内网/保留地址，
+// 端口白名单无安全增益且妨碍合法自建端口 webhook）。
+func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, []net.IP, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("Webhook URL 解析失败: %w", err)
+		return nil, nil, fmt.Errorf("Webhook URL 解析失败: %w", err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("Webhook URL scheme %q 仅支持 http/https", u.Scheme)
+		return nil, nil, fmt.Errorf("Webhook URL scheme %q 仅支持 http/https", u.Scheme)
 	}
 	if u.Hostname() == "" {
-		return nil, fmt.Errorf("Webhook URL 缺少主机名")
+		return nil, nil, fmt.Errorf("Webhook URL 缺少主机名")
 	}
-	if d.allowPrivateForTest || len(d.allowedCIDRs) > 0 {
-		// allowPrivateForTest 全跳过；白名单命中才跳过。
-		if d.allowPrivateForTest || d.hostInAllowedCIDRs(u.Hostname()) {
-			return u, nil
+	ips, err := d.lookupFn(u.Hostname())
+	if err != nil {
+		return nil, nil, err
+	}
+	// allowPrivateForTest 全跳过黑名单；否则命中 allowedCIDRs 白名单也跳过。
+	if !d.allowPrivateForTest && !d.ipsInAllowedCIDRs(ips) {
+		if blocked := alertBlockedIP(ips); blocked != "" {
+			return nil, nil, fmt.Errorf("Webhook URL 目标 %s 命中内网/保留地址（%s），拒绝投递", u.Hostname(), blocked)
 		}
 	}
-	blockedIP, ok := alertLookupIP(u.Hostname())
-	if !ok {
-		return nil, fmt.Errorf("Webhook URL 目标 %s 命中内网/保留地址（%s），拒绝投递", u.Hostname(), blockedIP)
-	}
-	return u, nil
+	return u, ips, nil
 }
 
-// hostInAllowedCIDRs 判断主机解析结果是否全部落在白名单网段内（字面量 IP 直接匹配）。
-func (d *WebhookDispatcher) hostInAllowedCIDRs(host string) bool {
-	var ip net.IP
-	if v := net.ParseIP(host); v != nil {
-		ip = v
-	} else {
-		ips, err := net.LookupIP(host)
-		if err != nil || len(ips) == 0 {
-			return false
+// ipsInAllowedCIDRs 判断任一解析 IP 落在白名单网段内（与主路径对称：任一命中即放行）。
+func (d *WebhookDispatcher) ipsInAllowedCIDRs(ips []net.IP) bool {
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
 		}
-		ip = ips[0]
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	for _, n := range d.allowedCIDRs {
-		if n.Contains(ip) {
-			return true
+		for _, n := range d.allowedCIDRs {
+			if n.Contains(ip) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// webhookURLHasPort 校验 URL 显式带端口或使用默认端口（http:80/https:443）。
-// 注：URL.Host 本身携带端口；无显式端口时 u.Port() 为空，默认 scheme 端口直接放行。
-func webhookURLHasPort(u *url.URL) bool {
-	if _, port, err := net.SplitHostPort(u.Host); err == nil && port != "" {
-		return true
-	}
-	return u.Port() == "" && (u.Scheme == "http" || u.Scheme == "https")
-}
+// hostInAllowedCIDRs 已废弃：白名单判定改为 ipsInAllowedCIDRs（对全部 DNS
+// 结果任一命中即放行，与主路径对称），避免只看首个解析结果的不对称行为。
+
+// alertDeliverPort 已删除：端口校验意图定为「不限制端口」。
+// 理由：SSRF 黑名单已兜底内网/保留地址，端口白名单（80/443）无额外安全增益，
+// 且妨碍合法自建端口 webhook（如内网穿透、非标准端口接收器）；历史实现的
+// webhookURLHasPort 在 scheme 校验通过后恒为 true，属死代码，一并移除。
 
 // ---------------- 渲染与签名 ----------------
 
@@ -257,7 +263,7 @@ func (d *WebhookDispatcher) renderWebhookMessage(ev AlertEvent, target WebhookTa
 		if target.Secret != "" {
 			// 签名需基于序列化后 body 字节计算（必须与实际 POST 字节一致），
 			// 这里仅传递密钥，由 alertDeliver 序列化后统一计算 X-Backplane-Signature。
-			m.headers = map[string]string{"X-Backplane-Signature-key": target.Secret}
+			m.headers = map[string]string{alertWebhookSignatureHeaderKey: target.Secret}
 		}
 		return m
 	case WebhookKindFeishu:
@@ -308,12 +314,9 @@ func (d *WebhookDispatcher) renderWebhookMessage(ev AlertEvent, target WebhookTa
 // 返回 HTTP 状态码；2xx 返回 nil 错误，非 2xx 返回附带 body 摘要的错误。
 // ctx 透传给 http.NewRequestWithContext（支持 TestWebhook 的 ctx 超时）。
 func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarget, ev AlertEvent) (int, error) {
-	u, err := d.webhookTargetAllowed(target.URL)
+	_, verifiedIPs, err := d.webhookTargetAllowed(target.URL)
 	if err != nil {
 		return 0, err
-	}
-	if !webhookURLHasPort(u) {
-		return 0, fmt.Errorf("Webhook URL %q 缺少端口（非默认 80/443）", target.URL)
 	}
 
 	msg := d.renderWebhookMessage(ev, target)
@@ -330,7 +333,7 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 	if err != nil {
 		return 0, fmt.Errorf("Webhook 请求体序列化失败: %w", err)
 	}
-	if secret, ok := msg.headers["X-Backplane-Signature-key"]; ok && secret != "" {
+	if secret, ok := msg.headers[alertWebhookSignatureHeaderKey]; ok && secret != "" {
 		// generic 渠道：对序列化后的 body 字节做 HMAC-SHA256，hex 放签名头。
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, finalURL, bytes.NewReader(raw))
 		if err != nil {
@@ -338,7 +341,7 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Backplane-Signature", alertHmacSHA256Hex(secret, raw))
-		return d.doRequest(req)
+		return d.doRequest(ctx, req, verifiedIPs)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, finalURL, bytes.NewReader(raw))
@@ -346,12 +349,41 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return d.doRequest(req)
+	return d.doRequest(ctx, req, verifiedIPs)
+}
+
+// alertDialFn TCP 拨号函数注入点（单测断言实际拨号 IP 用）；默认 net.Dialer.DialContext。
+// 注：仅供测试替换，生产恒为系统 dialer。
+var alertDialFn func(ctx context.Context, network, addr string) (net.Conn, error) = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
 }
 
 // doRequest 执行请求并归一化结果：2xx 视为成功。
-func (d *WebhookDispatcher) doRequest(req *http.Request) (int, error) {
-	resp, err := d.client.Do(req)
+// 防 DNS rebinding：不使用 d.client 默认 dialer（会二次解析 DNS），而是基于
+// d.client 克隆一个 Transport，DialContext 闭包捕获 webhookTargetAllowed 阶段
+// 已通过 SSRF 校验的 IP 列表直接拨号，杜绝「校验时解析」与「连接时解析」两次
+// DNS 之间被翻转的 TOCTOU 窗口。URL 中的原始 host:port 保持交给 TLS SNI/
+// Host 头（DialContext 收到的 address 仍是 host:port，只替换拨号 IP）。
+func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, verifiedIPs []net.IP) (int, error) {
+	client := *d.client // 复制超时配置
+	client.Transport = &http.Transport{
+		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }, // 不走代理，确保直连已校验 IP
+		DialContext: func(ctx2 context.Context, _, addr string) (net.Conn, error) {
+			// addr 为 host:port；把 host 替换为首个已校验 IP，端口保持不变。
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil || len(verifiedIPs) == 0 || net.ParseIP(host) != nil {
+				// 字面量 IP 目标或非预期 addr：回退系统 dialer（字面量 IP 已在校验阶段处理过）。
+				return alertDialFn(ctx2, "tcp", addr)
+			}
+			dialIP := verifiedIPs[0]
+			if v4 := dialIP.To4(); v4 != nil {
+				dialIP = v4
+			}
+			return alertDialFn(ctx2, "tcp", dialIP.String()+":"+port)
+		},
+	}
+	defer client.CloseIdleConnections() // 一次性 Transport，用完释放连接池
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}

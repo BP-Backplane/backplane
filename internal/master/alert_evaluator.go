@@ -360,13 +360,39 @@ func (ev *AlertEvaluator) checkTempHigh(rule AlertRule, node NodeRecord, _ int64
 	return alertCheckResult{dataOK: true, sampleTS: sensorTS}
 }
 
-// raidHealthyState 归一化后的健康数组状态（大小写容错，参考采集端 raid.go 实际值）。
-var alertRaidHealthyStates = map[string]bool{
-	"optimal": true, "healthy": true, "clean": true, "good": true, "onln": true, // "onln" = LSI 在线
-	"ready": true, "online": true,
+// alertRaidBadStateSubstrings RAID 降级「坏态子串」判定集合（小写匹配）。
+// 采集端实际产出核实（internal/topology/raid.go）：
+//   - mdadm：`mdadm --detail` 的 State 行**原样**填入，可能是整串多状态
+//     （如仓库 raid_test.go 真实 fixture："clean, degraded, recovering"、"clean, degraded"）；
+//   - btrfs：健康产出 "active"；
+//   - lvm-raid：健康 "active"，降级 "degraded"，失效 "inactive"；
+//   - zfs：`zpool status` State 列（健康 "ONLINE"，坏态 "DEGRADED"/"FAULT"/"UNAVAIL"/"REMOVED"）；
+//   - hwraid(storcli)：VD State 原样（"Optl"/"Optimal"/"Failed"/"Degraded"）。
+//
+// 因此采用坏态子串判定而非健康白名单整串匹配：健康值集合（active/clean/optimal/
+// optimal-online/onln/online/ready/healthy）过于发散且 "active" 与 "inactive" 存在
+// 子串包含关系，白名单方向必然误判；坏态方向只需覆盖少数确定词。
+// 注：mdadm 健康整串（"clean"）不含任何坏态子串；同步中状态
+// （"recovering"/"repairing"）本身不算坏态，仅当与 degraded 等共现（如
+// "clean, degraded, recovering" 含 degraded）才判降级。
+var alertRaidBadStateSubstrings = []string{
+	"degraded", "broken", "failed", "offline", "fault", "crashed",
+	"inactive",           // lvm-raid 失效（含 "inactive"，不与 "active" 混淆：子串包含关系反向成立）
+	"unavail", "removed", // zfs 坏态 vdev/pool 状态
 }
 
-// checkRAIDDegraded：拓扑报告中任一阵列非健康状态 / FailedDisks>0 / ActiveDisks<TotalDisks 即超阈。
+// alertRaidStateIsBad 归一化小写后判定 State 是否含坏态子串。
+func alertRaidStateIsBad(state string) bool {
+	norm := strings.ToLower(strings.TrimSpace(state))
+	for _, bad := range alertRaidBadStateSubstrings {
+		if strings.Contains(norm, bad) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRAIDDegraded：拓扑报告中任一阵列 State 含坏态子串 / FailedDisks>0 / ActiveDisks<TotalDisks 即超阈。
 // 无拓扑 dataOK=false；全部阵列健康即恢复。
 func (ev *AlertEvaluator) checkRAIDDegraded(rule AlertRule, node NodeRecord, _ int64) alertCheckResult {
 	rep, ok := ev.store.GetTopologyReport(node.ID)
@@ -375,8 +401,7 @@ func (ev *AlertEvaluator) checkRAIDDegraded(rule AlertRule, node NodeRecord, _ i
 	}
 	var bad []string
 	for _, a := range rep.RAIDArrays {
-		state := strings.ToLower(strings.TrimSpace(a.State))
-		degraded := !alertRaidHealthyStates[state] || a.FailedDisks > 0 ||
+		degraded := alertRaidStateIsBad(a.State) || a.FailedDisks > 0 ||
 			(a.TotalDisks > 0 && a.ActiveDisks < a.TotalDisks)
 		if degraded {
 			bad = append(bad, fmt.Sprintf("%s state=%s active=%d/%d failed=%d",
