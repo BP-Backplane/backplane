@@ -19,6 +19,14 @@ import type {
 // ============================================================================
 
 /**
+ * 磁盘吃满判定输入：只要求阈值相关三字段。
+ * 与 DiskPerfStat / DiskIOStat 均结构兼容，便于服务视图快照与性能快照直接复用。
+ */
+export type DiskSaturationInput = Partial<
+  Pick<DiskPerfStat, "name" | "kind" | "util_pct" | "await_ms" | "in_flight">
+>;
+
+/**
  * 单盘吃满判定。阈值与后端严格一致：
  * - critical: util_pct >= 95 || (in_flight >= 32 && await_ms >= 50)
  * - high:     util_pct >= 80 || await_ms >= 20
@@ -26,19 +34,37 @@ import type {
  * 非法/缺失数值按 0 处理，避免误报。
  */
 export function classifyDiskSaturation(
-  disk: Pick<DiskPerfStat, "util_pct" | "await_ms" | "in_flight">
+  disk: Partial<Pick<DiskPerfStat, "util_pct" | "await_ms" | "in_flight">>
 ): DiskSaturationLevel {
-  const util = Number.isFinite(disk.util_pct) ? disk.util_pct : 0;
-  const awaitMs = Number.isFinite(disk.await_ms) ? disk.await_ms : 0;
-  const inFlight = Number.isFinite(disk.in_flight) ? disk.in_flight : 0;
+  const util = disk.util_pct != null && Number.isFinite(disk.util_pct) ? disk.util_pct : 0;
+  const awaitMs = disk.await_ms != null && Number.isFinite(disk.await_ms) ? disk.await_ms : 0;
+  const inFlight = disk.in_flight != null && Number.isFinite(disk.in_flight) ? disk.in_flight : 0;
   if (util >= 95 || (inFlight >= 32 && awaitMs >= 50)) return "critical";
   if (util >= 80 || awaitMs >= 20) return "high";
   return "none";
 }
 
-/** 吃满盘告警摘要：按 critical > high 排序，附带读写吞吐与 Top IO 归因主体。 */
+/** 吃满盘告警摘要：按 critical > high 排序，保留入参盘引用与阈值指标快照。 */
 export interface SaturatedDiskSummary {
-  disk: DiskPerfStat;
+  /** 阈值相关字段快照（非法/缺省数值已归一为有限数，文案层可放心使用） */
+  disk: Partial<
+    Pick<
+      DiskPerfStat,
+      | "name"
+      | "kind"
+      | "model"
+      | "size_bytes"
+      | "util_pct"
+      | "await_ms"
+      | "in_flight"
+      | "read_bps"
+      | "write_bps"
+      | "read_iops"
+      | "write_iops"
+    >
+  >;
+  /** 原始入参盘引用（DiskPerfStat / DiskIOStat 等），供完整字段展示 */
+  source: DiskSaturationInput;
   level: DiskSaturationLevel;
   /** 命中判定的原因列表（中文），如 ["util 96.0%", "积压 35 · await 55ms"] */
   reasons: string[];
@@ -53,7 +79,7 @@ export interface SaturatedDiskSummary {
  * @returns 按 critical > high > none 排序后的摘要列表；none 级被过滤
  */
 export function summarizeSaturatedDisks(
-  disks: DiskPerfStat[],
+  disks: DiskSaturationInput[],
   topIoProcesses?: Array<{ pid: number; command: string; read_bps: number; write_bps: number }>
 ): SaturatedDiskSummary[] {
   const levelRank: Record<DiskSaturationLevel, number> = { critical: 0, high: 1, none: 2 };
@@ -62,20 +88,60 @@ export function summarizeSaturatedDisks(
     if (disk && disk.kind && disk.kind !== "disk") continue; // 分区不重复计入
     const level = classifyDiskSaturation(disk);
     if (level === "none") continue;
+    // 统一使用与 classifyDiskSaturation 相同的归一化结果，
+    // 防止极端 NaN/缺省值漏进 reasons 文案（产生 "NaN%" 之类的脏文本）。
+    const util = disk.util_pct != null && Number.isFinite(disk.util_pct) ? disk.util_pct : 0;
+    const awaitMs = disk.await_ms != null && Number.isFinite(disk.await_ms) ? disk.await_ms : 0;
+    const inFlight = disk.in_flight != null && Number.isFinite(disk.in_flight) ? disk.in_flight : 0;
     const reasons: string[] = [];
-    if (disk.util_pct >= 95) reasons.push(`util ${disk.util_pct.toFixed(1)}%`);
-    else if (disk.util_pct >= 80) reasons.push(`util 偏高 ${disk.util_pct.toFixed(1)}%`);
-    if (disk.in_flight >= 32 && disk.await_ms >= 50) {
-      reasons.push(`积压 ${Math.round(disk.in_flight)} · await ${disk.await_ms.toFixed(1)}ms`);
-    } else if (disk.await_ms >= 20) {
-      reasons.push(`await 偏高 ${disk.await_ms.toFixed(1)}ms`);
+    if (util >= 95) reasons.push(`util ${util.toFixed(1)}%`);
+    else if (util >= 80) reasons.push(`util 偏高 ${util.toFixed(1)}%`);
+    if (inFlight >= 32 && awaitMs >= 50) {
+      reasons.push(`积压 ${Math.round(inFlight)} · await ${awaitMs.toFixed(1)}ms`);
+    } else if (awaitMs >= 20) {
+      reasons.push(`await 偏高 ${awaitMs.toFixed(1)}ms`);
     }
-    out.push({ disk, level, reasons, top_io: attributeTopIo(disk, topIoProcesses) });
+    const src = disk as Partial<
+      Pick<
+        DiskPerfStat,
+        | "name"
+        | "kind"
+        | "model"
+        | "size_bytes"
+        | "util_pct"
+        | "await_ms"
+        | "in_flight"
+        | "read_bps"
+        | "write_bps"
+        | "read_iops"
+        | "write_iops"
+      >
+    >;
+    out.push({
+      disk: {
+        name: src.name,
+        kind: src.kind,
+        model: src.model,
+        size_bytes: src.size_bytes,
+        util_pct: util,
+        await_ms: awaitMs,
+        in_flight: inFlight,
+        read_bps: src.read_bps,
+        write_bps: src.write_bps,
+        read_iops: src.read_iops,
+        write_iops: src.write_iops,
+      },
+      source: disk,
+      level,
+      reasons,
+      top_io: attributeTopIo(disk, topIoProcesses),
+    });
   }
   return out.sort((a, b) => {
     const byLevel = levelRank[a.level] - levelRank[b.level];
     if (byLevel !== 0) return byLevel;
-    return (b.disk.util_pct - a.disk.util_pct) || (b.disk.await_ms - a.disk.await_ms);
+    // 数值已在构建时归一为有限数，直接降序即可
+    return (b.disk.util_pct ?? 0) - (a.disk.util_pct ?? 0) || (b.disk.await_ms ?? 0) - (a.disk.await_ms ?? 0);
   });
 }
 
@@ -85,7 +151,7 @@ export function summarizeSaturatedDisks(
  * 避免裸设备名子串（如 vda 之于 nvme0n1）误归因；无路径级命中时不归因。
  */
 function attributeTopIo(
-  disk: DiskPerfStat,
+  disk: DiskSaturationInput,
   topIoProcesses?: Array<{ pid: number; command: string; read_bps: number; write_bps: number }>
 ): SaturatedDiskSummary["top_io"] {
   if (!topIoProcesses || topIoProcesses.length === 0) return [];
