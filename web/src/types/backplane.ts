@@ -354,7 +354,7 @@ export interface ServicesSnapshot {
   capabilities?: Record<string, boolean>;
 }
 
-/** 远程 BMC 电源操作请求（on/off/cycle） */
+/** 远程 BMC 电源操作请求（on/off/cycle）。Controller 冻结的跨轨道公共契约，为下游轨道（任务 9/10/3 等）预留 */
 export interface BmcPowerRequest {
   target_ip: string;
   username?: string;
@@ -366,7 +366,7 @@ export interface BmcPowerRequest {
 /** BMC 批量探测失败归一化分类 */
 export type BmcErrorKind = "timeout" | "auth" | "unreachable" | "tls" | "other";
 
-/** 单个 BMC IP 的批量探测结果 */
+/** 单个 BMC IP 的批量探测结果。Controller 冻结的跨轨道公共契约，为下游轨道（任务 9/10/3 等）预留 */
 export interface BmcBatchProbeItem {
   ip: string;
   ok: boolean;
@@ -375,7 +375,7 @@ export interface BmcBatchProbeItem {
   elapsed_ms: number;
 }
 
-/** POST /api/v1/bmc/probe-batch 响应（results 与请求 IP 顺序一致） */
+/** POST /api/v1/bmc/probe-batch 响应（results 与请求 IP 顺序一致）。Controller 冻结的跨轨道公共契约，为下游轨道预留 */
 export interface BmcBatchProbeResponse {
   results: BmcBatchProbeItem[];
 }

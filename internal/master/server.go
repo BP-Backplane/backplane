@@ -1154,18 +1154,18 @@ func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
 		protocolName = "snmp"
 		community = body.Community
 	}
-	resp := s.probeBMCTarget(r.Context(), viaID, targetIP, protocolName, username, password, community)
+	outcome := s.probeBMCTarget(r.Context(), viaID, targetIP, protocolName, username, password, community)
 
-	// 单目标探测保持旧接口语义：无代理节点回 503，探测失败回 502，成功回 200，避免影响现有前端调用方。
-	if !resp.OK {
+	// 单目标探测保持旧接口语义：无代理节点回 503（noProxy 标志），探测失败回 502，成功回 200，避免影响现有前端调用方。
+	if !outcome.resp.OK {
 		status := http.StatusBadGateway
-		if strings.Contains(resp.Error, "没有在线节点") {
+		if outcome.noProxy {
 			status = http.StatusServiceUnavailable
 		}
-		writeJSON(w, status, resp)
+		writeJSON(w, status, outcome.resp)
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, outcome.resp)
 }
 
 // MaxBatchProbeIPs 限制单次批量 BMC 探测的 IP 数量上限，防止放大代理探测负载。
@@ -1220,14 +1220,14 @@ func (s *Server) handleBatchProbeBMC(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			start := time.Now()
-			resp := s.probeBMCTarget(r.Context(), "", targetIP, "redfish", "", "", "")
+			outcome := s.probeBMCTarget(r.Context(), "", targetIP, "redfish", "", "", "")
 			item := protocol.BmcBatchProbeItem{
 				IP:        targetIP,
-				OK:        resp.OK,
+				OK:        outcome.resp.OK,
 				ElapsedMs: time.Since(start).Milliseconds(),
 			}
 			if !item.OK {
-				item.Error = strings.TrimSpace(resp.Error)
+				item.Error = strings.TrimSpace(outcome.resp.Error)
 				if item.Error == "" {
 					item.Error = "probe failed without telemetry"
 				}
@@ -1238,18 +1238,32 @@ func (s *Server) handleBatchProbeBMC(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 
+	// 批量探测的内存态（LastError/LastProbedAt/applianceCache）已在各 goroutine 内按锁语义更新，
+	// 这里统一落盘一次，避免最多 64 次重复写盘。saveBMCStateLocked 以原子 tmp+rename 写文件，
+	// 与并发中的 probe_redfish 单目标落盘互不冲突。
+	s.applianceMu.RLock()
+	_ = s.saveBMCStateLocked()
+	s.applianceMu.RUnlock()
+
 	writeJSON(w, http.StatusOK, protocol.BmcBatchProbeResponse{Results: results})
+}
+
+// probeOutcome 携带探测结果与「无可用代理」标志，调用方据此区分 503（无代理）与 502（代理执行失败），
+// 不再依赖错误消息文本匹配。
+type probeOutcome struct {
+	resp    *protocol.CommandResponse
+	noProxy bool
 }
 
 // probeBMCTarget 复用单目标探测核心逻辑：选代理节点、解析缓存凭据、经 Agent 执行 probe_redfish，
 // 并在 applianceMu 锁语义下更新缓存与持久化错误状态。viaID 为空时自动选择代理。
-func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolName, username, password, community string) *protocol.CommandResponse {
+func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolName, username, password, community string) probeOutcome {
 	viaID = strings.TrimSpace(viaID)
 	if viaID == "" {
 		viaID = s.selectProxyForTarget(targetIP)
 	}
 	if viaID == "" {
-		return &protocol.CommandResponse{OK: false, Error: "当前没有在线节点可用于代理探测"}
+		return probeOutcome{resp: &protocol.CommandResponse{OK: false, Error: "当前没有在线节点可用于代理探测"}, noProxy: true}
 	}
 
 	if !strings.EqualFold(protocolName, "snmp") {
@@ -1291,7 +1305,7 @@ func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolNa
 		s.bmcAuth.LastProbedAt[targetIP] = nowUnix
 		_ = s.saveBMCStateLocked()
 		s.applianceMu.Unlock()
-		return &protocol.CommandResponse{OK: false, Error: err.Error()}
+		return probeOutcome{resp: &protocol.CommandResponse{OK: false, Error: err.Error()}}
 	}
 
 	s.applianceMu.Lock()
@@ -1315,23 +1329,29 @@ func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolNa
 			"data":      resp.Data,
 		})
 	}
-	return resp
+	return probeOutcome{resp: resp}
 }
 
 // ClassifyBMCProbeError 将探测失败信息归一化为 timeout/auth/unreachable/tls/other 五类，便于前端按类提示与重试。
+// 匹配顺序刻意安排：网络连接不可达（含 dial ...: i/o timeout）先归 unreachable，
+// 其后才是通用 timeout/deadline；TLS 证书问题先于认证失败（避免证书报错被 401/403 语义吞掉）。
 func ClassifyBMCProbeError(errMsg string) protocol.BmcErrorKind {
 	lower := strings.ToLower(errMsg)
 	switch {
-	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") || strings.Contains(lower, "超时"):
-		return protocol.BmcErrorTimeout
+	// 1. 网络连接不可达：优先于通用超时，确保 "dial tcp ...: i/o timeout"、connection refused、no route 等归 unreachable。
+	case strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "no route") || strings.Contains(lower, "unreachable") ||
+		strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host"):
+		return protocol.BmcErrorUnreachable
+	// 2. TLS/证书问题：先于认证失败匹配。
 	case strings.Contains(lower, "x509") || strings.Contains(lower, "tls") || strings.Contains(lower, "certificate"):
 		return protocol.BmcErrorTLS
-	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "authentication") || strings.Contains(lower, "forbidden"):
+	// 3. 认证/授权失败。
+	case strings.Contains(lower, "401") || strings.Contains(lower, "403") || strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "forbidden") || strings.Contains(lower, "authentication"):
 		return protocol.BmcErrorAuth
-	case strings.Contains(lower, "no route") || strings.Contains(lower, "unreachable") ||
-		strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") ||
-		strings.Contains(lower, "i/o timeout"):
-		return protocol.BmcErrorUnreachable
+	// 4. 通用超时（此时已排除 dial 层 i/o timeout）。
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") || strings.Contains(lower, "超时"):
+		return protocol.BmcErrorTimeout
 	default:
 		return protocol.BmcErrorOther
 	}
@@ -1467,6 +1487,21 @@ func (s *Server) saveBMCStateLocked() error {
 		return err
 	}
 	return os.Rename(tmp, p)
+}
+
+// ApplianceCacheSnapshot 返回 applianceCache 的只读快照副本，供测试与只读消费方使用。
+func (s *Server) ApplianceCacheSnapshot(ip string) map[string]any {
+	s.applianceMu.RLock()
+	defer s.applianceMu.RUnlock()
+	cached, ok := s.applianceCache[ip]
+	if !ok {
+		return nil
+	}
+	cp := make(map[string]any, len(cached))
+	for k, v := range cached {
+		cp[k] = v
+	}
+	return cp
 }
 
 func (s *Server) resolveBMCCredentialLocked(ip string) (username, password, source string) {
@@ -1825,14 +1860,19 @@ func ParseAgentDownloadFilename(filename string) (osName, arch string, wantSHA b
 }
 
 // agentBinaryCandidates 返回某平台/架构二进制的磁盘候选文件名：
-// 首选新命名（如 bp-agent-darwin-arm64），并回退旧命名（bp-agent-linux-*）保证升级兼容。
-func agentBinaryCandidates(osName, arch string) []string {
+// 首选新命名（如 bp-agent-darwin-arm64）；仅 linux 平台回退旧命名 bp-agent-linux-* 保证升级兼容，
+// darwin/windows 严禁回退到 linux 旧名（跨平台二进制不可互用）。
+func AgentBinaryCandidates(osName, arch string) []string {
 	prefix := "bp-agent-"
 	suffix := ""
 	if osName == "windows" {
 		suffix = ".exe"
 	}
-	return []string{prefix + osName + "-" + arch + suffix, "bp-agent-linux-" + arch}
+	primary := prefix + osName + "-" + arch + suffix
+	if osName == "linux" {
+		return []string{primary, "bp-agent-linux-" + arch}
+	}
+	return []string{primary}
 }
 
 func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Request) {
@@ -1842,7 +1882,7 @@ func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusNotFound, "不支持的 Agent 二进制文件名")
 		return
 	}
-	candidates := agentBinaryCandidates(osName, arch)
+	candidates := AgentBinaryCandidates(osName, arch)
 	binPath := s.resolveAgentBinaryPath(candidates[0], candidates[1:]...)
 	if binPath == "" {
 		hintDir := "/var/lib/backplane/master/agents"

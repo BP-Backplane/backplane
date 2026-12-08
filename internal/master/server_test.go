@@ -11,12 +11,15 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"git.itouc.cn/Backplane/backplane/internal/agent"
 	"git.itouc.cn/Backplane/backplane/internal/master"
@@ -510,6 +513,35 @@ func TestBatchProbeBMCConcurrencyLimitAndOverLimit(t *testing.T) {
 		t.Fatalf("expected 400 for empty IP list, got %d", emptyResp.StatusCode)
 	}
 
+	// 65 条含重复/空白，但去重 trim 后有效 ≤64：必须通过校验（非 400）。
+	mixedIPs := make([]string, 0, 65)
+	for i := range 32 {
+		mixedIPs = append(mixedIPs, fmt.Sprintf("10.7.%d.%d", i/256, i%256), fmt.Sprintf(" 10.7.%d.%d ", i/256, i%256))
+	}
+	mixedIPs = append(mixedIPs, "", "   ")
+	mixedBody, _ := json.Marshal(map[string]any{"ips": mixedIPs})
+	mixedResp, err := http.Post(ts.URL+"/api/v1/bmc/probe-batch", "application/json", strings.NewReader(string(mixedBody)))
+	if err != nil {
+		t.Fatalf("POST probe-batch mixed: %v", err)
+	}
+	defer mixedResp.Body.Close()
+	if mixedResp.StatusCode == http.StatusBadRequest {
+		t.Fatalf("deduped 32 valid IPs must not be rejected with 400")
+	}
+	var mixedBatch protocol.BmcBatchProbeResponse
+	if err := json.NewDecoder(mixedResp.Body).Decode(&mixedBatch); err != nil {
+		t.Fatalf("decode mixed batch: %v", err)
+	}
+	if len(mixedBatch.Results) != 32 {
+		t.Fatalf("expected 32 deduped results, got %d", len(mixedBatch.Results))
+	}
+	for i, item := range mixedBatch.Results {
+		wantIP := fmt.Sprintf("10.7.%d.%d", i/256, i%256)
+		if item.IP != wantIP {
+			t.Fatalf("dedup order mismatch at %d: got %s want %s", i, item.IP, wantIP)
+		}
+	}
+
 	// 20 个 IP 全部在线可代理：验证结果完整性与并发上限 ≤8。
 	fake := &fakeExecutor{delay: 60 * time.Millisecond}
 	srv2 := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
@@ -571,13 +603,16 @@ func TestClassifyBMCProbeError(t *testing.T) {
 	}{
 		{"等待节点执行指令超时: context deadline exceeded", protocol.BmcErrorTimeout},
 		{"probe failed: context deadline exceeded", protocol.BmcErrorTimeout},
-		{"dial tcp 10.0.0.9:443: i/o timeout", protocol.BmcErrorTimeout},
+		{"dial tcp 10.0.0.9:443: i/o timeout", protocol.BmcErrorUnreachable},
 		{"redfish login failed: HTTP 401 Unauthorized", protocol.BmcErrorAuth},
+		{"redfish login failed: HTTP 403 Forbidden", protocol.BmcErrorAuth},
 		{"authentication failed for user root", protocol.BmcErrorAuth},
+		{"tls: certificate expired on 2024-01-01", protocol.BmcErrorTLS},
 		{"dial tcp 10.0.0.9:443: connect: connection refused", protocol.BmcErrorUnreachable},
 		{"no route to host", protocol.BmcErrorUnreachable},
 		{"target unreachable", protocol.BmcErrorUnreachable},
 		{"tls: failed to verify certificate: x509: certificate signed by unknown authority", protocol.BmcErrorTLS},
+		{"redfish returned HTTP 500 Internal Server Error", protocol.BmcErrorOther},
 		{"unexpected EOF from redfish service", protocol.BmcErrorOther},
 		{"", protocol.BmcErrorOther},
 	}
@@ -836,11 +871,12 @@ func TestTopologyNon24CIDRAndProxySelection(t *testing.T) {
 // fakeExecutor 实现 master.CommandExecutor，用于在不拉起真实 Agent 会话的情况下
 // 验证批量探测的并发上限、失败分类与缓存回写行为。
 type fakeExecutor struct {
-	mu       sync.Mutex
-	delay    time.Duration
-	calls    int
-	inFlight int
-	maxConc  int
+	mu              sync.Mutex
+	delay           time.Duration
+	calls           int
+	inFlight        int
+	maxConc         int
+	errTargetSuffix string // 匹配该后缀的 target_ip 时模拟传输层失败（返回 transport error）
 }
 
 func (f *fakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
@@ -864,8 +900,11 @@ func (f *fakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req pr
 	}
 
 	targetIP, _ := req.Params["target_ip"].(string)
-	if strings.HasSuffix(targetIP, ".9") {
+	switch {
+	case strings.HasSuffix(targetIP, ".9"):
 		return &protocol.CommandResponse{OK: false, Error: "HTTP 401 Unauthorized"}, nil
+	case f.errTargetSuffix != "" && strings.HasSuffix(targetIP, f.errTargetSuffix):
+		return nil, fmt.Errorf("dial tcp %s:443: connect: connection refused", targetIP)
 	}
 	return &protocol.CommandResponse{OK: true, Data: map[string]any{"redfish": map[string]any{"model": "fake"}}}, nil
 }
@@ -873,3 +912,202 @@ func (f *fakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req pr
 func (f *fakeExecutor) HasSession(nodeID string) bool { return true }
 
 func (f *fakeExecutor) ActiveCount() int { return 1 }
+
+// TestHandleProbeApplianceStatusCodes 回归单目标探测的状态码语义：
+// 503（无代理，经 probeOutcome.noProxy 标志）、502（代理执行失败）、200 成功并写 applianceCache、发布 appliance_updated 事件。
+func TestHandleProbeApplianceStatusCodes(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	fake := &fakeExecutor{delay: time.Millisecond, errTargetSuffix: ".8"}
+	srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 订阅 UI 事件流以断言 appliance_updated 发布。
+	wsURL, _ := url.Parse(ts.URL)
+	wsURL.Scheme = "ws"
+	wsURL.Path = "/api/v1/ws/events"
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL.String(), nil)
+	if err != nil {
+		t.Fatalf("dial events ws: %v", err)
+	}
+	defer wsConn.Close()
+	_ = wsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+
+	postProbe := func(body string) (*http.Response, []byte) {
+		resp, err := http.Post(ts.URL+"/api/v1/appliances/probe", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST appliances/probe: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	// 1. 成功路径：200 且写 applianceCache、发布 appliance_updated 事件。
+	resp, raw := postProbe(`{"target_ip":"10.0.0.7"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for successful probe, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	var okBody protocol.CommandResponse
+	if err := json.Unmarshal(raw, &okBody); err != nil || !okBody.OK || okBody.Data == nil {
+		t.Fatalf("unexpected success body: %s err=%v", string(raw), err)
+	}
+	if snap := srv.ApplianceCacheSnapshot("10.0.0.7"); snap == nil {
+		t.Fatal("expected applianceCache entry for 10.0.0.7 after successful probe")
+	}
+
+	gotEvent := false
+	eventDeadline := time.Now().Add(2 * time.Second)
+	for !gotEvent && time.Now().Before(eventDeadline) {
+		_ = wsConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, msg, err := wsConn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var evt struct {
+			Type    string         `json:"type"`
+			Payload map[string]any `json:"payload"`
+		}
+		if json.Unmarshal(msg, &evt) == nil && evt.Type == "appliance_updated" {
+			if ip, _ := evt.Payload["target_ip"].(string); ip == "10.0.0.7" {
+				gotEvent = true
+			}
+		}
+	}
+	if !gotEvent {
+		t.Fatal("expected appliance_updated event published for 10.0.0.7")
+	}
+
+	// 2. 代理执行失败（.8 结尾触发 connection refused transport error）：502。
+	resp, raw = postProbe(`{"target_ip":"10.0.0.8"}`)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for proxy execution failure, got %d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// 3. 无代理路径：清空在线节点后应经 noProxy 标志返回 503。
+	if err := store.SetNodeStatus("n1", graph.StatusOffline); err != nil {
+		t.Fatalf("SetNodeStatus offline: %v", err)
+	}
+	resp, raw = postProbe(`{"target_ip":"10.0.0.70"}`)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when no proxy node available, got %d body=%s", resp.StatusCode, string(raw))
+	}
+}
+
+// TestBatchProbeBMCRequestCancel 验证批量探测在请求 ctx 取消时快速返回，不等待探测完成。
+func TestBatchProbeBMCRequestCancel(t *testing.T) {
+	store, _ := master.NewFileStore("")
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	fake := &fakeExecutor{delay: 5 * time.Second}
+	srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/bmc/probe-batch",
+		strings.NewReader(`{"ips":["10.6.0.1","10.6.0.2"]}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		done <- result{resp: resp, err: err}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			// 服务端随 ctx 结束关闭连接属合法快速返回。
+			return
+		}
+		defer r.resp.Body.Close()
+		if r.resp.StatusCode == http.StatusOK {
+			// 若 200 返回，须为已取消条目，不得为完整探测结果。
+			var body protocol.BmcBatchProbeResponse
+			_ = json.NewDecoder(r.resp.Body).Decode(&body)
+			for _, item := range body.Results {
+				if item.OK {
+					t.Fatalf("cancelled request must not return successful probes: %+v", item)
+				}
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("batch probe did not return quickly after request context cancellation")
+	}
+}
+
+// TestAgentBinaryCandidatesOrder 验证各平台磁盘候选顺序：新名优先、linux 旧名回退、darwin/windows 不回退 linux。
+func TestAgentBinaryCandidatesOrder(t *testing.T) {
+	cases := []struct {
+		osName string
+		arch   string
+		want   []string
+	}{
+		{"linux", "amd64", []string{"bp-agent-linux-amd64", "bp-agent-linux-amd64"}},
+		{"linux", "arm64", []string{"bp-agent-linux-arm64", "bp-agent-linux-arm64"}},
+		{"darwin", "amd64", []string{"bp-agent-darwin-amd64"}},
+		{"darwin", "arm64", []string{"bp-agent-darwin-arm64"}},
+		{"windows", "amd64", []string{"bp-agent-windows-amd64.exe"}},
+		{"windows", "arm64", []string{"bp-agent-windows-arm64.exe"}},
+	}
+	for _, c := range cases {
+		got := master.AgentBinaryCandidates(c.osName, c.arch)
+		if len(got) != len(c.want) {
+			t.Errorf("AgentBinaryCandidates(%s, %s) = %v, want %v", c.osName, c.arch, got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("AgentBinaryCandidates(%s, %s)[%d] = %s, want %s", c.osName, c.arch, i, got[i], c.want[i])
+			}
+		}
+	}
+
+	// 行为验证：darwin 目标在仅存在旧 linux 命名时不得误命中（不跨平台回退）。
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "bp-agent-linux-amd64"), []byte("legacy-linux-bin"), 0o755); err != nil {
+		t.Fatalf("write legacy linux bin: %v", err)
+	}
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{AgentBinDir: binDir}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	darwinResp, err := http.Get(ts.URL + "/downloads/bp-agent-darwin-amd64")
+	if err != nil {
+		t.Fatalf("GET darwin bin: %v", err)
+	}
+	defer darwinResp.Body.Close()
+	if darwinResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("darwin download must not fall back to linux legacy name, got %d", darwinResp.StatusCode)
+	}
+}

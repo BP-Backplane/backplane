@@ -180,6 +180,7 @@ type DmesgEntry struct {
 }
 
 // BmcPowerRequest 携带远程 BMC 电源操作指令（on/off/cycle）。
+// Controller 冻结的跨轨道公共契约：为下游轨道（任务 9/10/3 等）预留，请勿随意改字段。
 type BmcPowerRequest struct {
 	TargetIP  string `json:"target_ip"`
 	Username  string `json:"username,omitempty"`
@@ -200,6 +201,7 @@ const (
 )
 
 // BmcBatchProbeRequest 请求 Master 对一批 BMC IP 做有界并发 Redfish 探测。
+// Controller 冻结的跨轨道公共契约：为下游轨道（任务 9/10/3 等）预留，请勿随意改字段。
 type BmcBatchProbeRequest struct {
 	IPs []string `json:"ips"`
 }
