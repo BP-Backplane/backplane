@@ -35,6 +35,24 @@ import type {
   ServicesSnapshot,
 } from "../types/backplane";
 import { copyTextToClipboard, formatBytes } from "../utils/thermal";
+import {
+  isBackplaneCoreUnit,
+  isPlatformUnsupported,
+  isProtectedCoreUnit,
+  isStartEnabled,
+  launchdProtectionNotice,
+  loadingHintText,
+  logLevelBadgeTone,
+  logSourceHint,
+  matchesLogLevel,
+  resolveCapabilities,
+  resolveServiceManager,
+  rowControlAccess,
+  serviceMatchesSearch,
+  SERVICE_MANAGER_LABELS,
+  startModeLabel,
+  unsupportedBannerMessage,
+} from "../utils/serviceManager";
 import { MultiLineChart, type ChartDataPoint } from "./MultiLineChart";
 import { SystemdUnitEditorModal } from "./SystemdUnitEditorModal";
 
@@ -113,24 +131,6 @@ function SortableTh<K extends string>({
   );
 }
 
-const PROTECTED_CORE_UNITS = new Set([
-  "bp-agent.service",
-  "backplaned.service",
-  "ssh.service",
-  "sshd.service",
-  "systemd-networkd.service",
-  "NetworkManager.service",
-  "networking.service",
-  "systemd-journald.service",
-  "systemd-resolved.service",
-  "docker.service",
-  "containerd.service",
-  "pve-cluster.service",
-  "pvedaemon.service",
-  "pveproxy.service",
-  "corosync.service",
-]);
-
 const LOG_LEVEL_FILTERS: Array<{ id: LogLevelFilter; label: string }> = [
   { id: "all", label: "全部" },
   { id: "critical", label: "严重" },
@@ -185,32 +185,6 @@ function serviceStateBadge(u: ServiceUnit): { label: string; cls: string } {
     label: u.sub_state || u.active_state || "inactive",
     cls: "border-zinc-700 bg-zinc-800/70 text-zinc-400",
   };
-}
-
-function logLevelBadgeTone(level: string): string {
-  switch (level.toLowerCase()) {
-    case "emerg":
-    case "alert":
-    case "crit":
-      return "border-rose-500/40 bg-rose-500/20 text-rose-300";
-    case "err":
-      return "border-red-500/40 bg-red-500/15 text-red-300";
-    case "warn":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
-    case "notice":
-      return "border-cyan-500/35 bg-cyan-500/10 text-cyan-300";
-    case "debug":
-      return "border-zinc-700 bg-zinc-800/60 text-zinc-400";
-    default:
-      return "border-sky-500/30 bg-sky-500/10 text-sky-300";
-  }
-}
-
-function matchesLogLevel(level: string, filter: LogLevelFilter): boolean {
-  const l = level.toLowerCase();
-  if (filter === "all") return true;
-  if (filter === "critical") return l === "emerg" || l === "alert" || l === "crit";
-  return l === filter;
 }
 
 export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
@@ -292,6 +266,13 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
           ports: Array.isArray(d.ports) ? d.ports : [],
           interfaces: Array.isArray(d.interfaces) ? d.interfaces : [],
           disks: Array.isArray(d.disks) ? d.disks : [],
+          // 冻结跨平台契约：缺省时 service_manager 为 undefined，渲染层回退 systemd
+          service_manager: typeof d.service_manager === "string" ? d.service_manager : undefined,
+          platform_supported: typeof d.platform_supported === "boolean" ? d.platform_supported : undefined,
+          capabilities:
+            d.capabilities && typeof d.capabilities === "object"
+              ? (d.capabilities as Record<string, boolean>)
+              : undefined,
         });
       } catch (err) {
         setSnapError(`请求服务快照异常: ${String(err)}`);
@@ -473,16 +454,39 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
     }
   };
 
+  // 能力驱动的服务管理器解析（缺省回退 systemd，保证旧版 Agent 向后兼容）
+  const managerKind = useMemo(
+    () => (snapshot ? resolveServiceManager(snapshot) : "systemd"),
+    [snapshot]
+  );
+  const caps = useMemo(
+    () => (snapshot ? resolveCapabilities(snapshot, managerKind) : resolveCapabilities({})),
+    [snapshot, managerKind]
+  );
+  const platformUnsupported = useMemo(
+    () => (snapshot ? isPlatformUnsupported(snapshot) : false),
+    [snapshot]
+  );
+  const managerMeta = SERVICE_MANAGER_LABELS[managerKind];
+  const online = node.status === "online";
+
   const handleControlClick = (
     unit: string,
     operation: "start" | "stop" | "restart" | "reload" | "enable" | "disable"
   ) => {
-    const isBackplaneCore = unit === "bp-agent.service" || unit === "backplaned.service";
-    if (isBackplaneCore && (operation === "stop" || operation === "disable")) {
+    if (managerKind === "launchd") {
+      const notice = launchdProtectionNotice(unit);
+      if (notice && operation !== "restart") {
+        toast.error(notice);
+        return;
+      }
+    }
+    const core = isBackplaneCoreUnit(unit);
+    if (core && (operation === "stop" || operation === "disable")) {
       toast.error(`禁止停止或禁用 Backplane 核心服务 (${unit})，仅允许重启`);
       return;
     }
-    if (isBackplaneCore && operation === "restart") {
+    if (core && operation === "restart") {
       setConfirmAction({
         unit,
         operation,
@@ -490,7 +494,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       });
       return;
     }
-    if ((operation === "stop" || operation === "disable") && PROTECTED_CORE_UNITS.has(unit)) {
+    if ((operation === "stop" || operation === "disable") && isProtectedCoreUnit(unit)) {
       setConfirmAction({
         unit,
         operation,
@@ -527,7 +531,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       if (s.active_state === "active") active++;
       else if (s.active_state === "failed") failed++;
       else inactive++;
-      if (s.unit_file_state === "enabled") enabled++;
+      if (isStartEnabled(s)) enabled++;
     }
     return { all: services.length, active, inactive, failed, enabled };
   }, [services]);
@@ -538,13 +542,9 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       if (svcFilter === "active" && s.active_state !== "active") return false;
       if (svcFilter === "inactive" && (s.active_state === "active" || s.active_state === "failed")) return false;
       if (svcFilter === "failed" && s.active_state !== "failed") return false;
-      if (svcFilter === "enabled" && s.unit_file_state !== "enabled") return false;
+      if (svcFilter === "enabled" && !isStartEnabled(s)) return false;
       if (!kw) return true;
-      return (
-        s.name.toLowerCase().includes(kw) ||
-        (s.description ?? "").toLowerCase().includes(kw) ||
-        String(s.main_pid || "").includes(kw)
-      );
+      return serviceMatchesSearch(s, kw);
     });
     if (svcSort.key === "default") return list;
     const mul = svcSort.dir === "asc" ? 1 : -1;
@@ -561,7 +561,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
         case "state":
           return mul * (stateRank(a) - stateRank(b) || a.name.localeCompare(b.name));
         case "autostart":
-          return mul * (a.unit_file_state ?? "").localeCompare(b.unit_file_state ?? "");
+          return mul * (a.start_mode ?? a.unit_file_state ?? "").localeCompare(b.start_mode ?? b.unit_file_state ?? "");
         case "memory":
           return mul * (((a.memory_bytes ?? 0) - (b.memory_bytes ?? 0)) || ((a.main_pid ?? 0) - (b.main_pid ?? 0)));
         case "io_net": {
@@ -835,6 +835,17 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
           >
             <ServerCog className="h-3.5 w-3.5" />
             <span>系统服务</span>
+            {snapshot && !platformUnsupported && (
+              <span
+                className={clsx(
+                  "rounded border px-1.5 text-[10px] font-medium",
+                  managerMeta.cls
+                )}
+                title={`服务管理器：${managerMeta.name}`}
+              >
+                {managerMeta.badge}
+              </span>
+            )}
             {services.length > 0 && (
               <span className="rounded bg-zinc-800/90 px-1.5 text-[10px] tabular-nums text-zinc-300">
                 {svcCounts.active}/{services.length}
@@ -932,6 +943,20 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
         </div>
       )}
 
+      {/* 平台不支持横幅：service_manager === "unsupported" 且 platform_supported === false */}
+      {platformUnsupported && (
+        <div className="flex items-start gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="space-y-0.5">
+            <div className="font-medium">{unsupportedBannerMessage(managerKind)}</div>
+            <div className="text-[11px] text-red-300/80">
+              支持的服务管理器：Linux systemd / OpenRC / Alpine rc、macOS launchd、Windows SCM。
+              其余子页（资源占用 / 硬盘 IO / 网络）仍可展示通用主机指标。
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Sub-tab 1: Systemd Services + Journald Logs */}
       {subTab === "services" && (
         <div className={clsx("grid gap-4", selectedUnit ? "lg:grid-cols-12" : "grid-cols-1")}>
@@ -983,16 +1008,33 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
 
             <div className="max-h-[620px] overflow-auto rounded-lg border border-zinc-800/80 bg-zinc-950/70">
               {snapLoading && services.length === 0 ? (
-                <div className="py-12 text-center text-xs text-zinc-500">正在加载 systemd 服务列表...</div>
+                <div className="py-12 text-center text-xs text-zinc-500">{loadingHintText(managerKind)}</div>
+              ) : platformUnsupported ? (
+                <div className="py-12 text-center text-xs text-zinc-500">
+                  当前平台/环境暂无受支持的服务管理器，无法展示服务列表
+                </div>
               ) : filteredServices.length === 0 ? (
                 <div className="py-12 text-center text-xs text-zinc-500">没有匹配的系统服务</div>
               ) : (
                 <table className="w-full border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
                     <tr>
-                      <SortableTh label="服务单元" sortKey="name" sort={svcSort} defaultDir="asc" onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))} className="px-3" />
+                      <SortableTh
+                        label={managerKind === "scm" ? "服务 (名称 / 服务名)" : managerKind === "launchd" ? "Label / DisplayName" : "服务单元"}
+                        sortKey="name"
+                        sort={svcSort}
+                        defaultDir="asc"
+                        onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))}
+                        className="px-3"
+                      />
                       <SortableTh label="状态" sortKey="state" sort={svcSort} defaultDir="asc" onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))} />
-                      <SortableTh label="开机自启" sortKey="autostart" sort={svcSort} defaultDir="desc" onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))} />
+                      <SortableTh
+                        label={managerKind === "scm" ? "启动类型" : "开机自启"}
+                        sortKey="autostart"
+                        sort={svcSort}
+                        defaultDir="desc"
+                        onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))}
+                      />
                       <SortableTh label="PID / 内存" sortKey="memory" sort={svcSort} defaultDir="desc" onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))} />
                       <SortableTh label="IO / 网络" sortKey="io_net" sort={svcSort} defaultDir="desc" onSort={(k, d) => setSvcSort((p) => toggleSortState(p, k, d))} />
                       <th className="px-3 py-2 text-right font-medium">操作</th>
@@ -1002,12 +1044,9 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                     {filteredServices.map((svc) => {
                       const badge = serviceStateBadge(svc);
                       const isActive = svc.active_state === "active";
-                      const isEnabled = svc.unit_file_state === "enabled";
-                      const canToggleAutostart =
-                        svc.unit_file_state === "enabled" || svc.unit_file_state === "disabled";
-                      const isProtected = PROTECTED_CORE_UNITS.has(svc.name);
-                      const isBackplaneCore =
-                        svc.name === "bp-agent.service" || svc.name === "backplaned.service";
+                      const isEnabled = isStartEnabled(svc);
+                      const access = rowControlAccess(svc, managerKind, caps, online);
+                      const isProtected = access.needsConfirmStop || access.needsConfirmRestart;
                       const busy = controllingKey?.startsWith(svc.name + ":") ?? false;
                       const selected = selectedUnit === svc.name;
                       const hasIO = (svc.disk_read_bps ?? 0) + (svc.disk_write_bps ?? 0) > 0;
@@ -1031,9 +1070,21 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                                 </span>
                               )}
                             </div>
+                            {(managerKind === "scm" || managerKind === "launchd") &&
+                              svc.display_name &&
+                              svc.display_name !== svc.name && (
+                                <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
+                                  {svc.display_name}
+                                </div>
+                              )}
                             {svc.description && (
                               <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">
                                 {svc.description}
+                              </div>
+                            )}
+                            {access.protectionNotice && managerKind === "launchd" && (
+                              <div className="mt-0.5 text-[10px] text-amber-400/80" title={access.protectionNotice}>
+                                受保护：仅允许重启
                               </div>
                             )}
                           </td>
@@ -1053,18 +1104,20 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                             className="px-2.5 py-2 whitespace-nowrap"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {canToggleAutostart ? (
+                            {access.canToggleAutostart ? (
                               <button
                                 type="button"
-                                disabled={busy || node.status !== "online" || (isBackplaneCore && isEnabled)}
+                                disabled={busy || !online}
                                 onClick={() =>
                                   handleControlClick(svc.name, isEnabled ? "disable" : "enable")
                                 }
                                 title={
-                                  isBackplaneCore && isEnabled
-                                    ? `禁止禁用 ${svc.name} 开机自启`
-                                    : isEnabled
-                                      ? "点击禁用开机自启"
+                                  isEnabled
+                                    ? managerKind === "scm"
+                                      ? "点击禁用服务自启 (Disabled)"
+                                      : "点击禁用开机自启"
+                                    : managerKind === "scm"
+                                      ? "点击开启服务自启 (Auto)"
                                       : "点击开启开机自启"
                                 }
                                 className={clsx(
@@ -1078,8 +1131,11 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                                 <span>{isEnabled ? "已开启" : "未开启"}</span>
                               </button>
                             ) : (
-                              <span className="text-[11px] text-zinc-500">
-                                {svc.unit_file_state || "-"}
+                              <span
+                                className="text-[11px] text-zinc-500"
+                                title={startModeLabel(managerKind, svc).label}
+                              >
+                                {startModeLabel(managerKind, svc).label}
                               </span>
                             )}
                           </td>
@@ -1106,22 +1162,50 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                           >
                             <div className="inline-flex items-center gap-1">
                               {!isActive ? (
+                                access.canStart ? (
+                                  <button
+                                    type="button"
+                                    disabled={busy || !online}
+                                    onClick={() => handleControlClick(svc.name, "start")}
+                                    title={
+                                      managerKind === "launchd"
+                                        ? "启动服务 (launchctl kickstart)"
+                                        : "启动服务"
+                                    }
+                                    className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                                  >
+                                    <Play className="h-3 w-3" />
+                                    启动
+                                  </button>
+                                ) : access.protectionNotice ? (
+                                  <span
+                                    title={access.protectionNotice}
+                                    className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-500"
+                                  >
+                                    仅可重启
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busy || !online}
+                                    onClick={() => handleControlClick(svc.name, "start")}
+                                    title="启动服务"
+                                    className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                                  >
+                                    <Play className="h-3 w-3" />
+                                    启动
+                                  </button>
+                                )
+                              ) : access.canStop ? (
                                 <button
                                   type="button"
-                                  disabled={busy || node.status !== "online"}
-                                  onClick={() => handleControlClick(svc.name, "start")}
-                                  title="启动服务"
-                                  className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
-                                >
-                                  <Play className="h-3 w-3" />
-                                  启动
-                                </button>
-                              ) : !isBackplaneCore ? (
-                                <button
-                                  type="button"
-                                  disabled={busy || node.status !== "online"}
+                                  disabled={busy || !online}
                                   onClick={() => handleControlClick(svc.name, "stop")}
-                                  title="停止服务"
+                                  title={
+                                    managerKind === "launchd"
+                                      ? "停止服务 (launchctl bootout)"
+                                      : "停止服务"
+                                  }
                                   className="bp-btn inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-500/10 px-1.5 py-1 text-[11px] text-red-300 hover:bg-red-500/20 disabled:opacity-35"
                                 >
                                   <Square className="h-3 w-3" />
@@ -1129,26 +1213,44 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                                 </button>
                               ) : (
                                 <span
-                                  title={`禁止从控制台停止 ${svc.name}，仅允许重启`}
+                                  title={access.protectionNotice ?? `禁止从控制台停止 ${svc.name}，仅允许重启`}
                                   className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-500"
                                 >
                                   禁止关闭
                                 </span>
                               )}
-                              <button
-                                type="button"
-                                disabled={busy || node.status !== "online"}
-                                onClick={() => handleControlClick(svc.name, "restart")}
-                                title="重启服务"
-                                className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-200 hover:border-zinc-600 disabled:opacity-40"
-                              >
-                                <RotateCw className={clsx("h-3 w-3", busy && "animate-spin")} />
-                                重启
-                              </button>
+                              {access.canRestart && (
+                                <button
+                                  type="button"
+                                  disabled={busy || !online}
+                                  onClick={() => handleControlClick(svc.name, "restart")}
+                                  title={
+                                    managerKind === "launchd"
+                                      ? "重启服务 (launchctl kickstart -k)"
+                                      : "重启服务"
+                                  }
+                                  className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-200 hover:border-zinc-600 disabled:opacity-40"
+                                >
+                                  <RotateCw className={clsx("h-3 w-3", busy && "animate-spin")} />
+                                  重启
+                                </button>
+                              )}
+                              {managerKind === "systemd" && caps.restart && (
+                                <button
+                                  type="button"
+                                  disabled={busy || !online}
+                                  onClick={() => handleControlClick(svc.name, "reload")}
+                                  title="重载服务配置 (systemctl reload)"
+                                  className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-400 hover:border-zinc-600 disabled:opacity-40"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  reload
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setSelectedUnit(svc.name)}
-                                title="查看服务详情与实时日志"
+                                title="查看服务详情与日志"
                                 className={clsx(
                                   "bp-btn inline-flex items-center gap-1 rounded border px-1.5 py-1 text-[11px]",
                                   selected
@@ -1159,16 +1261,18 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                                 <Terminal className="h-3 w-3" />
                                 日志
                               </button>
-                              <button
-                                type="button"
-                                disabled={node.status !== "online"}
-                                onClick={() => setEditingUnit(svc.name)}
-                                title="编辑 systemd 服务文件"
-                                className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-600 disabled:opacity-40"
-                              >
-                                <FileCode2 className="h-3 w-3" />
-                                编辑
-                              </button>
+                              {caps.unitEditor && (
+                                <button
+                                  type="button"
+                                  disabled={!online}
+                                  onClick={() => setEditingUnit(svc.name)}
+                                  title="编辑 systemd 服务文件"
+                                  className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-600 disabled:opacity-40"
+                                >
+                                  <FileCode2 className="h-3 w-3" />
+                                  编辑
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1191,6 +1295,12 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                       {selectedUnit}
                     </h3>
                   </div>
+                  {selectedServiceObj?.display_name && selectedServiceObj.display_name !== selectedUnit && (
+                    <div className="mt-0.5 truncate text-[11px] text-zinc-400">
+                      {selectedServiceObj.display_name}
+                    </div>
+                  )}
+                  <div className="mt-1 text-[10px] text-zinc-500">{logSourceHint(managerKind)}</div>
                   {selectedServiceObj && (
                     <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-400 tabular-nums">
                       <span>CPU 累计：{formatCPUTime(selectedServiceObj.cpu_usage_nsec)}</span>
@@ -1322,7 +1432,13 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                 className="h-[510px] overflow-y-auto rounded-lg border border-zinc-800/90 bg-zinc-950/95 p-2 font-mono text-[11px]"
               >
                 {logsLoading && logEntries.length === 0 ? (
-                  <div className="py-12 text-center text-zinc-500">正在拉取 journalctl 日志...</div>
+                  <div className="py-12 text-center text-zinc-500">
+                    {managerKind === "scm"
+                      ? "正在拉取 Windows EventLog 日志..."
+                      : managerKind === "launchd"
+                        ? "正在拉取 log show 日志..."
+                        : "正在拉取 journalctl 日志..."}
+                  </div>
                 ) : filteredLogs.length === 0 ? (
                   <div className="py-12 text-center text-zinc-500">暂无匹配的服务日志</div>
                 ) : (
@@ -1334,7 +1450,8 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                       >
                         <span
                           className={clsx(
-                            "mt-0.5 w-12 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] uppercase",
+                            "mt-0.5 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] uppercase",
+                            entry.level.length > 6 ? "min-w-[52px]" : "w-12",
                             logLevelBadgeTone(entry.level)
                           )}
                         >
@@ -1375,7 +1492,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
           {topMemServices.length > 0 && (
             <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
               <div className="mb-2.5 text-xs font-semibold text-zinc-200">
-                Systemd 服务内存占用排行（MemoryCurrent）
+                {managerKind === "systemd" ? "Systemd 服务内存占用排行（MemoryCurrent）" : "服务内存占用排行"}
               </div>
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 {topMemServices.map((s) => (
@@ -1708,7 +1825,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
             <div className="max-h-72 overflow-auto rounded-lg border border-zinc-800/80 bg-zinc-950/70">
               {serviceNetList.length === 0 ? (
                 <div className="py-8 text-center text-xs text-zinc-500">
-                  暂无关联到 systemd 服务的活跃 TCP 套接字流量
+                  暂无关联到系统服务的活跃 TCP 套接字流量
                 </div>
               ) : (
                 <table className="w-full border-collapse text-left text-xs tabular-nums">
