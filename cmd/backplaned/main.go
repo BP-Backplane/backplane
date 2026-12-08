@@ -54,6 +54,7 @@ func main() {
 
 	go hub.StartReaper(ctx, *hbTimeout)
 	go srv.AIMonitor().Start(ctx)
+	srv.StartAlertEvaluator(0) // 告警评估默认间隔（内部自启 goroutine，幂等）
 
 	httpSrv := &http.Server{
 		Addr:              *listenAddr,
@@ -74,8 +75,13 @@ func main() {
 	logger.Printf("enrollment token (reusable=%v): %s", *reusable, token)
 
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = srv.Close() // 先停评估器（含 alertStore 落盘）再关主 store
 		_ = store.Close()
 		logger.Fatalf("http server failed: %v", err)
+	}
+	// 优雅退出顺序：httpSrv.Shutdown 完成 → 停告警评估器并落盘 → 关闭主 store。
+	if err := srv.Close(); err != nil {
+		logger.Printf("close alert subsystem on shutdown error: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		logger.Printf("flush store on shutdown error: %v", err)
