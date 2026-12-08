@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Disc3, Lightbulb, RefreshCw, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Cpu, Disc3, Lightbulb, RefreshCw, ServerCog, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
@@ -8,8 +8,9 @@ import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
 import { NodeRaidView } from "./NodeRaidView";
 import { NodeSensorsView } from "./NodeSensorsView";
+import { NodeServicesView } from "./NodeServicesView";
 
-export type NodeTab = "topology" | "sensors" | "raid" | "kernel";
+export type NodeTab = "topology" | "sensors" | "raid" | "services" | "kernel";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -20,7 +21,7 @@ interface NodeWorkspaceProps {
 
 function readTabFromURL(): NodeTab {
   const t = new URLSearchParams(window.location.search).get("tab");
-  if (t === "sensors" || t === "raid" || t === "kernel" || t === "topology") {
+  if (t === "sensors" || t === "raid" || t === "services" || t === "kernel" || t === "topology") {
     return t;
   }
   return "topology";
@@ -73,6 +74,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
   const sensorCount = (topo.sensors?.length ?? 0) + (topo.gpu_metrics?.length ?? 0);
   const raidArrays = topo.raid_arrays ?? [];
   const hasRaid = raidArrays.length > 0;
+  const systemdServiceCount = topo.systemd_service_count ?? 0;
   const kernelAlertCount = topo.kernel_alerts?.length ?? 0;
   const effectiveTab: NodeTab = activeTab === "raid" && !hasRaid ? "topology" : activeTab;
 
@@ -168,6 +170,13 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             />
           )}
           <TabButton
+            active={effectiveTab === "services"}
+            icon={<ServerCog className="h-3.5 w-3.5" />}
+            label="服务与端口"
+            badge={systemdServiceCount > 0 ? String(systemdServiceCount) : undefined}
+            onClick={() => switchTab("services")}
+          />
+          <TabButton
             active={effectiveTab === "kernel"}
             icon={<Terminal className="h-3.5 w-3.5" />}
             label="内核日志"
@@ -183,6 +192,8 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         <NodeSensorsView topo={topo} />
       ) : effectiveTab === "raid" ? (
         <NodeRaidView arrays={raidArrays} />
+      ) : effectiveTab === "services" ? (
+        <NodeServicesView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
       ) : (
