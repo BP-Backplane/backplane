@@ -30,8 +30,9 @@ type wsFakeExecutor struct {
 	calls    []wsFakeCall
 	respond  map[string]*protocol.CommandResponse // action -> 响应
 	execErrs map[string]error                     // action -> 传输层错误
-	// blockSnap 非 nil 时，perf_deep_snapshot 调用在返回前阻塞于此回调（用于并发防重入测试）。
-	blockSnap func()
+	// snapEntered 非 nil 时，每次 perf_deep_snapshot 调用进入后先向该通道发送信号
+	//（不阻塞、不持锁），供并发防重入测试确定性确认调用已发生。
+	snapEntered chan<- struct{}
 }
 
 type wsFakeCall struct {
@@ -54,10 +55,10 @@ func (f *wsFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req 
 	if err, ok := f.execErrs[req.Action]; ok && err != nil {
 		return nil, err
 	}
-	if req.Action == protocol.ActionPerfDeepSnapshot && f.blockSnap != nil {
-		fn := f.blockSnap
+	if req.Action == protocol.ActionPerfDeepSnapshot && f.snapEntered != nil {
+		ch := f.snapEntered
 		f.mu.Unlock()
-		fn()
+		ch <- struct{}{}
 		f.mu.Lock()
 	}
 	if resp, ok := f.respond[req.Action]; ok && resp != nil {
@@ -113,28 +114,38 @@ func newWSTestEnv(t *testing.T, dataDir string) *wsTestEnv {
 
 func (e *wsTestEnv) doJSON(t *testing.T, method, path string, body any) (*http.Response, []byte) {
 	t.Helper()
+	resp, raw, err := e.do(method, path, body)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp, raw
+}
+
+// do 是 doJSON 的无 *testing.T 版本：供并发测试在 goroutine 中安全调用
+// （goroutine 内调用 t.Cleanup/t.Fatalf 会引发竞态或死锁）。
+func (e *wsTestEnv) do(method, path string, body any) (*http.Response, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			t.Fatalf("marshal request body: %v", err)
+			return nil, nil, err
 		}
 		reader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, e.ts.URL+path, reader)
 	if err != nil {
-		t.Fatalf("new request: %v", err)
+		return nil, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("%s %s: %v", method, path, err)
+		return nil, nil, err
 	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
 	raw, _ := io.ReadAll(resp.Body)
-	return resp, raw
+	return resp, raw, nil
 }
 
 func wsDecodeError(t *testing.T, raw []byte) string {
@@ -727,6 +738,101 @@ func TestPerfAnalysisOfflineKeepsStaleCache(t *testing.T) {
 	}
 	if n := len(exec.callsFor(protocol.ActionPerfDeepSnapshot)); n != snapCallsFinal {
 		t.Fatalf("final cached hit must not re-dispatch: before=%d after=%d", snapCallsFinal, n)
+	}
+}
+
+// TestPerfAnalysisConcurrentDedup 验证并发防重入（handlePerfAnalysis 的 perfFlight 分支）：
+// 首个请求进入 executor 快照采集（经 snapEntered 信号确认）后，并发发起后续同节点
+// /perf-analysis 请求 → 断言 ActionPerfDeepSnapshot 累计派发恰好 1 次，
+// 且全部请求返回 200 并拿到同一份报告（后到请求经 perfFlight.done 复用首个采集结果）。
+func TestPerfAnalysisConcurrentDedup(t *testing.T) {
+	env := newWSTestEnv(t, "")
+	snapshot := perfSnapshotFixture(time.Now().Unix())
+	snapshotJSON, _ := json.Marshal(snapshot)
+	var snapshotAny any
+	if err := json.Unmarshal(snapshotJSON, &snapshotAny); err != nil {
+		t.Fatalf("roundtrip snapshot: %v", err)
+	}
+
+	// snapEntered 容量 1 且非阻塞发送：即使后续意外出现第 2 次快照调用也不会卡死，
+	// 而是被下方的「恰好 1 次」断言捕获。
+	entered := make(chan struct{}, 4)
+	env.exec.mu.Lock()
+	env.exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: snapshotAny.(map[string]any)}
+	env.exec.snapEntered = entered
+	env.exec.mu.Unlock()
+
+	const n = 3
+	type reqResult struct {
+		status int
+		raw    []byte
+	}
+	results := make(chan reqResult, n)
+
+	// 请求 1：独占首个采集（进入 executor 后向 entered 发信号并继续正常完成）。
+	go func() {
+		resp, raw, err := env.do(http.MethodGet, "/api/v1/nodes/n1/perf-analysis", nil)
+		if err != nil {
+			results <- reqResult{status: -1, raw: []byte(err.Error())}
+			return
+		}
+		defer resp.Body.Close()
+		results <- reqResult{status: resp.StatusCode, raw: raw}
+	}()
+
+	// 确定性等待：首个快照调用已发生（perfFlight 已登记且采集进行中）。
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first perf-analysis request did not reach executor snapshot action")
+	}
+
+	// 请求 2..n：此刻首个采集仍在进行（快照动作未完成），后到请求必然走 in-flight 等待分支。
+	for i := 1; i < n; i++ {
+		go func() {
+			resp, raw, err := env.do(http.MethodGet, "/api/v1/nodes/n1/perf-analysis", nil)
+			if err != nil {
+				results <- reqResult{status: -1, raw: []byte(err.Error())}
+				return
+			}
+			defer resp.Body.Close()
+			results <- reqResult{status: resp.StatusCode, raw: raw}
+		}()
+		time.Sleep(120 * time.Millisecond) // 给每个后到请求进入 handler 并登记等待的时间
+	}
+
+	var reports []protocol.PerfAnalysisReport
+	for i := 0; i < n; i++ {
+		select {
+		case res := <-results:
+			if res.status != http.StatusOK {
+				t.Fatalf("request %d: expected 200, got %d body=%s", i, res.status, string(res.raw))
+			}
+			var rep protocol.PerfAnalysisReport
+			if err := json.Unmarshal(res.raw, &rep); err != nil || rep.Snapshot == nil || rep.NodeID != "n1" {
+				t.Fatalf("request %d: decode report: err=%v rep=%+v", i, err, rep)
+			}
+			reports = append(reports, rep)
+		case <-time.After(15 * time.Second):
+			t.Fatalf("request %d timed out waiting for response", i)
+		}
+	}
+
+	// 防重入核心断言：全部请求共享同一次采集，快照/指标动作累计派发恰好 1 次。
+	if got := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot)); got != 1 {
+		t.Fatalf("expected exactly 1 perf_deep_snapshot dispatch under %d concurrent requests, got %d", n, got)
+	}
+	if got := len(env.exec.callsFor(protocol.ActionWebSvcMetrics)); got != 1 {
+		t.Fatalf("expected exactly 1 webservices-metrics dispatch under concurrency, got %d", got)
+	}
+	// 所有请求拿到同一份报告（AnalyzedAtUnix 与诊断结果一致，即同一采集产物）。
+	for i := 1; i < n; i++ {
+		if reports[i].AnalyzedAtUnix != reports[0].AnalyzedAtUnix {
+			t.Fatalf("request %d got a different report: analyzed_at %d vs %d", i, reports[i].AnalyzedAtUnix, reports[0].AnalyzedAtUnix)
+		}
+		if reports[i].OverallSeverity != reports[0].OverallSeverity || len(reports[i].Findings) != len(reports[0].Findings) {
+			t.Fatalf("request %d got a different diagnosis result: %+v vs %+v", i, reports[i].Findings, reports[0].Findings)
+		}
 	}
 }
 
