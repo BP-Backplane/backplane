@@ -1063,7 +1063,8 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cmdCtx := r.Context()
-	if req.Action == "apt_update" || req.Action == "apt_mirror_apply" || req.Action == "apt_sources_save" {
+	if req.Action == "apt_update" || req.Action == "apt_mirror_apply" || req.Action == "apt_sources_save" ||
+		req.Action == "pkg_update" || req.Action == "pkg_mirror_apply" || req.Action == "pkg_sources_save" {
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 125*time.Second)
 		defer cancel()
