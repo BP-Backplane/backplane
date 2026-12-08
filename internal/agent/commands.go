@@ -585,6 +585,14 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			Data:   map[string]any{"command_output": out, "duration_ms": durationMs},
 		}
 
+	case "disk_smart":
+		report := topology.CollectDiskManagement(hostinfo.CollectStoragePartitions())
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("已采集 %d 个分区与 %d 块物理盘 SMART 状态", len(report.Partitions), len(report.PhysicalDisks)),
+			Data:   map[string]any{"disk_management": report},
+		}
+
 	default:
 		return protocol.CommandResponse{OK: false, Error: "未知的指令动作: " + req.Action}
 	}

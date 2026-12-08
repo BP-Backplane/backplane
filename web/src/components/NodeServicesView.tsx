@@ -1489,23 +1489,8 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                             <span className="text-zinc-500">-</span>
                           )}
                         </td>
-                        <td className="px-3 py-2 w-36">
-                          <div className="flex items-center gap-2">
-                            <span className="w-12 font-mono text-zinc-200">{p.cpu_pct.toFixed(1)}%</span>
-                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800">
-                              <div
-                                className={clsx(
-                                  "h-full rounded-full",
-                                  p.cpu_pct > 100
-                                    ? "bg-amber-400"
-                                    : p.cpu_pct > 40
-                                      ? "bg-sky-400"
-                                      : "bg-emerald-400"
-                                )}
-                                style={{ width: `${Math.min(100, p.cpu_pct)}%` }}
-                              />
-                            </div>
-                          </div>
+                        <td className="px-3 py-2 font-mono text-zinc-200 whitespace-nowrap">
+                          {p.cpu_pct.toFixed(1)}%
                         </td>
                         <td className="px-3 py-2 font-mono text-zinc-200 whitespace-nowrap">
                           {formatBytes(p.rss_bytes)}
