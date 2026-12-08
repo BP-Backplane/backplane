@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/brand-banner.svg" alt="Backplane" width="360" />
+  <img src="docs/brand-banner.svg" alt="Backplane" width="540" />
 </p>
 
 <p align="center">
