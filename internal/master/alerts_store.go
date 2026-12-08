@@ -15,6 +15,7 @@ package master
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,9 +28,14 @@ import (
 // 避免长期运行节点的历史把仍活跃的告警挤出持久化文件。
 const alertEventsMax = 1000
 
+// ErrAlertStoreClosed 表示 AlertStore 已 Close：此后任何写操作均返回此错误，绝不静默丢数据。
+var ErrAlertStoreClosed = errors.New("alert store 已关闭")
+
 // AlertStore 管理告警规则、事件历史与 Webhook 目标的持久化与内存状态。
 type AlertStore struct {
 	mu sync.RWMutex
+
+	closed bool // Close() 后置 true；之后所有写操作拒绝并返回 ErrAlertStoreClosed
 
 	rulesPath    string // DataDir 为空时为空串（纯内存模式）
 	historyPath  string
@@ -241,6 +247,10 @@ func (st *AlertStore) UpsertRule(rule AlertRule) (AlertRule, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.closed {
+		return AlertRule{}, ErrAlertStoreClosed
+	}
+
 	// 快照旧状态供持久化失败回滚（红线：落盘失败绝不留存新数据）。
 	snapshot := make([]AlertRule, len(st.rules))
 	copy(snapshot, st.rules)
@@ -308,13 +318,18 @@ func cloneAlertEvents(list []AlertEvent) []AlertEvent {
 //     仅刷新其 Detail/Title/Hostname/Severity 与 TriggeredAtUnix（第二个返回值 false 表示去重）；
 //   - 否则新建 firing 事件（第二个返回值 true）。
 //
-// 持久化时机：事件历史可达千条，为避免告警风暴下 O(n) 全量重写拖慢触发路径，
-// 新增/去重刷新在未满上限时只改内存，由下次落盘（resolve/ack/删除/超限裁剪）或重启重载兑现；
-// 达到 alertEventsMax 上限时裁剪必同步落盘，持久化文件不会无限增长。
-// 落盘失败时回滚内存到变更前状态。
+// 持久化时机：新增/去重刷新/超限裁剪均立即同步落盘。事件量级有 alertEventsMax
+// （1000）上限，全量重写成本可接受，可靠性优先（旧版「未满上限延迟落盘」会在
+// 进程异常退出时丢失新触发事件，已移除）。落盘失败时回滚内存到变更前状态。
 func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, detail string, now int64) (AlertEvent, bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+
+	if st.closed {
+		return AlertEvent{}, false, ErrAlertStoreClosed
+	}
+
+	snapshot := cloneAlertEvents(st.events)
 
 	// 去重：同 (rule, node) 的 firing 事件视为同一活跃告警。
 	for i := range st.events {
@@ -327,7 +342,10 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 			e.RuleType = rule.Type
 			e.TriggeredAtUnix = now
 			out := cloneAlertEvent(*e)
-			// 与新增插入同理：去重仅刷新已有事件，不逐次落盘，依赖下次落盘/重启可见。
+			if err := st.persistEventsLocked(); err != nil {
+				st.events = snapshot
+				return AlertEvent{}, false, err
+			}
 			return out, false, nil
 		}
 	}
@@ -350,28 +368,29 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 	}
 	st.events = append(st.events, ev)
 
-	out := cloneAlertEvent(st.events[len(st.events)-1])
-	if len(st.events) <= alertEventsMax {
-		// 性能考虑：未满上限时新增事件不逐次全量落盘（历史文件可达千条，O(n) 重写会拖慢告警风暴），
-		// 依赖：进程重启会重载历史，新触发事件仅滞后到下次落盘（resolve/ack/删除/超限裁剪）可见；
-		// 达到上限时裁剪必落盘，因此持久化文件最多超限一批，不会无限增长。
-		return out, true, nil
+	// 超限：裁剪优先保留 firing（删最旧 resolved/acked）。
+	if len(st.events) > alertEventsMax {
+		st.trimEventsLocked()
 	}
-	// 超限：裁剪优先保留 firing（删最旧 resolved/acked）后落盘。
-	st.trimEventsLocked()
-	snapshot := cloneAlertEvents(st.events)
 	if err := st.persistEventsLocked(); err != nil {
 		st.events = snapshot
 		return AlertEvent{}, false, err
 	}
-	return out, true, nil
+	// 落盘成功：返回内部最新事件的副本（若因裁剪被删则返回空副本 + isNew=false，调用方可安全忽略）。
+	for i := len(st.events) - 1; i >= 0; i-- {
+		if st.events[i].ID == ev.ID {
+			return cloneAlertEvent(st.events[i]), true, nil
+		}
+	}
+	return AlertEvent{}, false, nil
 }
 
-// Close 将内存中尚未落盘的事件历史全量写回磁盘（兑现延迟落盘）。
-// 进程退出前调用可避免丢失未满上限时的新增事件；重复调用安全。
+// Close 置 closed 标记并将事件历史全量落盘；之后所有写操作返回 ErrAlertStoreClosed。
+// 重复调用安全（幂等：仍会再落盘一次）。
 func (st *AlertStore) Close() error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.closed = true
 	return st.persistEventsLocked()
 }
 
@@ -428,57 +447,94 @@ func (st *AlertStore) trimEventsLocked() {
 
 // ResolveByRuleNode 将 (ruleID, nodeID) 匹配的 firing 事件置为 resolved 并记录 resolved_at_unix。
 // 无匹配 firing 事件时返回 nil（幂等语义：重复 resolve 不报错，调用方可安全重试）。
+// 内部复用 resolveLocked；store 已关闭时返回 ErrAlertStoreClosed。
 func (st *AlertStore) ResolveByRuleNode(ruleID, nodeID string) error {
+	_, _, err := st.resolveLocked(ruleID, nodeID)
+	return err
+}
+
+// ResolveRuleNodeEvent 解析关闭 (ruleID, nodeID) 匹配的 firing 事件并返回被 resolve 的事件副本：
+// 无匹配时返回零值事件、false、nil（幂等）；供 HTTP 层/评估器精确返回变更事件。
+// store 已关闭时返回 ErrAlertStoreClosed。
+func (st *AlertStore) ResolveRuleNodeEvent(ruleID, nodeID string) (AlertEvent, bool, error) {
+	return st.resolveLocked(ruleID, nodeID)
+}
+
+// resolveLocked 两个 Resolve 入口的共享实现。
+func (st *AlertStore) resolveLocked(ruleID, nodeID string) (AlertEvent, bool, error) {
 	now := time.Now().Unix()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.closed {
+		return AlertEvent{}, false, ErrAlertStoreClosed
+	}
+
 	snapshot := cloneAlertEvents(st.events)
+	var out AlertEvent
+	found := false
 	for i := range st.events {
 		e := &st.events[i]
 		if e.RuleID == ruleID && e.NodeID == nodeID && e.Status == AlertStatusFiring {
 			e.Status = AlertStatusResolved
 			t := now
 			e.ResolvedAtUnix = &t
+			out = cloneAlertEvent(*e)
+			found = true
 		}
+	}
+	if !found {
+		return AlertEvent{}, false, nil
 	}
 	if err := st.persistEventsLocked(); err != nil {
 		st.events = snapshot
-		return err
+		return AlertEvent{}, false, err
 	}
-	return nil
+	return out, true, nil
 }
 
 // AckEvent 将指定 ID 的 firing 事件置为 acked 并记录 acked_at_unix；
-// 事件不存在或已非 firing 状态时返回明确错误。
+// 事件不存在或已非 firing 状态时返回明确错误。内部复用 ackLocked。
 func (st *AlertStore) AckEvent(id string) error {
+	_, err := st.ackLocked(id)
+	return err
+}
+
+// AckAndGetEvent 确认并返回被 ack 的事件副本；事件不存在/已非 firing 返回明确错误；
+// store 已关闭返回 ErrAlertStoreClosed。供 HTTP 层精确返回变更事件。
+func (st *AlertStore) AckAndGetEvent(id string) (AlertEvent, error) {
+	return st.ackLocked(id)
+}
+
+// ackLocked 两个 Ack 入口的共享实现。
+func (st *AlertStore) ackLocked(id string) (AlertEvent, error) {
 	now := time.Now().Unix()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.closed {
+		return AlertEvent{}, ErrAlertStoreClosed
+	}
+
 	snapshot := cloneAlertEvents(st.events)
-	found := false
 	for i := range st.events {
 		e := &st.events[i]
 		if e.ID == id {
-			found = true
 			if e.Status != AlertStatusFiring {
-				return fmt.Errorf("事件 %s 当前状态为 %q，仅 firing 状态可确认", id, e.Status)
+				return AlertEvent{}, fmt.Errorf("事件 %s 当前状态为 %q，仅 firing 状态可确认", id, e.Status)
 			}
 			e.Status = AlertStatusAcked
 			t := now
 			e.AckedAtUnix = &t
-			break
+			out := cloneAlertEvent(*e)
+			if err := st.persistEventsLocked(); err != nil {
+				st.events = snapshot
+				return AlertEvent{}, err
+			}
+			return out, nil
 		}
 	}
-	if !found {
-		return fmt.Errorf("告警事件 %s 不存在", id)
-	}
-	if err := st.persistEventsLocked(); err != nil {
-		st.events = snapshot
-		return err
-	}
-	return nil
+	return AlertEvent{}, fmt.Errorf("告警事件 %s 不存在", id)
 }
 
 // ListEvents 返回事件列表副本：statusFilter 为空返回全部，否则按状态精确过滤；
@@ -505,11 +561,15 @@ func (st *AlertStore) ListEvents(statusFilter string) ([]AlertEvent, int) {
 	return out, firingCount
 }
 
-// DeleteNodeEvents 删除 nodeID 的全部事件（节点级联删除场景），返回删除数量。
+// DeleteNodeEvents 删除 nodeID 的全部事件（节点级联删除场景），返回删除数量；
+// store 已关闭时返回 0 且事件不变（调用方可通过日志/监控感知，绝不静默删内存不落盘）。
 func (st *AlertStore) DeleteNodeEvents(nodeID string) int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.closed {
+		return 0
+	}
 	snapshot := cloneAlertEvents(st.events)
 	next := make([]AlertEvent, 0, len(st.events))
 	deleted := 0
@@ -640,6 +700,10 @@ func (st *AlertStore) UpsertWebhook(target WebhookTarget) (WebhookTargetView, er
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.closed {
+		return WebhookTargetView{}, ErrAlertStoreClosed
+	}
+
 	// 快照旧状态供持久化失败回滚（红线：落盘失败绝不留存新数据）。
 	snapshot := cloneWebhookList(st.webhooks)
 
@@ -694,6 +758,10 @@ func alertURLIsHTTP(u string) bool {
 func (st *AlertStore) DeleteWebhook(id string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+
+	if st.closed {
+		return ErrAlertStoreClosed
+	}
 
 	snapshot := cloneWebhookList(st.webhooks)
 	idx := -1
