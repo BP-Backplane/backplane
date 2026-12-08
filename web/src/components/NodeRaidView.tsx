@@ -96,9 +96,15 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
 
             {/* Disk count summary + optional rebuild progress */}
             <div className="mt-3 flex flex-wrap items-center gap-4 text-xs tabular-nums">
-              <span className="text-zinc-300">
-                在线盘：<strong className="text-emerald-400">{arr.active_disks}</strong> / {arr.total_disks}
-              </span>
+              {arr.total_disks > 0 ? (
+                <span className="text-zinc-300">
+                  在线盘：<strong className="text-emerald-400">{arr.active_disks}</strong> / {arr.total_disks}
+                </span>
+              ) : (
+                <span className="text-zinc-400">
+                  逻辑卷由硬件RAID管理，无法获取明细信息
+                </span>
+              )}
               {arr.failed_disks !== undefined && arr.failed_disks > 0 && (
                 <span className="text-red-400">故障盘：{arr.failed_disks}</span>
               )}
@@ -121,44 +127,80 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
             </div>
 
             {/* Member disks */}
-            {arr.members && arr.members.length > 0 && (
-              <div className="mt-4 overflow-x-auto rounded-lg border border-zinc-800/80 bg-zinc-950/50">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-zinc-800/80 text-[11px] text-zinc-500">
-                      <th className="px-3 py-2">成员序号 / 槽位</th>
-                      <th className="px-3 py-2">块设备</th>
-                      <th className="px-3 py-2">状态</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-800/50">
-                    {arr.members.map((m, idx) => (
-                      <tr key={`${m.device}-${idx}`} className="hover:bg-zinc-900/60">
-                        <td className="px-3 py-2 font-mono text-zinc-400 tabular-nums">
-                          {m.slot !== undefined && m.slot !== "" ? `#${m.slot}` : `#${idx}`}
-                        </td>
-                        <td className="px-3 py-2 font-mono text-zinc-200">
-                          <span className="inline-flex items-center gap-1.5">
-                            <HardDrive className="h-3.5 w-3.5 text-zinc-500" />
-                            {m.device}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2">
-                          <span
-                            className={clsx(
-                              "inline-block rounded border px-2 py-0.5 text-[11px] font-medium",
-                              memberTone(m.state)
-                            )}
-                          >
-                            {m.state}
-                          </span>
-                        </td>
+            {arr.members && arr.members.length > 0 && (() => {
+              const hasRichMeta = arr.members.some((m) => m.model || m.serial || m.size_text || m.protocol);
+              return (
+                <div className="mt-4 overflow-x-auto rounded-lg border border-zinc-800/80 bg-zinc-950/50">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-zinc-800/80 text-[11px] text-zinc-500">
+                        <th className="px-3 py-2">成员序号 / 槽位</th>
+                        <th className="px-3 py-2">{hasRichMeta ? "物理硬盘" : "块设备"}</th>
+                        {hasRichMeta && <th className="px-3 py-2">序列号 / 规格</th>}
+                        {hasRichMeta && <th className="px-3 py-2">容量 / 温度</th>}
+                        <th className="px-3 py-2">状态</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/50">
+                      {arr.members.map((m, idx) => {
+                        const slotLabel =
+                          m.slot !== undefined && m.slot !== ""
+                            ? /^\d+$/.test(m.slot)
+                              ? `#${m.slot}`
+                              : m.slot
+                            : `#${idx}`;
+                        return (
+                          <tr key={`${m.device}-${m.serial ?? ""}-${idx}`} className="hover:bg-zinc-900/60">
+                            <td className="px-3 py-2 font-mono text-zinc-400 tabular-nums whitespace-nowrap">
+                              {slotLabel}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-zinc-200">
+                              <span className="inline-flex items-center gap-1.5">
+                                <HardDrive className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                                <span>{m.model || m.device}</span>
+                              </span>
+                            </td>
+                            {hasRichMeta && (
+                              <td className="px-3 py-2 text-zinc-300">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {m.serial && <span className="font-mono text-zinc-200">{m.serial}</span>}
+                                  {m.protocol && (
+                                    <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                      {m.protocol}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            )}
+                            {hasRichMeta && (
+                              <td className="px-3 py-2 text-zinc-300 tabular-nums whitespace-nowrap">
+                                <span>{m.size_text || "-"}</span>
+                                {m.temp_c !== undefined && m.temp_c > 0 && (
+                                  <span className="ml-2 text-amber-300">{m.temp_c}°C</span>
+                                )}
+                                {m.power_on_hours !== undefined && m.power_on_hours > 0 && (
+                                  <span className="ml-2 text-[11px] text-zinc-500">通电 {m.power_on_hours}h</span>
+                                )}
+                              </td>
+                            )}
+                            <td className="px-3 py-2">
+                              <span
+                                className={clsx(
+                                  "inline-block rounded border px-2 py-0.5 text-[11px] font-medium",
+                                  memberTone(m.state)
+                                )}
+                              >
+                                {m.state}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
           </section>
         );
       })}

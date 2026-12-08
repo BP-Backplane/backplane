@@ -352,9 +352,7 @@ export function HardwareTwinCanvas({
             </div>
           </div>
         ) : (
-          <div className="text-xs text-zinc-400">
-            硬件空间拓扑视图（支持按住空白处拖拽平移，点击组件查看元数据）
-          </div>
+          <div className="text-xs text-zinc-400">硬件空间拓扑视图</div>
         )}
 
         <div className="flex flex-wrap items-center gap-2">

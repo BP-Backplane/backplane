@@ -65,24 +65,43 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   const [keyword, setKeyword] = useState("");
   const [liveRefresh, setLiveRefresh] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [renderLimit, setRenderLimit] = useState(800);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const fetchLogs = useCallback(
     async (silent = false) => {
-      if (node.status !== "online") {
-        setErrorMsg("节点当前离线，无法读取实时内核日志");
-        return;
-      }
       if (!silent) setLoading(true);
       try {
+        // Hydrate Master-persisted full logs first (instant & works even if node is offline)
+        let hasStored = false;
+        const histResp = await fetch(`/api/v1/nodes/${node.id}/kernel-logs`);
+        if (histResp.ok) {
+          const histJson = await histResp.json();
+          const stored = (histJson.entries as DmesgEntry[] | undefined) ?? [];
+          if (stored.length > 0) {
+            hasStored = true;
+            setEntries(stored);
+            setErrorMsg(null);
+          }
+        }
+        if (node.status !== "online") {
+          if (!hasStored) {
+            setErrorMsg("节点当前离线，且暂无已存储的内核日志");
+          }
+          return;
+        }
         const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "dmesg_logs", params: { limit: 600 } }),
+          body: JSON.stringify({ action: "dmesg_logs", params: { limit: 0 } }),
         });
         const json = await resp.json();
         if (!resp.ok || !json.ok) {
-          setErrorMsg(json.error || `读取内核日志失败 (HTTP ${resp.status})`);
+          if (!hasStored) {
+            setErrorMsg(json.error || `读取内核日志失败 (HTTP ${resp.status})`);
+          } else if (!silent) {
+            toast.warning(json.error || "实时刷新内核日志失败，当前展示已存储日志");
+          }
           return;
         }
         setErrorMsg(null);
@@ -100,6 +119,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   useEffect(() => {
     setEntries([]);
     setErrorMsg(null);
+    setRenderLimit(800);
     fetchLogs();
   }, [fetchLogs]);
 
@@ -150,6 +170,11 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
     if (!autoScroll || !scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [filtered, autoScroll]);
+
+  const renderedEntries = useMemo(() => {
+    if (filtered.length <= renderLimit) return filtered;
+    return filtered.slice(filtered.length - renderLimit);
+  }, [filtered, renderLimit]);
 
   const handleLogScroll = () => {
     const el = scrollRef.current;
@@ -291,13 +316,36 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
                 <Terminal className="h-4 w-4 animate-pulse" />
                 <span>正在读取 dmesg 内核日志...</span>
               </div>
-            ) : filtered.length === 0 ? (
+            ) : renderedEntries.length === 0 ? (
               <div className="flex h-full items-center justify-center text-zinc-500">
                 暂无匹配的内核日志记录
               </div>
             ) : (
               <div className="space-y-1">
-                {filtered.map((entry, idx) => (
+                {filtered.length > renderedEntries.length && (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-zinc-400">
+                    <span>
+                      已持久化存储完整日志（当前匹配 {filtered.length} 条，展示最新 {renderedEntries.length} 条）
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setRenderLimit((v) => v + 2000)}
+                        className="bp-btn rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-zinc-200 hover:border-zinc-600"
+                      >
+                        加载更早 (+2000)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRenderLimit(filtered.length)}
+                        className="bp-btn rounded border border-blue-500/40 bg-blue-500/15 px-2 py-0.5 text-blue-200 hover:bg-blue-500/25"
+                      >
+                        展开全部 ({filtered.length})
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {renderedEntries.map((entry, idx) => (
                   <div
                     key={idx}
                     className="flex items-start gap-2 rounded px-1.5 py-0.5 leading-relaxed hover:bg-zinc-900/80"
