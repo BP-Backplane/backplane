@@ -157,7 +157,7 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     if (swId && cpuParentByNode[swId]) return cpuParentByNode[swId];
     const slot = slotByCard[n.id];
     if (slot && cpuParentByNode[slot.id]) return cpuParentByNode[slot.id];
-    return cpuSockets[0]?.id;
+    return cpuSockets.length === 1 ? cpuSockets[0]?.id : undefined;
   };
 
   const pcieSwitches = nodes.filter((n) => n.kind === "PCIE_SWITCH");
@@ -187,15 +187,13 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     const bdf = String(node.metadata?.bdf ?? node.metadata?.pci_bdf ?? "").toLowerCase();
     const gpuMetric = metricByBDF[bdf];
 
-    let heat = 0.08;
+    let heat = 0;
     if (gpuMetric) {
       heat = Math.max(
         (gpuMetric.util_gpu_pct ?? 0) / 100,
         gpuMetric.mem_total_mb > 0 ? (gpuMetric.mem_used_mb / gpuMetric.mem_total_mb) * 0.65 : 0,
         gpuMetric.temp_c > 30 ? Math.min(1, (gpuMetric.temp_c - 30) / 55) : 0
       );
-    } else if (node.kind === "NIC") {
-      heat = node.status === "online" ? 0.35 : 0.0;
     }
 
     const p: PositionedNode = {
@@ -540,48 +538,51 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   // --- ROUTING: Real PCB 45° Mitered Traces ---
   const links: RoutedLink[] = [];
 
-  // 1. CPU-to-CPU UPI / HCCS Interconnect (2-per-row grid: horizontal above row, vertical between rows)
-  for (let i = 0; i < cpuItems.length; i++) {
-    const a = cpuItems[i];
-    // Horizontal neighbor in same row (0<->1, 2<->3)
-    if (i % 2 === 0 && i + 1 < cpuItems.length) {
-      const b = cpuItems[i + 1];
-      const laneY = a.y - 11;
-      const ax = a.x + a.w * 0.72;
-      const bx = b.x + b.w * 0.28;
+  // 1. CPU-to-CPU Interconnect: render only when the backend reported actual CPU PEER_LINK edges.
+  const peerEdges = edges.filter((e) => e.relation === "PEER_LINK");
+  for (const edge of peerEdges) {
+    const a = byId[edge.from];
+    const b = byId[edge.to];
+    if (!a || !b || a.node.kind !== "CPU_SOCKET" || b.node.kind !== "CPU_SOCKET") continue;
+    const sameRow = Math.abs(a.y - b.y) < 12;
+    const linkLabel = String(edge.metadata?.link_type ?? "Interconnect");
+    if (sameRow) {
+      const left = a.x <= b.x ? a : b;
+      const right = a.x <= b.x ? b : a;
+      const laneY = left.y - 11;
+      const ax = left.x + left.w * 0.72;
+      const bx = right.x + right.w * 0.28;
       links.push({
-        id: `upi:${a.node.id}<->${b.node.id}`,
-        edge: { id: `upi:h:${i}`, from: a.node.id, to: b.node.id, relation: "PEER_LINK" },
+        id: `cpu-peer:${edge.id}`,
+        edge,
         kind: "upi",
-        label: "UPI",
-        from: a,
-        to: b,
+        label: linkLabel,
+        from: left,
+        to: right,
         path: pcbMiterPath([
-          [ax, a.y],
+          [ax, left.y],
           [ax, laneY],
           [bx, laneY],
-          [bx, b.y],
+          [bx, right.y],
         ]),
       });
-    }
-    // Vertical neighbor between rows (0<->2, 1<->3)
-    if (i + 2 < cpuItems.length) {
-      const b = cpuItems[i + 2];
-      const vx = a.x + a.w * 0.5;
+    } else {
+      const top = a.y <= b.y ? a : b;
+      const bot = a.y <= b.y ? b : a;
+      const vx = top.x + top.w * 0.5;
       links.push({
-        id: `upi:${a.node.id}<->${b.node.id}`,
-        edge: { id: `upi:v:${i}`, from: a.node.id, to: b.node.id, relation: "PEER_LINK" },
+        id: `cpu-peer:${edge.id}`,
+        edge,
         kind: "upi",
-        label: "UPI",
-        from: a,
-        to: b,
-        path: `M ${vx} ${a.y + a.h} V ${b.y}`,
+        label: linkLabel,
+        from: top,
+        to: bot,
+        path: `M ${vx} ${top.y + top.h} V ${bot.y}`,
       });
     }
   }
 
-  // 2. Peer Links (NVLink / MetaX PIX) routed inside GPU Baseboard PCB channels!
-  const peerEdges = edges.filter((e) => e.relation === "PEER_LINK");
+  // 2. Peer Links (NVLink / MetaX PIX / xGMI) routed inside GPU Baseboard PCB channels!
   let topChanIdx = 0;
   let botChanIdx = 0;
   let midChanIdx = 0;
@@ -784,28 +785,34 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
 
     if (gpuZone && directGPUs.length > 0) {
       routeDownlinksForSource(cpuItem, idx, directGPUs, cpuZoneBottom + 10);
-    } else if (ioZone && idx === 0 && switchItems.length === 0) {
-      const startX = cpuItem.x + cpuItem.w / 2;
-      const startY = cpuItem.y + cpuItem.h;
-      const targetX = ioZone.x + 80;
-      const midY = startY + 18;
-      const pts: Array<[number, number]> = [
-        [startX, startY],
-        [startX, midY],
-        [targetX, midY],
-        [targetX, ioZone.y],
-      ];
-      const firstIO = ioCards[0] ? byId[ioCards[0].id] : cpuItem;
-      links.push({
-        id: `pcie-feed:io:${cpuItem.node.id}`,
-        edge: { id: `feed-io-${idx}`, from: cpuItem.node.id, to: firstIO.node.id, relation: "CONTAINS" },
-        kind: "pcie",
-        from: cpuItem,
-        to: firstIO,
-        path: pcbMiterPath(pts, 8),
-        startDot: { x: startX, y: startY },
-        endDot: { x: targetX, y: ioZone.y },
-      });
+    } else if (ioZone && switchItems.length === 0) {
+      // Only draw a CPU -> I/O trace when this CPU socket actually owns I/O cards in the graph.
+      const ownedIO = ioCards.filter((c) => cpuParentByNode[c.id] === cpuItem.node.id);
+      if (ownedIO.length > 0) {
+        const firstIO = byId[ownedIO[0].id];
+        if (firstIO) {
+          const startX = cpuItem.x + cpuItem.w / 2;
+          const startY = cpuItem.y + cpuItem.h;
+          const targetX = firstIO.x + firstIO.w / 2;
+          const midY = startY + 18 + (idx % 4) * 10;
+          const pts: Array<[number, number]> = [
+            [startX, startY],
+            [startX, midY],
+            [targetX, midY],
+            [targetX, ioZone.y],
+          ];
+          links.push({
+            id: `pcie-feed:io:${cpuItem.node.id}`,
+            edge: { id: `feed-io-${idx}`, from: cpuItem.node.id, to: firstIO.node.id, relation: "CONTAINS" },
+            kind: "pcie",
+            from: cpuItem,
+            to: firstIO,
+            path: pcbMiterPath(pts, 8),
+            startDot: { x: startX, y: startY },
+            endDot: { x: targetX, y: ioZone.y },
+          });
+        }
+      }
     }
   });
 

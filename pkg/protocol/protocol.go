@@ -134,6 +134,9 @@ type RAIDMember struct {
 	Protocol     string `json:"protocol,omitempty"`
 	TempC        int    `json:"temp_c,omitempty"`
 	PowerOnHours int    `json:"power_on_hours,omitempty"`
+	// Inferred marks members whose array assignment was guessed (capacity/geometry heuristics)
+	// rather than read from a controller mapping table.
+	Inferred bool `json:"inferred,omitempty"`
 }
 
 // RAIDArray captures software (mdadm/ZFS) or hardware RAID array health and member disks.
@@ -156,6 +159,13 @@ type RAIDArray struct {
 	SyncAction   string       `json:"sync_action,omitempty"`
 	SyncProgress float64      `json:"sync_progress,omitempty"`
 	Members      []RAIDMember `json:"members,omitempty"`
+	// StateSource says where State came from: "controller" (reported by the RAID controller),
+	// "members" (derived from member disk states because the controller does not report it),
+	// or empty for software RAID.
+	StateSource string `json:"state_source,omitempty"`
+	// ControllerDisks is the number of physical disks seen on the controller when per-volume
+	// membership could not be resolved.
+	ControllerDisks int `json:"controller_disks,omitempty"`
 }
 
 // DmesgEntry represents one parsed line from kernel `dmesg -T -x`.

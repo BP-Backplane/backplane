@@ -68,11 +68,12 @@ NRestarts=3
 	}
 	unitFiles := ParseSystemctlUnitFiles(`bp-agent.service enabled enabled
 unused.service disabled disabled
+masked-app.service masked -
 foo@.service static -
 `)
 	merged := MergeSystemdServices(loaded, unitFiles)
-	if len(merged) != 3 {
-		t.Fatalf("expected 3 merged services, got %d", len(merged))
+	if len(merged) != 4 {
+		t.Fatalf("expected 4 merged services, got %d", len(merged))
 	}
 	// Failed unit sorts first
 	if merged[0].Name != "broken.service" || merged[0].MemoryBytes != 0 || merged[0].CPUUsageNSec != 0 || merged[0].Restarts != 3 {
@@ -81,8 +82,15 @@ foo@.service static -
 	if merged[1].Name != "bp-agent.service" || merged[1].MainPID != 3499267 || merged[1].MemoryBytes != 16560128 {
 		t.Fatalf("unexpected second unit: %+v", merged[1])
 	}
-	if merged[2].Name != "unused.service" || merged[2].UnitFileState != "disabled" || merged[2].ActiveState != "inactive" {
-		t.Fatalf("unexpected third unit: %+v", merged[2])
+	byName := map[string]ServiceUnit{}
+	for _, u := range merged {
+		byName[u.Name] = u
+	}
+	if byName["unused.service"].LoadState != "unloaded" || byName["unused.service"].UnitFileState != "disabled" {
+		t.Fatalf("unexpected unused unit: %+v", byName["unused.service"])
+	}
+	if byName["masked-app.service"].LoadState != "masked" {
+		t.Fatalf("expected masked unit LoadState=masked, got %+v", byName["masked-app.service"])
 	}
 }
 

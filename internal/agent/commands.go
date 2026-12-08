@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -135,9 +136,9 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 		}
 
 	case "dmesg_errors":
-		out, err := exec.CommandContext(ctx, "dmesg", "-T", "-l", "err,crit,alert,emerg").CombinedOutput()
-		if err != nil && len(out) == 0 {
-			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v", err)}
+		out, err := runLogCommand(ctx, "dmesg", "-T", "-l", "err,crit,alert,emerg")
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: "读取内核日志失败: " + err.Error()}
 		}
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if len(lines) > 80 {
@@ -154,13 +155,16 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 		if v, ok := req.Params["limit"].(float64); ok && v > 0 {
 			limit = int(v)
 		}
-		out, err := exec.CommandContext(ctx, "dmesg", "-T", "-x").CombinedOutput()
+		// Preferred: util-linux decoded facility/level + wall-clock time. Fallback: raw buffer with
+		// "<N>" priority prefixes (BusyBox / old util-linux), which still carries the real level.
+		out, err := runLogCommand(ctx, "dmesg", "-T", "-x")
 		decoded := true
-		if err != nil && len(out) == 0 {
+		if err != nil {
 			decoded = false
-			out, err = exec.CommandContext(ctx, "dmesg", "-T").CombinedOutput()
-			if err != nil && len(out) == 0 {
-				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v", err)}
+			var rawErr error
+			out, rawErr = runLogCommand(ctx, "dmesg", "-r")
+			if rawErr != nil {
+				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v；回退 dmesg -r 也失败: %v", err, rawErr)}
 			}
 		}
 		entries := ParseDmesgOutput(string(out), decoded, limit)
@@ -245,18 +249,14 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 				limit = 20
 			}
 		}
-		out, err := exec.CommandContext(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(limit), "--no-pager", "-o", "json").CombinedOutput()
+		out, err := runLogCommand(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(limit), "--no-pager", "-o", "json")
 		var entries []ServiceLogEntry
 		if err == nil {
 			entries = ParseJournalctlJSONOutput(string(out))
 		} else {
-			outText, errText := exec.CommandContext(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(limit), "--no-pager", "-o", "short-iso").CombinedOutput()
-			if errText != nil && len(outText) == 0 {
-				msg := strings.TrimSpace(string(outText))
-				if msg == "" {
-					msg = errText.Error()
-				}
-				return protocol.CommandResponse{OK: false, Error: "读取服务日志 (journalctl) 失败: " + msg}
+			outText, errText := runLogCommand(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(limit), "--no-pager", "-o", "short-iso")
+			if errText != nil {
+				return protocol.CommandResponse{OK: false, Error: "读取服务日志 (journalctl) 失败: " + errText.Error()}
 			}
 			entries = ParseJournalctlTextOutput(string(outText))
 		}
@@ -423,6 +423,30 @@ func serviceOpLabel(op string) string {
 // DmesgEntry represents one parsed line from `dmesg -T -x`.
 type DmesgEntry = protocol.DmesgEntry
 
+var syslogLevelNames = [8]string{"emerg", "alert", "crit", "err", "warn", "notice", "info", "debug"}
+
+var syslogFacilityNames = map[int]string{
+	0: "kern", 1: "user", 2: "mail", 3: "daemon", 4: "auth", 5: "syslog", 6: "lpr", 7: "news",
+}
+
+// runLogCommand runs a log-reading command with LC_ALL=C, keeping stderr out of the parsed output.
+// A non-zero exit is always an error (carrying the stderr text), so permission or unsupported-flag
+// messages are never mistaken for log lines.
+func runLogCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return out, fmt.Errorf("%s", msg)
+		}
+		return out, err
+	}
+	return out, nil
+}
+
 var knownDmesgLevels = map[string]bool{
 	"emerg": true, "alert": true, "crit": true, "err": true,
 	"warn": true, "notice": true, "info": true, "debug": true,
@@ -488,14 +512,21 @@ func parseDmesgLine(line string, decoded bool, prevFac, prevLvl string) DmesgEnt
 			}
 		}
 	} else {
-		low := strings.ToLower(line)
-		switch {
-		case strings.Contains(low, "xid") || strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "bug:"):
-			lvl = "err"
-		case strings.Contains(low, "warn"):
-			lvl = "warn"
-		default:
-			lvl = "info"
+		// Raw buffer format: "<6>[  12.345678] message". The prefix encodes facility<<3 | level.
+		// Without it the real level is unknowable, so report "unknown" instead of guessing from keywords.
+		lvl = "unknown"
+		fac = "kern"
+		trimmed := strings.TrimLeft(line, " ")
+		if strings.HasPrefix(trimmed, "<") {
+			if end := strings.IndexByte(trimmed, '>'); end > 1 && end <= 5 {
+				if pri, err := strconv.Atoi(trimmed[1:end]); err == nil && pri >= 0 {
+					lvl = syslogLevelNames[pri&7]
+					if f, ok := syslogFacilityNames[pri>>3]; ok {
+						fac = f
+					}
+					rest = trimmed[end+1:]
+				}
+			}
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,11 @@ type rawProcIOCounter struct {
 	writeBytes uint64
 }
 
+type rawProcCPUCounter struct {
+	ticks     uint64 // utime + stime in kernel USER_HZ clock ticks
+	startTime uint64 // field 22 in /proc/<pid>/stat, guards against PID reuse
+}
+
 type rawSocketCounter struct {
 	pid  int
 	sent uint64
@@ -65,9 +71,11 @@ type sysMetricsTracker struct {
 
 	// On-demand snapshot delta state (for per-service / per-process / detailed device rates)
 	prevSnapTime    time.Time
+	prevSnapSysCPU  rawCPUStat
 	prevSnapNet     map[string]NetInterfaceStat
 	prevSnapDisk    map[string]rawDiskCounter
 	prevSnapProcIO  map[int]rawProcIOCounter
+	prevSnapProcCPU map[int]rawProcCPUCounter
 	prevSnapSockets map[string]rawSocketCounter
 }
 
@@ -366,12 +374,13 @@ func buildDiskIOStats(prev, cur map[string]rawDiskCounter, kinds map[string]stri
 	return out
 }
 
-func scanAllProcIO() map[int]rawProcIOCounter {
+func scanAllProcStats() (map[int]rawProcIOCounter, map[int]rawProcCPUCounter) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	out := make(map[int]rawProcIOCounter, 256)
+	ioOut := make(map[int]rawProcIOCounter, 256)
+	cpuOut := make(map[int]rawProcCPUCounter, 256)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -380,15 +389,74 @@ func scanAllProcIO() map[int]rawProcIOCounter {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", pid))
-		if err != nil {
+		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", pid)); err == nil {
+			if c, ok := ParseProcIO(string(data)); ok {
+				ioOut[pid] = c
+			}
+		}
+		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+			if c, ok := ParseProcPIDStat(string(data)); ok {
+				cpuOut[pid] = c
+			}
+		}
+	}
+	return ioOut, cpuOut
+}
+
+// ParseProcPIDStat extracts (utime+stime, starttime) from /proc/<pid>/stat, handling
+// process comm names that contain spaces or parentheses by locating the last ')'.
+func ParseProcPIDStat(content string) (rawProcCPUCounter, bool) {
+	rp := strings.LastIndexByte(content, ')')
+	if rp < 0 || rp+2 >= len(content) {
+		return rawProcCPUCounter{}, false
+	}
+	// Fields after ") ": index 0 is state (field 3), so utime (14) = 11, stime (15) = 12, starttime (22) = 19.
+	fields := strings.Fields(content[rp+2:])
+	if len(fields) < 20 {
+		return rawProcCPUCounter{}, false
+	}
+	utime := parseUint64Safe(fields[11])
+	stime := parseUint64Safe(fields[12])
+	startTime := parseUint64Safe(fields[19])
+	return rawProcCPUCounter{
+		ticks:     utime + stime,
+		startTime: startTime,
+	}, true
+}
+
+// ComputeProcessCPUPct computes real-time per-core CPU% (100% = 1 full core, matching `top`)
+// from two /proc/<pid>/stat snapshots and the corresponding aggregate /proc/stat total delta.
+func ComputeProcessCPUPct(prev, cur map[int]rawProcCPUCounter, sysTotalDelta uint64, numCPU int) map[int]float64 {
+	out := make(map[int]float64, len(cur))
+	if sysTotalDelta == 0 || numCPU <= 0 {
+		return out
+	}
+	scale := float64(numCPU) * 100.0 / float64(sysTotalDelta)
+	for pid, c := range cur {
+		p, ok := prev[pid]
+		if !ok || c.startTime != p.startTime {
 			continue
 		}
-		if c, ok := ParseProcIO(string(data)); ok {
-			out[pid] = c
+		if c.ticks >= p.ticks {
+			pct := float64(c.ticks-p.ticks) * scale
+			maxPct := float64(numCPU) * 100.0
+			if pct > maxPct {
+				pct = maxPct
+			}
+			out[pid] = round1(pct)
+		} else {
+			out[pid] = 0
 		}
 	}
 	return out
+}
+
+func currentNumCPU() int {
+	n := runtime.NumCPU()
+	if n < 1 {
+		return 1
+	}
+	return n
 }
 
 // ParseProcIO parses read_bytes and write_bytes from /proc/<pid>/io.
@@ -419,7 +487,10 @@ var (
 )
 
 func collectTCPSocketCounters(ctx context.Context) map[string]rawSocketCounter {
-	out, err := exec.CommandContext(ctx, "ss", "-tinpH").Output()
+	// Avoid `-H` for compatibility with CentOS/RHEL 7 iproute2 (< 4.17); ParseSSTinpOutput skips the header line.
+	cmd := exec.CommandContext(ctx, "ss", "-tinp")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}

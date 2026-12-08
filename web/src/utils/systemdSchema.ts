@@ -68,7 +68,7 @@ export const SYSTEMD_DIRECTIVES: SystemdDirectiveSpec[] = [
     key: "Type",
     label: "进程类型",
     kind: "enum",
-    options: ["simple", "exec", "forking", "oneshot", "dbus", "notify", "idle"],
+    options: ["simple", "exec", "forking", "oneshot", "dbus", "notify", "notify-reload", "idle"],
     defaultVal: "simple",
   },
   { section: "Service", key: "User", label: "运行用户", kind: "text", options: ["root", "nobody", "www-data"], defaultVal: "root" },
@@ -103,8 +103,8 @@ export const SYSTEMD_DIRECTIVES: SystemdDirectiveSpec[] = [
     section: "Service",
     key: "KillSignal",
     label: "停止信号",
-    kind: "enum",
-    options: ["SIGTERM", "SIGINT", "SIGQUIT", "SIGKILL", "SIGHUP"],
+    kind: "text",
+    options: ["SIGTERM", "SIGINT", "SIGQUIT", "SIGKILL", "SIGHUP", "SIGUSR1", "SIGUSR2", "SIGCONT", "SIGWINCH"],
     defaultVal: "SIGTERM",
   },
   { section: "Service", key: "LimitNOFILE", label: "最大文件句柄数", kind: "text", options: ["65535", "1048576", "infinity"], defaultVal: "65535" },
@@ -356,7 +356,7 @@ export function lintSystemdUnit(text: string, mode: "direct" | "dropin"): UnitDi
       return;
     }
 
-    if (currentSection === "Service" && key === "ExecStart" && val !== "") {
+    if (currentSection === "Service" && (key === "ExecStart" || key === "ExecStop") && val !== "") {
       hasExecStart = true;
     }
 
@@ -364,7 +364,7 @@ export function lintSystemdUnit(text: string, mode: "direct" | "dropin"): UnitDi
     if (spec && spec.section !== currentSection && KNOWN_SECTIONS.has(currentSection)) {
       diags.push({
         line: lineNum,
-        severity: "error",
+        severity: "warning",
         message: `${key}= 属于 [${spec.section}] 区块，不应写在 [${currentSection}] 中`,
         source: "local",
       });
@@ -375,9 +375,11 @@ export function lintSystemdUnit(text: string, mode: "direct" | "dropin"): UnitDi
         (key === "StandardOutput" || key === "StandardError") &&
         (val.startsWith("file:") || val.startsWith("append:") || val.startsWith("fd:"));
       if (!okStd && !spec.options.includes(val)) {
+        // The local option list is a hint, not the authority: newer systemd versions accept more
+        // values. Remote `systemd-analyze verify` is the blocking check.
         diags.push({
           line: lineNum,
-          severity: "error",
+          severity: "warning",
           message: `${key}=${val} 不是有效选项，可选值：${spec.options.join(" | ")}`,
           source: "local",
         });
@@ -387,18 +389,21 @@ export function lintSystemdUnit(text: string, mode: "direct" | "dropin"): UnitDi
     if (spec?.kind === "bool" && val !== "" && !KNOWN_BOOLS.has(val.toLowerCase())) {
       diags.push({
         line: lineNum,
-        severity: "error",
+        severity: "warning",
         message: `${key}=${val} 应为布尔值 (yes / no)`,
         source: "local",
       });
     }
 
     if (PATH_DIRECTIVES.has(key) && val !== "") {
-      const cleanVal = val.replace(/^[-@+!]+/, "").trim();
-      if (cleanVal !== "" && !cleanVal.startsWith("/")) {
+      const cleanVal = val.replace(/^[-@+!:]+/, "").trim();
+      // systemd also accepts "~" (WorkingDirectory), specifiers like %h, and (since v239) bare
+      // command names resolved via PATH, so a non-absolute value is only a hint here.
+      const allowed = cleanVal === "~" || cleanVal.startsWith("%") || cleanVal.startsWith("$");
+      if (cleanVal !== "" && !cleanVal.startsWith("/") && !allowed) {
         diags.push({
           line: lineNum,
-          severity: "error",
+          severity: "warning",
           message: `${key}= 路径必须为以 "/" 开头的绝对路径`,
           source: "local",
         });
@@ -408,8 +413,8 @@ export function lintSystemdUnit(text: string, mode: "direct" | "dropin"): UnitDi
 
   if (mode === "direct" && !hasExecStart) {
     diags.push({
-      severity: "error",
-      message: "[Service] 缺少有效的 ExecStart= 启动命令",
+      severity: "warning",
+      message: "[Service] 未设置 ExecStart= / ExecStop=（模板实例或特殊单元可忽略，最终以远端 systemd-analyze 为准）",
       source: "local",
     });
   }

@@ -205,15 +205,19 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 	}
 
 	parentForNUMA := func(numa int) string {
-		if sockID, ok := snap.NUMAToSocket[numa]; ok {
-			if id, ok2 := socketNodeID[sockID]; ok2 {
+		if numa >= 0 {
+			if sockID, ok := snap.NUMAToSocket[numa]; ok {
+				if id, ok2 := socketNodeID[sockID]; ok2 {
+					return id
+				}
+			}
+			if id, ok := socketNodeID[numa]; ok {
 				return id
 			}
 		}
-		if id, ok := socketNodeID[numa]; ok {
-			return id
-		}
-		if len(snap.CPUSockets) > 0 {
+		// Only assign to the single CPU socket when the machine is 1S; on multi-socket hosts,
+		// devices without NUMA affinity attach to the host rather than fabricating CPU 0 ownership.
+		if len(snap.CPUSockets) == 1 {
 			return socketNodeID[snap.CPUSockets[0]]
 		}
 		return nodeID

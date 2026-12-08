@@ -4,6 +4,7 @@ package topology
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -141,5 +142,43 @@ func TestParseCISSRaidMapAndAssign(t *testing.T) {
 	}
 	if vols[1].array.TotalDisks != 4 || vols[1].array.Members[0].Serial != "Z2" || vols[1].array.Members[3].Serial != "Z5" {
 		t.Fatalf("unexpected sdb members: %+v", vols[1].array)
+	}
+}
+
+func TestSmartPQIInferredMembersAndDerivedState(t *testing.T) {
+	phys := []smartPQIPhysDisk{
+		{BMICIndex: 0, AIOHandle: [4]byte{1, 0, 0, 1}, CapacityBytes: 960197124096, State: "Online"},
+		{BMICIndex: 1, AIOHandle: [4]byte{1, 0, 0, 2}, CapacityBytes: 960197124096, State: "Fault (3)"},
+		{BMICIndex: 2, CapacityBytes: 16000900661248, State: "Online"},
+		{BMICIndex: 3, CapacityBytes: 16000900661248, State: "Online"},
+	}
+	rm := &smartPQIRaidMap{AIOHandles: [][4]byte{{1, 0, 0, 1}, {1, 0, 0, 2}}}
+	vols := []scsiRaidVol{
+		{volBytes: 960156950528, array: protocol.RAIDArray{Device: "/dev/sda", Level: "raid1", State: "Unknown"}},
+		{volBytes: 16000900661248, array: protocol.RAIDArray{Device: "/dev/sdb", Level: "raid1", State: "Unknown"}},
+	}
+	AssignSmartPQIDisksToArrays(vols, []*smartPQIRaidMap{rm, nil}, phys)
+	for i := range vols {
+		DeriveVolumeStateFromMembers(&vols[i].array)
+	}
+	a := vols[0].array
+	if a.State != "Degraded" || a.StateSource != "members" || a.ActiveDisks != 1 || a.FailedDisks != 1 {
+		t.Fatalf("expected degraded derived state for sda, got %+v", a)
+	}
+	b := vols[1].array
+	if len(b.Members) == 0 || !b.Members[0].Inferred {
+		t.Fatalf("expected inferred members for sdb, got %+v", b.Members)
+	}
+	if b.State != "Unknown" || b.StateSource != "" {
+		t.Fatalf("inferred members must not produce a derived state, got %+v", b)
+	}
+
+	none := []scsiRaidVol{
+		{volBytes: 0, array: protocol.RAIDArray{Device: "/dev/sdc"}},
+		{volBytes: 0, array: protocol.RAIDArray{Device: "/dev/sdd"}},
+	}
+	AssignSmartPQIDisksToArrays(none, []*smartPQIRaidMap{nil, nil}, phys[:1])
+	if none[0].array.ControllerDisks != 1 || strings.Contains(none[0].array.Layout, "块") {
+		t.Fatalf("expected structured controller disk count, got %+v", none[0].array)
 	}
 }

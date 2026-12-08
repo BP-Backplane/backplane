@@ -11,6 +11,8 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -78,8 +80,12 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 		},
 	}
 
-	scheme := "https"
-	schemeLocked := false
+	// Redfish requires HTTPS; never silently downgrade to plaintext HTTP and send BMC credentials in clear text.
+	host := strings.TrimSpace(targetIP)
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		host = "[" + host + "]"
+	}
+	baseURL := &url.URL{Scheme: "https", Host: host}
 	var sessionToken, sessionLoc string
 
 	doReq := func(reqCtx context.Context, method, path string, bodyPayload []byte, useToken bool) (*http.Response, error) {
@@ -87,8 +93,11 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 		if bodyPayload != nil {
 			bodyReader = bytes.NewReader(bodyPayload)
 		}
-		url := fmt.Sprintf("%s://%s%s", scheme, targetIP, path)
-		req, err := http.NewRequestWithContext(reqCtx, method, url, bodyReader)
+		targetURL, err := resolveRedfishURL(baseURL, path)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(reqCtx, method, targetURL, bodyReader)
 		if err != nil {
 			return nil, err
 		}
@@ -108,18 +117,11 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		resp, err := doReq(reqCtx, http.MethodGet, path, nil, true)
-		if err != nil && scheme == "https" && !schemeLocked {
-			scheme = "http"
-			reqCtx2, cancel2 := context.WithTimeout(ctx, timeout)
-			defer cancel2()
-			resp, err = doReq(reqCtx2, http.MethodGet, path, nil, true)
-		}
 		if err != nil {
 			return nil, 0, err
 		}
-		schemeLocked = true
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 		var out map[string]any
 		_ = json.Unmarshal(body, &out)
 		return out, resp.StatusCode, nil
@@ -130,7 +132,7 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 
 	rootDoc, code, err := getJSON("/redfish/v1")
 	if err != nil {
-		return nil, fmt.Errorf("Redfish 连接失败: %w", err)
+		return nil, fmt.Errorf("Redfish HTTPS 连接失败: %w", err)
 	}
 	if code >= 400 {
 		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code)
@@ -143,8 +145,14 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 			"UserName": username,
 			"Password": password,
 		})
+		sessionsPath := odataLink(rootDoc, "SessionService")
+		if sessionsPath != "" {
+			sessionsPath = strings.TrimRight(sessionsPath, "/") + "/Sessions"
+		} else {
+			sessionsPath = "/redfish/v1/SessionService/Sessions"
+		}
 		loginCtx, cancelLogin := context.WithTimeout(ctx, 12*time.Second)
-		resp, err := doReq(loginCtx, http.MethodPost, "/redfish/v1/SessionService/Sessions", loginBody, false)
+		resp, err := doReq(loginCtx, http.MethodPost, sessionsPath, loginBody, false)
 		cancelLogin()
 		if err == nil {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -166,7 +174,11 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 			defer func() {
 				cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				if delReq, err := http.NewRequestWithContext(cleanCtx, http.MethodDelete, fmt.Sprintf("%s://%s%s", scheme, targetIP, sessionLoc), nil); err == nil {
+				delURL, uerr := resolveRedfishURL(baseURL, sessionLoc)
+				if uerr != nil {
+					return
+				}
+				if delReq, err := http.NewRequestWithContext(cleanCtx, http.MethodDelete, delURL, nil); err == nil {
 					delReq.Header.Set("X-Auth-Token", sessionToken)
 					if dr, err := client.Do(delReq); err == nil {
 						_ = dr.Body.Close()
@@ -188,8 +200,12 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 		res.RawSummary["service_name"] = name
 	}
 
-	// Read first System member
-	sysCol, sc, err := getJSON("/redfish/v1/Systems")
+	// Read all System members (supports multi-node blade servers where Systems has >1 member).
+	systemsPath := odataLink(rootDoc, "Systems")
+	if systemsPath == "" {
+		systemsPath = "/redfish/v1/Systems"
+	}
+	sysCol, sc, err := getJSON(systemsPath)
 	if err == nil && (sc == 401 || sc == 403) {
 		return nil, fmt.Errorf("Redfish 认证失败 (HTTP %d)：请检查 BMC 用户名/密码", sc)
 	}
@@ -197,101 +213,187 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 		return nil, fmt.Errorf("Redfish 认证失败 (HTTP %d)：请检查 BMC 用户名/密码", sessionAuthCode)
 	}
 	if err == nil && sc == 200 {
-		if sysLink := firstMemberODataID(sysCol); sysLink != "" {
+		sysLinks := allMemberODataIDs(sysCol, 8)
+		for idx, sysLink := range sysLinks {
 			sysDoc, sc2, err2 := getJSON(sysLink)
 			if err2 == nil && (sc2 == 401 || sc2 == 403) {
-				return nil, fmt.Errorf("Redfish 读取系统详情被拒绝 (HTTP %d)：请检查 BMC 凭证", sc2)
+				if idx == 0 {
+					return nil, fmt.Errorf("Redfish 读取系统详情被拒绝 (HTTP %d)：请检查 BMC 凭证", sc2)
+				}
+				continue
 			}
-			if err2 == nil && sc2 == 200 {
+			if err2 != nil || sc2 != 200 {
+				continue
+			}
+			if res.Manufacturer == "" {
 				res.Manufacturer, _ = sysDoc["Manufacturer"].(string)
+			}
+			if res.Model == "" {
 				res.Model, _ = sysDoc["Model"].(string)
 				if res.Model == "" {
 					res.Model, _ = sysDoc["SKU"].(string)
 				}
+			}
+			if res.SerialNumber == "" {
 				res.SerialNumber, _ = sysDoc["SerialNumber"].(string)
+			}
+			if res.BiosVersion == "" {
 				res.BiosVersion, _ = sysDoc["BiosVersion"].(string)
+			}
+			if res.PowerState == "" {
 				res.PowerState, _ = sysDoc["PowerState"].(string)
-				if st, ok := sysDoc["Status"].(map[string]any); ok {
-					res.Health, _ = st["Health"].(string)
+			}
+			if st, ok := sysDoc["Status"].(map[string]any); ok {
+				if h, _ := st["Health"].(string); h != "" {
+					res.Health = worseRedfishHealth(res.Health, h)
 				}
-				if ps, ok := sysDoc["ProcessorSummary"].(map[string]any); ok {
-					if cnt, ok := ps["Count"].(float64); ok {
-						res.CPUCount = int(cnt)
-					}
+			}
+			if ps, ok := sysDoc["ProcessorSummary"].(map[string]any); ok {
+				if cnt, ok := ps["Count"].(float64); ok {
+					res.CPUCount += int(cnt)
 				}
-				if ms, ok := sysDoc["MemorySummary"].(map[string]any); ok {
-					if gib, ok := ms["TotalSystemMemoryGiB"].(float64); ok {
-						res.MemoryGiB = gib
-					}
+			}
+			if ms, ok := sysDoc["MemorySummary"].(map[string]any); ok {
+				if gib, ok := ms["TotalSystemMemoryGiB"].(float64); ok {
+					res.MemoryGiB += gib
 				}
 			}
 		}
 	}
 
-	// Read first Chassis Thermal & Power metrics
-	if chCol, cc, err := getJSON("/redfish/v1/Chassis"); err == nil && cc == 200 {
-		if chLink := firstMemberODataID(chCol); chLink != "" {
-			// Skip redundant Chassis/1 GET when Systems/1 already returned full server identity.
-			if res.Manufacturer == "" || res.Model == "" || res.SerialNumber == "" || res.PowerState == "" {
-				if chDoc, cc2, err := getJSON(chLink); err == nil && cc2 == 200 {
-					if res.Manufacturer == "" {
-						res.Manufacturer, _ = chDoc["Manufacturer"].(string)
-					}
-					if res.Model == "" {
-						res.Model, _ = chDoc["Model"].(string)
-					}
-					if res.SerialNumber == "" {
-						res.SerialNumber, _ = chDoc["SerialNumber"].(string)
-					}
-					if res.PowerState == "" {
-						res.PowerState, _ = chDoc["PowerState"].(string)
-					}
+	// Read all Chassis Thermal & Power metrics (supporting both legacy /Thermal+/Power and
+	// Redfish 1.13+ ThermalSubsystem/PowerSubsystem via @odata.id links).
+	chassisPath := odataLink(rootDoc, "Chassis")
+	if chassisPath == "" {
+		chassisPath = "/redfish/v1/Chassis"
+	}
+	if chCol, cc, err := getJSON(chassisPath); err == nil && cc == 200 {
+		chLinks := allMemberODataIDs(chCol, 8)
+		multiChassis := len(chLinks) > 1
+		for chIdx, chLink := range chLinks {
+			chDoc, cc2, err := getJSON(chLink)
+			if err != nil || cc2 != 200 {
+				chDoc = nil
+			}
+			chPrefix := ""
+			if multiChassis {
+				chID, _ := chDoc["Id"].(string)
+				if chID == "" {
+					chID = fmt.Sprintf("Chassis%d", chIdx+1)
+				}
+				chPrefix = chID + " / "
+			}
+			if chDoc != nil {
+				if res.Manufacturer == "" {
+					res.Manufacturer, _ = chDoc["Manufacturer"].(string)
+				}
+				if res.Model == "" {
+					res.Model, _ = chDoc["Model"].(string)
+				}
+				if res.SerialNumber == "" {
+					res.SerialNumber, _ = chDoc["SerialNumber"].(string)
+				}
+				if res.PowerState == "" {
+					res.PowerState, _ = chDoc["PowerState"].(string)
 				}
 			}
-			if thDoc, tc, err := getJSONWithTimeout(strings.TrimRight(chLink, "/")+"/Thermal", 12*time.Second); err == nil && tc == 200 {
-				if temps, ok := thDoc["Temperatures"].([]any); ok {
-					for _, rawT := range temps {
-						if len(res.Temperatures) >= 12 {
-							break
-						}
-						tm, ok := rawT.(map[string]any)
-						if !ok {
-							continue
-						}
-						if val, ok := tm["ReadingCelsius"].(float64); ok && val > 0 {
-							name, _ := tm["Name"].(string)
-							res.Temperatures = append(res.Temperatures, SensorMetric{Name: name, Value: val, Unit: "°C"})
-						}
-					}
+
+			// Thermal: follow @odata.id if present; fall back to legacy <chLink>/Thermal when ThermalSubsystem isn't advertised.
+			thermalURL := odataLink(chDoc, "Thermal")
+			if thermalURL == "" && odataLink(chDoc, "ThermalSubsystem") == "" {
+				thermalURL = strings.TrimRight(chLink, "/") + "/Thermal"
+			}
+			gotThermal := false
+			if thermalURL != "" {
+				if thDoc, tc, err := getJSONWithTimeout(thermalURL, 12*time.Second); err == nil && tc == 200 {
+					gotThermal = true
+					appendLegacyThermal(res, thDoc, chPrefix)
 				}
-				if fans, ok := thDoc["Fans"].([]any); ok {
-					for _, rawF := range fans {
-						if len(res.Fans) >= 12 {
-							break
-						}
-						fm, ok := rawF.(map[string]any)
-						if !ok {
-							continue
-						}
-						if val, ok := fm["Reading"].(float64); ok && val > 0 {
-							name, _ := fm["Name"].(string)
-							unit, _ := fm["ReadingUnits"].(string)
-							if unit == "" {
-								unit = "RPM"
+			}
+			// Redfish 1.13+ fallback: ThermalSubsystem -> Fans + Sensors
+			if !gotThermal {
+				if tsURL := odataLink(chDoc, "ThermalSubsystem"); tsURL != "" {
+					if tsDoc, tsc, err := getJSONWithTimeout(tsURL, 10*time.Second); err == nil && tsc == 200 {
+						if fansURL := odataLink(tsDoc, "Fans"); fansURL != "" {
+							if fansCol, fc, err := getJSONWithTimeout(fansURL, 10*time.Second); err == nil && fc == 200 {
+								for _, fLink := range allMemberODataIDs(fansCol, 64) {
+									if len(res.Fans) >= 128 {
+										break
+									}
+									if fDoc, fc2, err := getJSONWithTimeout(fLink, 6*time.Second); err == nil && fc2 == 200 {
+										if isRedfishAbsent(fDoc) {
+											continue
+										}
+										name, _ := fDoc["Name"].(string)
+										if sp, ok := fDoc["SpeedPercent"].(map[string]any); ok {
+											if val, ok := sp["SpeedRPM"].(float64); ok {
+												res.Fans = append(res.Fans, SensorMetric{Name: chPrefix + name, Value: val, Unit: "RPM"})
+												continue
+											}
+											if val, ok := sp["Reading"].(float64); ok {
+												res.Fans = append(res.Fans, SensorMetric{Name: chPrefix + name, Value: val, Unit: "%"})
+												continue
+											}
+										}
+									}
+								}
 							}
-							res.Fans = append(res.Fans, SensorMetric{Name: name, Value: val, Unit: unit})
+						}
+					}
+				}
+				if sensURL := odataLink(chDoc, "Sensors"); sensURL != "" {
+					if sCol, sc2, err := getJSONWithTimeout(sensURL, 10*time.Second); err == nil && sc2 == 200 {
+						for _, sLink := range allMemberODataIDs(sCol, 64) {
+							if len(res.Temperatures) >= 128 {
+								break
+							}
+							if sDoc, sc3, err := getJSONWithTimeout(sLink, 6*time.Second); err == nil && sc3 == 200 {
+								if isRedfishAbsent(sDoc) {
+									continue
+								}
+								rtype, _ := sDoc["ReadingType"].(string)
+								val, ok := sDoc["Reading"].(float64)
+								if !ok {
+									continue
+								}
+								name, _ := sDoc["Name"].(string)
+								switch rtype {
+								case "Temperature":
+									res.Temperatures = append(res.Temperatures, SensorMetric{Name: chPrefix + name, Value: val, Unit: "°C"})
+								case "Rotational":
+									if len(res.Fans) < 128 {
+										res.Fans = append(res.Fans, SensorMetric{Name: chPrefix + name, Value: val, Unit: "RPM"})
+									}
+								case "Power":
+									if res.PowerWatts == 0 && val > 0 && strings.Contains(strings.ToLower(name), "total") {
+										res.PowerWatts = val
+									}
+								}
+							}
 						}
 					}
 				}
 			}
-			if pwrDoc, pc, err := getJSONWithTimeout(strings.TrimRight(chLink, "/")+"/Power", 10*time.Second); err == nil && pc == 200 {
-				if pcList, ok := pwrDoc["PowerControl"].([]any); ok && len(pcList) > 0 {
-					if pcm, ok := pcList[0].(map[string]any); ok {
-						if w, ok := pcm["PowerConsumedWatts"].(float64); ok && w > 0 {
-							res.PowerWatts = w
-						} else if pm, ok := pcm["PowerMetrics"].(map[string]any); ok {
-							if avg, ok := pm["AverageConsumedWatts"].(float64); ok {
-								res.PowerWatts = avg
+
+			// Power: follow @odata.id if present; fall back to legacy <chLink>/Power when PowerSubsystem isn't advertised.
+			powerURL := odataLink(chDoc, "Power")
+			if powerURL == "" && odataLink(chDoc, "PowerSubsystem") == "" {
+				powerURL = strings.TrimRight(chLink, "/") + "/Power"
+			}
+			if powerURL != "" {
+				if pwrDoc, pc, err := getJSONWithTimeout(powerURL, 10*time.Second); err == nil && pc == 200 {
+					if pcList, ok := pwrDoc["PowerControl"].([]any); ok {
+						for _, rawPC := range pcList {
+							pcm, ok := rawPC.(map[string]any)
+							if !ok {
+								continue
+							}
+							if w, ok := pcm["PowerConsumedWatts"].(float64); ok && w > 0 {
+								res.PowerWatts += w
+							} else if pm, ok := pcm["PowerMetrics"].(map[string]any); ok {
+								if avg, ok := pm["AverageConsumedWatts"].(float64); ok && avg > 0 {
+									res.PowerWatts += avg
+								}
 							}
 						}
 					}
@@ -309,17 +411,125 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 	return res, nil
 }
 
-func firstMemberODataID(col map[string]any) string {
-	members, ok := col["Members"].([]any)
-	if !ok || len(members) == 0 {
+func resolveRedfishURL(base *url.URL, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("empty redfish path")
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return "", err
+	}
+	resolved := base.ResolveReference(u)
+	// Never follow a Location/link that downgrades HTTPS to HTTP.
+	if resolved.Scheme != "https" {
+		resolved.Scheme = "https"
+	}
+	return resolved.String(), nil
+}
+
+func odataLink(doc map[string]any, key string) string {
+	if doc == nil {
 		return ""
 	}
-	first, ok := members[0].(map[string]any)
+	sub, ok := doc[key].(map[string]any)
 	if !ok {
 		return ""
 	}
-	id, _ := first["@odata.id"].(string)
-	return id
+	id, _ := sub["@odata.id"].(string)
+	return strings.TrimSpace(id)
+}
+
+func allMemberODataIDs(col map[string]any, maxItems int) []string {
+	members, ok := col["Members"].([]any)
+	if !ok || len(members) == 0 {
+		return nil
+	}
+	var out []string
+	for _, raw := range members {
+		if maxItems > 0 && len(out) >= maxItems {
+			break
+		}
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, _ := m["@odata.id"].(string); strings.TrimSpace(id) != "" {
+			out = append(out, strings.TrimSpace(id))
+		}
+	}
+	return out
+}
+
+func isRedfishAbsent(doc map[string]any) bool {
+	st, ok := doc["Status"].(map[string]any)
+	if !ok {
+		return false
+	}
+	state, _ := st["State"].(string)
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "absent", "unavailableoffline", "disabled":
+		return true
+	}
+	return false
+}
+
+func appendLegacyThermal(res *RedfishTelemetry, thDoc map[string]any, prefix string) {
+	if temps, ok := thDoc["Temperatures"].([]any); ok {
+		for _, rawT := range temps {
+			if len(res.Temperatures) >= 128 {
+				break
+			}
+			tm, ok := rawT.(map[string]any)
+			if !ok || isRedfishAbsent(tm) {
+				continue
+			}
+			// Keep 0°C or sub-zero readings; only skip sensors with missing/null ReadingCelsius.
+			if val, ok := tm["ReadingCelsius"].(float64); ok {
+				name, _ := tm["Name"].(string)
+				res.Temperatures = append(res.Temperatures, SensorMetric{Name: prefix + name, Value: val, Unit: "°C"})
+			}
+		}
+	}
+	if fans, ok := thDoc["Fans"].([]any); ok {
+		for _, rawF := range fans {
+			if len(res.Fans) >= 128 {
+				break
+			}
+			fm, ok := rawF.(map[string]any)
+			if !ok || isRedfishAbsent(fm) {
+				continue
+			}
+			// Keep 0 RPM fans — a stalled/failed fan reporting 0 RPM must remain visible!
+			if val, ok := fm["Reading"].(float64); ok {
+				name, _ := fm["Name"].(string)
+				unit, _ := fm["ReadingUnits"].(string)
+				if unit == "" {
+					unit = "RPM"
+				}
+				res.Fans = append(res.Fans, SensorMetric{Name: prefix + name, Value: val, Unit: unit})
+			}
+		}
+	}
+}
+
+func worseRedfishHealth(cur, next string) string {
+	rank := func(h string) int {
+		switch strings.ToLower(strings.TrimSpace(h)) {
+		case "critical":
+			return 3
+		case "warning":
+			return 2
+		case "ok":
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(next) > rank(cur) {
+		return next
+	}
+	return cur
 }
 
 // ProbeSNMPv2c performs pure-Go read-only SNMPv2c queries (MIB-II system + ifTable) against a switch/router.
@@ -355,10 +565,13 @@ func ProbeSNMPv2c(ctx context.Context, targetIP, community string) (*SNMPTelemet
 		res.SysName = v.strVal
 	}
 
-	// 2. Walk ifDescr (1.3.6.1.2.1.2.2.1.2), ifSpeed (.5), ifOperStatus (.8) up to 48 ports
-	descrMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 2, 2, 1, 2}, 48)
-	speedMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 2, 2, 1, 5}, 48)
-	statusMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 2, 2, 1, 8}, 48)
+	// 2. Walk ifDescr (1.3.6.1.2.1.2.2.1.2), ifHighSpeed (1.3.6.1.2.1.31.1.1.1.15, Mbps for 10G/25G/40G/100G+),
+	// ifSpeed (.2.2.1.5, 32-bit bps fallback), and ifOperStatus (.2.2.1.8) via SNMPv2c GetBulk (falling back to GetNext).
+	const maxPorts = 256
+	descrMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 2, 2, 1, 2}, maxPorts)
+	highSpeedMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15}, maxPorts)
+	speedMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 2, 2, 1, 5}, maxPorts)
+	statusMap := snmpWalkSubtree(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 2, 2, 1, 8}, maxPorts)
 
 	for idx, name := range descrMap {
 		ifName := name.strVal
@@ -377,10 +590,25 @@ func ProbeSNMPv2c(ctx context.Context, targetIP, community string) (*SNMPTelemet
 			Index:    idx,
 			Name:     ifName,
 			OperUp:   up,
-			SpeedMbp: speedMap[idx].intVal / 1000000,
+			SpeedMbp: ResolveSNMPIfaceSpeedMbps(highSpeedMap[idx].intVal, speedMap[idx].intVal),
 		})
 	}
+	sort.Slice(res.Interfaces, func(i, j int) bool {
+		return res.Interfaces[i].Index < res.Interfaces[j].Index
+	})
 	return res, nil
+}
+
+// ResolveSNMPIfaceSpeedMbps prefers 64-bit-capable ifHighSpeed (Mbps) and avoids reporting the
+// 32-bit saturation sentinel (4294967295 bps -> fake 4294 Mbps) from legacy ifSpeed.
+func ResolveSNMPIfaceSpeedMbps(ifHighSpeedMbps, ifSpeedBps int64) int64 {
+	if ifHighSpeedMbps > 0 {
+		return ifHighSpeedMbps
+	}
+	if ifSpeedBps > 0 && ifSpeedBps < 4294967295 {
+		return ifSpeedBps / 1000000
+	}
+	return 0
 }
 
 type snmpVal struct {
@@ -396,7 +624,50 @@ func snmpGetSingle(conn net.Conn, ctx context.Context, community string, oid []i
 func snmpWalkSubtree(conn net.Conn, ctx context.Context, community string, base []int, maxRows int) map[int]snmpVal {
 	out := make(map[int]snmpVal)
 	curOID := append([]int(nil), base...)
-	for i := 0; i < maxRows; i++ {
+	useBulk := true
+	for len(out) < maxRows {
+		if useBulk {
+			rem := maxRows - len(out)
+			if rem > 20 {
+				rem = 20
+			}
+			vals, err := snmpGetBulk(conn, ctx, community, curOID, rem)
+			if err != nil {
+				// Fall back to single GetNext if the switch rejects GetBulk or times out on bulk PDU.
+				useBulk = false
+				continue
+			}
+			if len(vals) == 0 {
+				break
+			}
+			progressed := false
+			done := false
+			for _, val := range vals {
+				if !oidHasPrefix(val.oid, base) {
+					done = true
+					break
+				}
+				if oidEqual(curOID, val.oid) {
+					done = true
+					break
+				}
+				if len(val.oid) > len(base) {
+					ifIdx := val.oid[len(val.oid)-1]
+					out[ifIdx] = val
+				}
+				curOID = val.oid
+				progressed = true
+				if len(out) >= maxRows {
+					done = true
+					break
+				}
+			}
+			if done || !progressed {
+				break
+			}
+			continue
+		}
+
 		val, err := snmpExchange(conn, ctx, 0xA1, community, curOID)
 		if err != nil || !oidHasPrefix(val.oid, base) {
 			break
@@ -411,6 +682,46 @@ func snmpWalkSubtree(conn net.Conn, ctx context.Context, community string, base 
 		curOID = val.oid
 	}
 	return out
+}
+
+func snmpGetBulk(conn net.Conn, ctx context.Context, community string, oid []int, maxRep int) ([]snmpVal, error) {
+	reqID := rand.Int31() & 0x7fffffff
+	pkt := encodeSNMPBulkRequest(reqID, community, oid, maxRep)
+
+	deadline := time.Now().Add(2000 * time.Millisecond)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+
+	if _, err := conn.Write(pkt); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 8192)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSNMPResponseAll(buf[:n])
+}
+
+func encodeSNMPBulkRequest(reqID int32, community string, oid []int, maxRep int) []byte {
+	oidBytes := encodeOID(oid)
+	varbind := encodeTLV(0x30, append(encodeTLV(0x06, oidBytes), 0x05, 0x00))
+	vbList := encodeTLV(0x30, varbind)
+
+	var pduBody []byte
+	pduBody = append(pduBody, encodeTLV(0x02, encodeInt(int64(reqID)))...)
+	pduBody = append(pduBody, 0x02, 0x01, 0x00) // non-repeaters: 0
+	pduBody = append(pduBody, encodeTLV(0x02, encodeInt(int64(maxRep)))...)
+	pduBody = append(pduBody, vbList...)
+	pdu := encodeTLV(0xA5, pduBody) // GetBulkRequest-PDU
+
+	var msgBody []byte
+	msgBody = append(msgBody, 0x02, 0x01, 0x01) // SNMPv2c = 1
+	msgBody = append(msgBody, encodeTLV(0x04, []byte(community))...)
+	msgBody = append(msgBody, pdu...)
+	return encodeTLV(0x30, msgBody)
 }
 
 func snmpExchange(conn net.Conn, ctx context.Context, pduTag byte, community string, oid []int) (snmpVal, error) {
@@ -453,70 +764,86 @@ func encodeSNMPRequest(reqID int32, pduTag byte, community string, oid []int) []
 	return encodeTLV(0x30, msgBody)
 }
 
-// ParseSNMPResponse decodes a single-varbind SNMPv2c GetResponse BER packet.
+// ParseSNMPResponse decodes the first varbind of an SNMPv2c GetResponse BER packet.
 func ParseSNMPResponse(pkt []byte) (snmpVal, error) {
+	vals, err := ParseSNMPResponseAll(pkt)
+	if err != nil {
+		return snmpVal{}, err
+	}
+	if len(vals) == 0 {
+		return snmpVal{}, errors.New("snmp noSuchObject/endOfMibView")
+	}
+	return vals[0], nil
+}
+
+// ParseSNMPResponseAll decodes all varbinds from an SNMPv2c GetResponse BER packet.
+func ParseSNMPResponseAll(pkt []byte) ([]snmpVal, error) {
 	tag, body, _, err := readTLV(pkt)
 	if err != nil || tag != 0x30 {
-		return snmpVal{}, errors.New("invalid snmp sequence")
+		return nil, errors.New("invalid snmp sequence")
 	}
 	// skip version + community
 	_, _, rest, err := readTLV(body)
 	if err != nil {
-		return snmpVal{}, err
+		return nil, err
 	}
 	_, _, rest, err = readTLV(rest)
 	if err != nil {
-		return snmpVal{}, err
+		return nil, err
 	}
 	pduTag, pduBody, _, err := readTLV(rest)
 	if err != nil || pduTag != 0xA2 {
-		return snmpVal{}, errors.New("expected GetResponse PDU")
+		return nil, errors.New("expected GetResponse PDU")
 	}
 	// reqID, errStatus, errIndex, varbindList
 	_, _, rest, err = readTLV(pduBody)
 	if err != nil {
-		return snmpVal{}, err
+		return nil, err
 	}
 	_, errStatBytes, rest, err := readTLV(rest)
 	if err != nil {
-		return snmpVal{}, err
+		return nil, err
 	}
 	if decodeInt(errStatBytes) != 0 {
-		return snmpVal{}, fmt.Errorf("snmp agent error status %d", decodeInt(errStatBytes))
+		return nil, fmt.Errorf("snmp agent error status %d", decodeInt(errStatBytes))
 	}
 	_, _, rest, err = readTLV(rest)
 	if err != nil {
-		return snmpVal{}, err
+		return nil, err
 	}
 	_, vbList, _, err := readTLV(rest)
 	if err != nil {
-		return snmpVal{}, err
+		return nil, err
 	}
-	_, firstVB, _, err := readTLV(vbList)
-	if err != nil {
-		return snmpVal{}, err
+	var out []snmpVal
+	for len(vbList) > 0 {
+		var vb []byte
+		_, vb, vbList, err = readTLV(vbList)
+		if err != nil {
+			break
+		}
+		oidTag, oidRaw, valBytes, err := readTLV(vb)
+		if err != nil || oidTag != 0x06 {
+			continue
+		}
+		valTag, valBody, _, err := readTLV(valBytes)
+		if err != nil {
+			continue
+		}
+		if valTag == 0x80 || valTag == 0x81 || valTag == 0x82 {
+			break
+		}
+		res := snmpVal{oid: decodeOID(oidRaw)}
+		switch valTag {
+		case 0x04: // OCTET STRING
+			res.strVal = strings.TrimSpace(string(valBody))
+		case 0x02, 0x41, 0x42, 0x43, 0x46: // INTEGER, Counter32, Gauge32, TimeTicks, Counter64
+			res.intVal = decodeInt(valBody)
+			res.strVal = strconv.FormatInt(res.intVal, 10)
+		}
+		out = append(out, res)
 	}
-	oidTag, oidRaw, valBytes, err := readTLV(firstVB)
-	if err != nil || oidTag != 0x06 {
-		return snmpVal{}, errors.New("missing varbind OID")
-	}
-	valTag, valBody, _, err := readTLV(valBytes)
-	if err != nil {
-		return snmpVal{}, err
-	}
-	if valTag == 0x80 || valTag == 0x81 || valTag == 0x82 {
-		return snmpVal{}, errors.New("snmp noSuchObject/endOfMibView")
-	}
-
-	res := snmpVal{oid: decodeOID(oidRaw)}
-	switch valTag {
-	case 0x04: // OCTET STRING
-		res.strVal = strings.TrimSpace(string(valBody))
-	case 0x02, 0x41, 0x42, 0x43: // INTEGER, Counter32, Gauge32, TimeTicks
-		res.intVal = decodeInt(valBody)
-		res.strVal = strconv.FormatInt(res.intVal, 10)
-	}
-	return res, nil
+	return out, nil
 }
 
 func encodeTLV(tag byte, val []byte) []byte {

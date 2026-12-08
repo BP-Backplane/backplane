@@ -6,26 +6,117 @@ interface NodeRaidViewProps {
   arrays: RAIDArray[];
 }
 
+// Health is decided by an explicit allow-list: only states we positively recognise as healthy are
+// green. Anything unrecognised (vendor abbreviations, "Unknown", empty) is shown grey instead of
+// being silently treated as healthy.
+const BAD_PATTERNS = [
+  "degraded", "dgrd", "pdgd", "fault", "fail", "offline", "ofln", "unavail", "suspended",
+  "removed", "missing", "wrong", "overheat", "bad", "inactive", "error", "critical", "dead",
+];
+const BUSY_PATTERNS = [
+  "recover", "resync", "rebuild", "rbld", "check", "reshape", "initiali", "migrat", "spare",
+  "copyback", "cpybck", "expand", "transform",
+];
+const HEALTHY_ARRAY = new Set(["optimal", "optl", "online", "onln", "clean", "active", "ok", "healthy", "normal"]);
+const HEALTHY_MEMBER = new Set([
+  "online", "onln", "optimal", "optl", "active", "active sync", "in sync", "ok", "good", "healthy", "normal",
+]);
+
+type HealthLevel = "healthy" | "busy" | "bad" | "unknown";
+
+function classifyState(state: string, healthy: Set<string>): HealthLevel {
+  const s = (state || "").toLowerCase().replace(/[_\s]+/g, " ").trim();
+  if (!s) return "unknown";
+  if (BAD_PATTERNS.some((p) => s.includes(p))) return "bad";
+  if (BUSY_PATTERNS.some((p) => s.includes(p))) return "busy";
+  const tokens = s.split(/\s*,\s*/).filter(Boolean);
+  if (tokens.length > 0 && tokens.every((t) => healthy.has(t))) return "healthy";
+  return "unknown";
+}
+
+const TONE_CLASS: Record<HealthLevel, string> = {
+  healthy: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  busy: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  bad: "border-red-500/40 bg-red-500/15 text-red-300",
+  unknown: "border-zinc-600 bg-zinc-800/80 text-zinc-300",
+};
+
 function arrayTone(state: string): { badge: string; healthy: boolean } {
-  const s = state.toLowerCase();
-  if (s.includes("degraded") || s.includes("fault") || s.includes("fail") || s.includes("offline")) {
-    return { badge: "border-red-500/40 bg-red-500/15 text-red-300", healthy: false };
-  }
-  if (s.includes("recover") || s.includes("resync") || s.includes("rebuild") || s.includes("check")) {
-    return { badge: "border-amber-500/40 bg-amber-500/15 text-amber-300", healthy: false };
-  }
-  return { badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300", healthy: true };
+  const level = classifyState(state, HEALTHY_ARRAY);
+  return { badge: TONE_CLASS[level], healthy: level === "healthy" };
 }
 
 function memberTone(state: string): string {
-  const s = state.toLowerCase();
-  if (s.includes("fault") || s.includes("fail") || s.includes("removed")) {
-    return "border-red-500/40 bg-red-500/15 text-red-300";
+  return TONE_CLASS[classifyState(state, HEALTHY_MEMBER)];
+}
+
+const ARRAY_STATE_ZH: Record<string, string> = {
+  optimal: "正常",
+  optl: "正常",
+  online: "正常",
+  onln: "正常",
+  clean: "正常",
+  active: "正常",
+  ok: "正常",
+  healthy: "正常",
+  normal: "正常",
+  degraded: "降级",
+  dgrd: "降级",
+  pdgd: "部分降级",
+  failed: "故障",
+  fault: "故障",
+  faulted: "故障",
+  offline: "离线",
+  ofln: "离线",
+  unavail: "不可用",
+  unavailable: "不可用",
+  suspended: "已挂起",
+  inactive: "未激活",
+  recovering: "恢复中",
+  rebuilding: "重建中",
+  rbld: "重建中",
+  resyncing: "同步中",
+  resync: "同步中",
+  expanding: "扩容中",
+  overheating: "过热",
+  "not configured": "未配置",
+  "ready for recovery": "待恢复",
+  "wrong drive replaced": "错插硬盘",
+  "connection problem": "连接异常",
+  unknown: "未知",
+};
+
+const MEMBER_STATE_ZH: Record<string, string> = {
+  ...ARRAY_STATE_ZH,
+  online: "在线",
+  onln: "在线",
+  active: "在线",
+  "active sync": "在线",
+  "in sync": "在线",
+  good: "正常",
+  spare: "热备",
+  removed: "已移除",
+  missing: "缺失",
+};
+
+function formatRaidState(state: string, isMember = false): string {
+  const raw = (state || "").trim();
+  if (!raw) return "未知";
+  const dict = isMember ? MEMBER_STATE_ZH : ARRAY_STATE_ZH;
+  const norm = raw.toLowerCase().replace(/[_\s]+/g, " ");
+  if (dict[norm]) return dict[norm];
+  const faultMatch = raw.match(/^fault\s*\(([^)]+)\)$/i);
+  if (faultMatch) return `故障 (${faultMatch[1]})`;
+  if (raw.includes(",")) {
+    return raw
+      .split(",")
+      .map((part) => {
+        const p = part.trim();
+        return dict[p.toLowerCase().replace(/[_\s]+/g, " ")] || p;
+      })
+      .join(" / ");
   }
-  if (s.includes("rebuild") || s.includes("spare")) {
-    return "border-amber-500/40 bg-amber-500/15 text-amber-300";
-  }
-  return "border-emerald-500/35 bg-emerald-500/10 text-emerald-300";
+  return raw;
 }
 
 export function NodeRaidView({ arrays }: NodeRaidViewProps) {
@@ -76,6 +167,9 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                       </span>
                     )}
                     {arr.layout && <span>布局/控制器：{arr.layout}</span>}
+                    {arr.controller_disks !== undefined && arr.controller_disks > 0 && (
+                      <span>控制器物理盘：{arr.controller_disks} 块</span>
+                    )}
                     {arr.uuid && <span className="font-mono text-[11px] text-zinc-500">UUID {arr.uuid}</span>}
                   </div>
                 </div>
@@ -93,7 +187,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                   ) : (
                     <ShieldAlert className="h-3.5 w-3.5" />
                   )}
-                  <span>{arr.state || "unknown"}</span>
+                  <span title={arr.state || undefined}>{formatRaidState(arr.state, false)}</span>
                 </span>
               </div>
             </div>
@@ -107,6 +201,14 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
               ) : (
                 <span className="text-zinc-400">
                   逻辑卷由硬件RAID管理，无法获取明细信息
+                </span>
+              )}
+              {arr.members && arr.members.some((m) => m.inferred) && (
+                <span
+                  className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300"
+                  title="控制器未暴露精确逻辑卷-物理盘映射表，以下成员归属按容量与 RAID 几何特征推断，仅供参考"
+                >
+                  成员归属为启发式推断（未确认）
                 </span>
               )}
               {arr.failed_disks !== undefined && arr.failed_disks > 0 && (
@@ -198,13 +300,22 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                             )}
                             <td className="px-3 py-2">
                               <span
+                                title={m.state || undefined}
                                 className={clsx(
                                   "inline-block rounded border px-2 py-0.5 text-[11px] font-medium",
                                   memberTone(m.state)
                                 )}
                               >
-                                {m.state}
+                                {formatRaidState(m.state, true)}
                               </span>
+                              {m.inferred && (
+                                <span
+                                  className="ml-1.5 inline-block rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300"
+                                  title="该盘的逻辑卷归属由容量特征推断，非控制器直接映射"
+                                >
+                                  推断
+                                </span>
+                              )}
                             </td>
                           </tr>
                         );

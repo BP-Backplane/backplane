@@ -113,17 +113,19 @@ func collectSCSIHostRAID() []protocol.RAIDArray {
 		}
 		fw := readTrimmedFile(filepath.Join(hostDir, "firmware_version"))
 
+		// SCSI "running" only means the LUN is reachable; it says nothing about RAID health.
+		// Real volume status comes from the controller (CISS VPD) or is derived from member disks later.
 		stateRaw := readTrimmedFile(filepath.Join(devDir, "state"))
 		state := "Unknown"
+		stateSource := ""
 		switch strings.ToLower(stateRaw) {
-		case "running":
-			state = "Optimal"
+		case "running", "":
 		case "offline":
 			state = "Offline"
+			stateSource = "scsi"
 		default:
-			if stateRaw != "" {
-				state = stateRaw
-			}
+			state = stateRaw
+			stateSource = "scsi"
 		}
 
 		sgName := firstDirEntryName(filepath.Join(devDir, "scsi_generic"))
@@ -132,9 +134,10 @@ func collectSCSIHostRAID() []protocol.RAIDArray {
 			sgPath = "/dev/" + sgName
 		}
 
-		if procName == "smartpqi" && sgPath != "" {
+		if procName == "smartpqi" && sgPath != "" && stateSource == "" {
 			if lvState := queryCISSVPDLVStatus(sgPath); lvState != "" {
 				state = lvState
+				stateSource = "controller"
 			}
 		}
 
@@ -168,6 +171,8 @@ func collectSCSIHostRAID() []protocol.RAIDArray {
 				State:    state,
 				SizeText: sizeText,
 				Layout:   strings.Join(metaParts, " · "),
+
+				StateSource: stateSource,
 			},
 		})
 	}
@@ -187,6 +192,9 @@ func collectSCSIHostRAID() []protocol.RAIDArray {
 				}
 			}
 			AssignSmartPQIDisksToArrays(vols, raidMaps, physDisks)
+			for i := range vols {
+				DeriveVolumeStateFromMembers(&vols[i].array)
+			}
 		}
 		for _, v := range vols {
 			arrays = append(arrays, v.array)
@@ -241,11 +249,12 @@ func AssignSmartPQIDisksToArrays(vols []scsiRaidVol, raidMaps []*smartPQIRaidMap
 			for _, idx := range matched {
 				used[idx] = true
 			}
-			applyMembersToVolume(&vols[i].array, physDisks, matched)
+			applyMembersToVolume(&vols[i].array, physDisks, matched, false)
 		}
 	}
 
 	// Pass 2: geometry/capacity matching for unassigned logical volumes when AIO/SmartPath map isn't exposed.
+	// These assignments are heuristic and flagged as inferred.
 	for i := range vols {
 		if len(vols[i].array.Members) > 0 || vols[i].volBytes == 0 {
 			continue
@@ -255,11 +264,12 @@ func AssignSmartPQIDisksToArrays(vols []scsiRaidVol, raidMaps []*smartPQIRaidMap
 			for _, idx := range matched {
 				used[idx] = true
 			}
-			applyMembersToVolume(&vols[i].array, physDisks, matched)
+			applyMembersToVolume(&vols[i].array, physDisks, matched, true)
 		}
 	}
 
-	// Pass 3: if exactly one unassigned volume remains and unused physical disks remain, attach them.
+	// Pass 3: if exactly one unassigned volume remains and unused physical disks remain, attach them
+	// (heuristic: they may include spares/JBOD, so they are flagged as inferred).
 	unassignedVolIdx := -1
 	unassignedVolCount := 0
 	for i := range vols {
@@ -276,20 +286,52 @@ func AssignSmartPQIDisksToArrays(vols []scsiRaidVol, raidMaps []*smartPQIRaidMap
 			}
 		}
 		if len(rem) > 0 {
-			applyMembersToVolume(&vols[unassignedVolIdx].array, physDisks, rem)
+			applyMembersToVolume(&vols[unassignedVolIdx].array, physDisks, rem, true)
 			return
 		}
 	}
 
-	// Fallback summary tag when member resolution could not match individual volumes.
+	// Volumes whose members could not be resolved only get the controller-wide disk count;
+	// the frontend renders the label.
 	for i := range vols {
 		if len(vols[i].array.Members) == 0 {
-			vols[i].array.Layout += fmt.Sprintf(" · 控制器物理盘 %d 块", len(physDisks))
+			vols[i].array.ControllerDisks = len(physDisks)
 		}
 	}
 }
 
-func applyMembersToVolume(arr *protocol.RAIDArray, physDisks []smartPQIPhysDisk, indices []int) {
+// DeriveVolumeStateFromMembers fills in a volume state the controller did not report, using only
+// member disks whose assignment came from the controller's own mapping table (not inferred ones).
+func DeriveVolumeStateFromMembers(arr *protocol.RAIDArray) {
+	if arr.StateSource != "" || len(arr.Members) == 0 {
+		return
+	}
+	online, faulted := 0, 0
+	for _, m := range arr.Members {
+		if m.Inferred {
+			return
+		}
+		switch {
+		case strings.EqualFold(m.State, "Online"):
+			online++
+		case strings.HasPrefix(strings.ToLower(m.State), "fault"):
+			faulted++
+		default:
+			return // a member in an unknown state means we can't conclude anything
+		}
+	}
+	switch {
+	case faulted == 0 && online == len(arr.Members):
+		arr.State = "Optimal"
+	case online == 0:
+		arr.State = "Failed"
+	default:
+		arr.State = "Degraded"
+	}
+	arr.StateSource = "members"
+}
+
+func applyMembersToVolume(arr *protocol.RAIDArray, physDisks []smartPQIPhysDisk, indices []int, inferred bool) {
 	sort.Slice(indices, func(i, j int) bool {
 		return physDisks[indices[i]].BMICIndex < physDisks[indices[j]].BMICIndex
 	})
@@ -316,10 +358,12 @@ func applyMembersToVolume(arr *protocol.RAIDArray, physDisks []smartPQIPhysDisk,
 			Protocol:     pd.Protocol,
 			TempC:        pd.TempC,
 			PowerOnHours: pd.PowerOnHours,
+			Inferred:     inferred,
 		})
-		if strings.EqualFold(pd.State, "Online") {
+		switch {
+		case strings.EqualFold(pd.State, "Online"):
 			active++
-		} else {
+		case strings.HasPrefix(strings.ToLower(pd.State), "fault"):
 			failed++
 		}
 	}
@@ -538,7 +582,7 @@ func querySmartPQIPhysicalDisks(hostNum string) []smartPQIPhysDisk {
 		if !ok {
 			pd = &smartPQIPhysDisk{
 				BMICIndex: lun.BMICIndex,
-				State:     "Online",
+				State:     "Unknown",
 			}
 		}
 		pd.BMICIndex = lun.BMICIndex

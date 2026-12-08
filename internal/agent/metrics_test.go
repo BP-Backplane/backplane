@@ -65,3 +65,42 @@ ESTAB 0      0               100.69.1.1:673              100.69.1.4:2049
 		t.Fatalf("unexpected parsed socket: %+v exists=%v", s, exists)
 	}
 }
+
+func TestParseProcPIDStatAndRealTimeCPU(t *testing.T) {
+	// Comm contains spaces and parentheses to verify LastIndexByte(')') handling.
+	statLine := "4242 (kworker/0:1 (events)) S 2 0 0 0 -1 69238880 0 0 0 0 150 50 0 0 20 0 1 0 98765 0 0"
+	c, ok := ParseProcPIDStat(statLine)
+	if !ok || c.ticks != 200 || c.startTime != 98765 {
+		t.Fatalf("unexpected ParseProcPIDStat: %+v ok=%v", c, ok)
+	}
+
+	prev := map[int]rawProcCPUCounter{
+		100: {ticks: 1000, startTime: 10},
+		200: {ticks: 500, startTime: 20},
+		300: {ticks: 500, startTime: 30}, // PID reused below
+	}
+	cur := map[int]rawProcCPUCounter{
+		100: {ticks: 1100, startTime: 10}, // +100 ticks out of 400 total on 4 CPUs => 100.0% (1 full core)
+		200: {ticks: 500, startTime: 20},  // +0 ticks => 0.0%
+		300: {ticks: 900, startTime: 99},  // different startTime => skipped
+	}
+	pcts := ComputeProcessCPUPct(prev, cur, 400, 4)
+	if pcts[100] != 100.0 {
+		t.Fatalf("expected pid 100 = 100.0%%, got %v", pcts[100])
+	}
+	if pct, ok := pcts[200]; !ok || pct != 0.0 {
+		t.Fatalf("expected pid 200 = 0.0%%, got %v ok=%v", pct, ok)
+	}
+	if _, ok := pcts[300]; ok {
+		t.Fatalf("reused PID 300 must not produce a delta")
+	}
+
+	// Verify ss -tinp with header line is parsed cleanly without -H.
+	withHeader := "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n" +
+		`ESTAB 0 0 10.0.0.1:443 10.0.0.2:50000 users:(("nginx",pid=777,fd=8))` + "\n" +
+		"\t cubic bytes_sent:500 bytes_received:900\n"
+	socks := ParseSSTinpOutput(withHeader)
+	if len(socks) != 1 || socks["10.0.0.1:443|10.0.0.2:50000|777"].pid != 777 {
+		t.Fatalf("expected ss -tinp with header parsed cleanly, got %+v", socks)
+	}
+}

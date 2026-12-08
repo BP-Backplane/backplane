@@ -225,6 +225,7 @@ export interface RAIDMember {
   protocol?: string;
   temp_c?: number;
   power_on_hours?: number;
+  inferred?: boolean;
 }
 
 export interface RAIDArray {
@@ -246,6 +247,8 @@ export interface RAIDArray {
   sync_action?: string;
   sync_progress?: number;
   members?: RAIDMember[];
+  state_source?: string;
+  controller_disks?: number;
 }
 
 export interface ServiceUnit {

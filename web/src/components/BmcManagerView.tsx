@@ -615,7 +615,7 @@ export function BmcManagerView() {
                     <td className="px-4 py-3 font-mono text-[11px] text-zinc-400">
                       <div>{rf?.bios_version || "-"}</div>
                       <div className="text-[10px] text-zinc-500">
-                        {b.open_ports?.length ? b.open_ports.join(",") : "623/443"}
+                        {b.open_ports?.length ? b.open_ports.join(",") : "-"}
                       </div>
                     </td>
 

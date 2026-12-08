@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -75,5 +76,56 @@ func TestProbeRedfishMockBMC(t *testing.T) {
 	}
 	if tel.Manufacturer != "Inspur" || tel.Model != "NF5280M5" || tel.PowerWatts != 320 || len(tel.Temperatures) != 1 || len(tel.Fans) != 1 {
 		t.Fatalf("unexpected RedfishTelemetry: %+v", tel)
+	}
+}
+
+func TestProbeRedfishKeepsZeroRPMFanAndRejectsPlaintextHTTP(t *testing.T) {
+	// 1. Plaintext HTTP server must NOT be accepted for Redfish (prevents cleartext credential downgrade).
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"RedfishVersion":"1.6.0"}`))
+	}))
+	defer plain.Close()
+	if _, err := ProbeRedfish(context.Background(), strings.TrimPrefix(plain.URL, "http://"), "admin", "secret"); err == nil {
+		t.Fatalf("expected ProbeRedfish to refuse plaintext HTTP downgrade")
+	}
+
+	// 2. Absolute Location header must resolve cleanly without duplicating scheme/host.
+	base := &url.URL{Scheme: "https", Host: "10.0.0.5"}
+	if got, err := resolveRedfishURL(base, "https://10.0.0.5/redfish/v1/SessionService/Sessions/42"); err != nil || got != "https://10.0.0.5/redfish/v1/SessionService/Sessions/42" {
+		t.Fatalf("unexpected resolved absolute URL: %q err=%v", got, err)
+	}
+	if got, err := resolveRedfishURL(base, "/redfish/v1/SessionService/Sessions/42"); err != nil || got != "https://10.0.0.5/redfish/v1/SessionService/Sessions/42" {
+		t.Fatalf("unexpected resolved relative URL: %q err=%v", got, err)
+	}
+
+	// 3. 0 RPM stalled fan must be preserved; Absent fan must be skipped.
+	res := &RedfishTelemetry{}
+	appendLegacyThermal(res, map[string]any{
+		"Temperatures": []any{
+			map[string]any{"Name": "Ambient", "ReadingCelsius": float64(0)},
+			map[string]any{"Name": "AbsentTemp", "ReadingCelsius": float64(25), "Status": map[string]any{"State": "Absent"}},
+		},
+		"Fans": []any{
+			map[string]any{"Name": "FAN1_STALLED", "Reading": float64(0), "ReadingUnits": "RPM", "Status": map[string]any{"State": "Enabled"}},
+			map[string]any{"Name": "FAN2_ABSENT", "Reading": float64(0), "ReadingUnits": "RPM", "Status": map[string]any{"State": "Absent"}},
+		},
+	}, "")
+	if len(res.Temperatures) != 1 || res.Temperatures[0].Name != "Ambient" || res.Temperatures[0].Value != 0 {
+		t.Fatalf("unexpected temperatures: %+v", res.Temperatures)
+	}
+	if len(res.Fans) != 1 || res.Fans[0].Name != "FAN1_STALLED" || res.Fans[0].Value != 0 {
+		t.Fatalf("0 RPM stalled fan must be kept and Absent fan skipped, got %+v", res.Fans)
+	}
+}
+
+func TestResolveSNMPIfaceSpeedMbps(t *testing.T) {
+	if got := ResolveSNMPIfaceSpeedMbps(100000, 4294967295); got != 100000 {
+		t.Fatalf("expected 100000 Mbps from ifHighSpeed, got %d", got)
+	}
+	if got := ResolveSNMPIfaceSpeedMbps(0, 4294967295); got != 0 {
+		t.Fatalf("saturated 32-bit ifSpeed must not report fake 4294 Mbps, got %d", got)
+	}
+	if got := ResolveSNMPIfaceSpeedMbps(0, 1000000000); got != 1000 {
+		t.Fatalf("expected 1000 Mbps from legacy ifSpeed, got %d", got)
 	}
 }

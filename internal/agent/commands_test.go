@@ -41,3 +41,20 @@ daemon:notice: [Mon Dec  7 22:00:04 2026] systemd-udevd[123]: renamed eth0`
 		t.Fatalf("expected 0 delta entries at tail, got matched=%v len=%d", matchedEnd, len(emptyDelta))
 	}
 }
+
+func TestParseDmesgRawPriority(t *testing.T) {
+	raw := "<3>[   12.345678] nvme nvme0: I/O error\n<6>[   13.000000] usb 1-1: 0 errors detected\nplain line without prefix\n"
+	entries := ParseDmesgOutput(raw, false, 0)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(entries))
+	}
+	if entries[0].Level != "err" || entries[0].Facility != "kern" || entries[0].Time != "12.345678" || entries[0].Message != "nvme nvme0: I/O error" {
+		t.Fatalf("unexpected raw entry 0: %+v", entries[0])
+	}
+	if entries[1].Level != "info" {
+		t.Fatalf("'0 errors' line must keep its real info level, got %+v", entries[1])
+	}
+	if entries[2].Level != "unknown" {
+		t.Fatalf("line without priority must be unknown, got %+v", entries[2])
+	}
+}

@@ -499,7 +499,9 @@ export function HardwareTwinCanvas({
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
         <div className="flex flex-wrap items-center gap-4">
           <LegendItem color="#38bdf8" label="PCIe 总线" />
-          <LegendItem color="#64748b" label="CPU UPI/HCCS" />
+          {layout.links.some((l) => l.kind === "upi") && (
+            <LegendItem color="#64748b" label="CPU 互联" />
+          )}
           <LegendItem color="#10b981" label="NVLink 互联" />
           <LegendItem color="#a855f7" label="PCIe P2P (PIX/PXB)" />
           <LegendItem color="#14b8a6" dashed label="虚拟化 (VM/LXC)" />
@@ -604,7 +606,7 @@ export function HardwareTwinCanvas({
         </div>
 
         {/* Floating, Draggable, Content-Sized Inspector Window */}
-        {!editMode && selectedItem && (
+        {selectedItem && (
           <aside
             onClick={(e) => e.stopPropagation()}
             style={{
@@ -630,7 +632,15 @@ export function HardwareTwinCanvas({
                           String(selectedItem.node.metadata?.memory_technology ?? "")
                       )) && (
                       <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                        持久内存 (Optane PMem)
+                        {/optane/i.test(
+                          String(selectedItem.node.metadata?.manufacturer ?? "") +
+                            " " +
+                            String(selectedItem.node.metadata?.part_number ?? "") +
+                            " " +
+                            selectedItem.node.name
+                        )
+                          ? "持久内存 (Optane PMem)"
+                          : "持久内存 (NVDIMM / PMem)"}
                       </span>
                     )}
                 </div>

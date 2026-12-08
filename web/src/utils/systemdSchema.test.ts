@@ -49,4 +49,27 @@ PrivateTmp=maybe
     expect(msgs).toContain("绝对路径");
     expect(msgs).toContain("布尔值");
   });
+
+  it("keeps schema hints non-blocking for valid-but-uncommon configs", () => {
+    const src = `[Service]
+Type=notify-reload
+KillSignal=SIGUSR2
+WorkingDirectory=~
+ExecStart=myapp --serve
+`;
+    const diags = lintSystemdUnit(src, "direct");
+    expect(diags.filter((d) => d.severity === "error")).toHaveLength(0);
+
+    const oneshotStopOnly = `[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStop=/usr/bin/cleanup
+`;
+    expect(lintSystemdUnit(oneshotStopOnly, "direct").filter((d) => d.severity === "error")).toHaveLength(0);
+
+    const broken = `ExecStart=/bin/x
+[Service
+`;
+    expect(lintSystemdUnit(broken, "direct").filter((d) => d.severity === "error").length).toBeGreaterThan(0);
+  });
 });

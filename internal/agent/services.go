@@ -80,7 +80,7 @@ type ServiceLogEntry struct {
 var validUnitNamePattern = regexp.MustCompile(`^[A-Za-z0-9@_.:-]+$`)
 
 func checkServiceControlPolicy(unit, op string) (asyncRestart bool, errMsg string) {
-	if unit == "bp-agent.service" || unit == "backplaned.service" {
+	if isCoreBackplaneUnit(unit) {
 		if op == "stop" || op == "disable" {
 			return false, fmt.Sprintf("禁止停止或禁用 Backplane 核心服务 (%s)，仅允许重启", unit)
 		}
@@ -168,6 +168,7 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 
 	if needsWarmup {
 		t0 := time.Now()
+		sysCPU0, _ := readProcCPUStat()
 		netRaw0, _ := os.ReadFile("/proc/net/dev")
 		net0 := make(map[string]NetInterfaceStat)
 		for _, n := range ParseProcNetDev(string(netRaw0)) {
@@ -175,19 +176,21 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 		}
 		diskRaw0, _ := os.ReadFile("/proc/diskstats")
 		disk0 := ParseProcDiskstats(string(diskRaw0), blockDevs)
-		procIO0 := scanAllProcIO()
+		procIO0, procCPU0 := scanAllProcStats()
 		sock0 := collectTCPSocketCounters(ctx)
 
 		defaultMetricsTracker.mu.Lock()
 		defaultMetricsTracker.prevSnapTime = t0
+		defaultMetricsTracker.prevSnapSysCPU = sysCPU0
 		defaultMetricsTracker.prevSnapNet = net0
 		defaultMetricsTracker.prevSnapDisk = disk0
 		defaultMetricsTracker.prevSnapProcIO = procIO0
+		defaultMetricsTracker.prevSnapProcCPU = procCPU0
 		defaultMetricsTracker.prevSnapSockets = sock0
 		defaultMetricsTracker.mu.Unlock()
 	}
 
-	unitStatesOut, _ := exec.CommandContext(
+	unitStatesCmd := exec.CommandContext(
 		ctx,
 		"systemctl",
 		"list-unit-files",
@@ -195,10 +198,12 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 		"--no-pager",
 		"--no-legend",
 		"--plain",
-	).Output()
+	)
+	unitStatesCmd.Env = append(os.Environ(), "LC_ALL=C")
+	unitStatesOut, _ := unitStatesCmd.Output()
 	unitFileStates := ParseSystemctlUnitFiles(string(unitStatesOut))
 
-	showOut, _ := exec.CommandContext(
+	showCmd := exec.CommandContext(
 		ctx,
 		"systemctl",
 		"show",
@@ -206,7 +211,9 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 		"--all",
 		"--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,MemoryCurrent,CPUUsageNSec,NRestarts,ActiveEnterTimestamp",
 		"--no-pager",
-	).Output()
+	)
+	showCmd.Env = append(os.Environ(), "LC_ALL=C")
+	showOut, _ := showCmd.Output()
 	services := MergeSystemdServices(ParseSystemctlShow(string(showOut)), unitFileStates)
 
 	mainPIDToUnit := make(map[int]string, len(services))
@@ -216,12 +223,14 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 		}
 	}
 
-	psOut, _ := exec.CommandContext(
+	psCmd := exec.CommandContext(
 		ctx,
 		"ps",
 		"-eo",
 		"pid=,ppid=,comm=,%cpu=,%mem=,rss=,stat=",
-	).Output()
+	)
+	psCmd.Env = append(os.Environ(), "LC_ALL=C")
+	psOut, _ := psCmd.Output()
 
 	if needsWarmup {
 		defaultMetricsTracker.mu.Lock()
@@ -236,6 +245,7 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 	}
 
 	now := time.Now()
+	sysCPUCur, hasSysCPU := readProcCPUStat()
 	netDevRaw, _ := os.ReadFile("/proc/net/dev")
 	interfaces := ParseProcNetDev(string(netDevRaw))
 	netCur := make(map[string]NetInterfaceStat, len(interfaces))
@@ -245,23 +255,32 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 
 	diskRaw, _ := os.ReadFile("/proc/diskstats")
 	diskCur := ParseProcDiskstats(string(diskRaw), blockDevs)
-	procIOCur := scanAllProcIO()
+	procIOCur, procCPUCur := scanAllProcStats()
 	sockCur := collectTCPSocketCounters(ctx)
 
 	defaultMetricsTracker.mu.Lock()
 	prevTime := defaultMetricsTracker.prevSnapTime
+	prevSysCPU := defaultMetricsTracker.prevSnapSysCPU
 	prevNet := defaultMetricsTracker.prevSnapNet
 	prevDisk := defaultMetricsTracker.prevSnapDisk
 	prevProcIO := defaultMetricsTracker.prevSnapProcIO
+	prevProcCPU := defaultMetricsTracker.prevSnapProcCPU
 	prevSockets := defaultMetricsTracker.prevSnapSockets
 
 	dtSec := now.Sub(prevTime).Seconds()
 	defaultMetricsTracker.prevSnapTime = now
+	defaultMetricsTracker.prevSnapSysCPU = sysCPUCur
 	defaultMetricsTracker.prevSnapNet = netCur
 	defaultMetricsTracker.prevSnapDisk = diskCur
 	defaultMetricsTracker.prevSnapProcIO = procIOCur
+	defaultMetricsTracker.prevSnapProcCPU = procCPUCur
 	defaultMetricsTracker.prevSnapSockets = sockCur
 	defaultMetricsTracker.mu.Unlock()
+
+	var pidCPUPct map[int]float64
+	if dtSec > 0.05 && hasSysCPU && sysCPUCur.total > prevSysCPU.total {
+		pidCPUPct = ComputeProcessCPUPct(prevProcCPU, procCPUCur, sysCPUCur.total-prevSysCPU.total, currentNumCPU())
+	}
 
 	if dtSec <= 0.05 {
 		dtSec = 0
@@ -375,7 +394,16 @@ func collectServicesSnapshotOnce(ctx context.Context) map[string]any {
 		services[i].TCPConns = unitTCPConns[name]
 	}
 
-	processes := SelectTopProcesses(ParsePSOutput(string(psOut)), 60)
+	// Replace lifetime-average `ps %cpu` with real-time /proc/<pid>/stat delta BEFORE ranking top processes.
+	rawProcs := ParsePSOutput(string(psOut))
+	if len(pidCPUPct) > 0 {
+		for i := range rawProcs {
+			if livePct, ok := pidCPUPct[rawProcs[i].PID]; ok {
+				rawProcs[i].CPUPct = livePct
+			}
+		}
+	}
+	processes := SelectTopProcesses(rawProcs, 60)
 	for i := range processes {
 		pid := processes[i].PID
 		processes[i].Unit = resolveUnit(pid)
@@ -493,9 +521,16 @@ func MergeSystemdServices(loaded []ServiceUnit, unitFiles map[string]string) []S
 		if _, exists := byName[name]; exists {
 			continue
 		}
+		loadState := "unloaded"
+		switch strings.ToLower(strings.TrimSpace(state)) {
+		case "masked", "masked-runtime":
+			loadState = "masked"
+		case "bad", "invalid":
+			loadState = "error"
+		}
 		byName[name] = ServiceUnit{
 			Name:          name,
-			LoadState:     "loaded",
+			LoadState:     loadState,
 			ActiveState:   "inactive",
 			SubState:      "dead",
 			UnitFileState: state,
@@ -758,16 +793,8 @@ func ParseJournalctlTextOutput(output string) []ServiceLogEntry {
 		if line == "" || strings.HasPrefix(line, "-- ") {
 			continue
 		}
-		low := strings.ToLower(line)
-		lvl := "info"
-		switch {
-		case strings.Contains(low, "crit") || strings.Contains(low, "emerg") || strings.Contains(low, "panic"):
-			lvl = "crit"
-		case strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "err:"):
-			lvl = "err"
-		case strings.Contains(low, "warn"):
-			lvl = "warn"
-		}
+		// short-iso output carries no priority field; don't guess one from keywords.
+		lvl := "unknown"
 		entries = append(entries, ServiceLogEntry{
 			Level:   lvl,
 			Message: line,

@@ -37,6 +37,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
     let onlineCores = 0;
     let weightedCPUSum = 0;
+    let onlineMemTotal = 0;
     let memUsed = 0;
     let stTotal = 0;
     let stUsed = 0;
@@ -53,6 +54,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
       stUsed += nodeStUsed;
 
       if (n.status === "online") {
+        onlineMemTotal += n.host.mem_total_bytes || 0;
         memUsed += n.last_heartbeat?.mem_used_bytes ?? n.host.mem_used_bytes ?? 0;
         rxBps += n.last_heartbeat?.net_rx_bps ?? 0;
         txBps += n.last_heartbeat?.net_tx_bps ?? 0;
@@ -65,7 +67,9 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
     const totalMem = nodes.reduce((sum, n) => sum + (n.host.mem_total_bytes || 0), 0);
     const cpuPct = onlineCores > 0 ? weightedCPUSum / onlineCores : summary?.cpu_usage_pct ?? 0;
-    const memPct = totalMem > 0 ? (memUsed / totalMem) * 100 : 0;
+    // Use online nodes' total RAM as the denominator so offline nodes (whose usage isn't counted)
+    // do not artificially depress cluster memory utilization.
+    const memPct = onlineMemTotal > 0 ? (memUsed / onlineMemTotal) * 100 : 0;
     const effStTotal = stTotal > 0 ? stTotal : summary?.storage_total_bytes ?? 0;
     const effStUsed = stTotal > 0 ? stUsed : summary?.storage_used_bytes ?? 0;
     const stPct = effStTotal > 0 ? (effStUsed / effStTotal) * 100 : 0;
@@ -554,7 +558,7 @@ function InventoryTable({
                       <td className="py-2 pr-3 text-right tabular-nums text-zinc-300">{item.cores ?? 0}</td>
                     )}
                     <td className="py-2 text-right font-semibold tabular-nums text-zinc-100">
-                      {item.count} {countLabel}
+                      {item.count > 0 ? `${item.count} ${countLabel}` : "待上报"}
                     </td>
                   </tr>
                 );

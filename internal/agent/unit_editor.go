@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // UnitDiagnostic represents a single line-level error or warning from systemd unit verification.
@@ -113,11 +116,71 @@ func readServiceUnitFile(ctx context.Context, unit string) (*UnitFileInfo, error
 	return info, nil
 }
 
+// isCoreBackplaneUnit reports whether unit hosts Backplane itself: the well-known unit names plus
+// whatever service unit the running agent process actually lives in (read from /proc/self/cgroup),
+// so renamed installs (e.g. bp-agent-prod.service) are protected too.
+func isCoreBackplaneUnit(unit string) bool {
+	if unit == "bp-agent.service" || unit == "backplaned.service" {
+		return true
+	}
+	if self := selfServiceUnit(); self != "" && self == unit {
+		return true
+	}
+	return false
+}
+
+var (
+	selfUnitOnce sync.Once
+	selfUnitName string
+)
+
+func selfServiceUnit() string {
+	selfUnitOnce.Do(func() {
+		selfUnitName = lookupProcessCgroupUnit(os.Getpid())
+	})
+	return selfUnitName
+}
+
 func checkUnitSaveContentPolicy(unit, mode, content string) error {
 	if strings.TrimSpace(content) == "" {
 		return fmt.Errorf("服务文件内容不能为空")
 	}
-	if mode == "direct" && (unit == "bp-agent.service" || unit == "backplaned.service") {
+	if !isCoreBackplaneUnit(unit) {
+		return nil
+	}
+	if mode == "dropin" {
+		// A drop-in may legally leave ExecStart alone, but it must not reset it (ExecStart=) without
+		// providing a replacement, nor mask the service via ExecStart=/bin/false style tricks.
+		reset := false
+		hasReplacement := false
+		for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok || strings.TrimSpace(k) != "ExecStart" {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if v == "" {
+				reset = true
+				hasReplacement = false
+				continue
+			}
+			bin := strings.TrimLeft(strings.Fields(v)[0], "-@:+!")
+			if bin == "/bin/false" || bin == "/usr/bin/false" || bin == "/bin/true" || bin == "/usr/bin/true" {
+				return fmt.Errorf("禁止通过 Drop-in 将 Backplane 核心服务 (%s) 的 ExecStart 替换为 %s", unit, bin)
+			}
+			hasReplacement = true
+		}
+		if reset && !hasReplacement {
+			return fmt.Errorf("禁止通过 Drop-in 清空 Backplane 核心服务 (%s) 的 ExecStart=", unit)
+		}
+		return nil
+	}
+	// direct mode: the complete unit must keep [Service] and a real ExecStart=.
+	{
 		hasService := false
 		hasExecStart := false
 		for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
@@ -177,14 +240,99 @@ func verifyServiceUnitDraft(ctx context.Context, unit, content string) ([]UnitDi
 		verifyTarget = baseCopy
 	}
 
-	out, err := exec.CommandContext(ctx, "systemd-analyze", "verify", "--man=no", verifyTarget).CombinedOutput()
+	if _, lookErr := exec.LookPath("systemd-analyze"); lookErr != nil {
+		return []UnitDiagnostic{{
+			Severity: "error",
+			Message:  "目标主机未找到 systemd-analyze，无法完成远端校验",
+		}}, "", nil
+	}
+
+	verifyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(verifyCtx, "systemd-analyze", "verify", "--man=no", verifyTarget).CombinedOutput()
 	outStr := string(out)
 	if err != nil && (strings.Contains(outStr, "unrecognized option") || strings.Contains(outStr, "unknown option")) {
-		out, _ = exec.CommandContext(ctx, "systemd-analyze", "verify", verifyTarget).CombinedOutput()
+		out, err = exec.CommandContext(verifyCtx, "systemd-analyze", "verify", verifyTarget).CombinedOutput()
 		outStr = string(out)
 	}
+	if verifyCtx.Err() != nil {
+		return []UnitDiagnostic{{
+			Severity: "error",
+			Message:  "systemd-analyze verify 执行超时，未能确认配置有效",
+		}}, outStr, nil
+	}
+
 	diags := ParseSystemdAnalyzeOutput(outStr, targetFile)
+	diags = append(diags, ParseSystemdAnalyzeUnitLevel(outStr, unit, []string{targetFile, verifyTarget})...)
+
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		diags = append(diags, UnitDiagnostic{
+			Severity: "error",
+			Message:  fmt.Sprintf("无法运行 systemd-analyze verify: %v", err),
+		})
+	} else if exitErr != nil && len(diags) == 0 {
+		// Non-zero exit with nothing attributable to this unit: usually caused by other broken units on
+		// the host. Surface it instead of reporting a clean pass, but don't block the save on it.
+		diags = append(diags, UnitDiagnostic{
+			Severity: "warning",
+			Message:  fmt.Sprintf("systemd-analyze verify 以退出码 %d 结束，但未定位到本单元的具体问题: %s", exitErr.ExitCode(), lastNonEmptyLine(outStr)),
+		})
+	}
 	return diags, outStr, nil
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return "(无输出)"
+}
+
+// ParseSystemdAnalyzeUnitLevel extracts unit-level (no line number) diagnostics such as
+// "foo.service: Service lacks both ExecStart= and ExecStop= setting. Refusing.".
+func ParseSystemdAnalyzeUnitLevel(output, unit string, paths []string) []UnitDiagnostic {
+	prefixes := []string{unit + ": "}
+	for _, p := range paths {
+		if p != "" {
+			prefixes = append(prefixes, filepath.Clean(p)+": ")
+		}
+	}
+	var diags []UnitDiagnostic
+	seen := make(map[string]struct{})
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || analyzeLinePattern.MatchString(line) {
+			continue
+		}
+		var msg string
+		for _, p := range prefixes {
+			if strings.HasPrefix(line, p) {
+				msg = strings.TrimSpace(line[len(p):])
+				break
+			}
+		}
+		if msg == "" {
+			continue
+		}
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "command 'man ") || strings.Contains(low, "command man ") {
+			continue // documentation lookups are irrelevant to unit validity
+		}
+		if _, dup := seen[msg]; dup {
+			continue
+		}
+		seen[msg] = struct{}{}
+		severity := "error"
+		if strings.Contains(low, "obsolete") || strings.Contains(low, "proceeding anyway") {
+			severity = "warning"
+		}
+		diags = append(diags, UnitDiagnostic{Severity: severity, Message: msg})
+	}
+	return diags
 }
 
 var analyzeLinePattern = regexp.MustCompile(`^(.+?):(\d+):\s*(.+)$`)
@@ -244,7 +392,10 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 	}
 	for _, d := range diags {
 		if d.Severity == "error" {
-			return map[string]any{"diagnostics": diags}, fmt.Errorf("systemd-analyze 校验未通过（第 %d 行）: %s", d.Line, d.Message)
+			if d.Line > 0 {
+				return map[string]any{"diagnostics": diags}, fmt.Errorf("systemd-analyze 校验未通过（第 %d 行）: %s", d.Line, d.Message)
+			}
+			return map[string]any{"diagnostics": diags}, fmt.Errorf("systemd-analyze 校验未通过: %s", d.Message)
 		}
 	}
 
@@ -256,32 +407,59 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return nil, fmt.Errorf("创建目标目录失败: %w", err)
 	}
-	if orig, err := os.ReadFile(targetPath); err == nil {
-		_ = os.WriteFile(targetPath+".bak", orig, 0o644)
+
+	// Never replace a symlink (alias, or a /dev/null mask) with a regular file.
+	perm := os.FileMode(0o644)
+	var orig []byte
+	existed := false
+	if st, err := os.Lstat(targetPath); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s 是符号链接（可能是别名或已被 mask），拒绝覆盖", targetPath)
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s 不是普通文件，拒绝覆盖", targetPath)
+		}
+		perm = st.Mode().Perm()
+		if orig, err = os.ReadFile(targetPath); err != nil {
+			return nil, fmt.Errorf("读取原单元文件失败: %w", err)
+		}
+		existed = true
 	}
 
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(normalized), 0o644); err != nil {
-		return nil, fmt.Errorf("写入临时单元文件失败: %w", err)
+	if err := writeFileAtomicPerm(targetPath, []byte(normalized), perm); err != nil {
+		return nil, err
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("替换单元文件失败: %w", err)
+
+	rollback := func(reason error) error {
+		var rbErr error
+		if existed {
+			rbErr = writeFileAtomicPerm(targetPath, orig, perm)
+		} else {
+			rbErr = os.Remove(targetPath)
+		}
+		_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+		if rbErr != nil {
+			return fmt.Errorf("%v；回滚原文件也失败: %v", reason, rbErr)
+		}
+		return fmt.Errorf("%v；已自动回滚到修改前的单元文件", reason)
 	}
 
 	if reloadOut, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("执行 systemctl daemon-reload 失败: %s (%v)", strings.TrimSpace(string(reloadOut)), err)
+		return nil, rollback(fmt.Errorf("执行 systemctl daemon-reload 失败: %s (%v)", strings.TrimSpace(string(reloadOut)), err))
 	}
 
 	if restart {
 		asyncRestart, _ := checkServiceControlPolicy(unit, "restart")
 		if asyncRestart {
 			if out, err := exec.CommandContext(ctx, "systemctl", "--no-block", "restart", unit).CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("执行 systemctl restart %s 失败: %s (%v)", unit, strings.TrimSpace(string(out)), err)
+				return nil, rollback(fmt.Errorf("执行 systemctl restart %s 失败: %s (%v)", unit, strings.TrimSpace(string(out)), err))
 			}
 		} else {
 			if out, err := exec.CommandContext(ctx, "systemctl", "restart", unit).CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("执行 systemctl restart %s 失败: %s (%v)", unit, strings.TrimSpace(string(out)), err)
+				err = rollback(fmt.Errorf("执行 systemctl restart %s 失败: %s (%v)", unit, strings.TrimSpace(string(out)), err))
+				// Best effort: bring the service back up with the restored configuration.
+				_ = exec.CommandContext(ctx, "systemctl", "restart", unit).Run()
+				return nil, err
 			}
 		}
 	}
@@ -292,4 +470,35 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 		"diagnostics": diags,
 		"restarted":   restart,
 	}, nil
+}
+
+// writeFileAtomicPerm writes data to a temp file in the same directory with the given permissions,
+// fsyncs it, and renames it over path.
+func writeFileAtomicPerm(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".bp-tmp-*")
+	if err != nil {
+		return fmt.Errorf("创建临时单元文件失败: %w", err)
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		cleanup()
+		return fmt.Errorf("写入临时单元文件失败: %w", err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		cleanup()
+		return fmt.Errorf("设置单元文件权限失败: %w", err)
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("写入临时单元文件失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return fmt.Errorf("替换单元文件失败: %w", err)
+	}
+	return nil
 }
