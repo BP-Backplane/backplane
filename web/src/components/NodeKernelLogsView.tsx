@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   Copy,
+  Layers,
   Pause,
   Play,
   RefreshCw,
@@ -13,55 +14,30 @@ import {
 import { toast } from "sonner";
 import type { DmesgEntry, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { copyTextToClipboard } from "../utils/thermal";
+import {
+  LEVEL_FILTERS,
+  countByLevel,
+  detectKernelLogFamily,
+  levelBadgeText,
+  levelBadgeTone,
+  matchesLevelFilter,
+  platformOriginLabel,
+  resolveEntrySourceFamily,
+  sourceBadgeText,
+  type LevelFilterId,
+} from "../utils/kernelLogs";
 
 interface NodeKernelLogsViewProps {
   node: NodeRecord;
   topo: NodeTopologyResponse;
 }
 
-type LevelFilter = "all" | "critical" | "err" | "warn" | "notice" | "info" | "debug";
-
-const LEVEL_FILTERS: Array<{ id: LevelFilter; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "critical", label: "严重 (emerg/crit)" },
-  { id: "err", label: "err" },
-  { id: "warn", label: "warn" },
-  { id: "notice", label: "notice" },
-  { id: "info", label: "info" },
-  { id: "debug", label: "debug" },
-];
-
-function matchesLevelFilter(level: string, filter: LevelFilter): boolean {
-  const l = level.toLowerCase();
-  if (filter === "all") return true;
-  if (filter === "critical") return l === "emerg" || l === "alert" || l === "crit";
-  return l === filter;
-}
-
-function levelBadgeTone(level: string): string {
-  switch (level.toLowerCase()) {
-    case "emerg":
-    case "alert":
-    case "crit":
-      return "border-rose-500/40 bg-rose-500/20 text-rose-300";
-    case "err":
-      return "border-red-500/40 bg-red-500/15 text-red-300";
-    case "warn":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
-    case "notice":
-      return "border-cyan-500/35 bg-cyan-500/10 text-cyan-300";
-    case "debug":
-      return "border-zinc-700 bg-zinc-800/60 text-zinc-400";
-    default:
-      return "border-sky-500/30 bg-sky-500/10 text-sky-300";
-  }
-}
 
 export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   const [entries, setEntries] = useState<DmesgEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
+  const [levelFilter, setLevelFilter] = useState<LevelFilterId>("all");
   const [keyword, setKeyword] = useState("");
   const [liveRefresh, setLiveRefresh] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -176,27 +152,20 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
     return () => window.clearInterval(timer);
   }, [liveRefresh, node.status, fetchLogs]);
 
-  const counts = useMemo(() => {
-    const map: Record<LevelFilter, number> = {
-      all: entries.length,
-      critical: 0,
-      err: 0,
-      warn: 0,
-      notice: 0,
-      info: 0,
-      debug: 0,
-    };
+  // Resolve the platform family from the node's reported OS, falling back to
+  // entry sources when the OS string is unrecognized.
+  const osFamily = useMemo(() => detectKernelLogFamily(node.host.os), [node.host.os]);
+  const defaultSourceFamily = osFamily === "unknown" ? "linux" : osFamily;
+  const entrySourceFamilies = useMemo(() => {
+    const seen = new Set<string>();
     for (const e of entries) {
-      const l = e.level.toLowerCase();
-      if (l === "emerg" || l === "alert" || l === "crit") map.critical++;
-      else if (l === "err") map.err++;
-      else if (l === "warn") map.warn++;
-      else if (l === "notice") map.notice++;
-      else if (l === "debug") map.debug++;
-      else map.info++;
+      seen.add(resolveEntrySourceFamily(e, defaultSourceFamily));
     }
-    return map;
-  }, [entries]);
+    return seen;
+  }, [entries, defaultSourceFamily]);
+  const mixedSource = entrySourceFamilies.size > 1;
+
+  const counts = useMemo(() => countByLevel(entries), [entries]);
 
   const filtered = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -232,7 +201,10 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
 
   const handleCopy = async () => {
     const text = filtered
-      .map((e) => `[${e.level}] ${e.time ? `[${e.time}] ` : ""}${e.message}`)
+      .map((e) => {
+        const src = e.source ? `[${sourceBadgeText(e) || e.source}] ` : "";
+        return `${src}[${e.level}] ${e.time ? `[${e.time}] ` : ""}${e.message}`;
+      })
       .join("\n");
     const ok = await copyTextToClipboard(text);
     if (ok) toast.success(`已复制 ${filtered.length} 条内核日志`);
@@ -260,6 +232,29 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
       )}
 
       <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
+        {/* Platform origin banner */}
+        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-zinc-800/80 pb-2.5 text-xs">
+          <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-semibold text-zinc-200">
+            <Layers className="h-3.5 w-3.5 text-zinc-400" />
+            <span>
+              {node.host.os_pretty || node.host.os || "未知平台"}
+            </span>
+          </span>
+          <span className="text-zinc-400">
+            {platformOriginLabel(defaultSourceFamily)}
+          </span>
+          {mixedSource && (
+            <span className="rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 text-[11px] text-blue-300">
+              存储日志含多来源混合条目，行内以来源徽标区分
+            </span>
+          )}
+          {!mixedSource && defaultSourceFamily === "linux" && (
+            <span className="text-[11px] text-zinc-500">
+              日志来源：dmesg 或 journalctl -k（取决于 Agent 可用性）
+            </span>
+          )}
+        </div>
+
         {/* Controls bar */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800/80 pb-3">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -359,7 +354,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
             {loading && entries.length === 0 ? (
               <div className="flex h-full items-center justify-center gap-2 text-zinc-500">
                 <Terminal className="h-4 w-4 animate-pulse" />
-                <span>正在读取 dmesg 内核日志...</span>
+                <span>正在读取内核日志...</span>
               </div>
             ) : renderedEntries.length === 0 ? (
               <div className="flex h-full items-center justify-center text-zinc-500">
@@ -390,27 +385,39 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
                     </div>
                   </div>
                 )}
-                {renderedEntries.map((entry, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-start gap-2 rounded px-1.5 py-0.5 leading-relaxed hover:bg-zinc-900/80"
-                  >
-                    <span
-                      className={clsx(
-                        "mt-0.5 w-14 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] font-semibold uppercase",
-                        levelBadgeTone(entry.level)
-                      )}
+                {renderedEntries.map((entry, idx) => {
+                  const srcBadge = sourceBadgeText(entry);
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-start gap-2 rounded px-1.5 py-0.5 leading-relaxed hover:bg-zinc-900/80"
                     >
-                      {entry.level}
-                    </span>
-                    {entry.time && (
-                      <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
-                        {entry.time}
+                      <span
+                        className={clsx(
+                          "mt-0.5 w-14 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] font-semibold uppercase",
+                          levelBadgeTone(entry.level)
+                        )}
+                        title={`原始级别: ${entry.level || "(缺省)"}`}
+                      >
+                        {levelBadgeText(entry.level)}
                       </span>
-                    )}
-                    <span className="min-w-0 break-all text-zinc-200">{entry.message}</span>
-                  </div>
-                ))}
+                      {srcBadge && (
+                        <span
+                          className="mt-0.5 hidden shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1 py-0.2 text-[10px] text-zinc-500 lg:inline-block"
+                          title="日志来源"
+                        >
+                          {srcBadge}
+                        </span>
+                      )}
+                      {entry.time && (
+                        <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
+                          {entry.time}
+                        </span>
+                      )}
+                      <span className="min-w-0 break-all text-zinc-200">{entry.message}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

@@ -142,7 +142,7 @@ type Store interface {
 type persistedState struct {
 	Nodes      map[string]*NodeRecord                   `json:"nodes"`
 	Tokens     map[string]*TokenRecord                  `json:"tokens"`
-	Topologies map[string]*protocol.NodeTopologyReport    `json:"topologies,omitempty"`
+	Topologies map[string]*protocol.NodeTopologyReport  `json:"topologies,omitempty"`
 	Layouts    map[string]map[string]NodeLayoutOverride `json:"layouts,omitempty"`
 }
 
@@ -895,14 +895,17 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 
 	// Run O(M+K) KMP merge outside s.mu so other API/heartbeat traffic is never blocked.
 	merged := MergeKernelLogEntries(existing, incoming)
+	// Content-aware change detection: compare element-wise instead of only
+	// first/last (which missed middle-only edits) and never treat a nil-vs-empty
+	// difference as a change.
 	changed := len(merged) != len(existing)
-	if !changed && len(merged) > 0 {
-		changed = merged[len(merged)-1] != existing[len(existing)-1] || merged[0] != existing[0]
-	}
-
-	var diskBytes []byte
-	if changed && logPath != "" {
-		diskBytes, _ = json.Marshal(merged)
+	if !changed {
+		for i := range merged {
+			if merged[i] != existing[i] {
+				changed = true
+				break
+			}
+		}
 	}
 
 	s.mu.Lock()
@@ -911,7 +914,19 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 	}
 	s.mu.Unlock()
 
-	if len(diskBytes) > 0 {
+	// Rewrite the disk archive only when content actually changed, or when the
+	// persisted file does not exist yet (first save / externally deleted).
+	// The old `len(diskBytes) > 0` check silently skipped persistence whenever
+	// a merge produced no content change, so a restart after an external file
+	// deletion could never re-save the in-memory archive.
+	needWrite := changed
+	if !needWrite && logPath != "" {
+		if _, statErr := os.Stat(logPath); statErr != nil {
+			needWrite = true
+		}
+	}
+	if needWrite && logPath != "" {
+		diskBytes, _ := json.Marshal(merged)
 		if err := os.MkdirAll(logsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create kernel logs dir: %w", err)
 		}
