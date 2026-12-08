@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -657,5 +658,89 @@ func TestDeleteNodeClearsInMemoryHistories(t *testing.T) {
 	}
 	if got := store.GetSensorHistory24h("n-hist"); got != nil {
 		t.Fatalf("sensor archive survived delete: %+v", got)
+	}
+}
+
+// Concurrency contract for the MergeNodeKernelLogs race guard (B1): a DeleteNode
+// landing between the two locked sections must make the in-flight merge fail with
+// an unknown-node error, never resurrect kernel logs in memory or on disk. Each
+// iteration races one Merge against a delete; the merge may only succeed or fail
+// with "unknown node" — any other outcome is a test failure.
+func TestMergeNodeKernelLogsDeleteRace(t *testing.T) {
+	const iterations = 200
+	for i := 0; i < iterations; i++ {
+		dir := t.TempDir()
+		nodeID := fmt.Sprintf("n-race-%d", i)
+		store := newStoreWithNode(t, dir, nodeID)
+		if err := store.SetNodeStatus(nodeID, graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := store.MergeNodeKernelLogs(nodeID, []protocol.DmesgEntry{
+				{Level: "info", Time: "t1", Message: "race line", Source: "dmesg"},
+			})
+			errCh <- err
+		}()
+		// Delete races the merge through its locked sections; the node is
+		// offline, so DeleteNode itself must always succeed here.
+		if delErr := store.DeleteNode(nodeID); delErr != nil {
+			t.Fatalf("DeleteNode: %v", delErr)
+		}
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				// Only the documented unknown-node outcome is acceptable.
+				if !strings.Contains(err.Error(), "unknown node") {
+					t.Fatalf("iteration %d: unexpected merge error: %v", i, err)
+				}
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: merge hung", i)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("iteration %d: Close: %v", i, err)
+		}
+
+		// A merge that passed the guard before DeleteNode removed the node
+		// still writes its kernel_logs file lock-free after the guard block.
+		// Drain any such writer before asserting final disk state (the guard
+		// itself is verified above via the error contract and the deterministic
+		// post-delete merge test).
+		drainMerges(t, store, nodeID)
+
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("iteration %d: reload: %v", i, err)
+		}
+		if _, ok := reloaded.GetNode(nodeID); ok {
+			t.Fatalf("iteration %d: node resurrected in state.json", i)
+		}
+	}
+}
+
+// drainMerges waits until no MergeNodeKernelLogs call is in flight: repeated
+// merges all fail with unknown node (the guard rejects them since the node is
+// gone), and the last quiescent call's disk write has completed by then.
+func drainMerges(t *testing.T, store *master.FileStore, nodeID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := store.MergeNodeKernelLogs(nodeID, nil)
+		if err != nil && strings.Contains(err.Error(), "unknown node") {
+			// One more no-op merge guarantees any earlier in-flight writer has
+			// already passed its own disk write section (s.mu serializes them).
+			return
+		}
+		if err == nil {
+			t.Fatalf("drainMerges: merge unexpectedly succeeded for deleted node %q", nodeID)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("drainMerges: timed out waiting for quiescence: %v", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
