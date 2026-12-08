@@ -711,10 +711,14 @@ func ParseBMICIdentifyPhysicalDevice(buf []byte) *smartPQIPhysDisk {
 		busName = "NVMe"
 	}
 
-	isSSD := rpm == 0 || devType == 9
+	isSSD := rpm <= 1 || devType == 9
 	mediaLabel := "SSD"
 	if !isSSD {
-		mediaLabel = fmt.Sprintf("HDD · %d RPM", rpm)
+		if rpm >= 1000 {
+			mediaLabel = fmt.Sprintf("HDD · %d RPM", rpm)
+		} else {
+			mediaLabel = "HDD"
+		}
 	}
 	protoText := strings.TrimSpace(busName + " " + mediaLabel)
 
@@ -813,8 +817,11 @@ func ParseCISSVPDLVStatus(buf []byte) string {
 		return "Overheating"
 	case 10, 12:
 		return "Expanding"
+	case 0xFF:
+		// 0xFF = CISS_LV_STATUS_UNAVAILABLE (not reported by some Adaptec PM8204 firmwares)
+		return ""
 	default:
-		return fmt.Sprintf("Status(%d)", buf[4])
+		return ""
 	}
 }
 

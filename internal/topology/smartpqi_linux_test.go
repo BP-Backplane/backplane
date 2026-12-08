@@ -80,6 +80,20 @@ func TestParseBMICIdentifyPhysicalDevice(t *testing.T) {
 	if pd.CapacityBytes != 31251759104*512 {
 		t.Fatalf("unexpected capacity: %d", pd.CapacityBytes)
 	}
+
+	// Verify rpm=1 (non-rotating media per ACS/SBC standard) classifies as SSD, and VPD 0xFF falls back cleanly.
+	ssdBuf := make([]byte, bmicIDPhysSize)
+	binary.LittleEndian.PutUint16(ssdBuf[2:4], 512)
+	copy(ssdBuf[0x0C:0x34], "ATA     SAMSUNG MZ7L3960")
+	binary.LittleEndian.PutUint32(ssdBuf[0x74:0x78], 1)
+	ssdBuf[0x78] = 1
+	ssd := ParseBMICIdentifyPhysicalDevice(ssdBuf)
+	if ssd == nil || !ssd.IsSSD || ssd.Protocol != "SATA SSD" {
+		t.Fatalf("expected SATA SSD for rpm=1, got %+v", ssd)
+	}
+	if got := ParseCISSVPDLVStatus([]byte{0, cissVPDLVStatus, 0, 8, 0xFF, 0, 0, 0}); got != "" {
+		t.Fatalf("expected empty fallback for VPD status 0xFF, got %q", got)
+	}
 }
 
 func TestParseCISSRaidMapAndAssign(t *testing.T) {
