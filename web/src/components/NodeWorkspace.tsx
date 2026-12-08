@@ -5,13 +5,13 @@ import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
-import { NodeAptSourcesView } from "./NodeAptSourcesView";
+import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
 
-export type NodeTab = "topology" | "sensors" | "disks" | "services" | "kernel" | "apt";
+export type NodeTab = "topology" | "sensors" | "disks" | "services" | "kernel" | "pkg";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -25,7 +25,10 @@ function readTabFromURL(): NodeTab {
   if (t === "disks" || t === "raid") {
     return "disks";
   }
-  if (t === "sensors" || t === "services" || t === "kernel" || t === "apt" || t === "topology") {
+  if (t === "pkg" || t === "apt") {
+    return "pkg";
+  }
+  if (t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
     return t;
   }
   return "topology";
@@ -194,10 +197,10 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             onClick={() => switchTab("kernel")}
           />
           <TabButton
-            active={effectiveTab === "apt"}
+            active={effectiveTab === "pkg"}
             icon={<Package className="h-3.5 w-3.5" />}
-            label="APT 源"
-            onClick={() => switchTab("apt")}
+            label="软件源"
+            onClick={() => switchTab("pkg")}
           />
         </nav>
       </div>
@@ -211,8 +214,8 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         <NodeServicesView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
-      ) : effectiveTab === "apt" ? (
-        <NodeAptSourcesView node={node} />
+      ) : effectiveTab === "pkg" ? (
+        <NodePkgSourcesView node={node} />
       ) : (
         <HardwareTwinCanvas
           node={node}
