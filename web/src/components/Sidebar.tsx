@@ -1,10 +1,10 @@
 import { useEffect, useMemo } from "react";
 import clsx from "clsx";
-import { Cpu, Network, PanelLeftClose, PanelLeftOpen, Server, X } from "lucide-react";
+import { BellRing, Cpu, Network, PanelLeftClose, PanelLeftOpen, Server, X } from "lucide-react";
 import type { NodeRecord } from "../types/backplane";
 import { BackplaneLockup } from "./BackplaneLogo";
 
-export type RouteView = "overview" | "topology" | "bmc";
+export type RouteView = "overview" | "topology" | "bmc" | "alerts";
 
 interface NavItem {
   id: RouteView;
@@ -16,12 +16,14 @@ export const VIEW_TITLES: Record<RouteView, string> = {
   overview: "概览",
   topology: "全网拓扑",
   bmc: "BMC 带外管理",
+  alerts: "告警中心",
 };
 
 const NAV_ITEMS: NavItem[] = [
   { id: "overview", label: "概览", icon: Server },
   { id: "topology", label: "全网拓扑", icon: Network },
   { id: "bmc", label: "BMC 带外管理", icon: Cpu },
+  { id: "alerts", label: "告警中心", icon: BellRing },
 ];
 
 interface SidebarProps {
@@ -32,6 +34,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onlineCount: number;
   totalCount: number;
+  /** 触发中（firing）告警数量；> 0 时在告警中心导航项上显示红色徽标 */
+  firingAlertCount?: number;
   onToggleCollapse: () => void;
   onNavigate: (view: RouteView) => void;
   onSelectNode: (id: string) => void;
@@ -46,6 +50,7 @@ export function Sidebar({
   mobileOpen,
   onlineCount,
   totalCount,
+  firingAlertCount = 0,
   onToggleCollapse,
   onNavigate,
   onSelectNode,
@@ -96,11 +101,12 @@ export function Sidebar({
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = !hasSelectedNode && activeView === item.id;
+          const badge = item.id === "alerts" && firingAlertCount > 0 ? firingAlertCount : 0;
           return (
             <button
               key={item.id}
               type="button"
-              title={isCollapsed ? item.label : undefined}
+              title={isCollapsed ? (badge > 0 ? `${item.label} · 触发中 ${badge}` : item.label) : undefined}
               aria-label={item.label}
               aria-current={isActive ? "page" : undefined}
               onClick={() => {
@@ -108,7 +114,7 @@ export function Sidebar({
                 if (isMobile) onCloseMobile();
               }}
               className={clsx(
-                "bp-btn group flex items-center rounded-full text-[14px] font-medium transition-colors",
+                "bp-btn group relative flex items-center rounded-full text-[14px] font-medium transition-colors",
                 isCollapsed
                   ? "h-10 w-10 justify-center self-center px-0"
                   : "h-10 w-full gap-3 px-3.5 text-left",
@@ -124,7 +130,21 @@ export function Sidebar({
                   isActive ? "text-sky-400" : "text-zinc-400 group-hover:text-zinc-200"
                 )}
               />
-              {!isCollapsed && <span className="truncate">{item.label}</span>}
+              {!isCollapsed && (
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{item.label}</span>
+                </span>
+              )}
+              {badge > 0 && !isCollapsed && (
+                <span className="ml-auto shrink-0 rounded-full border border-rose-500/40 bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-rose-300">
+                  {badge > 99 ? "99+" : badge}
+                </span>
+              )}
+              {badge > 0 && isCollapsed && (
+                <span className="pointer-events-none absolute right-1.5 top-1.5 rounded-full border border-rose-500/60 bg-rose-500 px-[3px] text-[9px] font-bold leading-[14px] text-white tabular-nums shadow-[0_0_6px_rgba(244,63,94,0.6)]">
+                  {badge > 99 ? "99+" : badge}
+                </span>
+              )}
             </button>
           );
         })}
