@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ServiceUnit, ServicesSnapshot } from "../types/backplane";
 import {
   availableControlOps,
+  friendlyControlErrorMessage,
   isBackplaneCoreUnit,
   isPlatformUnsupported,
   isProtectedCoreUnit,
@@ -15,7 +16,6 @@ import {
   resolveCapabilities,
   resolveServiceManager,
   rowControlAccess,
-  serviceDisplayName,
   serviceMatchesSearch,
   startModeLabel,
   unsupportedBannerMessage,
@@ -194,6 +194,17 @@ describe("core / launchd protection notices", () => {
     expect(isBackplaneCoreUnit("nginx.service")).toBe(false);
   });
 
+  it("normalizes SCM core-name case and .service suffix (isCoreBackplaneService parity)", () => {
+    expect(isBackplaneCoreUnit("Backplane")).toBe(true);
+    expect(isBackplaneCoreUnit("BP-AGENT.SERVICE")).toBe(true);
+    expect(isBackplaneCoreUnit(" bp-agent-prod ")).toBe(true);
+    expect(isBackplaneCoreUnit("BP-Agent-Prod.service")).toBe(true);
+    expect(isBackplaneCoreUnit("BACKPLANED")).toBe(true);
+    expect(isBackplaneCoreUnit("nginx.service")).toBe(false);
+    // 归一仅限核心语义，不会误伤普通名
+    expect(isProtectedCoreUnit("BP-Agent-Prod.service")).toBe(true);
+  });
+
   it("keeps systemd protected-unit list intact", () => {
     expect(isProtectedCoreUnit("sshd.service")).toBe(true);
     expect(isProtectedCoreUnit("docker.service")).toBe(true);
@@ -239,6 +250,18 @@ describe("core / launchd protection notices", () => {
     const darwinStopped = rowControlAccess(unit({ name: "cn.itouc.backplane.bp-agent", active_state: "inactive", sub_state: "dead" }), "launchd", resolveCapabilities(snap({ service_manager: "launchd" }), "launchd"), true);
     expect(darwinStopped.canStart).toBe(false);
     expect(darwinStopped.canRestart).toBe(true);
+  });
+
+  it("rowControlAccess exposes an explicit isProtected field", () => {
+    const caps = resolveCapabilities(snap({}));
+    const core = rowControlAccess(unit({ name: "BP-AGENT.SERVICE" }), "systemd", caps, true);
+    expect(core.isProtected).toBe(true);
+
+    const infra = rowControlAccess(unit({ name: "sshd.service" }), "systemd", caps, true);
+    expect(infra.isProtected).toBe(true);
+
+    const plain = rowControlAccess(unit({ name: "nginx.service" }), "systemd", caps, true);
+    expect(plain.isProtected).toBe(false);
   });
 
   it("rowControlAccess honors capabilities (unit editor / restart / offline node)", () => {
@@ -288,13 +311,29 @@ describe("Windows EventLog level mapping", () => {
   });
 });
 
-describe("serviceDisplayName / serviceMatchesSearch", () => {
-  it("prefers display_name when distinct from name", () => {
-    expect(serviceDisplayName(unit({ name: "Spooler", display_name: "Print Spooler" }))).toBe("Print Spooler");
-    expect(serviceDisplayName(unit({ name: "nginx.service" }))).toBe("nginx.service");
-    expect(serviceDisplayName(unit({ name: "nginx.service", display_name: "nginx.service" }))).toBe("nginx.service");
+describe("friendlyControlErrorMessage (route A toast rewrite)", () => {
+  it("rewrites backend core-protection interception into friendly text", () => {
+    const msg = friendlyControlErrorMessage(
+      "禁止停止或禁用 Backplane 核心服务 (bp-agent.service)，仅允许重启",
+      "bp-agent.service"
+    );
+    expect(msg).toContain("核心服务受保护");
+    expect(msg).toContain("仅允许重启");
+    expect(msg).toContain("bp-agent.service");
   });
 
+  it("rewrites SIP-protected path interception", () => {
+    const msg = friendlyControlErrorMessage("SIP 保护路径禁止改写: /System/Library/LaunchDaemons/x.plist", "x");
+    expect(msg).toContain("SIP 只读保护区");
+  });
+
+  it("passes through unrelated backend errors unchanged (null = no rewrite)", () => {
+    expect(friendlyControlErrorMessage("connection refused", "nginx")).toBeNull();
+    expect(friendlyControlErrorMessage("", "nginx")).toBeNull();
+  });
+});
+
+describe("serviceMatchesSearch", () => {
   it("search covers name, display_name, description, PID", () => {
     const svc = unit({ name: "Spooler", display_name: "Print Spooler", description: "假脱机服务", main_pid: 1234 });
     expect(serviceMatchesSearch(svc, "spooler")).toBe(true);

@@ -124,20 +124,24 @@ export function logSourceHint(manager: ServiceManagerKind): string {
   }
 }
 
-export const BACKPLANE_CORE_UNITS = new Set([
-  "bp-agent.service",
-  "backplaned.service",
-  "cn.itouc.backplane.bp-agent",
+/**
+ * Backplane 核心服务名归一：小写化 + 去除 ".service" 后缀后比对。
+ * 对齐后端 isCoreBackplaneService（Windows SCM，大小写不敏感且容忍
+ * ".service" 后缀）与 launchd 核心 label 集合。
+ */
+const BACKPLANE_CORE_BASE_NAMES = new Set([
   "bp-agent",
+  "backplaned",
+  "bp-agent-prod",
+  "backplane",
+  "cn.itouc.backplane.bp-agent",
 ]);
 
-export const PROTECTED_CORE_UNITS = new Set([
-  "bp-agent.service",
-  "backplaned.service",
+const PROTECTED_CORE_UNITS = new Set([
   "ssh.service",
   "sshd.service",
   "systemd-networkd.service",
-  "NetworkManager.service",
+  "networkmanager.service",
   "networking.service",
   "systemd-journald.service",
   "systemd-resolved.service",
@@ -149,12 +153,40 @@ export const PROTECTED_CORE_UNITS = new Set([
   "corosync.service",
 ]);
 
+function normalizeCoreName(name: string): string {
+  const base = name.trim().toLowerCase();
+  return base.endsWith(".service") ? base.slice(0, -".service".length) : base;
+}
+
+/**
+ * SCM 语义的核心判定：小写 + 去 ".service" 后缀归一后比对
+ * （Backplane / BP-AGENT.SERVICE / bp-agent-prod 等变体均命中）。
+ * launchd label 大小写敏感场景由后端 checkLaunchdControlPolicy 兑底。
+ */
 export function isBackplaneCoreUnit(name: string): boolean {
-  return BACKPLANE_CORE_UNITS.has(name.trim());
+  return BACKPLANE_CORE_BASE_NAMES.has(normalizeCoreName(name));
 }
 
 export function isProtectedCoreUnit(name: string): boolean {
-  return PROTECTED_CORE_UNITS.has(name.trim());
+  const lower = name.trim().toLowerCase();
+  return PROTECTED_CORE_UNITS.has(lower) || isBackplaneCoreUnit(name);
+}
+
+/**
+ * 路线 A（纯前端）：受保护操作被后端策略拦截时的友好 toast 文案。
+ * 命中核心/受保护语义（如「禁止停止或禁用」）时改写为清晰说明，
+ * 其余后端错误原样透传。返回 null 表示无需改写。
+ */
+export function friendlyControlErrorMessage(raw: string, unit: string): string | null {
+  const msg = raw.trim();
+  if (!msg) return null;
+  if (msg.includes("禁止停止或禁用") && msg.includes("仅允许重启")) {
+    return `${unit || "该服务"} 为核心服务受保护，禁止停止/禁用，仅允许重启`;
+  }
+  if (msg.includes("SIP 保护路径")) {
+    return `${unit || "目标 plist"} 位于 /System/（SIP 只读保护区），禁止任何改写，仅允许重启`;
+  }
+  return null;
 }
 
 /**
@@ -190,6 +222,8 @@ export function availableControlOps(
 }
 
 export interface RowControlAccess {
+  /** 是否为 Backplane 核心/关键基础服务（核心徽标与「仅可重启」占位展示依据） */
+  isProtected: boolean;
   canStart: boolean;
   /** false 且 isActive 表示核心保护：展示「禁止关闭」占位而非停止按钮 */
   canStop: boolean;
@@ -227,8 +261,10 @@ export function rowControlAccess(
   const unitFileState = svc.unit_file_state ?? "";
   // launchd 保护策略更严格：核心 label 仅允许 kickstart 重启（start/stop/enable/disable 均禁止）；
   // systemd/openrc/scm 保持既有体验：核心服务 stop/disable 走确认流程，start 不禁。
-  const startBlocked = manager === "launchd" ? isCore || isProtected || name.startsWith("/System/") : false;
+  // 注：/System/ 前缀仅出现在 plist 路径语境，服务行 name 为 launchd label，不会命中。
+  const startBlocked = manager === "launchd" && isCore;
   return {
+    isProtected,
     canStart: !isActive && !startBlocked && nodeOnline,
     canStop: isActive && !isCore && !isProtected && nodeOnline,
     canRestart: caps.restart && nodeOnline,
@@ -306,13 +342,6 @@ export function isStartEnabled(unit: Pick<ServiceUnit, "start_mode" | "unit_file
   return ufs === "enabled";
 }
 
-/** 服务主列展示名：scm/launchd 优先展示 display_name，systemd/openrc 展示单元名。 */
-export function serviceDisplayName(unit: Pick<ServiceUnit, "name" | "display_name">): string {
-  const dn = (unit.display_name ?? "").trim();
-  if (dn && dn !== unit.name) return dn;
-  return unit.name;
-}
-
 // ---- Windows EventLog / 日志级别映射 ----
 
 /** Windows EventLog 级别名称（LevelDisplayName 小写后）归一到日志级别词汇。 */
@@ -334,17 +363,12 @@ export function normalizeEventLogLevel(level: string): string {
   return l;
 }
 
-/** Windows SCM 日志级别筛选项（覆盖 EventLog 级别，复用现有 level badge 色调）。 */
-export const WINDOWS_LOG_LEVEL_FILTERS: Array<{ id: string; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "critical", label: "严重 crit" },
-  { id: "err", label: "err" },
-  { id: "warn", label: "warn" },
-  { id: "notice", label: "notice" },
-  { id: "info", label: "info" },
-  { id: "debug", label: "debug" },
-];
-
+/**
+ * 日志级别筛选匹配：先经 normalizeEventLogLevel 归一（Windows EventLog
+ * LevelDisplayName → journald 词汇），再比对；filter 为组件侧 LogLevelFilter。
+ * 注：normalizeEventLogLevel 已将 critical→crit、error→err 等归一，故
+ * matchesLogLevel/logLevelBadgeTone 的字面分支对 EventLog 原始级别同样可达。
+ */
 export function matchesLogLevel(level: string, filter: string): boolean {
   const l = normalizeEventLogLevel(level);
   if (filter === "all") return true;

@@ -40,6 +40,7 @@ import {
   isPlatformUnsupported,
   isProtectedCoreUnit,
   isStartEnabled,
+  friendlyControlErrorMessage,
   launchdProtectionNotice,
   loadingHintText,
   logLevelBadgeTone,
@@ -423,7 +424,8 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) {
-        toast.error(data.error || `执行 ${operation} 失败`);
+        // 路线 A：核心/受保护服务被后端策略拦截时改写为友好提示，不透传原始错误
+        toast.error(friendlyControlErrorMessage(String(data.error ?? ""), unit) || String(data.error || `执行 ${operation} 失败`));
         return;
       }
       toast.success(data.output || `${unit} ${operation} 成功`);
@@ -1046,7 +1048,7 @@ export function NodeServicesView({ node, topo }: NodeServicesViewProps) {
                       const isActive = svc.active_state === "active";
                       const isEnabled = isStartEnabled(svc);
                       const access = rowControlAccess(svc, managerKind, caps, online);
-                      const isProtected = access.needsConfirmStop || access.needsConfirmRestart;
+                      const isProtected = access.isProtected;
                       const busy = controllingKey?.startsWith(svc.name + ":") ?? false;
                       const selected = selectedUnit === svc.name;
                       const hasIO = (svc.disk_read_bps ?? 0) + (svc.disk_write_bps ?? 0) > 0;
