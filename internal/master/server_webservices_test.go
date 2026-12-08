@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -29,6 +30,8 @@ type wsFakeExecutor struct {
 	calls    []wsFakeCall
 	respond  map[string]*protocol.CommandResponse // action -> 响应
 	execErrs map[string]error                     // action -> 传输层错误
+	// blockSnap 非 nil 时，perf_deep_snapshot 调用在返回前阻塞于此回调（用于并发防重入测试）。
+	blockSnap func()
 }
 
 type wsFakeCall struct {
@@ -50,6 +53,12 @@ func (f *wsFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req 
 	f.calls = append(f.calls, wsFakeCall{NodeID: nodeID, Action: req.Action, Params: req.Params})
 	if err, ok := f.execErrs[req.Action]; ok && err != nil {
 		return nil, err
+	}
+	if req.Action == protocol.ActionPerfDeepSnapshot && f.blockSnap != nil {
+		fn := f.blockSnap
+		f.mu.Unlock()
+		fn()
+		f.mu.Lock()
 	}
 	if resp, ok := f.respond[req.Action]; ok && resp != nil {
 		cp := *resp
@@ -75,9 +84,9 @@ func (f *wsFakeExecutor) callsFor(action string) []wsFakeCall {
 
 // wsTestEnv 组装带数据目录（验证持久化）与在线节点 n1 的测试 Master。
 type wsTestEnv struct {
-	ts   *httptest.Server
+	ts    *httptest.Server
 	store *master.FileStore
-	exec *wsFakeExecutor
+	exec  *wsFakeExecutor
 }
 
 func newWSTestEnv(t *testing.T, dataDir string) *wsTestEnv {
@@ -151,22 +160,22 @@ func TestWebSvcTargetCRUDAndRedaction(t *testing.T) {
 
 	// PUT 新建：nginx 目标 + 密码 + APIKey。
 	putBody := protocol.WebSvcTargetConfig{
-		Kind:        protocol.WebSvcKindNginx,
-		Name:        "生产 nginx",
-		StatusURL:   "http://127.0.0.1:8081/stub_status",
-		Username:    "monitor",
-		Password:    testSecretPassword,
-		APIKey:     testSecretAPIKey,
-		Host:        "10.0.0.11",
-		Port:        80,
-		Enabled:     true,
+		Kind:      protocol.WebSvcKindNginx,
+		Name:      "生产 nginx",
+		StatusURL: "http://127.0.0.1:8081/stub_status",
+		Username:  "monitor",
+		Password:  testSecretPassword,
+		APIKey:    testSecretAPIKey,
+		Host:      "10.0.0.11",
+		Port:      80,
+		Enabled:   true,
 	}
 	resp, raw := env.doJSON(t, http.MethodPut, "/api/v1/nodes/n1/webservices-targets", putBody)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d body=%s", resp.StatusCode, string(raw))
 	}
 	var upsertOut struct {
-		OK     bool                    `json:"ok"`
+		OK     bool                      `json:"ok"`
 		Target protocol.WebSvcTargetView `json:"target"`
 	}
 	if err := json.Unmarshal(raw, &upsertOut); err != nil {
@@ -439,7 +448,7 @@ func TestWebSvcMetricsCredentialInjectionAndRedaction(t *testing.T) {
 type webSvcMetricsResp struct {
 	Discoveries     []protocol.WebSvcDiscovery `json:"discoveries"`
 	Metrics         []protocol.WebSvcMetric    `json:"metrics"`
-	CollectedAtUnix int64                     `json:"collected_at_unix"`
+	CollectedAtUnix int64                      `json:"collected_at_unix"`
 }
 
 // perfSnapshotFixture 构造一个平台支持且「高 iowait + 磁盘吃满」的真实结构快照。
@@ -581,4 +590,412 @@ func mustReloadStore(t *testing.T, dir string) *master.FileStore {
 		t.Fatalf("reload store: %v", err)
 	}
 	return store
+}
+
+// ─────────────────────────── 评审返工新增测试 ───────────────────────────
+
+// wsOfflineCapableExecutor 用于离线缓存保留测试：支持按节点切换 HasSession，
+// 并直接以代码方式操作 Server 缓存（通过注入的回调），无需等待真实 TTL。
+type wsOfflineCapableExecutor struct {
+	wsFakeExecutor
+	mu       sync.Mutex
+	sessions map[string]bool
+}
+
+func newWSOfflineCapableExecutor() *wsOfflineCapableExecutor {
+	return &wsOfflineCapableExecutor{
+		wsFakeExecutor: *newWSFakeExecutor(),
+		sessions:       map[string]bool{"n1": true},
+	}
+}
+
+func (f *wsOfflineCapableExecutor) HasSession(nodeID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sessions[nodeID]
+}
+
+// TestPerfAnalysisOfflineKeepsStaleCache 验证离线且旧缓存过期时：返回离线降级报告
+// 但绝不覆盖已有缓存。通过 stub executor 可控会话开关 + 1ms 注入 TTL 使旧缓存
+// 确定性过期。外部可观察断言：
+//   - 离线请求返回 200，Warnings 含离线提示与「未覆盖已有诊断缓存」，且快照动作不重下发；
+//   - 恢复在线（快照动作仍失败）后请求 → 502 而非任何离线降级报告——若离线降级
+//     报告（Snapshot==nil）曾覆写 perfCache，TTL 内的该请求会命中脏缓存并返回 200。
+func TestPerfAnalysisOfflineKeepsStaleCache(t *testing.T) {
+	exec := newWSOfflineCapableExecutor()
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1"},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := master.NewServerWithExecutor(master.Config{}, store, hub, exec, log.New(io.Discard, "", 0))
+	srv.SetPerfCacheTTLForTest(time.Hour) // 先注入长 TTL 保证在线采集缓存不过期
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// 重置 n1 心跳时间：SaveNode 不刷新 LastSeen，否则后台 reaper 可能提前把 n1 判为离线。
+	if err := store.SetNodeStatus("n1", graph.StatusOnline); err != nil {
+		t.Fatalf("SetNodeStatus: %v", err)
+	}
+
+	// 在线时完成一次成功采集 → 建立含真实快照的缓存（长 TTL 内不会过期）。
+	snapshot := perfSnapshotFixture(time.Now().Unix())
+	snapshotJSON, _ := json.Marshal(snapshot)
+	var snapshotAny any
+	_ = json.Unmarshal(snapshotJSON, &snapshotAny)
+	exec.mu.Lock()
+	exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: snapshotAny.(map[string]any)}
+	exec.mu.Unlock()
+	resp, raw := httpGet(t, ts.URL+"/api/v1/nodes/n1/perf-analysis")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on initial collect, got %d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// 注入极短 TTL 使旧缓存确定性过期，再切为离线（快照动作保持成功以备对照）。
+	srv.SetPerfCacheTTLForTest(1 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	exec.mu.Lock()
+	exec.sessions["n1"] = false
+	exec.mu.Unlock()
+	snapCallsBefore := len(exec.callsFor(protocol.ActionPerfDeepSnapshot))
+	resp, raw = httpGet(t, ts.URL+"/api/v1/nodes/n1/perf-analysis")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 serving offline degraded report, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	var rep protocol.PerfAnalysisReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("decode offline report: %v raw=%s", err, string(raw))
+	}
+	if rep.Snapshot != nil {
+		t.Fatalf("offline degraded report must not carry a fresh snapshot: %+v", rep.Snapshot)
+	}
+	hasOfflineWarn := false
+	for _, wn := range rep.Warnings {
+		if strings.Contains(wn, "离线") && strings.Contains(wn, "未覆盖已有诊断缓存") {
+			hasOfflineWarn = true
+		}
+	}
+	if !hasOfflineWarn {
+		t.Fatalf("expected offline no-overwrite warning, got %+v", rep.Warnings)
+	}
+	if n := len(exec.callsFor(protocol.ActionPerfDeepSnapshot)); n != snapCallsBefore {
+		t.Fatalf("offline must not re-dispatch snapshot: before=%d after=%d", snapCallsBefore, n)
+	}
+
+	// 红线断言：恢复在线（快照动作仍失败、TTL 仍为 1ms）后请求 → 必须 502：
+	// 旧缓存已过期不可命中，离线降级报告又绝不覆写缓存，故只能走重采失败路径。
+	// 若离线降级报告曾写入 perfCache 且被当作有效缓存，或覆写逻辑误放行离线报告，
+	// 此处将返回 200 —— 断言失败。
+	exec.mu.Lock()
+	exec.sessions["n1"] = true
+	delete(exec.respond, protocol.ActionPerfDeepSnapshot) // 快照动作失败
+	exec.mu.Unlock()
+	resp, raw = httpGet(t, ts.URL+"/api/v1/nodes/n1/perf-analysis")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 proving perfCache was not polluted by offline degraded report, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), "未覆盖已有诊断缓存") || strings.Contains(string(raw), "离线降级输出") {
+		t.Fatalf("offline degraded report leaked into response path: %s", string(raw))
+	}
+
+	// 补充断言：恢复长 TTL + 快照动作成功后，请求直接命中旧缓存（不重下发）且
+	// 返回含真实快照的旧报告、无任何离线提示——双重证明缓存内容从未被离线报告污染。
+	exec.mu.Lock()
+	exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: snapshotAny.(map[string]any)}
+	exec.mu.Unlock()
+	srv.SetPerfCacheTTLForTest(time.Hour)
+	snapCallsFinal := len(exec.callsFor(protocol.ActionPerfDeepSnapshot))
+	resp, raw = httpGet(t, ts.URL+"/api/v1/nodes/n1/perf-analysis")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on final cached-hit check, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil || rep.Snapshot == nil || !rep.PlatformSupported {
+		t.Fatalf("perfCache corrupted by offline degraded report: err=%v raw=%s", err, string(raw))
+	}
+	for _, wn := range rep.Warnings {
+		if strings.Contains(wn, "未覆盖已有诊断缓存") || strings.Contains(wn, "离线降级输出") {
+			t.Fatalf("offline degraded report polluted perfCache: %+v", rep.Warnings)
+		}
+	}
+	if n := len(exec.callsFor(protocol.ActionPerfDeepSnapshot)); n != snapCallsFinal {
+		t.Fatalf("final cached hit must not re-dispatch: before=%d after=%d", snapCallsFinal, n)
+	}
+}
+
+// httpGet 发起 GET 并读取完整响应体（供直接使用 httptest.Server URL 的测试使用）。
+func httpGet(t *testing.T, url string) (*http.Response, []byte) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	raw, _ := io.ReadAll(resp.Body)
+	return resp, raw
+}
+
+// TestPerfAnalysisTTLRecollectAfterInjection 验证 TTL 可注入：注入 1ms TTL 后
+// 缓存过期不带 refresh 也自动触发重采；TTL 内缓存命中不重采。
+func TestPerfAnalysisTTLRecollectAfterInjection(t *testing.T) {
+	env := newWSTestEnv(t, "")
+	snapshot := perfSnapshotFixture(time.Now().Unix())
+	snapshotJSON, _ := json.Marshal(snapshot)
+	var snapshotAny any
+	_ = json.Unmarshal(snapshotJSON, &snapshotAny)
+	env.exec.mu.Lock()
+	env.exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: snapshotAny.(map[string]any)}
+	env.exec.mu.Unlock()
+
+	// 通过 httptest + SetPerfCacheTTLForTest 注入极短 TTL（默认 60s 无法在测试中等待）。
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1"},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := master.NewServerWithExecutor(master.Config{}, store, hub, env.exec, log.New(io.Discard, "", 0))
+	srv.SetPerfCacheTTLForTest(1 * time.Millisecond)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	doReq := func(path string) (*http.Response, []byte) {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	if resp, raw := doReq("/api/v1/nodes/n1/perf-analysis"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first collect, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	time.Sleep(20 * time.Millisecond) // 注入的 1ms TTL 必然过期
+
+	// TTL 过期后不带 refresh 也应自动重采。
+	before := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot))
+	if resp, raw := doReq("/api/v1/nodes/n1/perf-analysis"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after TTL expiry, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if after := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot)); after != before+1 {
+		t.Fatalf("expected re-dispatch after TTL expiry: before=%d after=%d", before, after)
+	}
+
+	// TTL 内缓存命中不重采：先注入长 TTL 覆盖旧值，再强制重采写入新鲜缓存，
+	// 随后在同一 TTL 内请求应直接命中缓存（不重下发）。
+	srv.SetPerfCacheTTLForTest(time.Hour)
+	before2 := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot))
+	if resp, raw := doReq("/api/v1/nodes/n1/perf-analysis?refresh=1"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on refresh to seed fresh cache, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	seedCalls := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot))
+	if seedCalls != before2+1 {
+		t.Fatalf("refresh must re-dispatch to seed fresh cache: before=%d after=%d", before2, seedCalls)
+	}
+	if resp, raw := doReq("/api/v1/nodes/n1/perf-analysis"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on cached hit, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if after2 := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot)); after2 != seedCalls {
+		t.Fatalf("fresh cache must not re-dispatch: seeded=%d after=%d", seedCalls, after2)
+	}
+}
+
+// TestWebSvcTargetBadInput 验证端口越界、非法 JSON body 与超大 body 的行为。
+func TestWebSvcTargetBadInput(t *testing.T) {
+	env := newWSTestEnv(t, "")
+
+	// 端口越界 → 400。
+	resp, raw := env.doJSON(t, http.MethodPut, "/api/v1/nodes/n1/webservices-targets",
+		protocol.WebSvcTargetConfig{Kind: protocol.WebSvcKindNginx, Name: "x", Port: 70000})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on port 70000, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	// 负端口用原始 JSON 直发（绕过 struct 的 omitempty 编码，确保 -1 真实到达服务端）。
+	negReq, _ := http.NewRequest(http.MethodPut, env.ts.URL+"/api/v1/nodes/n1/webservices-targets",
+		strings.NewReader(`{"kind":"nginx","name":"x","port":-1}`))
+	negReq.Header.Set("Content-Type", "application/json")
+	negResp, err := http.DefaultClient.Do(negReq)
+	if err != nil {
+		t.Fatalf("post negative port: %v", err)
+	}
+	defer negResp.Body.Close()
+	if negResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on port -1, got %d", negResp.StatusCode)
+	}
+
+	// 非法 JSON body → 400。
+	req, _ := http.NewRequest(http.MethodPut, env.ts.URL+"/api/v1/nodes/n1/webservices-targets", strings.NewReader("{not-json"))
+	req.Header.Set("Content-Type", "application/json")
+	badResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post invalid json: %v", err)
+	}
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid json, got %d", badResp.StatusCode)
+	}
+
+	// 超大 body（>32KB 上限）：http.MaxBytesReader 产生 "request body too large" 错误，
+	// 当前实现统一回 400（非 413），按实现实际行为断言。
+	huge := `{"name":"` + strings.Repeat("x", 33*1024) + `"}`
+	hugeReq, _ := http.NewRequest(http.MethodPut, env.ts.URL+"/api/v1/nodes/n1/webservices-targets", strings.NewReader(huge))
+	hugeReq.Header.Set("Content-Type", "application/json")
+	hugeResp, err := http.DefaultClient.Do(hugeReq)
+	if err != nil {
+		t.Fatalf("post huge body: %v", err)
+	}
+	defer hugeResp.Body.Close()
+	hugeRaw, _ := io.ReadAll(hugeResp.Body)
+	if hugeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on oversized body (MaxBytesReader semantics), got %d body=%s", hugeResp.StatusCode, string(hugeRaw))
+	}
+}
+
+// TestWebSvcMetrics502CredentialRedaction 验证 502 错误体不含明文凭据：
+// Agent 错误消息中嵌入已存假凭据，断言响应文本只有 ***。
+func TestWebSvcMetrics502CredentialRedaction(t *testing.T) {
+	env := newWSTestEnv(t, "")
+
+	// 先配置含真实凭据的目标（password 与 apikey 均非空）。
+	_, raw := env.doJSON(t, http.MethodPut, "/api/v1/nodes/n1/webservices-targets", protocol.WebSvcTargetConfig{
+		Kind:     protocol.WebSvcKindNginx,
+		Name:     "红线目标",
+		Username: "monitor",
+		Password: testSecretPassword,
+		APIKey:   testSecretAPIKey,
+		Enabled:  true,
+	})
+	if !strings.Contains(string(raw), `"ok":true`) && !strings.Contains(string(raw), `"ok": true`) {
+		t.Fatalf("expected target saved, got %s", string(raw))
+	}
+
+	// Agent 错误消息中嵌入明文凭据：双侧失败进入 502 回显路径。
+	env.exec.mu.Lock()
+	env.exec.execErrs[protocol.ActionWebSvcDiscover] = fmt.Errorf("agent dial failed: user=monitor password=%s key=%s", testSecretPassword, testSecretAPIKey)
+	env.exec.execErrs[protocol.ActionWebSvcMetrics] = fmt.Errorf("metrics refused: token=%s", testSecretAPIKey)
+	env.exec.mu.Unlock()
+	resp, raw := env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/webservices-metrics", nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on both-action failure, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), testSecretPassword) || strings.Contains(string(raw), testSecretAPIKey) {
+		t.Fatalf("credential leaked in 502 body: %s", string(raw))
+	}
+	if !strings.Contains(string(raw), "***") {
+		t.Fatalf("expected redaction marker *** in 502 body: %s", string(raw))
+	}
+}
+
+// TestPerfAnalysisWarningsCredentialRedaction 验证 perf-analysis 聚合报告中
+// 嵌入明文凭据的 Agent 错误被脱敏为 *** 后才进入 Warnings。
+func TestPerfAnalysisWarningsCredentialRedaction(t *testing.T) {
+	env := newWSTestEnv(t, "")
+	_, raw := env.doJSON(t, http.MethodPut, "/api/v1/nodes/n1/webservices-targets", protocol.WebSvcTargetConfig{
+		Kind:     protocol.WebSvcKindMySQL,
+		Name:     "红线库",
+		Password: testSecretPassword,
+		APIKey:   testSecretAPIKey,
+		Enabled:  true,
+	})
+	if !strings.Contains(string(raw), `"ok":true`) && !strings.Contains(string(raw), `"ok": true`) {
+		t.Fatalf("expected target saved, got %s", string(raw))
+	}
+
+	snapshot := perfSnapshotFixture(time.Now().Unix())
+	snapshotJSON, _ := json.Marshal(snapshot)
+	var snapshotAny any
+	_ = json.Unmarshal(snapshotJSON, &snapshotAny)
+	env.exec.mu.Lock()
+	env.exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: snapshotAny.(map[string]any)}
+	// Web 服务侧失败且错误消息嵌入明文凭据 → 应进入 report.Warnings 但已脱敏。
+	env.exec.execErrs[protocol.ActionWebSvcMetrics] = fmt.Errorf("mysqladmin login failed: password=%s", testSecretPassword)
+	env.exec.mu.Unlock()
+
+	resp, raw := env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/perf-analysis", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with degraded warning, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), testSecretPassword) || strings.Contains(string(raw), testSecretAPIKey) {
+		t.Fatalf("credential leaked in perf-analysis warnings: %s", string(raw))
+	}
+	var rep protocol.PerfAnalysisReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	hasRedactedWsWarning := false
+	for _, wn := range rep.Warnings {
+		if strings.Contains(wn, "Web 服务指标采集失败") && strings.Contains(wn, "***") {
+			hasRedactedWsWarning = true
+		}
+	}
+	if !hasRedactedWsWarning {
+		t.Fatalf("expected redacted *** webservices warning, got %+v", rep.Warnings)
+	}
+}
+
+// TestDecodePerfSnapshotFormsExternal 通过可观察行为验证 decodePerfSnapshot 的两种解析形态：
+// {"snapshot": {...} 包装} 与直接快照结构均正确解析（200 + 快照字段），无效数据按解析失败处理（502）。
+func TestDecodePerfSnapshotFormsExternal(t *testing.T) {
+	env := newWSTestEnv(t, "")
+	snapshot := perfSnapshotFixture(1234567890)
+
+	// 形态 1：{"snapshot": {...} 包装}。
+	wrapped, err := json.Marshal(map[string]any{"snapshot": snapshot})
+	if err != nil {
+		t.Fatalf("marshal wrapped: %v", err)
+	}
+	var wrappedData map[string]any
+	if err := json.Unmarshal(wrapped, &wrappedData); err != nil {
+		t.Fatalf("unmarshal wrapped: %v", err)
+	}
+	env.exec.mu.Lock()
+	env.exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: wrappedData}
+	env.exec.mu.Unlock()
+	resp, raw := env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/perf-analysis", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on wrapped snapshot, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	var rep protocol.PerfAnalysisReport
+	if err := json.Unmarshal(raw, &rep); err != nil || rep.Snapshot == nil || rep.Snapshot.CollectedAtUnix != 1234567890 {
+		t.Fatalf("wrapped snapshot not decoded: err=%v rep=%+v", err, rep)
+	}
+
+	// 形态 2：直接快照结构（无包装 key）→ ?refresh=1 强刷验证。
+	directJSON, _ := json.Marshal(snapshot)
+	var directData map[string]any
+	_ = json.Unmarshal(directJSON, &directData)
+	env.exec.mu.Lock()
+	env.exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: directData}
+	env.exec.mu.Unlock()
+	resp, raw = env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/perf-analysis?refresh=1", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on direct snapshot, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil || rep.Snapshot == nil || rep.Snapshot.CollectedAtUnix != 1234567890 {
+		t.Fatalf("direct snapshot not decoded: err=%v rep=%+v", err, rep)
+	}
+
+	// 无效数据 → decodePerfSnapshot 解析为 nil → 外部可观察行为为 502（绝不返回伪报告）。
+	env.exec.mu.Lock()
+	env.exec.respond[protocol.ActionPerfDeepSnapshot] = &protocol.CommandResponse{OK: true, Data: map[string]any{"garbage": "nonsense"}}
+	env.exec.mu.Unlock()
+	resp, raw = env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/perf-analysis?refresh=1", nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on invalid snapshot data, got %d body=%s", resp.StatusCode, string(raw))
+	}
 }

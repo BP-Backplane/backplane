@@ -22,9 +22,9 @@ import (
 
 // webservicesTargetStore 管理各节点的 Web 服务目标配置及其凭据（凭据只写不回显）。
 type webservicesTargetStore struct {
-	mu      sync.Mutex
+	mu       sync.Mutex
 	filePath string // DataDir 为空时为空串（纯内存模式）
-	targets map[string][]protocol.WebSvcTargetConfig
+	targets  map[string][]protocol.WebSvcTargetConfig
 }
 
 func newWebservicesTargetStore(dataDir string) *webservicesTargetStore {
@@ -95,6 +95,11 @@ func (st *webservicesTargetStore) hasTarget(nodeID, targetID string) bool {
 //   - 更新已有 ID 时 Password/APIKey 为空串则保留已存值（留空不覆盖语义，与前端一致）。
 func (st *webservicesTargetStore) upsert(nodeID string, cfg protocol.WebSvcTargetConfig) (protocol.WebSvcTargetConfig, error) {
 	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	// 快照旧状态供持久化失败回滚（红线：落盘失败绝不留存新数据）。
+	snapshotList := cloneTargetList(st.targets[nodeID])
+	hadNode := len(st.targets[nodeID]) > 0
 
 	cfg.NodeID = nodeID
 	existingList := st.targets[nodeID]
@@ -111,7 +116,6 @@ func (st *webservicesTargetStore) upsert(nodeID string, cfg protocol.WebSvcTarge
 	if cfg.ID == "" || idx < 0 {
 		suffix, err := randomHex(6)
 		if err != nil {
-			st.mu.Unlock()
 			return protocol.WebSvcTargetConfig{}, fmt.Errorf("分配目标 ID 失败: %w", err)
 		}
 		cfg.ID = "wst_" + suffix
@@ -127,8 +131,13 @@ func (st *webservicesTargetStore) upsert(nodeID string, cfg protocol.WebSvcTarge
 		existingList[idx] = cfg
 	}
 
-	st.mu.Unlock()
-	if err := st.persist(); err != nil {
+	// 持锁落盘：persist 失败则回滚内存到变更前状态。
+	if err := st.persistLocked(); err != nil {
+		if hadNode || len(snapshotList) > 0 {
+			st.targets[nodeID] = snapshotList
+		} else {
+			delete(st.targets, nodeID)
+		}
 		return protocol.WebSvcTargetConfig{}, err
 	}
 	return cfg, nil
@@ -137,6 +146,7 @@ func (st *webservicesTargetStore) upsert(nodeID string, cfg protocol.WebSvcTarge
 // deleteTarget 删除 nodeID 下指定 targetID；返回是否命中。
 func (st *webservicesTargetStore) deleteTarget(nodeID, targetID string) (bool, error) {
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	list := st.targets[nodeID]
 	idx := -1
 	for i := range list {
@@ -146,27 +156,43 @@ func (st *webservicesTargetStore) deleteTarget(nodeID, targetID string) (bool, e
 		}
 	}
 	if idx < 0 {
-		st.mu.Unlock()
 		return false, nil
 	}
-	next := append(list[:idx:idx], list[idx+1:]...)
+	// 快照旧状态供持久化失败回滚（红线：落盘失败绝不丢失已存数据）。
+	snapshotList := cloneTargetList(list)
+	next := make([]protocol.WebSvcTargetConfig, 0, len(list)-1)
+	for i, t := range list {
+		if i != idx {
+			next = append(next, t)
+		}
+	}
 	if len(next) == 0 {
 		delete(st.targets, nodeID)
 	} else {
 		st.targets[nodeID] = next
 	}
-	st.mu.Unlock()
-	return true, st.persist()
+	if err := st.persistLocked(); err != nil {
+		st.targets[nodeID] = snapshotList
+		return false, err
+	}
+	return true, nil
 }
 
 // persist 将当前全部目标配置以 0600 临时文件 + 原子 rename 落盘。
+// 调用方若已持有 st.mu（如 upsert/deleteTarget 的锁内落盘），必须使用 persistLocked 避免死锁。
 func (st *webservicesTargetStore) persist() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.persistLocked()
+}
+
+// persistLocked 是 persist 的无锁版本：调用方必须已持有 st.mu（序列化依赖锁内读取 targets）。
+// 序列化在锁内完成，写盘 IO 仍在锁内执行以保证「先落盘成功、内存变更才对外可见」的原子语义。
+func (st *webservicesTargetStore) persistLocked() error {
 	if st.filePath == "" {
 		return nil
 	}
-	st.mu.Lock()
 	data, err := json.MarshalIndent(st.targets, "", "  ")
-	st.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("序列化 Web 服务目标配置失败: %w", err)
 	}
@@ -193,12 +219,26 @@ func (st *webservicesTargetStore) persist() error {
 	return os.Rename(tmpName, st.filePath)
 }
 
+// cloneTargetList 返回目标列表的深副本（用于持久化失败时的内存回滚快照）。
+func cloneTargetList(list []protocol.WebSvcTargetConfig) []protocol.WebSvcTargetConfig {
+	if list == nil {
+		return nil
+	}
+	out := make([]protocol.WebSvcTargetConfig, len(list))
+	copy(out, list)
+	return out
+}
+
 // webSvcTargetToView 构造脱敏读视图：严禁携带明文 Password；
 // APIKey 置空（WebSvcTargetView 中 api_key 同为 write-only 语义，永不回显）。
+//
+// HasPassword: cfg.Password != "" || cfg.APIKey != "" —— 判定为真不仅覆盖配置了 Password 的目标，
+// 也兼容仅配置了 APIKey 的目标（前端据此显示「已配置凭据」，避免只配 APIKey 时前端误显示未配置）。
+// APIKey 在本 View 中恒置空脱敏，永不回显。
 func webSvcTargetToView(cfg protocol.WebSvcTargetConfig) protocol.WebSvcTargetView {
 	return protocol.WebSvcTargetView{
-		ID:         cfg.ID,
-		NodeID:     cfg.NodeID,
+		ID:          cfg.ID,
+		NodeID:      cfg.NodeID,
 		Kind:        cfg.Kind,
 		Name:        cfg.Name,
 		StatusURL:   cfg.StatusURL,
@@ -208,7 +248,7 @@ func webSvcTargetToView(cfg protocol.WebSvcTargetConfig) protocol.WebSvcTargetVi
 		Username:    cfg.Username,
 		HasPassword: cfg.Password != "" || cfg.APIKey != "",
 		Enabled:     cfg.Enabled,
-		APIKey:     "", // 永远置空：APIKey 与 Password 同为只写字段，绝不回显
+		APIKey:      "", // 永远置空：APIKey 与 Password 同为只写字段，绝不回显
 	}
 }
 

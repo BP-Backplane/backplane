@@ -66,6 +66,9 @@ type Server struct {
 	perfMu     sync.Mutex
 	perfCache  map[string]*protocol.PerfAnalysisReport
 	perfFlight map[string]*perfAnalysisTask
+	// perfCacheTTL 诊断缓存最短有效时长（默认 perfAnalysisRefreshTTL，便于单测注入）。
+	// 由 perfMu 保护读写。
+	perfCacheTTL time.Duration
 }
 
 // BmcCredential stores Redfish/BMC access credentials on Master.
@@ -110,8 +113,9 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 			LastError:    make(map[string]string),
 			LastProbedAt: make(map[string]int64),
 		},
-		perfCache:  make(map[string]*protocol.PerfAnalysisReport),
-		perfFlight: make(map[string]*perfAnalysisTask),
+		perfCache:    make(map[string]*protocol.PerfAnalysisReport),
+		perfFlight:   make(map[string]*perfAnalysisTask),
+		perfCacheTTL: perfAnalysisRefreshTTL,
 	}
 	s.wsTargets = newWebservicesTargetStore(cfg.DataDir)
 	if s.executor == nil {
