@@ -23,6 +23,7 @@ func main() {
 	hbTimeout := flag.Duration("heartbeat-timeout", 15*time.Second, "Timeout before marking silent nodes offline")
 	initToken := flag.String("token", "", "Optional fixed initial enrollment token")
 	reusable := flag.Bool("reusable-token", true, "Whether the initial bootstrap token can be reused across multiple nodes")
+	agentBinDir := flag.String("agent-bin-dir", "", "Directory containing prebuilt bp-agent-linux-{amd64,arm64} binaries for /downloads and /install-agent.sh")
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "[backplaned] ", log.LstdFlags)
@@ -42,6 +43,7 @@ func main() {
 	srv := master.NewServer(master.Config{
 		ListenAddr:        *listenAddr,
 		DataDir:           *dataDir,
+		AgentBinDir:       *agentBinDir,
 		HeartbeatInterval: *hbInterval,
 		HeartbeatTimeout:  *hbTimeout,
 		WebFS:             web.DistFS(),

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import {
-  Copy,
   Network,
   RefreshCw,
   Router as RouterIcon,
@@ -12,8 +11,8 @@ import {
 import { toast } from "sonner";
 import type { GraphEdge, GraphNode } from "../types/backplane";
 import { pcbMiterPath } from "../utils/layout";
-import { copyTextToClipboard } from "../utils/thermal";
 import { useDragScroll } from "../utils/useDragScroll";
+import { EnrollAgentPanel } from "./EnrollAgentPanel";
 
 interface ClusterTopologyResponse {
   nodes: GraphNode[];
@@ -598,17 +597,6 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
     };
   }, [data, showVMGuests]);
 
-  const enrollCmd = `curl -fsSL http://${window.location.host}/install-agent.sh | sudo bash -s -- --master http://${window.location.host}`;
-
-  const handleCopyCommand = async (cmd: string) => {
-    const ok = await copyTextToClipboard(cmd);
-    if (ok) {
-      toast.success("已复制 Agent 部署命令到剪贴板");
-    } else {
-      toast.error("浏览器阻止自动复制，请从弹窗中手动复制命令");
-    }
-  };
-
   return (
     <div className="space-y-4">
       {/* Summary & Controls Strip */}
@@ -893,7 +881,6 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                         onClick={(e) => {
                           e.stopPropagation();
                           setActionNode(node);
-                          handleCopyCommand(enrollCmd);
                         }}
                         className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-medium text-emerald-300 hover:bg-emerald-500/30"
                       >
@@ -979,23 +966,8 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
               </div>
 
               {actionNode.metadata?.manageability === "agent_eligible" ? (
-                <div className="space-y-2 pt-1">
-                  <p className="text-xs text-emerald-300">
-                    检测到 SSH / PVE 端口开放，可通过安装轻量级 <code className="font-mono">bp-agent</code> 纳管为完整数字孪生节点：
-                  </p>
-                  <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-200 select-all">
-                    {enrollCmd}
-                  </pre>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => handleCopyCommand(enrollCmd)}
-                      className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      复制纳管命令
-                    </button>
-                  </div>
+                <div className="pt-1">
+                  <EnrollAgentPanel targetLabel={actionNode.name} />
                 </div>
               ) : (
                 <div className="space-y-3">

@@ -3,10 +3,15 @@ package master_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -455,6 +460,80 @@ func TestMergeKernelLogEntriesAndPersistence(t *testing.T) {
 	}
 	if !kBody.Incremental || kBody.Total != 4 || len(kBody.Entries) != 2 || kBody.Entries[0].Message != "step 3" {
 		t.Fatalf("unexpected incremental kernel logs response: %+v", kBody)
+	}
+}
+
+func TestInstallAgentScriptAndDownloads(t *testing.T) {
+	binDir := t.TempDir()
+	amdPayload := []byte("fake-elf-amd64-binary")
+	amdPath := filepath.Join(binDir, "bp-agent-linux-amd64")
+	if err := os.WriteFile(amdPath, amdPayload, 0o755); err != nil {
+		t.Fatalf("write fake agent bin: %v", err)
+	}
+	wantSum := sha256.Sum256(amdPayload)
+
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub := master.NewHub(store, log.Default())
+	srv := master.NewServer(master.Config{AgentBinDir: binDir}, store, hub, log.Default())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /install-agent.sh returns shell script referencing Master origin and systemd setup
+	sResp, err := http.Get(ts.URL + "/install-agent.sh")
+	if err != nil {
+		t.Fatalf("GET /install-agent.sh: %v", err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status %d", sResp.StatusCode)
+	}
+	scriptBytes, _ := io.ReadAll(sResp.Body)
+	script := string(scriptBytes)
+	if !strings.HasPrefix(script, "#!/usr/bin/env bash") || !strings.Contains(script, "/downloads/bp-agent-linux-") || !strings.Contains(script, "bp-agent.service") {
+		t.Fatalf("unexpected install script body: %q", script[:min(len(script), 200)])
+	}
+
+	// 2. /downloads/bp-agent-linux-amd64 serves binary
+	bResp, err := http.Get(ts.URL + "/downloads/bp-agent-linux-amd64")
+	if err != nil {
+		t.Fatalf("GET binary: %v", err)
+	}
+	defer bResp.Body.Close()
+	gotBin, _ := io.ReadAll(bResp.Body)
+	if bResp.StatusCode != http.StatusOK || !bytes.Equal(gotBin, amdPayload) {
+		t.Fatalf("binary download mismatch: status=%d body=%q", bResp.StatusCode, string(gotBin))
+	}
+
+	// 3. /downloads/bp-agent-linux-amd64.sha256 serves checksum matching binary
+	shaResp, err := http.Get(ts.URL + "/downloads/bp-agent-linux-amd64.sha256")
+	if err != nil {
+		t.Fatalf("GET sha256: %v", err)
+	}
+	defer shaResp.Body.Close()
+	gotSHA, _ := io.ReadAll(shaResp.Body)
+	if !strings.HasPrefix(string(gotSHA), hex.EncodeToString(wantSum[:])) {
+		t.Fatalf("unexpected sha256 response: %q", string(gotSHA))
+	}
+
+	// 4. Unsupported/missing binary returns 404 JSON error instead of SPA HTML
+	badResp, err := http.Get(ts.URL + "/downloads/../../etc/passwd")
+	if err != nil {
+		t.Fatalf("GET bad path: %v", err)
+	}
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for invalid path, got %d", badResp.StatusCode)
+	}
+	missResp, err := http.Get(ts.URL + "/downloads/bp-agent-linux-arm64")
+	if err != nil {
+		t.Fatalf("GET missing arm64: %v", err)
+	}
+	defer missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing arm64 binary, got %d", missResp.StatusCode)
 	}
 }
 

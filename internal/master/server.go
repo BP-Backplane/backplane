@@ -2,8 +2,11 @@ package master
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"math"
@@ -27,6 +30,7 @@ import (
 type Config struct {
 	ListenAddr        string
 	DataDir           string
+	AgentBinDir       string
 	HeartbeatInterval time.Duration
 	HeartbeatTimeout  time.Duration
 	InitialToken      string
@@ -118,6 +122,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
+	s.mux.HandleFunc("GET /downloads/{filename}", s.handleDownloadAgentBinary)
 
 	if s.cfg.WebFS != nil {
 		s.mux.Handle("/", s.handleSPA(s.cfg.WebFS))
@@ -238,10 +244,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if sockets == 0 {
-			sockets = 1
-		}
-
+		// Do not fabricate 1 socket when topology hasn't reported CPU sockets yet; Count=0 indicates unknown.
 		cpuModel := strings.TrimSpace(n.Host.CPUModel)
 		if cpuModel == "" {
 			cpuModel = "Unknown CPU"
@@ -1484,6 +1487,255 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		"token":    tok,
 		"reusable": body.Reusable,
 	})
+}
+
+func (s *Server) resolveAgentBinaryPath(arch string) string {
+	fileName := "bp-agent-linux-" + arch
+	var dirs []string
+	if strings.TrimSpace(s.cfg.AgentBinDir) != "" {
+		dirs = append(dirs, strings.TrimSpace(s.cfg.AgentBinDir))
+	}
+	if strings.TrimSpace(s.cfg.DataDir) != "" {
+		dirs = append(dirs, filepath.Join(strings.TrimSpace(s.cfg.DataDir), "agents"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		dirs = append(dirs, filepath.Dir(exe))
+	}
+	dirs = append(dirs, "/var/lib/backplane/master/agents", "/usr/local/share/backplane/agents")
+
+	seen := make(map[string]struct{}, len(dirs))
+	for _, dir := range dirs {
+		cleanDir := filepath.Clean(dir)
+		if _, dup := seen[cleanDir]; dup {
+			continue
+		}
+		seen[cleanDir] = struct{}{}
+		cand := filepath.Join(cleanDir, fileName)
+		if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func parseAgentDownloadFilename(filename string) (arch string, wantSHA bool, ok bool) {
+	if strings.HasSuffix(filename, ".sha256") {
+		wantSHA = true
+		filename = strings.TrimSuffix(filename, ".sha256")
+	}
+	switch filename {
+	case "bp-agent-linux-amd64":
+		return "amd64", wantSHA, true
+	case "bp-agent-linux-arm64":
+		return "arm64", wantSHA, true
+	default:
+		return "", false, false
+	}
+}
+
+func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Request) {
+	filename := r.PathValue("filename")
+	arch, wantSHA, ok := parseAgentDownloadFilename(filename)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "不支持的 Agent 二进制文件名")
+		return
+	}
+	binPath := s.resolveAgentBinaryPath(arch)
+	if binPath == "" {
+		hintDir := "/var/lib/backplane/master/agents"
+		if strings.TrimSpace(s.cfg.AgentBinDir) != "" {
+			hintDir = s.cfg.AgentBinDir
+		} else if strings.TrimSpace(s.cfg.DataDir) != "" {
+			hintDir = filepath.Join(s.cfg.DataDir, "agents")
+		}
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Master 尚未托管 bp-agent-linux-%s（请将对应架构二进制放置到 %s）", arch, hintDir))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if wantSHA {
+		f, err := os.Open(binPath)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "读取 Agent 二进制校验失败")
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "计算 Agent SHA-256 失败")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "%s  bp-agent-linux-%s\n", hex.EncodeToString(h.Sum(nil)), arch)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"bp-agent-linux-%s\"", arch))
+	http.ServeFile(w, r, binPath)
+}
+
+func inferRequestOrigin(r *http.Request) string {
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return ""
+	}
+	for _, c := range host {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == ':' || c == '-' || c == '[' || c == ']') {
+			return ""
+		}
+	}
+	scheme := "http"
+	if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); proto == "https" || proto == "http" {
+		scheme = proto
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + host
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (s *Server) handleInstallAgentScript(w http.ResponseWriter, r *http.Request) {
+	defaultMaster := inferRequestOrigin(r)
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+MASTER_URL=%s
+TOKEN=""
+STATE_DIR="/var/lib/backplane/agent"
+BIN_PATH="/usr/local/bin/bp-agent"
+SERVICE_NAME="bp-agent.service"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --master|-master)
+      MASTER_URL="${2:-}"; shift 2 ;;
+    --master=*)
+      MASTER_URL="${1#*=}"; shift ;;
+    --token|-token)
+      TOKEN="${2:-}"; shift 2 ;;
+    --token=*)
+      TOKEN="${1#*=}"; shift ;;
+    --state-dir|-state-dir)
+      STATE_DIR="${2:-}"; shift 2 ;;
+    --state-dir=*)
+      STATE_DIR="${1#*=}"; shift ;;
+    -h|--help)
+      echo "用法: install-agent.sh --master <URL> --token <ENROLL_TOKEN> [--state-dir /var/lib/backplane/agent]"
+      exit 0 ;;
+    *)
+      echo "未知参数: $1" >&2
+      exit 1 ;;
+  esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[bp-agent] 错误: 请使用 root 或 sudo 运行安装脚本" >&2
+  exit 1
+fi
+
+MASTER_URL="${MASTER_URL%%/}"
+if [ -z "$MASTER_URL" ]; then
+  echo "[bp-agent] 错误: 请通过 --master 指定 Master 地址" >&2
+  exit 1
+fi
+if [ -z "$TOKEN" ]; then
+  echo "[bp-agent] 错误: 请通过 --token 指定注册口令" >&2
+  exit 1
+fi
+
+UNAME_M="$(uname -m)"
+case "$UNAME_M" in
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *)
+    echo "[bp-agent] 错误: 暂不支持的 CPU 架构: $UNAME_M (仅支持 amd64/arm64)" >&2
+    exit 1 ;;
+esac
+
+fetch_file() {
+  local url="$1" dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    echo "[bp-agent] 错误: 系统中既无 curl 也无 wget，无法下载二进制" >&2
+    exit 1
+  fi
+}
+
+BIN_URL="${MASTER_URL}/downloads/bp-agent-linux-${ARCH}"
+SHA_URL="${BIN_URL}.sha256"
+
+TMP_BIN="$(mktemp /usr/local/bin/.bp-agent.tmp.XXXXXX)"
+TMP_SHA="$(mktemp /tmp/.bp-agent-sha.XXXXXX)"
+cleanup() {
+  rm -f "$TMP_BIN" "$TMP_SHA"
+}
+trap cleanup EXIT
+
+echo "[bp-agent] 正在从 ${BIN_URL} 下载 (${ARCH})..."
+fetch_file "$BIN_URL" "$TMP_BIN"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  if fetch_file "$SHA_URL" "$TMP_SHA" 2>/dev/null; then
+    EXPECTED="$(awk 'NR==1 {print $1}' "$TMP_SHA")"
+    ACTUAL="$(sha256sum "$TMP_BIN" | awk '{print $1}')"
+    if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
+      echo "[bp-agent] 错误: SHA-256 校验失败 (期望 $EXPECTED, 实际 $ACTUAL)" >&2
+      exit 1
+    fi
+    echo "[bp-agent] SHA-256 校验通过: ${ACTUAL:0:16}"
+  fi
+fi
+
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$BIN_PATH"
+if command -v restorecon >/dev/null 2>&1; then
+  restorecon "$BIN_PATH" >/dev/null 2>&1 || true
+fi
+
+mkdir -p "$STATE_DIR"
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  cat > "/etc/systemd/system/${SERVICE_NAME}" <<EOF
+[Unit]
+Description=Backplane Node Probe Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_PATH} -master ${MASTER_URL} -token ${TOKEN} -state-dir ${STATE_DIR}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "/etc/systemd/system/${SERVICE_NAME}"
+  systemctl daemon-reload
+  systemctl enable --now "${SERVICE_NAME}"
+  systemctl restart "${SERVICE_NAME}"
+  sleep 1
+  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    echo "[bp-agent] 安装并启动成功 (${SERVICE_NAME} active)"
+  else
+    echo "[bp-agent] 警告: ${SERVICE_NAME} 未处于 active，请执行 journalctl -u ${SERVICE_NAME} -n 30 排查" >&2
+    exit 1
+  fi
+else
+  echo "[bp-agent] 二进制已安装至 ${BIN_PATH}，但当前环境未运行 systemd；请手动执行:"
+  echo "  ${BIN_PATH} -master '${MASTER_URL}' -token '${TOKEN}' -state-dir '${STATE_DIR}'"
+fi
+`, shellSingleQuote(defaultMaster))
+
+	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(script))
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

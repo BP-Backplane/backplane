@@ -4,6 +4,7 @@ import { Toaster } from "sonner";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
+import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
 import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
 import type { MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
@@ -26,6 +27,7 @@ export function App() {
     }
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [routeView, setRouteView] = useState<RouteView>(() => {
     const p = window.location.pathname;
     if (p === "/bmc") return "bmc";
@@ -296,22 +298,25 @@ export function App() {
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2 text-xs text-zinc-400 sm:text-sm">
-              <span
-                className={
-                  wsConnected
-                    ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
-                    : "inline-block h-2 w-2 rounded-full bg-zinc-500"
-                }
-              />
-              <Activity className={wsConnected ? "h-4 w-4 text-emerald-400" : "h-4 w-4 text-zinc-500"} />
-              <span>
-                {wsConnected
-                  ? lastEventTime
-                    ? `实时流已连接 · ${lastEventTime}`
-                    : "实时流已连接"
-                  : "重连中..."}
-              </span>
+            <div className="flex shrink-0 items-center gap-3 text-xs text-zinc-400 sm:text-sm">
+              <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />
+              <div className="flex items-center gap-2">
+                <span
+                  className={
+                    wsConnected
+                      ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
+                      : "inline-block h-2 w-2 rounded-full bg-zinc-500"
+                  }
+                />
+                <Activity className={wsConnected ? "h-4 w-4 text-emerald-400" : "h-4 w-4 text-zinc-500"} />
+                <span className="hidden sm:inline">
+                  {wsConnected
+                    ? lastEventTime
+                      ? `实时流已连接 · ${lastEventTime}`
+                      : "实时流已连接"
+                    : "重连中..."}
+                </span>
+              </div>
             </div>
           </div>
         </header>
@@ -337,6 +342,7 @@ export function App() {
           </div>
         </main>
       </div>
+      <EnrollAgentModal open={enrollModalOpen} onClose={() => setEnrollModalOpen(false)} />
     </div>
   );
 }
