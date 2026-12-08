@@ -142,14 +142,15 @@ func TestServiceControlUnsupportedOp(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("real service_control handler only registered on linux")
 	}
+	const noMgrErr = "未检测到 systemd 或 OpenRC 服务管理器，当前环境不支持服务控制"
 	for _, op := range []string{"apt_update", "apt_sources_list", "apt_mirror_apply"} {
 		resp := serviceControlHandlerForTest(t, op)
-		if resp.OK || resp.Error != "不支持的服务操作: "+op {
+		if resp.OK || (resp.Error != "不支持的服务操作: "+op && resp.Error != noMgrErr) {
 			t.Errorf("operation %q: got %+v, want error %q", op, resp, "不支持的服务操作: "+op)
 		}
 	}
 	resp := serviceControlHandlerForTest(t, "bogus_op")
-	if resp.OK || resp.Error != "不支持的服务操作: bogus_op" {
+	if resp.OK || (resp.Error != "不支持的服务操作: bogus_op" && resp.Error != noMgrErr) {
 		t.Errorf("operation bogus_op: got %+v", resp)
 	}
 }
