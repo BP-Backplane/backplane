@@ -231,6 +231,9 @@ func (s *Server) Close() error {
 	s.alertClosed = true
 	ev := s.alertEval
 	s.alertEval = nil
+	// alertStore 置 nil 与 requireAlertStore 的加锁读对称（必须在锁内）；
+	// ev.Close()（停循环 + 落盘）仍在锁外执行，保持 store 生命周期晚于 eval 停止的语义。
+	s.alertStore = nil
 	s.alertCloseMu.Unlock()
 	if ev != nil {
 		// ev.Close 内部会执行 alerts.Close()（Stop 之后）。
@@ -238,8 +241,6 @@ func (s *Server) Close() error {
 			return err
 		}
 	}
-	// alertEval 为 nil 但 alertStore 已创建的边角场景（理论上不存在，防御式兜底）。
-	s.alertStore = nil
 	return nil
 }
 
