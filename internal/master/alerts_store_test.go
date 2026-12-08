@@ -5,6 +5,7 @@ package master
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -111,13 +112,12 @@ func TestPersistRoundtrip(t *testing.T) {
 	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_1", Name: "测试", Kind: WebhookKindGeneric, URL: "https://example.com/hook", Enabled: true, Secret: "sec1"}); err != nil {
 		t.Fatal(err)
 	}
-	// 新增事件在未满上限时延迟落盘，Close 兑现后再重载。
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
+	// M1 收口后新增事件立即落盘：不开 Close 直接重载就可见。
 	st2, err := newAlertStore(dir)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := st2.GetRule("ar_custom"); !ok || got.Threshold != 95 {
@@ -498,6 +498,185 @@ func TestWebhookCRUDAndMasking(t *testing.T) {
 	again := st3.ListWebhookViews()
 	if again[0].Events[0] != "a" {
 		t.Fatal("Events 切片未深拷贝，外部改动污染内部状态")
+	}
+}
+
+// ---------- 6. M1/M2 收口与新增 API ----------
+
+// TestImmediatePersistAfterTrigger M1：新增与去重刷新均立即落盘，重载即见（无需 Close 兑现）。
+func TestImmediatePersistAfterTrigger(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := st.ListRules()[1]
+
+	// 新增事件：未 Close 直接重载可见。
+	if _, isNew, err := st.TriggerEvent(rule, "n1", "h1", "t", "d", 100); err != nil || !isNew {
+		t.Fatalf("新增事件失败: isNew=%v err=%v", isNew, err)
+	}
+	st2, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events, _ := st2.ListEvents(""); len(events) != 1 || events[0].NodeID != "n1" {
+		t.Fatalf("新增事件未立即落盘: %+v", events)
+	}
+
+	// 去重刷新：未 Close 直接重载可见新 Detail。
+	if _, isNew, err := st.TriggerEvent(rule, "n1", "h1", "t", "刷新后", 200); err != nil || isNew {
+		t.Fatalf("去重刷新失败: isNew=%v err=%v", isNew, err)
+	}
+	st3, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, _ := st3.ListEvents("")
+	if len(events) != 1 || events[0].Detail != "刷新后" || events[0].TriggeredAtUnix != 200 {
+		t.Fatalf("去重刷新未立即落盘: %+v", events)
+	}
+}
+
+// TestClosedStoreRejectsWrites M2：Close 后全部写操作返回 ErrAlertStoreClosed，读路径仍可用。
+func TestClosedStoreRejectsWrites(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := st.ListRules()[0]
+	if _, _, err := st.TriggerEvent(rule, "n1", "h1", "t", "d", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertRule(AlertRule{ID: "r1", Name: "x", Type: rule.Type, Severity: SeverityWarning}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "w1", Name: "x", Kind: WebhookKindGeneric, URL: "https://example.com:8443/h"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 重复 Close 安全。
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := st.TriggerEvent(rule, "n2", "h2", "t", "d", 200); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 TriggerEvent err = %v", err)
+	}
+	if _, _, err := st.ResolveRuleNodeEvent(rule.ID, "n1"); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 ResolveRuleNodeEvent err = %v", err)
+	}
+	if err := st.ResolveByRuleNode(rule.ID, "n1"); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 ResolveByRuleNode err = %v", err)
+	}
+	if _, err := st.AckAndGetEvent("any"); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 AckAndGetEvent err = %v", err)
+	}
+	if err := st.AckEvent("any"); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 AckEvent err = %v", err)
+	}
+	if _, err := st.UpsertRule(AlertRule{ID: "r2", Name: "x", Type: rule.Type, Severity: SeverityWarning}); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 UpsertRule err = %v", err)
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{Name: "x", Kind: WebhookKindGeneric, URL: "https://example.com:8443/h"}); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 UpsertWebhook err = %v", err)
+	}
+	if err := st.DeleteWebhook("w1"); !errors.Is(err, ErrAlertStoreClosed) {
+		t.Fatalf("closed 后 DeleteWebhook err = %v", err)
+	}
+	if n := st.DeleteNodeEvents("n1"); n != 0 {
+		t.Fatalf("closed 后 DeleteNodeEvents = %d, 期望 0（不静默删数据）", n)
+	}
+	// 读路径仍可用。
+	if events, _ := st.ListEvents(""); len(events) != 1 {
+		t.Fatalf("closed 后读路径异常: %+v", events)
+	}
+	if len(st.ListWebhookViews()) != 1 {
+		t.Fatal("closed 后 Webhook 读路径异常")
+	}
+	// closed 后事件未被改动（DeleteNodeEvents 拒绝不删）。
+	events, _ := st.ListEvents("")
+	if events[0].Status != AlertStatusFiring || events[0].NodeID != "n1" {
+		t.Fatalf("closed 后事件被意外改动: %+v", events)
+	}
+}
+
+// TestResolveAndGetEventAPIs 新 API 返回正确副本；旧签名兼容不回归。
+func TestResolveAndGetEventAPIs(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := st.ListRules()[1]
+	if _, _, err := st.TriggerEvent(rule, "n1", "h1", "t", "d", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.TriggerEvent(rule, "n2", "h2", "t", "d", 100); err != nil {
+		t.Fatal(err)
+	}
+
+	// ResolveRuleNodeEvent 返回被 resolve 的事件副本（含 resolved_at_unix）。
+	ev, found, err := st.ResolveRuleNodeEvent(rule.ID, "n1")
+	if err != nil || !found {
+		t.Fatalf("ResolveRuleNodeEvent: found=%v err=%v", found, err)
+	}
+	if ev.NodeID != "n1" || ev.Status != AlertStatusResolved || ev.ResolvedAtUnix == nil {
+		t.Fatalf("resolve 副本异常: %+v", ev)
+	}
+	// 副本深隔离：改返回值指针不影响内部。
+	var v int64 = 999
+	ev.ResolvedAtUnix = &v
+	all, _ := st.ListEvents(AlertStatusResolved)
+	for _, e := range all {
+		if e.ResolvedAtUnix != nil && *e.ResolvedAtUnix == 999 {
+			t.Fatal("resolve 副本与内部状态共享指针")
+		}
+	}
+	// 无匹配：bool=false err=nil。
+	if _, found, err := st.ResolveRuleNodeEvent(rule.ID, "no_node"); found || err != nil {
+		t.Fatalf("无匹配 resolve: found=%v err=%v", found, err)
+	}
+	// 重复 resolve 幂等。
+	if _, found, err := st.ResolveRuleNodeEvent(rule.ID, "n1"); found || err != nil {
+		t.Fatalf("重复 resolve: found=%v err=%v", found, err)
+	}
+
+	// AckAndGetEvent 返回 acked 副本。
+	ev2, err := st.AckAndGetEvent(ev.ID)
+	_ = ev2
+	if err == nil {
+		t.Fatal("ack 已 resolved 事件应报错")
+	}
+	ev3, _, err := st.TriggerEvent(rule, "n3", "h3", "t", "d", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acked, err := st.AckAndGetEvent(ev3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acked.ID != ev3.ID || acked.Status != AlertStatusAcked || acked.AckedAtUnix == nil {
+		t.Fatalf("ack 副本异常: %+v", acked)
+	}
+	// 不存在报错。
+	if _, err := st.AckAndGetEvent("ae_missing"); err == nil {
+		t.Fatal("ack 不存在事件应报错")
+	}
+
+	// 旧签名兼容：ResolveByRuleNode/AckEvent 行为不变。
+	if _, _, err := st.TriggerEvent(rule, "n4", "h4", "t", "d", 300); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResolveByRuleNode(rule.ID, "n4"); err != nil {
+		t.Fatalf("ResolveByRuleNode 兼容性回归: %v", err)
+	}
+	res, _ := st.ListEvents(AlertStatusResolved)
+	if len(res) != 2 { // n1 + n4
+		t.Fatalf("旧 ResolveByRuleNode 后 resolved 数 = %d, 期望 2", len(res))
 	}
 }
 

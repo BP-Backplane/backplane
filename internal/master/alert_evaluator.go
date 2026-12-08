@@ -1,0 +1,486 @@
+package master
+
+// 告警评估引擎：后台周期遍历节点 × 启用规则，按 7 种 AlertType 的实时数据
+// 判定是否超阈，维护「持续超阈窗口 / 冷却 / 自动恢复」状态机，
+// 触发/恢复时写 AlertStore（事件持久化）、广播 EventBroadcaster 事件并异步 Webhook 投递。
+//
+// 状态机语义（每 (node, rule) 一份内存态）：
+//   - 持续超阈窗口：连续超阈累计达到 duration_sec 才首次 TriggerEvent（duration_sec=0 立即触发）；
+//     中途恢复则清除计时不触发；
+//   - 冷却窗口 cooldown_sec：活跃事件 resolve/ack 后 cooldown_sec 内「指标仍超阈」时，
+//     不再新建 firing 事件（通知抑制），直到冷却期满或指标恢复正常后再次超阈才会重新触发；
+//   - 自动恢复：指标恢复正常且存在活跃告警 → ResolveRuleNodeEvent 拿回事件 →
+//     Publish("alert_resolved") + DispatchAlert(resolvedEvent)。
+//
+// 数据不可得语义（无样本/无拓扑/离线节点拉不到指标）：视为「不超阈」，
+// 会清除超阈计时；已有活跃告警时仅刷新 Detail 不 resolve（避免误恢复），
+// 唯一例外是 node_offline 恢复与 raid_degraded 全 healthy 恢复。
+//
+// 评估器只读 Store，不写节点状态；tick 核心逻辑抽成纯函数 evaluateNodeLocked 便于单测。
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+)
+
+const (
+	// defaultAlertEvalInterval 默认评估间隔 10s（Start 参数化，便于单测注入）。
+	defaultAlertEvalInterval = 10 * time.Second
+	// alertMetricLookbackSec 指标类规则回看窗口 300s（取窗口内最新样本判定）。
+	alertMetricLookbackSec = 300
+	// alertKernelLogTail 内核日志检查取尾部条数。
+	alertKernelLogTail = 50
+)
+
+// AlertEventPublisher 抽象 EventBroadcaster.Publish，便于单测断言广播事件。
+type AlertEventPublisher interface {
+	Publish(evtType, nodeID string, payload any)
+}
+
+// WebhookAlertDispatcher 抽象 WebhookDispatcher.DispatchAlert，便于单测注入。
+type WebhookAlertDispatcher interface {
+	DispatchAlert(ev AlertEvent)
+}
+
+// alertRuleState 单节点单规则的评估内存态（全部字段由 AlertEvaluator.mu 保护）。
+type alertRuleState struct {
+	sinceTS      int64  // 本轮连续超阈起始 unix 秒；0 表示当前未超阈
+	activeEvent  bool   // 存在活跃（firing）告警事件
+	lastNotifyTS int64  // 上次 TriggerEvent 通知时间（活跃期间去重刷新也更新，冷却基准取活跃窗口的最后通知）
+	lastDetail   string // 上次写入事件 Detail（活跃期间仅 Detail 变化才刷新，避免每 tick 写盘）
+}
+
+// AlertEvaluator 后台告警评估器。
+type AlertEvaluator struct {
+	store  Store
+	alerts *AlertStore
+	disp   WebhookAlertDispatcher
+	bc     AlertEventPublisher
+	nowFn  func() time.Time // 时间注入点（单测可控）；默认 time.Now
+
+	mu    sync.Mutex
+	state map[string]map[string]*alertRuleState // nodeID -> ruleID -> state
+
+	startOnce sync.Once
+	stopOnce  sync.Once
+	done      chan struct{}
+	wg        sync.WaitGroup
+}
+
+// newAlertEvaluator 构造评估器（disp/bc 可为 nil，分别表示不做 Webhook 投递/不广播）。
+func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatcher, bc AlertEventPublisher) *AlertEvaluator {
+	return &AlertEvaluator{
+		store:  store,
+		alerts: alerts,
+		disp:   disp,
+		bc:     bc,
+		nowFn:  time.Now,
+		state:  make(map[string]map[string]*alertRuleState),
+		done:   make(chan struct{}),
+	}
+}
+
+// Start 启动后台评估循环，立即先跑一轮再按 interval 周期执行，直到 Stop()/Close()。
+// 重复调用 Start 仅生效一次（startOnce 保护）。
+func (ev *AlertEvaluator) Start(interval time.Duration) {
+	if interval <= 0 {
+		interval = defaultAlertEvalInterval
+	}
+	ev.startOnce.Do(func() {
+		ev.wg.Add(1)
+		go ev.loop(interval)
+	})
+}
+
+func (ev *AlertEvaluator) loop(interval time.Duration) {
+	defer ev.wg.Done()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-ev.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	ev.runTick()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ev.done:
+			return
+		case <-ticker.C:
+			ev.runTick()
+		}
+	}
+}
+
+// Stop 优雅停止评估循环并等待当前 tick 完成（重复调用安全，Close 内部复用）。
+func (ev *AlertEvaluator) Stop() {
+	ev.stopOnce.Do(func() { close(ev.done) })
+	ev.wg.Wait()
+}
+
+// Close 停止 goroutine 并将内存中未落盘的事件历史写回磁盘。
+func (ev *AlertEvaluator) Close() error {
+	ev.Stop()
+	if ev.alerts != nil {
+		return ev.alerts.Close()
+	}
+	return nil
+}
+
+// RemoveNodeState 清除该节点的评估内存态（供节点删除级联清理调用）。
+func (ev *AlertEvaluator) RemoveNodeState(nodeID string) {
+	ev.mu.Lock()
+	delete(ev.state, nodeID)
+	ev.mu.Unlock()
+}
+
+// runTick 一轮完整评估：全部节点 × 启用规则。
+func (ev *AlertEvaluator) runTick() {
+	if ev.store == nil || ev.alerts == nil {
+		return
+	}
+	now := ev.nowFn()
+	rules := ev.alerts.ListRules()
+	var enabled []AlertRule
+	for _, r := range rules {
+		if r.Enabled {
+			enabled = append(enabled, r)
+		}
+	}
+	if len(enabled) == 0 {
+		return
+	}
+	for _, node := range ev.store.ListNodes() {
+		ev.evalNode(node, enabled, now)
+	}
+}
+
+// evalNode 对单节点执行全部启用规则的状态机推进（持 ev.mu）。
+func (ev *AlertEvaluator) evalNode(node NodeRecord, rules []AlertRule, now time.Time) {
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+
+	nowTS := now.Unix()
+	ns, ok := ev.state[node.ID]
+	if !ok {
+		ns = make(map[string]*alertRuleState)
+		ev.state[node.ID] = ns
+	}
+	for _, rule := range rules {
+		st := ns[rule.ID]
+		if st == nil {
+			st = &alertRuleState{}
+			ns[rule.ID] = st
+		}
+		ev.advanceRuleLocked(node, rule, st, nowTS)
+	}
+}
+
+// advanceRuleLocked 单规则状态机推进。调用方必须已持有 ev.mu。
+//   - check 结果 ok=false：数据不可得（无样本/无拓扑/离线拉不到指标）→ 不超阈也不恢复，仅返回；
+//   - check 结果 breach：超阈 → 计时/触发/活跃刷新；
+//   - check 结果 recovered（或 ok=false 且 allowRecoverWithoutData）：恢复 → 冷却判定或自动 resolve。
+func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st *alertRuleState, nowTS int64) {
+	hostname := node.Host.Hostname
+	res := ev.checkRule(rule, node, nowTS)
+
+	if !res.dataOK {
+		if !st.activeEvent && !res.recoverWithoutData {
+			return // 数据不可得且无活跃告警：什么都不做
+		}
+		if res.recoverWithoutData {
+			// 特例：node_offline 在节点回到 online 后，指标/拓扑可能为空，但离线告警必须恢复。
+			st.sinceTS = 0
+			if st.activeEvent {
+				ev.resolveActiveLocked(rule, node, st, nowTS)
+			}
+			return
+		}
+		// 数据暂时不可得且存在活跃告警：不 resolve（防抖），仅清除超阈计时。
+		st.sinceTS = 0
+		return
+	}
+
+	if res.breach {
+		// 活跃期间：刷新事件 Detail（TriggerEvent 去重语义），避免每 tick 无意义写盘。
+		if st.activeEvent {
+			if res.detail != "" && res.detail != st.lastDetail {
+				ev.refreshActiveLocked(rule, node, hostname, res, nowTS)
+			}
+			return
+		}
+		// 超阈累计计时。注意判定用的是「最新样本」，duration>0 时若样本年龄
+		// 超出 duration（如离线节点指标停更后的旧高值），不能支撑「持续超阈」：
+		// 视为数据过期，清除计时不触发。duration=0 表示立即触发，不启用过期检查。
+		if rule.DurationSec > 0 && res.sampleTS > 0 && nowTS-res.sampleTS > int64(rule.DurationSec) {
+			st.sinceTS = 0
+			return
+		}
+		if st.sinceTS == 0 {
+			st.sinceTS = nowTS
+		}
+		elapsed := nowTS - st.sinceTS
+		// 冷却：活跃窗口结束后 cooldown 内指标仍超阈则抑制重新触发。
+		if rule.CooldownSec > 0 && st.lastNotifyTS > 0 {
+			if nowTS-st.lastNotifyTS < int64(rule.CooldownSec) {
+				return
+			}
+		}
+		if elapsed >= int64(rule.DurationSec) {
+			ev.fireRuleLocked(rule, node, hostname, res, st, nowTS)
+		}
+		return
+	}
+
+	// 恢复正常：清除计时；活跃告警走自动 resolve。
+	st.sinceTS = 0
+	if st.activeEvent {
+		ev.resolveActiveLocked(rule, node, st, nowTS)
+	}
+}
+
+// alertCheckResult 单规则判定结果。
+type alertCheckResult struct {
+	dataOK             bool   // 数据可得且完成判定（false 时无样本/无拓扑）
+	breach             bool   // 超阈
+	sampleTS           int64  // 判定依据数据的产生时间（unix 秒，用于样本过期判定）；0 = 无时间戳概念
+	detail             string // 触发/刷新事件的详情文本
+	recoverWithoutData bool   // 数据不可得但仍视为恢复（仅 node_offline 上线）
+}
+
+// checkRule 按规则类型采集实时数据并判定超阈（纯读 Store，无副作用）。
+func (ev *AlertEvaluator) checkRule(rule AlertRule, node NodeRecord, nowTS int64) alertCheckResult {
+	switch rule.Type {
+	case AlertTypeNodeOffline:
+		return ev.checkNodeOffline(rule, node, nowTS)
+	case AlertTypeCPUHigh:
+		return ev.checkMetricThreshold(rule, node, nowTS, func(s HostMetricSample) (float64, string) {
+			return s.CPUPct, fmt.Sprintf("CPU 使用率 %.1f%% ≥ 阈值 %.1f%%", s.CPUPct, rule.Threshold)
+		})
+	case AlertTypeMemHigh:
+		return ev.checkMetricThreshold(rule, node, nowTS, func(s HostMetricSample) (float64, string) {
+			return s.MemUsedPct, fmt.Sprintf("内存使用率 %.1f%% ≥ 阈值 %.1f%%", s.MemUsedPct, rule.Threshold)
+		})
+	case AlertTypeTempHigh:
+		return ev.checkTempHigh(rule, node, nowTS)
+	case AlertTypeRAIDDegraded:
+		return ev.checkRAIDDegraded(rule, node, nowTS)
+	case AlertTypeKernelAlert:
+		return ev.checkKernelAlert(rule, node, nowTS)
+	case AlertTypeDiskIOSaturation:
+		// 磁盘 IO 饱和判定采用 DiskIOPS（IOPS 是饱和的直接度量；bps 受条带/块大小影响，
+		// 无设备级基准阈值可参照）。
+		return ev.checkMetricThreshold(rule, node, nowTS, func(s HostMetricSample) (float64, string) {
+			return s.DiskIOPS, fmt.Sprintf("磁盘 IOPS %.1f ≥ 阈值 %.1f", s.DiskIOPS, rule.Threshold)
+		})
+	default:
+		return alertCheckResult{}
+	}
+}
+
+// checkNodeOffline：离线判定 = Status 为 offline/unreachable，或 LastSeen 距今超 duration_sec
+// （duration_sec=0 时仅按 Status）。恢复 = 节点回到 online。
+// 节点 online 但其余数据源不可得时 recoverWithoutData=true（离线告警必须能恢复）。
+func (ev *AlertEvaluator) checkNodeOffline(rule AlertRule, node NodeRecord, nowTS int64) alertCheckResult {
+	offline := node.Status == graph.StatusOffline || node.Status == graph.StatusUnreachable
+	if node.Status == graph.StatusOnline && rule.DurationSec > 0 && !node.LastSeen.IsZero() {
+		if nowTS-node.LastSeen.Unix() > int64(rule.DurationSec) {
+			offline = true
+		}
+	}
+	// 离线判定无样本过期问题：节点离线本身就是持续状态，sampleTS=0 不启用过期检查。
+	if offline {
+		return alertCheckResult{
+			dataOK: true,
+			breach: true,
+			detail: fmt.Sprintf("节点状态 %q，最后心跳 %s", node.Status, node.LastSeen.Format(time.RFC3339)),
+		}
+	}
+	// 节点在线：离线告警视为恢复（即便指标不可得也应恢复）。
+	return alertCheckResult{dataOK: true, recoverWithoutData: true}
+}
+
+// checkMetricThreshold：取回看窗口（now-300s）内最新样本，按取值器与阈值比较。无样本 dataOK=false。
+func (ev *AlertEvaluator) checkMetricThreshold(rule AlertRule, node NodeRecord, nowTS int64, pick func(HostMetricSample) (float64, string)) alertCheckResult {
+	samples := ev.store.GetNodeMetricsHistory(node.ID, nowTS-alertMetricLookbackSec)
+	if len(samples) == 0 {
+		return alertCheckResult{}
+	}
+	latest := samples[len(samples)-1]
+	val, detail := pick(latest)
+	if val >= rule.Threshold {
+		return alertCheckResult{dataOK: true, breach: true, sampleTS: latest.TS, detail: detail}
+	}
+	return alertCheckResult{dataOK: true, sampleTS: latest.TS}
+}
+
+// checkTempHigh：最新传感器快照 Temps 最大值与阈值比较（拓扑 kind=="temp" 作回退）。无数据 dataOK=false。
+func (ev *AlertEvaluator) checkTempHigh(rule AlertRule, node NodeRecord, _ int64) alertCheckResult {
+	maxVal, name := 0.0, ""
+	found := false
+	hist := ev.store.GetSensorHistory(node.ID)
+	if len(hist) > 0 {
+		latest := hist[len(hist)-1]
+		for _, p := range latest.Temps {
+			if !found || p.Value > maxVal {
+				maxVal, name, found = p.Value, p.Name, true
+			}
+		}
+	}
+	sensorTS := int64(0)
+	if len(hist) > 0 {
+		sensorTS = hist[len(hist)-1].TimestampUnix
+	}
+	if !found {
+		// 回退：拓扑报告 temp 传感器。
+		if rep, ok := ev.store.GetTopologyReport(node.ID); ok {
+			for _, sr := range rep.Sensors {
+				if sr.Kind == "temp" && (!found || sr.Value > maxVal) {
+					maxVal, name, found = sr.Value, sr.Name, true
+				}
+			}
+		}
+	}
+	if !found {
+		return alertCheckResult{}
+	}
+	if maxVal >= rule.Threshold {
+		return alertCheckResult{dataOK: true, breach: true, sampleTS: sensorTS, detail: fmt.Sprintf("传感器 %s 温度 %.1f°C ≥ 阈值 %.1f°C", name, maxVal, rule.Threshold)}
+	}
+	return alertCheckResult{dataOK: true, sampleTS: sensorTS}
+}
+
+// raidHealthyState 归一化后的健康数组状态（大小写容错，参考采集端 raid.go 实际值）。
+var alertRaidHealthyStates = map[string]bool{
+	"optimal": true, "healthy": true, "clean": true, "good": true, "onln": true, // "onln" = LSI 在线
+	"ready": true, "online": true,
+}
+
+// checkRAIDDegraded：拓扑报告中任一阵列非健康状态 / FailedDisks>0 / ActiveDisks<TotalDisks 即超阈。
+// 无拓扑 dataOK=false；全部阵列健康即恢复。
+func (ev *AlertEvaluator) checkRAIDDegraded(rule AlertRule, node NodeRecord, _ int64) alertCheckResult {
+	rep, ok := ev.store.GetTopologyReport(node.ID)
+	if !ok {
+		return alertCheckResult{}
+	}
+	var bad []string
+	for _, a := range rep.RAIDArrays {
+		state := strings.ToLower(strings.TrimSpace(a.State))
+		degraded := !alertRaidHealthyStates[state] || a.FailedDisks > 0 ||
+			(a.TotalDisks > 0 && a.ActiveDisks < a.TotalDisks)
+		if degraded {
+			bad = append(bad, fmt.Sprintf("%s state=%s active=%d/%d failed=%d",
+				a.Device, a.State, a.ActiveDisks, a.TotalDisks, a.FailedDisks))
+		}
+	}
+	// 拓扑类（raid/kernel）反映的是最新持久化报告，无采集时间戳精确度要求，sampleTS=0。
+	if len(bad) > 0 {
+		return alertCheckResult{dataOK: true, breach: true, detail: "RAID 降级: " + strings.Join(bad, "; ")}
+	}
+	return alertCheckResult{dataOK: true}
+}
+
+// alertKernelBadLevels 内核日志告警级别集合（syslog 严重级 >= err；大小写容错）。
+var alertKernelBadLevels = map[string]bool{"emerg": true, "alert": true, "crit": true, "err": true}
+
+// checkKernelAlert：内核日志尾部 50 条含 err 级以上条目，或拓扑 KernelAlerts 非空即超阈。
+// 事件去重按 (rule, node) 由 TriggerEvent 保证；无日志且无拓扑 dataOK=false。
+func (ev *AlertEvaluator) checkKernelAlert(rule AlertRule, node NodeRecord, _ int64) alertCheckResult {
+	logs := ev.store.GetNodeKernelLogs(node.ID)
+	var bad []string
+	if len(logs) > alertKernelLogTail {
+		logs = logs[len(logs)-alertKernelLogTail:]
+	}
+	for _, e := range logs {
+		if alertKernelBadLevels[strings.ToLower(strings.TrimSpace(e.Level))] {
+			bad = append(bad, fmt.Sprintf("[%s] %s", e.Level, e.Message))
+		}
+	}
+	var alerts []string
+	if rep, ok := ev.store.GetTopologyReport(node.ID); ok {
+		alerts = rep.KernelAlerts
+	}
+	if len(bad) == 0 && len(alerts) == 0 {
+		return alertCheckResult{}
+	}
+	var parts []string
+	if len(bad) > 0 {
+		parts = append(parts, "dmesg 异常: "+bad[len(bad)-1]) // 只展示最末一条，避免事件 Detail 过长
+	}
+	if len(alerts) > 0 {
+		parts = append(parts, "硬件告警: "+strings.Join(alerts, "; "))
+	}
+	return alertCheckResult{dataOK: true, breach: true, detail: strings.Join(parts, " | ")}
+}
+
+// ---------------- 状态机副作用（广播 + Webhook + 持久化） ----------------
+
+// fireRuleLocked 首次触发：TriggerEvent → Publish("alert_triggered") → DispatchAlert。
+// TriggerEvent 失败（含 store 已关闭）仅记日志，不更新内存态（下轮重试）。
+func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, st *alertRuleState, nowTS int64) {
+	title := rule.Name
+	if title == "" {
+		title = rule.Type
+	}
+	event, _, err := ev.alerts.TriggerEvent(rule, node.ID, hostname, title, res.detail, nowTS)
+	if err != nil {
+		fmt.Printf("alert evaluator: 触发事件持久化失败 rule=%s node=%s: %v\n", rule.ID, node.ID, err)
+		return
+	}
+	st.activeEvent = true
+	st.lastNotifyTS = nowTS
+	st.lastDetail = res.detail
+	if ev.bc != nil {
+		ev.bc.Publish("alert_triggered", node.ID, event)
+	}
+	if ev.disp != nil {
+		ev.disp.DispatchAlert(event)
+	}
+}
+
+// refreshActiveLocked 活跃期间刷新事件 Detail/标题（TriggerEvent 去重路径）。
+func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, nowTS int64) {
+	event, _, err := ev.alerts.TriggerEvent(rule, node.ID, hostname, rule.Name, res.detail, nowTS)
+	if err != nil {
+		return
+	}
+	st := ev.state[node.ID][rule.ID]
+	if st != nil {
+		st.lastDetail = res.detail
+	}
+	_ = event
+}
+
+// resolveActiveLocked 自动恢复：ResolveRuleNodeEvent → Publish("alert_resolved") → DispatchAlert。
+// 失败（含无匹配 firing）仅记日志并清除活跃标记，防止状态卡死。
+func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, st *alertRuleState, nowTS int64) {
+	event, found, err := ev.alerts.ResolveRuleNodeEvent(rule.ID, node.ID)
+	if err != nil {
+		fmt.Printf("alert evaluator: 恢复事件持久化失败 rule=%s node=%s: %v\n", rule.ID, node.ID, err)
+		return
+	}
+	st.activeEvent = false
+	if !found {
+		return // 事件已被人工 ack/删除：无广播与投递必要
+	}
+	if ev.bc != nil {
+		ev.bc.Publish("alert_resolved", node.ID, event)
+	}
+	if ev.disp != nil {
+		ev.disp.DispatchAlert(event)
+	}
+}
+
+// 编译期断言：真实 EventBroadcaster/WebhookDispatcher 满足抽象接口。
+var _ AlertEventPublisher = (*EventBroadcaster)(nil)
+var _ WebhookAlertDispatcher = (*WebhookDispatcher)(nil)
