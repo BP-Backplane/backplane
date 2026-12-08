@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Layers, Menu } from "lucide-react";
+import { Activity, Menu } from "lucide-react";
 import { Toaster } from "sonner";
+import { BackplaneMark } from "./components/BackplaneLogo";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
@@ -276,9 +277,14 @@ export function App() {
                   <Menu className="h-4 w-4" />
                 </button>
 
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white shadow-[0_2px_8px_rgba(56,189,248,0.25)] md:hidden">
-                  <Layers className="h-3.5 w-3.5" />
-                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateView("overview")}
+                  aria-label="Backplane"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center md:hidden"
+                >
+                  <BackplaneMark className="h-7 w-7" />
+                </button>
 
                 <div className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-zinc-300 sm:text-base">
                   {selectedNodeId ? (
