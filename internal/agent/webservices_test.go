@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -512,7 +516,9 @@ func TestWebSvcMySQLErrReason(t *testing.T) {
 		{err("ERROR 2002 (HY000): Can't connect"), false, webSvcReasonServiceUnreachable},
 		{err("exit status 1"), false, webSvcReasonCredentialsRequired},
 		{err("exit status 1"), true, "mysql_status_probe_failed"},
+		{err("boom: ERROR 2002 (HY000): Can't connect"), true, webSvcReasonServiceUnreachable},
 		{nil, false, ""},
+		{nil, true, ""},
 	}
 	for _, c := range cases {
 		if got := webSvcMySQLErrReason(c.err, c.creds); got != c.want {
@@ -724,5 +730,248 @@ func TestParsePHPFPMStatusJSONRequiresSignature(t *testing.T) {
 func TestStatusEndpointNotAccessibleSpelling(t *testing.T) {
 	if webSvcReasonStatusEndpointNoAccess != "status_endpoint_not_accessible" {
 		t.Errorf("reason spelling drifted: %q", webSvcReasonStatusEndpointNoAccess)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R3: honest reason classification
+// ---------------------------------------------------------------------------
+
+// TestClassifyHTTPErrReasons pins the error-to-reason classification:
+// 401/403 -> credentials_required; other HTTP codes / transport -> not_accessible;
+// 200-with-non-status-body or no endpoint -> not_enabled.
+func TestClassifyHTTPErrReasons(t *testing.T) {
+	httpErr := func(code int, text string) error {
+		return fmt.Errorf("%w: status endpoint http://x/p returned HTTP %d %s", errWebSvcHTTPErr, code, text)
+	}
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{httpErr(401, "Unauthorized"), webSvcReasonCredentialsRequired},
+		{httpErr(403, "Forbidden"), webSvcReasonCredentialsRequired},
+		{httpErr(404, "Not Found"), webSvcReasonStatusEndpointNoAccess},
+		{httpErr(500, "Internal Server Error"), webSvcReasonStatusEndpointNoAccess},
+		{fmt.Errorf("dial tcp: %w", errWebSvcUnreachable), webSvcReasonStatusEndpointNoAccess},
+		{fmt.Errorf("status endpoint http://x/nginx_status did not return nginx data: %w", errWebSvcStatusParse), webSvcReasonStatusEndpointDisabled},
+		{fmt.Errorf("no status endpoint configured"), webSvcReasonStatusEndpointDisabled},
+		{nil, ""},
+	}
+	for _, c := range cases {
+		if got := classifyHTTPErr(c.err); got != c.want {
+			t.Errorf("classifyHTTPErr(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+	// The real HTTP client wraps transport failures with the sentinel too.
+	if got := classifyHTTPErr(fmt.Errorf("do: %w", errWebSvcUnreachable)); got != webSvcReasonStatusEndpointNoAccess {
+		t.Errorf("wrapped unreachable misclassified: %q", got)
+	}
+}
+
+// TestWebSvcNonStatusBodyReasonConsistency verifies HTTP 200 with a non-status
+// body reports status_endpoint_not_enabled consistently across nginx / apache /
+// php-fpm (and tomcat) — the reason never depends on the kind or credentials.
+func TestWebSvcNonStatusBodyReasonConsistency(t *testing.T) {
+	// Serve the non-status body at every path the probe may try (explicit
+	// status_url plus per-kind default paths) so the probe exhausts all
+	// candidates with parse failures instead of default-path 404s.
+	kinds := []string{protocol.WebSvcKindNginx, protocol.WebSvcKindApache, protocol.WebSvcKindPHPFPM, protocol.WebSvcKindTomcat}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>It works! not a status page</body></html>")
+	}))
+	t.Cleanup(srv.Close)
+	targets := make([]webSvcTarget, 0, len(kinds))
+	for i, k := range kinds {
+		targets = append(targets, webSvcTarget{
+			ID: fmt.Sprintf("nb%d", i), Kind: k, Name: k,
+			StatusURL: srv.URL + "/anything", Host: "127.0.0.1",
+		})
+	}
+	metrics := CollectWebSvcMetrics(context.Background(), targets, nil)
+	if len(metrics) != len(kinds) {
+		t.Fatalf("collected %d metrics, want %d", len(metrics), len(kinds))
+	}
+	for _, m := range metrics {
+		if m.StatusSource != "unavailable" {
+			t.Errorf("%s: expected unavailable source, got %q", m.ID, m.StatusSource)
+		}
+		if m.Status != "down" && m.Status != "partial" {
+			t.Errorf("%s: status = %q, want down/partial", m.ID, m.Status)
+		}
+		if !strings.Contains(m.UnavailableReason, webSvcReasonStatusEndpointDisabled) {
+			t.Errorf("%s (%s): non-status body must map to %s, got reason %q",
+				m.ID, m.Kind, webSvcReasonStatusEndpointDisabled, m.UnavailableReason)
+		}
+	}
+}
+
+// TestWebSvcTomcatReasonClassification verifies Tomcat classifies by the actual
+// HTTP error: 401/403 -> credentials_required even without configured creds;
+// 404 -> not_accessible; refused/unreachable -> not_accessible; non-status 200
+// -> not_enabled.
+func TestWebSvcTomcatReasonClassification(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		creds    bool
+		want     string
+		notWanted string
+	}{
+		{"401-no-creds", 401, "", false, webSvcReasonCredentialsRequired, ""},
+		{"403-with-creds", 403, "denied", true, webSvcReasonCredentialsRequired, ""},
+		{"404-with-creds", 404, "not found", true, webSvcReasonStatusEndpointNoAccess, webSvcReasonCredentialsRequired},
+		{"200-nonstatus", 200, "<html>login</html>", true, webSvcReasonStatusEndpointDisabled, webSvcReasonCredentialsRequired},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status := c.status
+			body := c.body
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if status != 200 {
+					http.Error(w, body, status)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html")
+				io.WriteString(w, body)
+			}))
+			defer srv.Close()
+			tgt := webSvcTarget{ID: "tc-" + c.name, Kind: protocol.WebSvcKindTomcat, Name: "tomcat", StatusURL: srv.URL + "/manager/status"}
+			if c.creds {
+				tgt.Username, tgt.Password = "admin", "secret"
+			}
+			metrics := CollectWebSvcMetrics(context.Background(), []webSvcTarget{tgt}, nil)
+			m := metrics[0]
+			if !strings.Contains(m.UnavailableReason, c.want) {
+				t.Errorf("%s: reason %q must contain %q", c.name, m.UnavailableReason, c.want)
+			}
+			if c.notWanted != "" && strings.Contains(m.UnavailableReason, c.notWanted) && c.want != c.notWanted {
+				t.Errorf("%s: reason %q must not contain %q", c.name, m.UnavailableReason, c.notWanted)
+			}
+		})
+	}
+
+	// Connection refused / unreachable -> not_accessible (never credentials).
+	tgt := webSvcTarget{ID: "tc-refused", Kind: protocol.WebSvcKindTomcat, Name: "tomcat",
+		StatusURL: "http://127.0.0.1:1/manager/status"}
+	metrics := CollectWebSvcMetrics(context.Background(), []webSvcTarget{tgt}, nil)
+	m := metrics[0]
+	if !strings.Contains(m.UnavailableReason, webSvcReasonStatusEndpointNoAccess) ||
+		strings.Contains(m.UnavailableReason, webSvcReasonCredentialsRequired) {
+		t.Errorf("refused connection reason wrong: %q", m.UnavailableReason)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R3: handleWebSvcMetrics ctx cancellation
+// ---------------------------------------------------------------------------
+
+// TestHandleWebSvcMetricsRespectsCtx verifies the metrics handler honors a
+// canceled ctx: canceled sub-probes fail fast and the handler returns OK with
+// honest per-target reasons (never fabricated data, never a hang).
+func TestHandleWebSvcMetricsRespectsCtx(t *testing.T) {
+	handler, ok := lookupCommand(protocol.ActionWebSvcMetrics)
+	if !ok {
+		t.Fatal("webservices_metrics handler not registered")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := protocol.CommandRequest{
+		Action: protocol.ActionWebSvcMetrics,
+		Params: map[string]any{"targets": []any{
+			map[string]any{"id": "cx1", "kind": "nginx", "name": "nginx", "status_url": "http://127.0.0.1:1/nginx_status"},
+			map[string]any{"id": "cx2", "kind": "tomcat", "name": "tomcat", "status_url": "http://127.0.0.1:1/manager/status"},
+		}},
+	}
+	done := make(chan struct{})
+	var resp protocol.CommandResponse
+	go func() {
+		defer close(done)
+		resp = handler(ctx, req, nil)
+	}()
+	select {
+	case <-done:
+		if !resp.OK {
+			t.Fatalf("canceled-ctx metrics should degrade OK, got %+v", resp)
+		}
+		list, _ := resp.Data["metrics"].([]protocol.WebSvcMetric)
+		if len(list) != 2 {
+			t.Fatalf("expected 2 metrics, got %d", len(list))
+		}
+		for _, m := range list {
+			if m.UnavailableReason == "" {
+				t.Errorf("metric %s missing reason under canceled ctx", m.ID)
+			}
+			if m.RequestsTotal != 0 || m.RequestsPerSec != 0 {
+				t.Errorf("metric %s fabricated data under canceled ctx: %+v", m.ID, m)
+			}
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("metrics handler did not respect canceled ctx within 10s")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R3: MySQL partial-collection degradation
+// ---------------------------------------------------------------------------
+
+// TestWebSvcEnrichMySQLExtendedPartialReasons verifies that when `mysqladmin
+// status` succeeds but the extended-status / max_connections sub-probes fail,
+// Status downgrades to "partial" with a concrete reason replacing any stale
+// process_probe reason. The sub-probe failures are injected via a fake
+// mysqladmin script in PATH.
+func TestWebSvcEnrichMySQLExtendedPartialReasons(t *testing.T) {
+	if _, err := exec.LookPath("mysqladmin"); err == nil {
+		t.Skip("real mysqladmin present on PATH; injection test requires absence")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "mysqladmin")
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  status) echo \"Uptime: 10  Threads: 1 (0 running)  Questions: 9  Slow queries: 0  Opens: 1\" ;;\n" +
+		"  *) echo \"mysqladmin: connect to server failed\" >&2; echo \"ERROR 2002 (HY000): Can't connect to server\" >&2; exit 1 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	env := append(os.Environ(), "MYSQL_PWD=secret")
+	m := protocol.WebSvcMetric{ID: "my", Kind: protocol.WebSvcKindMySQL, Name: "mysql",
+		Status: "partial", StatusSource: "mysql_status",
+		UnavailableReason: webSvcReasonProcessProbeFailed} // stale reason must be replaced
+	base := webSvcProcessBaseResult{OpenFds: -1, ActiveConns: -1}
+
+	got := webSvcEnrichMySQLExtended(context.Background(), env, bin, "127.0.0.1", 3306,
+		webSvcTarget{Username: "root"}, m, true)
+	if got.Status != "partial" {
+		t.Errorf("status = %q, want partial when sub-probes fail", got.Status)
+	}
+	if got.StatusSource != "mysql_status" {
+		t.Errorf("status_source = %q, want single mysql_status", got.StatusSource)
+	}
+	if strings.Contains(got.UnavailableReason, webSvcReasonProcessProbeFailed) {
+		t.Errorf("stale process_probe reason must be replaced, got %q", got.UnavailableReason)
+	}
+	if !strings.Contains(got.UnavailableReason, webSvcReasonServiceUnreachable) {
+		t.Errorf("expected concrete service_unreachable reason, got %q", got.UnavailableReason)
+	}
+	// This unit feeds the enrich step directly; status-derived fields (Questions
+	// etc.) are owned by the caller of webSvcEnrichMySQLExtended, so only the
+	// partial-degradation contract is asserted here.
+	_ = base
+}
+
+// TestParseApacheModStatusSSCombined covers the "SS=busy|idle" combined branch.
+func TestParseApacheModStatusSSCombined(t *testing.T) {
+	st := ParseApacheModStatus("SS=7|13\n")
+	if !st.Found || st.BusyWorkers != 7 || st.IdleWorkers != 13 {
+		t.Errorf("SS combined branch wrong: %+v", st)
+	}
+	// Malformed SS must not fabricate worker counts.
+	st2 := ParseApacheModStatus("SS=garbage\n")
+	if st2.BusyWorkers != 0 || st2.IdleWorkers != 0 {
+		t.Errorf("malformed SS must not fabricate workers: %+v", st2)
 	}
 }

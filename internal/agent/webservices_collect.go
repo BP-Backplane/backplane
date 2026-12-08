@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,6 +36,7 @@ const (
 	webSvcReasonClientUnavailable     = "mysql_client_unavailable"
 	webSvcReasonProcessProbeFailed    = "process_probe_unavailable"
 	webSvcReasonFastCGIUnavailable    = "fastcgi_status_unavailable"
+	webSvcReasonMySQLPartial         = "mysql_status_partial"
 )
 
 // CollectWebSvcMetrics probes each configured target and returns one metric
@@ -156,14 +158,28 @@ func webSvcHTTPGet(ctx context.Context, url, username, password string, timeout 
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// Transport failure (refused/timeout/DNS): classify as not-accessible.
+		return nil, fmt.Errorf("%w: %s", errWebSvcUnreachable, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status endpoint returned HTTP %d", resp.StatusCode)
+		// HTTP-layer rejection: 401/403 -> credentials_required, else not-accessible.
+		return nil, fmt.Errorf("%w: status endpoint %s returned HTTP %d", errWebSvcHTTPErr, url, resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 }
+
+// Classification sentinels for probe errors. Using wrapped sentinel errors
+// (instead of string-prefix matching) keeps reason classification robust
+// across all probe kinds.
+var (
+	// errWebSvcUnreachable marks connection/transport failures.
+	errWebSvcUnreachable = errors.New("web service status endpoint unreachable")
+	// errWebSvcHTTPErr marks non-200 HTTP responses.
+	errWebSvcHTTPErr = errors.New("web service status endpoint HTTP error")
+	// errWebSvcStatusParse marks HTTP-200 responses whose body is not a status page.
+	errWebSvcStatusParse = errors.New("web service status body not parseable")
+)
 
 func basicAuth(user, pass string) string {
 	return base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
@@ -183,7 +199,7 @@ func webSvcProbeFirstStatus[T any](ctx context.Context, t webSvcTarget, parse fu
 		if v, ok := parse(string(body)); ok {
 			return v, nil
 		}
-		lastErr = fmt.Errorf("status endpoint %s did not return %s data", u, t.Kind)
+		lastErr = fmt.Errorf("%w: status endpoint %s did not return %s data", errWebSvcStatusParse, u, t.Kind)
 	}
 	return zero, lastErr
 }
@@ -460,7 +476,9 @@ func webSvcProbeMySQL(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetr
 				m.ActiveConns = st.ThreadsConnected
 			}
 			// 2. extended-status + max_connections for usage/hit-rate metrics.
-			m = webSvcEnrichMySQLExtended(ctx, env, bin, host, port, t, m, st)
+			// Failures here downgrade to partial with an explicit reason —
+			// never silently swallowed.
+			m = webSvcEnrichMySQLExtended(ctx, env, bin, host, port, t, m, credsProvided)
 			return m
 		}
 	}
@@ -471,18 +489,27 @@ func webSvcProbeMySQL(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetr
 		return *markUnavailable(&m, webSvcMySQLErrReason(err2, credsProvided), base)
 	}
 	ext := ParseMySQLExtendedStatus(out2)
-	if maxOut, err3 := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "-e", "SHOW VARIABLES LIKE 'max_connections';"); err3 == nil {
+	varsReason := ""
+	maxOut, err3 := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "-e", "SHOW VARIABLES LIKE 'max_connections';")
+	if err3 == nil {
 		if n, ok := ParseMySQLMaxConnections(maxOut); ok {
 			ext.MaxConnections = n
 			ext.HasMaxConnections = true
+		} else {
+			varsReason = webSvcReasonMySQLPartial
 		}
+	} else {
+		varsReason = webSvcMySQLErrReason(err3, credsProvided)
 	}
 	if !ext.Found {
-		return *markUnavailable(&m, webSvcMySQLErrReason(nil, credsProvided), base)
+		// Connected but nothing parseable: fixed partial reason, and drop any
+		// stale/misleading base-probe reason from the final metric.
+		m.UnavailableReason = webSvcReasonMySQLPartial
+		return *markUnavailable(&m, webSvcReasonMySQLPartial, base)
 	}
 	m.StatusSource = "mysql_status"
 	m.Status = "partial"
-	m.UnavailableReason = ""
+	m.UnavailableReason = varsReason
 	m.RequestsTotal = ext.Questions
 	m.SlowQueries = ext.SlowQueries
 	m.ThreadsRunning = ext.ThreadsRunning
@@ -494,28 +521,47 @@ func webSvcProbeMySQL(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetr
 	return m
 }
 
-func webSvcEnrichMySQLExtended(ctx context.Context, env []string, bin, host string, port int, t webSvcTarget, m protocol.WebSvcMetric, st mysqlStatus) protocol.WebSvcMetric {
+// webSvcEnrichMySQLExtended adds extended-status / max_connections derived
+// metrics on top of a successful `mysqladmin status`. Any sub-probe failure
+// downgrades Status to "partial" and records the concrete reason (replacing
+// any stale reason such as process_probe_unavailable) — never silent.
+func webSvcEnrichMySQLExtended(ctx context.Context, env []string, bin, host string, port int, t webSvcTarget, m protocol.WebSvcMetric, credsProvided bool) protocol.WebSvcMetric {
+	var reasons []string
+
 	extOut, err := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "extended-status")
 	if err != nil {
-		return m
-	}
-	ext := ParseMySQLExtendedStatus(extOut)
-	if ext.Found {
-		m.ThreadsRunning = ext.ThreadsRunning
-		m.SlowQueries = ext.SlowQueries
-	}
-	if vout, verr := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "-e", "SHOW VARIABLES LIKE 'max_connections';"); verr == nil {
-		if n, ok := ParseMySQLMaxConnections(vout); ok {
-			m.MaxConnections = n
+		reasons = append(reasons, webSvcMySQLErrReason(err, credsProvided))
+	} else {
+		ext := ParseMySQLExtendedStatus(extOut)
+		if ext.Found {
+			m.ThreadsRunning = ext.ThreadsRunning
+			m.SlowQueries = ext.SlowQueries
+			if pct, ok := MysqlBufferPoolHitPct(ext.InnodbReadRequests, ext.InnodbReads); ok {
+				m.BufferPoolHitPct = pct
+			}
+		} else {
+			reasons = append(reasons, webSvcReasonMySQLPartial)
 		}
 	}
-	if m.MaxConnections > 0 {
+
+	vout, verr := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "-e", "SHOW VARIABLES LIKE 'max_connections';")
+	if verr != nil {
+		reasons = append(reasons, webSvcMySQLErrReason(verr, credsProvided))
+	} else if n, ok := ParseMySQLMaxConnections(vout); ok {
+		m.MaxConnections = n
+	} else {
+		reasons = append(reasons, webSvcReasonMySQLPartial)
+	}
+
+	if m.MaxConnections > 0 && m.ActiveConns > 0 {
 		if pct, ok := MysqlConnectionUsagePct(m.ActiveConns, m.MaxConnections); ok {
 			m.ConnectionUsagePct = pct
 		}
 	}
-	if pct, ok := MysqlBufferPoolHitPct(ext.InnodbReadRequests, ext.InnodbReads); ok {
-		m.BufferPoolHitPct = pct
+
+	if len(reasons) > 0 {
+		m.Status = "partial"
+		m.UnavailableReason = strings.Join(reasons, ";")
 	}
 	return m
 }
@@ -548,6 +594,15 @@ func webSvcRunMySQLAdmin(ctx context.Context, env []string, bin, host string, po
 	cmd := exec.CommandContext(qctx, bin, args...)
 	cmd.Env = env
 	out, err := cmd.Output()
+	if err != nil {
+		// Surface the client's stderr in the error text so error classifiers
+		// (webSvcMySQLErrReason) can distinguish auth failure (ERROR 1045),
+		// unreachable service (ERROR 2002), etc. from plain exits.
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+		}
+	}
 	return string(out), err
 }
 
@@ -590,9 +645,8 @@ func applyMySQLDerived(m *protocol.WebSvcMetric, ext mysqlStatus) protocol.WebSv
 func webSvcProbeTomcat(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetric, base webSvcProcessBaseResult) protocol.WebSvcMetric {
 	st, err := webSvcProbeFirstStatus(ctx, t, ParseTomcatManagerStatusXML)
 	if err != nil {
-		if t.Username == "" || t.Password == "" {
-			return *markUnavailable(&m, webSvcReasonCredentialsRequired, base)
-		}
+		// Classify by the actual error only: credentials_required is reserved
+		// for explicit 401/403 responses, never inferred from empty credentials.
 		return *markUnavailable(&m, classifyHTTPErr(err), base)
 	}
 	m.StatusSource = "tomcat_manager"
@@ -618,12 +672,49 @@ func webSvcProbeTomcat(ctx context.Context, t webSvcTarget, m protocol.WebSvcMet
 // Minimal FastCGI client (stdlib only) for php-fpm STATUS over unix socket
 // ---------------------------------------------------------------------------
 
-// classifyHTTPErr maps a probe error to an unavailable reason.
+// classifyHTTPErr maps a probe error to an honest unavailable reason based on
+// the *actual* failure, never on credential-presence heuristics:
+//   - HTTP 401/403      -> credentials_required (endpoint exists but is gated)
+//   - HTTP 404/other non-200 / transport errors -> status_endpoint_not_accessible
+//   - HTTP 200 but body is not a status page (parse failure) or no endpoint
+//     configured -> status_endpoint_not_enabled
+// All kinds sharing this classifier (nginx/apache/tomcat) report the same
+// reason for the same scenario.
 func classifyHTTPErr(err error) string {
-	if strings.HasPrefix(err.Error(), "status endpoint returned HTTP ") {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, errWebSvcUnreachable) {
+		// Connection refused / timeout / DNS failure: endpoint not accessible.
 		return webSvcReasonStatusEndpointNoAccess
 	}
+	if errors.Is(err, errWebSvcHTTPErr) {
+		if code := webSvcHTTPStatusCode(err.Error()); code == 401 || code == 403 {
+			return webSvcReasonCredentialsRequired
+		}
+		return webSvcReasonStatusEndpointNoAccess
+	}
+	// HTTP 200 with a non-status body (parse failure) or no endpoint configured:
+	// the endpoint exists but is not enabled for status output.
 	return webSvcReasonStatusEndpointDisabled
+}
+
+// webSvcHTTPStatusCode extracts the HTTP status code from an errWebSvcHTTPErr
+// error message; 0 when absent.
+func webSvcHTTPStatusCode(msg string) int {
+	idx := strings.Index(msg, "returned HTTP ")
+	if idx < 0 {
+		return 0
+	}
+	rest := msg[idx+len("returned HTTP "):]
+	if end := strings.IndexByte(rest, ' '); end > 0 {
+		rest = rest[:end]
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(rest))
+	if err != nil {
+		return 0
+	}
+	return code
 }
 
 // FastCGI record types.
