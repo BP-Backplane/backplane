@@ -84,6 +84,9 @@ func (s *Server) handleUpsertWebSvcTarget(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "请填写目标名称")
 		return
 	}
+	// 端口校验：越界（含负值）一律 400。注意 protocol.WebSvcTargetConfig.Port 带
+	// omitempty，显式传 0/-1 会被 JSON 编码省略、解码后落到零值，与「不填」不可区分，
+	// 故 0 仍按「未配置」放行（维持既有行为，避免破坏前端可选端口语义）。
 	if cfg.Port != 0 && (cfg.Port < 0 || cfg.Port > 65535) {
 		writeJSONError(w, http.StatusBadRequest, "端口需在 1-65535 之间（不填请留空）")
 		return
@@ -128,7 +131,7 @@ func (s *Server) handleDeleteWebSvcTarget(w http.ResponseWriter, r *http.Request
 type webSvcMetricsPayload struct {
 	Discoveries     []protocol.WebSvcDiscovery `json:"discoveries"`
 	Metrics         []protocol.WebSvcMetric    `json:"metrics"`
-	CollectedAtUnix int64                     `json:"collected_at_unix"`
+	CollectedAtUnix int64                      `json:"collected_at_unix"`
 }
 
 // handleWebSvcMetrics 经节点 Agent 下发自动发现 + 指标采集（注入节点已启用目标的真实凭据）。
@@ -147,7 +150,8 @@ func (s *Server) handleWebSvcMetrics(w http.ResponseWriter, r *http.Request) {
 
 	payload, err := s.collectWebSvcMetrics(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		// 红线：502 回显前必须按该节点已存凭据脱敏，杜绝 Agent 错误泄露明文凭据。
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": s.redactErr(id, err)})
 		return
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -155,6 +159,8 @@ func (s *Server) handleWebSvcMetrics(w http.ResponseWriter, r *http.Request) {
 
 // collectWebSvcMetrics 下发 ActionWebSvcDiscover 与 ActionWebSvcMetrics 并解析响应。
 // 两个动作相互独立：单个失败仅记录降级，不影响另一侧结果；双双失败返回整体错误。
+// 注：Agent 错误仅在此处记录为降级信息（不对外回显），若双侧失败其 msg 会在
+// handleWebSvcMetrics 的 502 回显前经 s.redactErr 统一脱敏。
 func (s *Server) collectWebSvcMetrics(ctx context.Context, nodeID string) (webSvcMetricsPayload, error) {
 	targets := s.wsTargets.enabledByNode(nodeID)
 
@@ -206,6 +212,13 @@ func (s *Server) collectWebSvcMetrics(ctx context.Context, nodeID string) (webSv
 }
 
 // webSvcCollectError 包装聚合采集的整体失败信息（保持中文清晰错误）。
+// SetPerfCacheTTLForTest 供单测注入缩短诊断缓存 TTL（仅限测试，生产勿用）。
+func (s *Server) SetPerfCacheTTLForTest(d time.Duration) {
+	s.perfMu.Lock()
+	s.perfCacheTTL = d
+	s.perfMu.Unlock()
+}
+
 type webSvcCollectError struct{ msg string }
 
 func (e *webSvcCollectError) Error() string { return e.msg }
@@ -256,12 +269,14 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "1"
 	s.perfMu.Lock()
 	cached, hasCached := s.perfCache[id]
+	cacheFresh := false
 	if !refresh && hasCached {
+		cacheFresh = time.Since(time.Unix(cached.AnalyzedAtUnix, 0)) < s.perfCacheTTL
+	}
+	if cacheFresh {
 		s.perfMu.Unlock()
-		if time.Since(time.Unix(cached.AnalyzedAtUnix, 0)) < perfAnalysisRefreshTTL {
-			writeJSON(w, http.StatusOK, cached)
-			return
-		}
+		writeJSON(w, http.StatusOK, cached)
+		return
 	}
 	// 防重入：已有采集在进行时，新请求等待其完成后直接复用结果（避免并发重复下发 30s 指令）。
 	inFlight := s.perfFlight[id]
@@ -291,11 +306,16 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	s.perfFlight[id] = task
 	s.perfMu.Unlock()
 
-	rep := s.runPerfAnalysis(r.Context(), id, online)
-	if rep != nil {
+	rep := s.runPerfAnalysis(r.Context(), id, online, hasCached, true)
+	if rep != nil && online && rep.Snapshot != nil {
+		// 红线：仅在线且拿到真实快照时才覆写缓存；离线（哪怕旧缓存已过 TTL）绝不用
+		// 离线降级报告覆盖已有缓存，避免前端丢失最后一次有效诊断结果。
 		s.perfMu.Lock()
 		s.perfCache[id] = rep
 		s.perfMu.Unlock()
+	} else if rep != nil && !online {
+		// 离线降级报告附加离线提示后原样返回，但不写入缓存。
+		rep.Warnings = append(rep.Warnings, "节点当前离线，本报告为离线降级输出，未覆盖已有诊断缓存")
 	}
 	task.done <- rep
 	s.perfMu.Lock()
