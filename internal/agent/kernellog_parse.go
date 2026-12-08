@@ -196,7 +196,8 @@ func ParseJournalKernelOutput(raw string, limit int) []protocol.DmesgEntry {
 					ts = t
 					rest = strings.TrimSpace(rest[c+1:])
 					// Skip the optional hostname field (short-iso emits it by default).
-					if c2 := strings.IndexByte(rest, ' '); c2 > 0 {
+					// c2 >= 0: a space at index 0 means rest is empty after TrimSpace.
+					if c2 := strings.IndexByte(rest, ' '); c2 >= 0 {
 						rest = strings.TrimSpace(rest[c2+1:])
 					}
 				}

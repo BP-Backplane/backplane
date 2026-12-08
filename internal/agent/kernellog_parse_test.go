@@ -1,6 +1,12 @@
 package agent
 
-import "testing"
+import (
+	"sort"
+	"strings"
+	"testing"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
 
 // --- macOS `log show --style ndjson` parsing ---
 
@@ -201,5 +207,100 @@ func TestSliceDmesgAfterAnchorCrossPlatform(t *testing.T) {
 	jDelta, jMatched := SliceDmesgAfterAnchor(jEntries, jEntries[0].Level, jEntries[0].Time, jEntries[0].Message)
 	if !jMatched || len(jDelta) != 1 || jDelta[0].Message != "disk error" {
 		t.Fatalf("journal anchor slicing failed: matched=%v delta=%+v", jMatched, jDelta)
+	}
+}
+
+// TestParseDarwinLogNDJSONOldestFirst pins the ordering contract: `log show --style ndjson`
+// emits oldest-first and the parser must preserve it, so the tail is always the newest
+// (SliceDmesgAfterAnchor, limit slicing and dmesg_errors tail all rely on this).
+func TestParseDarwinLogNDJSONOldestFirst(t *testing.T) {
+	raw := `{"timestamp":"2026-07-01T10:22:35.000000+0800","messageType":"Fault","subsystem":"k","eventMessage":"newest"}` + "\n" +
+		`{"timestamp":"2026-07-01T10:22:33.000000+0800","messageType":"Default","subsystem":"k","eventMessage":"oldest"}` + "\n" +
+		`{"timestamp":"2026-07-01T10:22:34.000000+0800","messageType":"Error","subsystem":"k","eventMessage":"middle"}` + "\n"
+
+	entries := ParseDarwinLogNDJSON(raw, 0)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(entries))
+	}
+	// Order is preserved as emitted (oldest-first); a stable timestamp sort (as the
+	// darwin handler applies) must yield ascending time with newest at the tail.
+	if entries[0].Message != "newest" || entries[1].Message != "oldest" || entries[2].Message != "middle" {
+		t.Fatalf("parser must preserve emitted order, got %+v", entries)
+	}
+	sorted := append([]protocol.DmesgEntry(nil), entries...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		ti, tj := sorted[i].Time, sorted[j].Time
+		if ti == "" || tj == "" {
+			return false
+		}
+		return ti < tj
+	})
+	if sorted[0].Message != "oldest" || sorted[1].Message != "middle" || sorted[2].Message != "newest" {
+		t.Fatalf("stable sort must yield oldest-first with newest at tail, got %+v", sorted)
+	}
+	// Tail = newest: limit keeps the last N (newest) and anchor slicing works on sorted order.
+	limited := ParseDarwinLogNDJSON(strings.Join([]string{
+		`{"timestamp":"2026-07-01T10:22:33.000000+0800","messageType":"Default","subsystem":"k","eventMessage":"oldest"}`,
+		`{"timestamp":"2026-07-01T10:22:34.000000+0800","messageType":"Error","subsystem":"k","eventMessage":"middle"}`,
+		`{"timestamp":"2026-07-01T10:22:35.000000+0800","messageType":"Fault","subsystem":"k","eventMessage":"newest"}`,
+	}, "\n"), 2)
+	if len(limited) != 2 || limited[0].Message != "middle" || limited[1].Message != "newest" {
+		t.Fatalf("limit must keep the newest trailing entries, got %+v", limited)
+	}
+	delta, matched := SliceDmesgAfterAnchor(sorted, sorted[0].Level, sorted[0].Time, sorted[0].Message)
+	if !matched || len(delta) != 2 || delta[0].Message != "middle" || delta[1].Message != "newest" {
+		t.Fatalf("anchor delta after oldest must be the two newest, got matched=%v delta=%+v", matched, delta)
+	}
+}
+
+// TestParseWindowsKernelEventsJSONLocalizedLevel pins the real PowerShell script
+// output shape: zh-CN LevelDisplayName（错误/警告/信息/严重）is not in the English
+// map, so the explicit numeric Level must decide crit/err/warn/info.
+func TestParseWindowsKernelEventsJSONLocalizedLevel(t *testing.T) {
+	raw := `$ErrorActionPreference = 'Stop'; 的说明行不是 JSON
+` +
+		`{"TimeCreated":"2026-07-01T18:22:33.1234567+08:00","Level":1,"LevelDisplayName":"严重","ProviderName":"WHEA-Logger","Id":17,"Message":"硬件错误"}` + "\n" +
+		`{"TimeCreated":"2026-07-01T18:23:00.0000000+08:00","Level":2,"LevelDisplayName":"错误","ProviderName":"disk","Id":7,"Message":"坏块"}` + "\n" +
+		`{"TimeCreated":"2026-07-01T18:24:00.0000000+08:00","Level":3,"LevelDisplayName":"警告","ProviderName":"Ntfs","Id":98,"Message":"缓存写入失败"}` + "\n" +
+		`{"TimeCreated":"2026-07-01T18:25:00.0000000+08:00","Level":4,"LevelDisplayName":"信息","ProviderName":"Tcpip","Id":4226,"Message":"正常"}`
+
+	entries := ParseWindowsKernelEventsJSON(raw, 0)
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries (preamble skipped), got %d: %+v", len(entries), entries)
+	}
+	wantLevels := []string{"crit", "err", "warn", "info"}
+	for i, want := range wantLevels {
+		if entries[i].Level != want {
+			t.Fatalf("entry %d level = %q, want %q (localized display name must fall back to numeric Level): %+v", i, entries[i].Level, want, entries[i])
+		}
+		if entries[i].Source != klogSourceWindowsEvt || entries[i].Facility == "" {
+			t.Fatalf("entry %d missing source/facility: %+v", i, entries[i])
+		}
+	}
+	// .NET 'o' round-trip format with +08:00 offset must normalize to RFC3339.
+	if entries[0].Time != "2026-07-01T18:22:33.1234567+08:00" && !strings.HasPrefix(entries[0].Time, "2026-07-01T18:22:33") {
+		t.Fatalf("unexpected normalized time: %q", entries[0].Time)
+	}
+	// English display names still map directly.
+	enRaw := `[{"TimeCreated":"2026-07-01T10:22:33Z","Level":1,"LevelDisplayName":"Critical","ProviderName":"WHEA-Logger","Id":17,"Message":"hw"},{"TimeCreated":"2026-07-01T10:23:00Z","Level":3,"LevelDisplayName":"Warning","ProviderName":"ACPI","Id":1,"Message":"warn"}]`
+	en := ParseWindowsKernelEventsJSON(enRaw, 0)
+	if len(en) != 2 || en[0].Level != "crit" || en[1].Level != "warn" {
+		t.Fatalf("unexpected english level mapping: %+v", en)
+	}
+}
+
+// TestParseJournalKernelOutputNoHost pins lines without a hostname field (some
+// journalctl configurations) so the optional-host skip does not eat the message.
+func TestParseJournalKernelOutputNoHost(t *testing.T) {
+	raw := "2026-07-01T10:22:33+08:00 kernel: boot ok\n2026-07-01T10:22:34+08:00 kernel: disk error\n"
+	entries := ParseJournalKernelOutput(raw, 0)
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Message != "boot ok" || entries[0].Time != "2026-07-01 10:22:33" {
+		t.Fatalf("hostless line must keep its message: %+v", entries[0])
+	}
+	if entries[1].Message != "disk error" {
+		t.Fatalf("unexpected second hostless entry: %+v", entries[1])
 	}
 }

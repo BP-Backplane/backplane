@@ -19,6 +19,7 @@ func init() {
 	registerCommand("dmesg_logs", handleDmesgLogsWindows)
 	registerCommand("dmesg_errors", handleDmesgErrorsWindows)
 	registerTimeout("dmesg_logs", 30*time.Second)
+	registerTimeout("dmesg_errors", 30*time.Second)
 }
 
 // windowsKernelEventFilter matches Microsoft-Windows-Kernel-* providers plus the
@@ -29,11 +30,14 @@ const windowsKernelEventFilter = `@{ LogName = 'System'; ProviderName = @('Micro
 // buildWindowsKernelLogScript builds a PowerShell script that fetches the most
 // recent kernel/system events (oldest-first) and prints them as ConvertTo-Json
 // objects. -MaxEvents 500 bounds runtime so the agent cannot hang on huge logs.
+// Level is emitted as an explicit [int] alongside LevelDisplayName: on localized
+// Windows (e.g. zh-CN) LevelDisplayName is 「错误/警告/信息」, so the numeric
+// Level is what guarantees stable crit/err/warn mapping in the Go parser.
 func buildWindowsKernelLogScript(filter string) string {
 	prefix := `$ErrorActionPreference = 'Stop'; `
 	mid := ` -MaxEvents 500 -ErrorAction SilentlyContinue | Sort-Object TimeCreated; `
 	suffix := "foreach ($e in $ev) { " +
-		"$o = [ordered]@{ TimeCreated = $e.TimeCreated.ToString('o'); LevelDisplayName = $e.LevelDisplayName; " +
+		"$o = [ordered]@{ TimeCreated = $e.TimeCreated.ToString('o'); Level = [int]$e.Level; LevelDisplayName = $e.LevelDisplayName; " +
 		"ProviderName = $e.ProviderName; Id = $e.Id; Message = $e.Message }; " +
 		"$o | ConvertTo-Json -Compress }; "
 	return prefix + "$ev = Get-WinEvent -FilterHashtable " + filter + mid + suffix

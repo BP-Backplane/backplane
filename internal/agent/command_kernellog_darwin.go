@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,13 +19,16 @@ func init() {
 	registerCommand("dmesg_logs", handleDmesgLogsDarwin)
 	registerCommand("dmesg_errors", handleDmesgErrorsDarwin)
 	registerTimeout("dmesg_logs", 30*time.Second)
+	registerTimeout("dmesg_errors", 30*time.Second)
 }
 
 const darwinKernelPredicate = `processID == 0 OR senderImagePath CONTAINS "kernel"`
 
-// collectDarwinKernelLog runs `log show` with the kernel predicate. Entries are
-// returned newest-first by `log show`, so they are reversed into chronological
-// order before returning (anchor slicing expects chronological order).
+// collectDarwinKernelLog runs `log show` with the kernel predicate. `log show
+// --style ndjson` emits records oldest-first, and ParseDarwinLogNDJSON preserves
+// that order; a stable sort by the normalized timestamp is applied defensively so
+// the tail is always the newest (required by SliceDmesgAfterAnchor, limit slicing
+// and the dmesg_errors "latest 80" tail).
 func collectDarwinKernelLog(ctx context.Context, predicate string) ([]protocol.DmesgEntry, error) {
 	args := []string{"show", "--last", "24h", "--style", "ndjson"}
 	if predicate != "" {
@@ -35,9 +39,14 @@ func collectDarwinKernelLog(ctx context.Context, predicate string) ([]protocol.D
 		return nil, err
 	}
 	entries := ParseDarwinLogNDJSON(string(out), 0)
-	for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
-		entries[i], entries[j] = entries[j], entries[i]
-	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		ti, tj := entries[i].Time, entries[j].Time
+		if ti == "" || tj == "" {
+			// Entries without a usable timestamp keep their original relative position.
+			return false
+		}
+		return ti < tj
+	})
 	return entries, nil
 }
 
@@ -89,7 +98,8 @@ func handleDmesgLogsDarwin(ctx context.Context, req protocol.CommandRequest, _ *
 
 func handleDmesgErrorsDarwin(ctx context.Context, _ protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
 	// dmesg_errors has no priority field on macOS; return the most recent
-	// error-and-above kernel log entries parsed from `log show`.
+	// error-and-above kernel log entries parsed from `log show`. Entries arrive
+	// oldest-first, so the tail slice below keeps the newest 80.
 	entries, err := collectDarwinKernelLog(ctx, darwinKernelPredicate)
 	if err != nil {
 		var dmErr error
