@@ -7,8 +7,6 @@ import (
 	"flag"
 	"log"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"git.itouc.cn/Backplane/backplane/internal/agent"
 )
@@ -18,16 +16,42 @@ var version = "0.1.0-dev"
 func main() {
 	masterURL := flag.String("master", "http://127.0.0.1:8080", "Master control plane URL")
 	token := flag.String("token", "", "Enrollment token for initial registration")
-	stateDir := flag.String("state-dir", "./data/agent", "Directory to persist node credentials")
+	stateDirFlag := flag.String("state-dir", "", "Directory to persist node credentials (default is platform specific)")
 	hbInterval := flag.Duration("heartbeat-interval", 0, "Override heartbeat interval (0 uses Master default)")
+	installService := flag.Bool("install-service", false, "Install bp-agent as a Windows service and exit")
+	uninstallService := flag.Bool("uninstall-service", false, "Remove the bp-agent Windows service and exit")
+	runService := flag.Bool("service", false, "Run attached to the Windows SCM control dispatcher (used by the service)")
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "[bp-agent] ", log.LstdFlags)
 
+	if *installService {
+		if err := installServiceWindows(installOptions{
+			masterURL:  *masterURL,
+			token:      *token,
+			stateDir:   *stateDirFlag,
+			hbInterval: *hbInterval,
+		}, logger); err != nil {
+			logger.Fatalf("install-service: %v", err)
+		}
+		return
+	}
+	if *uninstallService {
+		if err := uninstallServiceWindows(logger); err != nil {
+			logger.Fatalf("uninstall-service: %v", err)
+		}
+		return
+	}
+
+	stateDir := *stateDirFlag
+	if stateDir == "" {
+		stateDir = getStateDirDefault()
+	}
+
 	client, err := agent.NewClient(agent.Config{
 		MasterURL:         *masterURL,
 		EnrollToken:       *token,
-		StateDir:          *stateDir,
+		StateDir:          stateDir,
 		AgentVersion:      version,
 		HeartbeatInterval: *hbInterval,
 		Logger:            logger,
@@ -36,7 +60,8 @@ func main() {
 		logger.Fatalf("init agent: %v", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// On platforms without the service flag, setupContext only observes SIGINT/SIGTERM.
+	ctx, stop := setupContext(*runService, logger)
 	defer stop()
 
 	if err := client.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
