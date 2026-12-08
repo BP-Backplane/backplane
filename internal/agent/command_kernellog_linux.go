@@ -15,10 +15,33 @@ func init() {
 	registerCommand("dmesg_errors", handleDmesgErrors)
 }
 
+// journalKernelFallback runs `journalctl -k --no-pager -o short-iso` and returns
+// its parsed entries. Used when both dmesg modes fail (unprivileged agent,
+// restricted kmsg) or when journal-k priority filtering is requested.
+func journalKernelFallback(ctx context.Context) ([]byte, error) {
+	return runLogCommand(ctx, "journalctl", "-k", "--no-pager", "-o", "short-iso")
+}
+
 func handleDmesgErrors(ctx context.Context, _ protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
 	out, err := runLogCommand(ctx, "dmesg", "-T", "-l", "err,crit,alert,emerg")
-	if err != nil {
-		return protocol.CommandResponse{OK: false, Error: "读取内核日志失败: " + err.Error()}
+	if err == nil {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(lines) > 80 {
+			lines = lines[len(lines)-80:]
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: strings.Join(lines, "\n"),
+			Data:   map[string]any{"lines": len(lines), "source": klogSourceDmesg},
+		}
+	}
+	// Fallback: journal kernel ring with error-level priority filter.
+	out, jErr := runLogCommand(ctx, "journalctl", "-k", "-p", "err", "--no-pager", "-o", "short-iso")
+	if jErr != nil {
+		return protocol.CommandResponse{
+			OK:    false,
+			Error: fmt.Sprintf("读取内核日志失败: %v；回退 journalctl -k 也失败: %v", err, jErr),
+		}
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) > 80 {
@@ -27,7 +50,7 @@ func handleDmesgErrors(ctx context.Context, _ protocol.CommandRequest, _ *Comman
 	return protocol.CommandResponse{
 		OK:     true,
 		Output: strings.Join(lines, "\n"),
-		Data:   map[string]any{"lines": len(lines)},
+		Data:   map[string]any{"lines": len(lines), "source": klogSourceJournalK},
 	}
 }
 
@@ -45,10 +68,28 @@ func handleDmesgLogs(ctx context.Context, req protocol.CommandRequest, _ *Comman
 		var rawErr error
 		out, rawErr = runLogCommand(ctx, "dmesg", "-r")
 		if rawErr != nil {
-			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v；回退 dmesg -r 也失败: %v", err, rawErr)}
+			// Last resort: journal kernel ring (short-iso), parsed by its own parser.
+			var jOut []byte
+			jOut, rawErr = journalKernelFallback(ctx)
+			if rawErr != nil {
+				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v；回退 dmesg -r / journalctl -k 也失败: %v", err, rawErr)}
+			}
+			return respondKernelLog(ctx, req, ParseJournalKernelOutput(string(jOut), limit))
 		}
 	}
 	entries := ParseDmesgOutput(string(out), decoded, limit)
+	return respondKernelLog(ctx, req, entries)
+}
+
+// respondKernelLog tags untagged dmesg entries with Source "dmesg" and applies
+// the shared incremental tail_anchor slicing (works across all sources because
+// timestamps are normalized to a sortable form).
+func respondKernelLog(_ context.Context, req protocol.CommandRequest, entries []protocol.DmesgEntry) protocol.CommandResponse {
+	for i := range entries {
+		if entries[i].Source == "" {
+			entries[i].Source = klogSourceDmesg
+		}
+	}
 	incremental := false
 	if anchor, ok := req.Params["tail_anchor"].(map[string]any); ok {
 		aLvl, _ := anchor["level"].(string)
