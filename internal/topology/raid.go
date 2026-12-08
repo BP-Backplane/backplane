@@ -41,6 +41,9 @@ func CollectRAIDArrays() []protocol.RAIDArray {
 					arr = detailed
 				}
 			}
+			for i := range arr.Members {
+				enrichRAIDMemberFromSysfs(&arr.Members[i])
+			}
 			arrays = append(arrays, arr)
 		}
 	}

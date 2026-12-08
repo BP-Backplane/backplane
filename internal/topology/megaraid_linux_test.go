@@ -26,10 +26,15 @@ func TestDecodeMegaRAIDBuffers(t *testing.T) {
 	ldInfo[36] = 7 // drivesPerSpan
 	ldInfo[37] = 1 // spanDepth
 
-	pd1 := make([]byte, 272)
-	copy(pd1[12:44], "SEAGATE ST600MM0208\x00")
-	binary.LittleEndian.PutUint16(pd1[184:186], 0x0018) // Online
+	pd1 := make([]byte, 512)
+	copy(pd1[12:36], "SEAGATE ST600MM0208\x00")
+	copy(pd1[40:48], "W0M03206")
+	binary.LittleEndian.PutUint64(pd1[232:240], 1172123568) // ~558.91 GiB
+	binary.LittleEndian.PutUint16(pd1[184:186], 0x0018)     // Online
 	pd1[259] = 1
+	pd1[0x172] = 0  // HDD
+	pd1[0x191] = 2  // SAS
+	pd1[0x192] = 22 // 22 C
 
 	pd2 := make([]byte, 272)
 	copy(pd2[12:44], "SEAGATE ST600MM0208\x00")
@@ -59,6 +64,9 @@ func TestDecodeMegaRAIDBuffers(t *testing.T) {
 	}
 	if got.Members[0].Slot != "1" || got.Members[0].Device != "SEAGATE ST600MM0208" || got.Members[0].State != "Online" {
 		t.Fatalf("unexpected member 0: %+v", got.Members[0])
+	}
+	if got.Members[0].Serial != "W0M03206" || got.Members[0].Protocol != "SAS HDD" || got.Members[0].TempC != 22 || got.Members[0].SizeText != "558.91 GiB" {
+		t.Fatalf("unexpected member 0 rich fields: %+v", got.Members[0])
 	}
 	if got.Members[1].Slot != "7" || got.Members[1].State != "Hot Spare" {
 		t.Fatalf("unexpected member 1: %+v", got.Members[1])

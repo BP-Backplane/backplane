@@ -141,7 +141,22 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 		}
 		slot := pdi[259]
 		fwState := binary.LittleEndian.Uint16(pdi[184:186])
-		model := sanitizeASCII(pdi[12:44])
+		model := sanitizeASCII(pdi[12:36])
+		serial := sanitizeASCII(pdi[40:48])
+		rawSectors := binary.LittleEndian.Uint64(pdi[232:240])
+		sizeText := formatHumanBytes(rawSectors * 512)
+
+		var protoText string
+		var tempC int
+		if len(pdi) > 0x192 {
+			media := pdi[0x172]
+			intf := pdi[0x191]
+			protoText = megaRAIDProtocol(intf, media)
+			if t := int(pdi[0x192]); t >= 5 && t <= 120 {
+				tempC = t
+			}
+		}
+
 		stateLabel := megaRAIDPDState(fwState)
 		switch fwState {
 		case 0x0018: // Online
@@ -156,9 +171,14 @@ func DecodeMegaRAIDBuffers(ctrlBuf, ldListBuf []byte, ldInfos map[uint8][]byte, 
 			devLabel = fmt.Sprintf("PD Slot %d", slot)
 		}
 		members = append(members, protocol.RAIDMember{
-			Slot:   fmt.Sprintf("%d", slot),
-			Device: devLabel,
-			State:  stateLabel,
+			Slot:     fmt.Sprintf("%d", slot),
+			Device:   devLabel,
+			State:    stateLabel,
+			Model:    model,
+			Serial:   serial,
+			SizeText: sizeText,
+			Protocol: protoText,
+			TempC:    tempC,
 		})
 	}
 	sort.Slice(members, func(i, j int) bool {
@@ -301,6 +321,27 @@ func megaRAIDPDState(fwState uint16) string {
 	default:
 		return fmt.Sprintf("0x%04x", fwState)
 	}
+}
+
+func megaRAIDProtocol(intf, media byte) string {
+	bus := ""
+	switch intf {
+	case 1:
+		bus = "SCSI"
+	case 2:
+		bus = "SAS"
+	case 3:
+		bus = "SATA"
+	case 4:
+		bus = "FC"
+	case 7:
+		bus = "NVMe"
+	}
+	mediaLabel := "HDD"
+	if media == 1 {
+		mediaLabel = "SSD"
+	}
+	return strings.TrimSpace(bus + " " + mediaLabel)
 }
 
 func sanitizeASCII(b []byte) string {

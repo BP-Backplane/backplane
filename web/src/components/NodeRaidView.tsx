@@ -70,7 +70,11 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                   <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-400 tabular-nums">
                     {arr.size_text && <span>容量：{arr.size_text}</span>}
                     {arr.used_text && <span>已用：{arr.used_text}</span>}
-                    {arr.chunk_size && <span>Chunk：{arr.chunk_size}</span>}
+                    {arr.chunk_size && (
+                      <span>
+                        Chunk：{arr.chunk_size.replace(/^(\d+)K$/i, "$1.00 KiB")}
+                      </span>
+                    )}
                     {arr.layout && <span>布局/控制器：{arr.layout}</span>}
                     {arr.uuid && <span className="font-mono text-[11px] text-zinc-500">UUID {arr.uuid}</span>}
                   </div>
@@ -155,15 +159,24 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                               {slotLabel}
                             </td>
                             <td className="px-3 py-2 font-mono text-zinc-200">
-                              <span className="inline-flex items-center gap-1.5">
+                              <span className="inline-flex flex-wrap items-center gap-1.5">
                                 <HardDrive className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                                 <span>{m.model || m.device}</span>
+                                {m.model && m.device.startsWith("/dev/") && (
+                                  <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                    {m.device}
+                                  </span>
+                                )}
                               </span>
                             </td>
                             {hasRichMeta && (
                               <td className="px-3 py-2 text-zinc-300">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  {m.serial && <span className="font-mono text-zinc-200">{m.serial}</span>}
+                                  {m.serial ? (
+                                    <span className="font-mono text-zinc-200">{m.serial}</span>
+                                  ) : (
+                                    <span className="text-zinc-500">-</span>
+                                  )}
                                   {m.protocol && (
                                     <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
                                       {m.protocol}
