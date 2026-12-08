@@ -481,6 +481,13 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 				meta["power_limit_w"] = gm.PowerLimitW
 				meta["ecc_corrected"] = gm.ECCCorrected
 				meta["ecc_uncorrected"] = gm.ECCUncorrected
+				if gm.HCCS != nil {
+					meta["hccs_health"] = gm.HCCS.HealthStatus
+					meta["hccs_links"] = fmt.Sprintf("%d/%d", gm.HCCS.ActiveLinks, gm.HCCS.TotalLinks)
+					if gm.HCCS.TotalSpeedGbps > 0 {
+						meta["hccs_speed_gbps"] = gm.HCCS.TotalSpeedGbps
+					}
+				}
 				gpuNodeByIndex[gpuIndexKey(gm.Vendor, gm.Index)] = gpuID
 			}
 			g.Nodes = append(g.Nodes, graph.Node{
@@ -517,19 +524,26 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		}
 	}
 
-	// Add peer NVLink / MetaXLink / PCIe P2P edges between GPUs of the same vendor.
+	// Add peer NVLink / HCCS / MetaXLink / xGMI / PCIe P2P edges between GPUs of the same vendor.
 	for _, link := range snap.GPULinks {
 		fromID, ok1 := gpuNodeByIndex[gpuIndexKey(link.Vendor, link.FromIndex)]
 		toID, ok2 := gpuNodeByIndex[gpuIndexKey(link.Vendor, link.ToIndex)]
 		if !ok1 || !ok2 {
 			continue
 		}
+		edgeMeta := map[string]any{"link_type": link.LinkType, "vendor": link.Vendor}
+		if link.SpeedGbps > 0 {
+			edgeMeta["speed_gbps"] = link.SpeedGbps
+		}
+		if link.LaneMode > 0 {
+			edgeMeta["lane_mode"] = link.LaneMode
+		}
 		g.Edges = append(g.Edges, graph.Edge{
 			ID:       fmt.Sprintf("e:peer:%s<->%s", fromID, toID),
 			From:     fromID,
 			To:       toID,
 			Relation: graph.RelPeerLink,
-			Metadata: map[string]any{"link_type": link.LinkType, "vendor": link.Vendor},
+			Metadata: edgeMeta,
 		})
 	}
 

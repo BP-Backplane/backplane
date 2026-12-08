@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Menu } from "lucide-react";
 import { Toaster } from "sonner";
-import { AIServicesView } from "./components/AIServicesView";
 import { BackplaneMark } from "./components/BackplaneLogo";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
@@ -32,7 +31,6 @@ export function App() {
   const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [routeView, setRouteView] = useState<RouteView>(() => {
     const p = window.location.pathname;
-    if (p === "/ai") return "ai";
     if (p === "/bmc") return "bmc";
     if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
       return "topology";
@@ -61,9 +59,7 @@ export function App() {
     const url = new URL(window.location.href);
     url.searchParams.delete("node");
     url.searchParams.delete("view");
-    if (view === "ai") {
-      url.pathname = "/ai";
-    } else if (view === "bmc") {
+    if (view === "bmc") {
       url.pathname = "/bmc";
     } else if (view === "topology") {
       url.pathname = "/topology";
@@ -97,9 +93,7 @@ export function App() {
       const nodeParam = new URLSearchParams(window.location.search).get("node");
       setSelectedNodeId(nodeParam);
       const p = window.location.pathname;
-      if (p === "/ai") {
-        setRouteView("ai");
-      } else if (p === "/bmc") {
+      if (p === "/bmc") {
         setRouteView("bmc");
       } else if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
         setRouteView("topology");
@@ -352,8 +346,6 @@ export function App() {
                     setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
                   }
                 />
-              ) : routeView === "ai" ? (
-                <AIServicesView nodes={nodes} onSelectNode={(id, tab) => selectNode(id, tab)} />
               ) : routeView === "bmc" ? (
                 <BmcManagerView />
               ) : routeView === "topology" ? (

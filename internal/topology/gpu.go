@@ -16,12 +16,14 @@ import (
 
 var ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 
-// GPUTopoLink represents a peer-to-peer interconnect discovered from nvidia-smi topo -m.
+// GPUTopoLink represents a peer-to-peer interconnect discovered from nvidia-smi / mx-smi / rocm-smi / npu-smi.
 type GPUTopoLink struct {
 	Vendor    string `json:"vendor,omitempty"`
 	FromIndex int    `json:"from_index"`
 	ToIndex   int    `json:"to_index"`
-	LinkType  string `json:"link_type"` // e.g. "NV1", "NV2", "PIX", "PXB", "PHB"
+	LinkType  string `json:"link_type"` // e.g. "NV1", "NV2", "HCCS", "MX4", "XGMI2", "PIX", "PXB"
+	SpeedGbps int    `json:"speed_gbps,omitempty"`
+	LaneMode  int    `json:"lane_mode,omitempty"`
 }
 
 // CollectGPUInfo gathers NVIDIA GPU, Huawei Ascend NPU, and MetaX GPU metrics/topology when vendor CLI
@@ -44,10 +46,10 @@ func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink,
 		}
 	}
 
-	if _, err := exec.LookPath("npu-smi"); err == nil {
-		if out, err := runCmdWithTimeout(8*time.Second, "npu-smi", "info"); err == nil {
-			metrics = append(metrics, tagVendor(ParseNPUSMIInfo(string(out)), "huawei")...)
-		}
+	if npuMetrics, npuLinks, npuAlerts := collectAscendNPU(); len(npuMetrics) > 0 {
+		metrics = append(metrics, npuMetrics...)
+		links = append(links, npuLinks...)
+		alerts = append(alerts, npuAlerts...)
 	}
 
 	if mxMetrics, mxLinks := collectMetaX(); len(mxMetrics) > 0 {
@@ -70,7 +72,7 @@ func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink,
 	}
 	metrics = append(metrics, collectDRMGPUFallback(seenBDFs)...)
 
-	alerts = collectGPUKernelAlerts()
+	alerts = append(alerts, collectGPUKernelAlerts()...)
 	return metrics, links, alerts
 }
 

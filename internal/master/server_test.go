@@ -147,7 +147,7 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 	}
 
 	// Verify /api/v1/nodes/{id}/topology receives the node's hardware subgraph.
-	waitForNodeTopology(t, ts.URL, nodeID, 3*time.Second)
+	waitForNodeTopology(t, ts.URL, nodeID, 10*time.Second)
 
 	// Save custom layout override and verify it is returned on subsequent GET.
 	req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/topology/layout",

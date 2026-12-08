@@ -43,6 +43,17 @@ export interface PCBZone {
   tone: "board" | "baseboard" | "io" | "virt";
 }
 
+export interface HCCSFabricBus {
+  y: number;
+  x1: number;
+  x2: number;
+  label: string;
+  linkCount: number;
+  speedGbps: number;
+  healthy: boolean;
+  drops: Array<{ nodeId: string; x: number; yFrom: number; yTo: number; healthy: boolean }>;
+}
+
 export interface TwinLayoutResult {
   width: number;
   height: number;
@@ -50,6 +61,7 @@ export interface TwinLayoutResult {
   items: PositionedNode[];
   byId: Record<string, PositionedNode>;
   links: RoutedLink[];
+  hccsFabricBus?: HCCSFabricBus;
 }
 
 const GPU_W = 196;
@@ -595,10 +607,11 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     }
   }
 
-  // 2. Peer Links (NVLink / MetaX PIX / xGMI) routed inside GPU Baseboard PCB channels!
+  // 2. Peer Links (NVLink / HCCS / MetaX PIX / xGMI) routed inside GPU Baseboard PCB channels!
   let topChanIdx = 0;
   let botChanIdx = 0;
   let midChanIdx = 0;
+  const hccsEdges: GraphEdge[] = [];
 
   for (const edge of peerEdges) {
     const from = byId[edge.from];
@@ -608,11 +621,15 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
     const posA = gpuGridPos[edge.from];
     const posB = gpuGridPos[edge.to];
     const linkType = String(edge.metadata?.link_type ?? "P2P").toUpperCase();
+    const isHCCS = linkType.startsWith("HCCS");
+    if (isHCCS && posA && posB) {
+      hccsEdges.push(edge);
+    }
     const isHighSpeed =
       linkType.startsWith("NV") ||
       linkType.startsWith("MX") ||
       linkType.startsWith("XGMI") ||
-      linkType.startsWith("HCCS");
+      isHCCS;
     const kind: SemanticLinkKind = isHighSpeed ? "nvlink" : "p2p";
 
     if (!posA || !posB) continue;
@@ -631,8 +648,8 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
         ];
       } else {
         // Skip-column peer in same row: route cleanly in top channel (row 0) or bottom channel (row 1)
-        const ax = from.x + from.w / 2 + (posA.col < posB.col ? 12 : -12);
-        const bx = to.x + to.w / 2 + (posA.col < posB.col ? -12 : 12);
+        const ax = from.x + from.w / 2 + (posA.col < posB.col ? 14 : -14);
+        const bx = to.x + to.w / 2 + (posA.col < posB.col ? -14 : 14);
         if (posA.row === 0) {
           const laneY = from.y - 16 - (topChanIdx % 4) * 12;
           topChanIdx++;
@@ -663,16 +680,22 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
         [x, bot.y],
       ];
     } else {
-      // Diagonal cross-bank link routed through the central inter-row PCB channel
+      // Diagonal cross-bank link routed through the central inter-row PCB channel with spread pins
       const top = posA.row < posB.row ? from : to;
       const bot = posA.row < posB.row ? to : from;
-      const laneY = top.y + top.h + 18 + (midChanIdx % 4) * 12;
+      const topPos = posA.row < posB.row ? posA : posB;
+      const botPos = posA.row < posB.row ? posB : posA;
+      const colDelta = botPos.col - topPos.col;
+      const pinShift = colDelta * 10;
+      const topX = top.x + top.w / 2 + pinShift;
+      const botX = bot.x + bot.w / 2 - pinShift;
+      const laneY = top.y + top.h + 15 + (midChanIdx % 6) * 10;
       midChanIdx++;
       pts = [
-        [top.x + top.w / 2, top.y + top.h],
-        [top.x + top.w / 2, laneY],
-        [bot.x + bot.w / 2, laneY],
-        [bot.x + bot.w / 2, bot.y],
+        [topX, top.y + top.h],
+        [topX, laneY],
+        [botX, laneY],
+        [botX, bot.y],
       ];
     }
 
@@ -687,6 +710,65 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
       startDot: { x: pts[0][0], y: pts[0][1] },
       endDot: { x: pts[pts.length - 1][0], y: pts[pts.length - 1][1] },
     });
+  }
+
+  // Synthesize a clean center HCCS Full-Mesh Bus Spine when >= 12 HCCS links span a 2-row baseboard.
+  let hccsFabricBus: HCCSFabricBus | undefined;
+  if (hccsEdges.length >= 12) {
+    const hccsNodeIds = new Set<string>();
+    let speedGbps = 0;
+    for (const e of hccsEdges) {
+      hccsNodeIds.add(e.from);
+      hccsNodeIds.add(e.to);
+      if (speedGbps === 0 && Number(e.metadata?.speed_gbps ?? 0) > 0) {
+        speedGbps = Number(e.metadata?.speed_gbps);
+      }
+    }
+    const hccsItems = Array.from(hccsNodeIds)
+      .map((id) => byId[id])
+      .filter((it): it is PositionedNode => Boolean(it));
+    const row0 = hccsItems.filter((it) => gpuGridPos[it.node.id]?.row === 0);
+    const row1 = hccsItems.filter((it) => gpuGridPos[it.node.id]?.row === 1);
+    if (row0.length > 0 && row1.length > 0) {
+      const topBottom = Math.max(...row0.map((it) => it.y + it.h));
+      const botTop = Math.min(...row1.map((it) => it.y));
+      const busY = Math.round((topBottom + botTop) / 2);
+      const centers = hccsItems.map((it) => it.x + it.w / 2);
+      const x1 = Math.min(...centers);
+      const x2 = Math.max(...centers);
+      let allHealthy = true;
+      const drops = hccsItems.map((it) => {
+        const st = it.gpuMetric?.hccs;
+        const ok =
+          !st ||
+          ((!st.health_status || st.health_status.toUpperCase() === "OK") &&
+            (st.total_errors ?? 0) === 0 &&
+            st.active_links >= st.total_links);
+        if (!ok) allHealthy = false;
+        if (speedGbps === 0 && st?.speed_per_link_gbps) {
+          speedGbps = st.speed_per_link_gbps;
+        }
+        const isTop = gpuGridPos[it.node.id]?.row === 0;
+        return {
+          nodeId: it.node.id,
+          x: it.x + it.w / 2,
+          yFrom: isTop ? it.y + it.h : it.y,
+          yTo: busY,
+          healthy: ok,
+        };
+      });
+      const speedText = speedGbps > 0 ? ` · ${speedGbps} Gbps/link` : "";
+      hccsFabricBus = {
+        y: busY,
+        x1,
+        x2,
+        label: `HCCS Full-Mesh · ${hccsEdges.length} 链路${speedText}`,
+        linkCount: hccsEdges.length,
+        speedGbps,
+        healthy: allHealthy,
+        drops,
+      };
+    }
   }
 
   // 3. CPU -> (PCIe Switch ->) GPU PCIe Root Complex bus-bar + spur routing
@@ -838,5 +920,5 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   const maxX = zones.reduce((m, z) => Math.max(m, z.x + z.w), 900) + 32;
   const maxY = zones.reduce((m, z) => Math.max(m, z.y + z.h), 420) + 32;
 
-  return { width: maxX, height: maxY, zones, items, byId, links };
+  return { width: maxX, height: maxY, zones, items, byId, links, hccsFabricBus };
 }

@@ -105,22 +105,54 @@ type PortBinding struct {
 	Process string `json:"process,omitempty"`
 }
 
+// HCCSLinkMetric captures per-port Huawei Ascend HCCS link lane/speed/traffic/error telemetry.
+type HCCSLinkMetric struct {
+	PortIndex    int    `json:"port_index"`
+	LaneMode     int    `json:"lane_mode,omitempty"`
+	LinkLaneMask string `json:"link_lane_mask,omitempty"`
+	ActiveLanes  int    `json:"active_lanes"`
+	SpeedGbps    int    `json:"speed_gbps"`
+	TxPackets    uint64 `json:"tx_packets,omitempty"`
+	TxBytes      uint64 `json:"tx_bytes,omitempty"`
+	RxPackets    uint64 `json:"rx_packets,omitempty"`
+	RxBytes      uint64 `json:"rx_bytes,omitempty"`
+	RetryCount   uint64 `json:"retry_count,omitempty"`
+	ErrorCount   uint64 `json:"error_count,omitempty"`
+}
+
+// HCCSCardStatus summarizes all HCCS interconnect ports on a single Ascend NPU card.
+type HCCSCardStatus struct {
+	HealthStatus   string           `json:"health_status"`
+	ActiveLinks    int              `json:"active_links"`
+	TotalLinks     int              `json:"total_links"`
+	LaneMode       int              `json:"lane_mode,omitempty"`
+	SpeedPerLink   int              `json:"speed_per_link_gbps,omitempty"`
+	TotalSpeedGbps int              `json:"total_speed_gbps"`
+	TotalTxBytes   uint64           `json:"total_tx_bytes,omitempty"`
+	TotalRxBytes   uint64           `json:"total_rx_bytes,omitempty"`
+	TotalRetries   uint64           `json:"total_retries,omitempty"`
+	TotalErrors    uint64           `json:"total_errors,omitempty"`
+	FirstErrorLane string           `json:"first_error_lane,omitempty"`
+	Links          []HCCSLinkMetric `json:"links,omitempty"`
+}
+
 // GPUDynamicMetric captures live utilization, thermal, power, and ECC counters for a GPU.
 type GPUDynamicMetric struct {
-	Vendor         string  `json:"vendor,omitempty"` // "nvidia", "huawei", "metax"
-	Index          int     `json:"index"`
-	BDF            string  `json:"bdf"`
-	Name           string  `json:"name"`
-	VBIOS          string  `json:"vbios,omitempty"`
-	UtilGPU        float64 `json:"util_gpu_pct"`
-	UtilMem        float64 `json:"util_mem_pct"`
-	MemUsedMB      uint64  `json:"mem_used_mb"`
-	MemTotalMB     uint64  `json:"mem_total_mb"`
-	TempC          float64 `json:"temp_c"`
-	PowerW         float64 `json:"power_w"`
-	PowerLimitW    float64 `json:"power_limit_w"`
-	ECCCorrected   uint64  `json:"ecc_corrected"`
-	ECCUncorrected uint64  `json:"ecc_uncorrected"`
+	Vendor         string          `json:"vendor,omitempty"` // "nvidia", "huawei", "metax"
+	Index          int             `json:"index"`
+	BDF            string          `json:"bdf"`
+	Name           string          `json:"name"`
+	VBIOS          string          `json:"vbios,omitempty"`
+	UtilGPU        float64         `json:"util_gpu_pct"`
+	UtilMem        float64         `json:"util_mem_pct"`
+	MemUsedMB      uint64          `json:"mem_used_mb"`
+	MemTotalMB     uint64          `json:"mem_total_mb"`
+	TempC          float64         `json:"temp_c"`
+	PowerW         float64         `json:"power_w"`
+	PowerLimitW    float64         `json:"power_limit_w"`
+	ECCCorrected   uint64          `json:"ecc_corrected"`
+	ECCUncorrected uint64          `json:"ecc_uncorrected"`
+	HCCS           *HCCSCardStatus `json:"hccs,omitempty"`
 }
 
 // RAIDMember describes a single physical disk or partition inside a RAID array.

@@ -174,6 +174,35 @@ export interface PortBinding {
   process?: string;
 }
 
+export interface HCCSLinkMetric {
+  port_index: number;
+  lane_mode?: number;
+  link_lane_mask?: string;
+  active_lanes: number;
+  speed_gbps: number;
+  tx_packets?: number;
+  tx_bytes?: number;
+  rx_packets?: number;
+  rx_bytes?: number;
+  retry_count?: number;
+  error_count?: number;
+}
+
+export interface HCCSCardStatus {
+  health_status: string;
+  active_links: number;
+  total_links: number;
+  lane_mode?: number;
+  speed_per_link_gbps?: number;
+  total_speed_gbps: number;
+  total_tx_bytes?: number;
+  total_rx_bytes?: number;
+  total_retries?: number;
+  total_errors?: number;
+  first_error_lane?: string;
+  links?: HCCSLinkMetric[];
+}
+
 export interface GPUDynamicMetric {
   vendor?: string;
   index: number;
@@ -189,6 +218,7 @@ export interface GPUDynamicMetric {
   power_limit_w: number;
   ecc_corrected: number;
   ecc_uncorrected: number;
+  hccs?: HCCSCardStatus;
 }
 
 export interface NodeLayoutOverride {

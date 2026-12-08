@@ -1,10 +1,10 @@
 import { useEffect, useMemo } from "react";
 import clsx from "clsx";
-import { Cpu, Network, PanelLeftClose, PanelLeftOpen, Server, Sparkles, X } from "lucide-react";
+import { Cpu, Network, PanelLeftClose, PanelLeftOpen, Server, X } from "lucide-react";
 import type { NodeRecord } from "../types/backplane";
 import { BackplaneLockup } from "./BackplaneLogo";
 
-export type RouteView = "overview" | "ai" | "topology" | "bmc";
+export type RouteView = "overview" | "topology" | "bmc";
 
 interface NavItem {
   id: RouteView;
@@ -14,14 +14,12 @@ interface NavItem {
 
 export const VIEW_TITLES: Record<RouteView, string> = {
   overview: "概览",
-  ai: "AI 服务",
   topology: "全网拓扑",
   bmc: "BMC 带外管理",
 };
 
 const NAV_ITEMS: NavItem[] = [
   { id: "overview", label: "概览", icon: Server },
-  { id: "ai", label: "AI 服务", icon: Sparkles },
   { id: "topology", label: "全网拓扑", icon: Network },
   { id: "bmc", label: "BMC 带外管理", icon: Cpu },
 ];
