@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
@@ -17,6 +17,16 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
+import type { BmcBatchProbeItem, BmcErrorKind } from "../types/backplane";
+import {
+  BMC_BATCH_PROBE_MAX_IPS,
+  BMC_ERROR_KIND_META,
+  buildProbeResultMap,
+  chunkIps,
+  failedBatchItems,
+  formatElapsedMs,
+  normalizeErrorKind,
+} from "../utils/bmcProbe";
 
 interface SensorMetric {
   name: string;
@@ -55,6 +65,8 @@ interface BmcDeviceRecord {
   has_password?: boolean;
   last_error?: string;
   last_probed_at?: number;
+  /** 最近一次探测耗时（后端回填；缺省则展示本地批量探测耗时） */
+  last_elapsed_ms?: number;
 }
 
 interface DefaultAuthStatus {
@@ -77,12 +89,27 @@ export function BmcManagerView() {
   const [savingDefaultCreds, setSavingDefaultCreds] = useState(false);
   const [manualIP, setManualIP] = useState("");
   const [probingIP, setProbingIP] = useState<string | null>(null);
-  const [batchProgress, setBatchProgress] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [inspected, setInspected] = useState<BmcDeviceRecord | null>(null);
   const [hostUser, setHostUser] = useState("");
   const [hostPass, setHostPass] = useState("");
   const [savingHostCreds, setSavingHostCreds] = useState(false);
   const [rowErrorByIP, setRowErrorByIP] = useState<Record<string, string>>({});
+  /** 最近一次（批量/单 IP）探测的逐 IP 结果，驱动行内失败分类徽标与耗时展示 */
+  const [probeResults, setProbeResults] = useState<Record<string, BmcBatchProbeItem>>({});
+  const probeResultsRef = useRef<Record<string, BmcBatchProbeItem>>({});
+
+  const applyProbeResults = useCallback((results: Record<string, BmcBatchProbeItem>) => {
+    probeResultsRef.current = results;
+    setProbeResults(results);
+    setRowErrorByIP((prev) => {
+      const next = { ...prev };
+      for (const [ip, item] of Object.entries(results)) {
+        if (item.ok) delete next[ip];
+      }
+      return next;
+    });
+  }, []);
 
   const fetchBMCs = useCallback(async () => {
     setLoading(true);
@@ -185,7 +212,7 @@ export function BmcManagerView() {
       setHostPass("");
       toast.success(`已保存 ${inspected.ip} 的独立凭证 (${u})`);
       if (probeAfter) {
-        await handleSingleProbe(inspected.ip, "", "");
+        await handleSingleProbe(inspected.ip);
       } else {
         await fetchBMCs();
       }
@@ -222,90 +249,158 @@ export function BmcManagerView() {
     }
   };
 
-  const probeOne = async (ip: string, user = "", pass = ""): Promise<boolean> => {
+  const handleClearRowCredentials = async (ip: string) => {
+    setSavingHostCreds(true);
+    try {
+      const res = await fetch("/api/v1/bmc/credentials", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "host", target_ip: ip, clear: true }),
+      });
+      if (!res.ok) {
+        toast.error(`清除 ${ip} 独立凭证失败 (HTTP ${res.status})`);
+        return;
+      }
+      toast.success(`已清除 ${ip} 的独立凭证，将回退使用默认凭证`);
+      await fetchBMCs();
+    } catch (err) {
+      toast.error(`清除独立凭证失败: ${String(err)}`);
+    } finally {
+      setSavingHostCreds(false);
+    }
+  };
+
+  /** 单 IP 巡检：统一走 POST /api/v1/bmc/probe-batch（后端自动解析已存 custom/default 凭据）。 */
+  const probeSingleIP = async (ip: string): Promise<BmcBatchProbeItem | null> => {
     setProbingIP(ip);
     try {
-      const resp = await fetch("/api/v1/appliances/probe", {
+      const resp = await fetch("/api/v1/bmc/probe-batch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_ip: ip,
-          protocol: "redfish",
-          username: user,
-          password: pass,
-        }),
+        body: JSON.stringify({ ips: [ip] }),
       });
-      const json = await resp.json();
-      if (!resp.ok || !json.ok) {
+      const json = (await resp.json().catch(() => ({}))) as {
+        results?: BmcBatchProbeItem[];
+        error?: string;
+      };
+      if (!resp.ok) {
         const msg = json.error || `HTTP ${resp.status}`;
         setRowErrorByIP((prev) => ({ ...prev, [ip]: msg }));
-        return false;
+        return null;
       }
-      setRowErrorByIP((prev) => {
-        const next = { ...prev };
-        delete next[ip];
-        return next;
-      });
-      return true;
+      const item = json.results?.[0] ?? null;
+      if (item && !item.ok) {
+        setRowErrorByIP((prev) => ({ ...prev, [ip]: item.error || "探测失败" }));
+      } else if (item) {
+        setRowErrorByIP((prev) => {
+          const next = { ...prev };
+          delete next[ip];
+          return next;
+        });
+      }
+      if (item) {
+        applyProbeResults({ ...probeResultsRef.current, [ip]: item });
+      }
+      return item;
     } catch (err) {
       setRowErrorByIP((prev) => ({ ...prev, [ip]: String(err) }));
-      return false;
+      return null;
     } finally {
       setProbingIP(null);
     }
   };
 
-  const effectiveToolbarCreds = (b?: BmcDeviceRecord): [string, string] => {
-    // If row already has custom credentials saved and user hasn't typed a one-off password, let Master resolve custom creds.
-    if (b?.auth_source === "custom" && !defaultPass) {
-      return ["", ""];
-    }
-    if (defaultPass) {
-      return [defaultUser.trim(), defaultPass];
-    }
-    return ["", ""];
-  };
-
-  const handleSingleProbe = async (ip: string, user?: string, pass?: string) => {
-    const rec = bmcs.find((b) => b.ip === ip);
-    const [u, p] = user !== undefined && pass !== undefined ? [user, pass] : effectiveToolbarCreds(rec);
-    const ok = await probeOne(ip, u, p);
-    if (ok) {
-      toast.success(`BMC ${ip} Redfish 巡检完成`);
+  const handleSingleProbe = async (ip: string) => {
+    const item = await probeSingleIP(ip);
+    if (item?.ok) {
+      toast.success(`BMC ${ip} Redfish 巡检完成（耗时 ${formatElapsedMs(item.elapsed_ms)}）`);
       await fetchBMCs();
     } else {
       await fetchBMCs();
-      toast.error(`BMC ${ip} 采集失败，请检查只读用户名密码`);
+      if (item) {
+        const kind = normalizeErrorKind(item.error_kind);
+        toast.error(
+          `BMC ${ip} 采集失败 [${BMC_ERROR_KIND_META[kind].label}]：${BMC_ERROR_KIND_META[kind].hint}`
+        );
+      } else {
+        toast.error(`BMC ${ip} 采集请求失败，请检查 Master 服务与网络`);
+      }
     }
   };
 
+  /** 「全部重新探测」：改用 /api/v1/bmc/probe-batch，IP 超过 64 时前端分批，展示真实逐批进度「已探测/总数」。 */
   const handleBatchProbe = async () => {
-    if (bmcs.length === 0) return;
-    let okCount = 0;
-    for (let i = 0; i < bmcs.length; i++) {
-      setBatchProgress(`${i + 1}/${bmcs.length}`);
-      const [u, p] = effectiveToolbarCreds(bmcs[i]);
-      const ok = await probeOne(bmcs[i].ip, u, p);
-      if (ok) okCount++;
+    const ips = bmcs.map((b) => b.ip);
+    if (ips.length === 0) return;
+    const batches = chunkIps(ips);
+    setBatchProgress({ done: 0, total: ips.length });
+    const collected: BmcBatchProbeItem[][] = [];
+    let doneCount = 0;
+    for (const batch of batches) {
+      try {
+        const resp = await fetch("/api/v1/bmc/probe-batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ips: batch }),
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          results?: BmcBatchProbeItem[];
+          error?: string;
+        };
+        if (!resp.ok) {
+          throw new Error(json.error || `HTTP ${resp.status}`);
+        }
+        collected.push(json.results ?? failedBatchItems(batch, "批量探测无结果"));
+      } catch (err) {
+        collected.push(failedBatchItems(batch, err instanceof Error ? err.message : String(err)));
+      }
+      doneCount += batch.length;
+      setBatchProgress({ done: doneCount, total: ips.length });
     }
+    const resultMap = buildProbeResultMap(collected);
+    applyProbeResults(resultMap);
     setBatchProgress(null);
     await fetchBMCs();
-    toast.success(`批量巡检完成：${okCount}/${bmcs.length} 台采集成功`);
+    const results = Object.values(resultMap);
+    const okCount = results.filter((r) => r.ok).length;
+    const authCount = results.filter((r) => !r.ok && normalizeErrorKind(r.error_kind) === "auth").length;
+    if (okCount === results.length) {
+      toast.success(`批量巡检完成：${okCount}/${results.length} 台采集成功`);
+    } else if (authCount > 0) {
+      toast.warning(
+        `批量巡检完成：${okCount}/${results.length} 台成功，其中 ${authCount} 台认证失败（401/403），请检查凭据后再巡检`
+      );
+    } else {
+      toast.error(`批量巡检完成：仅 ${okCount}/${results.length} 台成功，请按行内分类徽标排查失败原因`);
+    }
   };
 
   const handleManualAdd = async () => {
     const ip = manualIP.trim();
     if (!ip) return;
-    const [u, p] = effectiveToolbarCreds();
-    const ok = await probeOne(ip, u, p);
-    if (ok) {
+    const item = await probeSingleIP(ip);
+    if (item?.ok) {
       toast.success(`已通过 Redfish 纳管 BMC ${ip}`);
       setManualIP("");
       await fetchBMCs();
     } else {
       await fetchBMCs();
-      toast.error(`无法连接或认证 ${ip} Redfish 接口`);
+      if (item) {
+        const kind = normalizeErrorKind(item.error_kind);
+        toast.error(
+          `无法纳管 ${ip} [${BMC_ERROR_KIND_META[kind].label}]：${BMC_ERROR_KIND_META[kind].hint}`
+        );
+      } else {
+        toast.error(`纳管请求失败，请检查 Master 服务与网络`);
+      }
     }
+  };
+
+  const nodeWorkspaceHref = (b: BmcDeviceRecord) => {
+    const params = new URLSearchParams(window.location.search);
+    params.set("node", b.managed_node_id || "");
+    params.delete("view");
+    return `/?${params.toString()}`;
   };
 
   const filtered = useMemo(() => {
@@ -403,22 +498,35 @@ export function BmcManagerView() {
               "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px]",
               defaultAuth.configured
                 ? "border-emerald-500/30 bg-emerald-950/30 text-emerald-300"
-                : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-300"
             )}
+            title={
+              defaultAuth.configured
+                ? undefined
+                : "尚未保存默认 Redfish 凭据：在左侧输入只读用户名/密码后点「保存默认凭证」，所有未配置独立凭证的 BMC 将自动继承此默认凭据"
+            }
           >
             <KeyRound className="h-3 w-3" />
             {defaultAuth.configured
               ? `已存默认: ${defaultAuth.username} / ••••••`
-              : "未保存默认凭证"}
+              : "默认凭据未配置：填写左侧用户名/密码并保存"}
           </span>
+          {!defaultAuth.configured && bmcs.length > 0 && (
+            <span className="text-[11px] text-amber-400/80">
+              建议先配置默认凭据再批量巡检（已存独立凭证的 IP 不受影响）
+            </span>
+          )}
           <button
             type="button"
             disabled={batchProgress !== null || bmcs.length === 0}
             onClick={handleBatchProbe}
             className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+            title={`通过 Master 批量 Redfish 探测（单批最多 ${BMC_BATCH_PROBE_MAX_IPS} 个 IP，超出自动分批）`}
           >
             <RefreshCw className={clsx("h-3.5 w-3.5", batchProgress !== null && "animate-spin")} />
-            {batchProgress ? `批量巡检 (${batchProgress})` : "批量巡检全部 BMC"}
+            {batchProgress
+              ? `已探测 ${batchProgress.done}/${batchProgress.total}`
+              : "全部重新探测"}
           </button>
         </div>
 
@@ -480,7 +588,10 @@ export function BmcManagerView() {
                 const rf = b.redfish;
                 const health = rf?.health?.toLowerCase();
                 const isBusy = probingIP === b.ip;
+                const probeItem = probeResults[b.ip];
                 const rowErr = rowErrorByIP[b.ip] || b.last_error || "";
+                const errorKind: BmcErrorKind | null =
+                  probeItem && !probeItem.ok ? normalizeErrorKind(probeItem.error_kind) : null;
                 const authLabel =
                   b.auth_source === "custom"
                     ? `独立: ${b.auth_username || "-"}`
@@ -520,9 +631,28 @@ export function BmcManagerView() {
                         />
                         {rf ? rf.health || "已采集" : rowErr ? "采集失败" : "待巡检"}
                       </span>
-                      {rowErr && (
-                        <div className="mt-1 max-w-[140px] truncate text-[10px] text-rose-400" title={rowErr}>
-                          {rowErr}
+                      {errorKind && (
+                        <div className="mt-1 inline-flex flex-col items-start gap-0.5">
+                          <span
+                            className={clsx(
+                              "inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium",
+                              BMC_ERROR_KIND_META[errorKind].badge
+                            )}
+                            title={BMC_ERROR_KIND_META[errorKind].hint}
+                          >
+                            {BMC_ERROR_KIND_META[errorKind].label}
+                            {probeItem && ` · ${formatElapsedMs(probeItem.elapsed_ms)}`}
+                          </span>
+                          {rowErr && (
+                            <span className="max-w-[160px] truncate text-[10px] text-rose-400" title={rowErr}>
+                              {rowErr}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {errorKind && probeItem?.ok === false && !rowErr && (
+                        <div className="mt-1 max-w-[160px] truncate text-[10px] text-rose-400">
+                          {probeItem.error || "探测失败"}
                         </div>
                       )}
                     </td>
@@ -535,7 +665,7 @@ export function BmcManagerView() {
                     <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                       {b.managed_node_id ? (
                         <a
-                          href={`/?node=${encodeURIComponent(b.managed_node_id)}`}
+                          href={nodeWorkspaceHref(b)}
                           className="inline-flex flex-col rounded border border-blue-500/30 bg-blue-500/10 px-2 py-1 text-left transition-colors hover:border-blue-400/60 hover:bg-blue-500/20"
                         >
                           <span className="inline-flex items-center gap-1 font-medium text-blue-200">
@@ -576,6 +706,17 @@ export function BmcManagerView() {
                         <div className="mt-0.5 text-[10px] text-zinc-500">
                           {b.has_password ? "密码: ••••••" : "未存密码"}
                         </div>
+                      )}
+                      {b.auth_source === "custom" && (
+                        <button
+                          type="button"
+                          disabled={savingHostCreds}
+                          onClick={() => handleClearRowCredentials(b.ip)}
+                          className="mt-1 block text-[10px] text-zinc-500 underline decoration-zinc-600 underline-offset-2 hover:text-rose-300 disabled:opacity-50"
+                          title={`清除 ${b.ip} 的独立凭证（PUT /api/v1/bmc/credentials scope=host clear=true）`}
+                        >
+                          清除独立凭证
+                        </button>
                       )}
                     </td>
 
@@ -674,7 +815,7 @@ export function BmcManagerView() {
                   <div className="mt-1 text-xs text-blue-300">
                     所属受控主机：
                     <a
-                      href={`/?node=${encodeURIComponent(inspected.managed_node_id)}`}
+                      href={nodeWorkspaceHref(inspected)}
                       className="font-mono underline decoration-blue-400/50 hover:text-blue-200"
                     >
                       {inspected.managed_hostname || inspected.managed_node_id}
