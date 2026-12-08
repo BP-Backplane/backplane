@@ -429,7 +429,8 @@ func sanitizeNodeMetaTags(tags []string) []string {
 //   - 在线判定（Status==online 或 executor.HasSession）→ 409（双保险：FileStore.DeleteNode
 //     自身也持锁拒绝在线节点，此处前置拦截只为返回语义清晰的 409）；
 //   - 删除成功后级联清理该节点的全部内存态（wsTargets/告警事件/评估状态/性能缓存/
-//     appliance 缓存/BMC 错误状态），各锁独立获取，绝不交叉嵌套持锁。
+//     appliance 缓存/BMC 错误状态；PerHostAuth 凭据保留——共享 BMC IP 语义见体内注释），
+//     各锁独立获取，绝不交叉嵌套持锁。
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rec, ok := s.store.GetNode(id)
@@ -479,6 +480,17 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		delete(s.applianceCache, bmcIP)
 		delete(s.bmcAuth.LastError, bmcIP)
 		delete(s.bmcAuth.LastProbedAt, bmcIP)
+		// PerHostAuth 语义（见 handleUpdateBMCCredentials）：用户显式配置的 per-host 凭据，
+		// 以目标 BMC IP 为键、全局共享而非节点独占——同一 IP 可能被多个节点（或人工探测）
+		// 复用。因此此处不删凭据：若另一存活节点仍在用同一 BMC IP，删凭据会直接
+		// 破坏其探测（正确性损失）；保留孤儿凭据仅有少量磁盘占用（远小于删错的代价）。
+		// 清理入口已由现有 PUT /api/v1/bmc/credentials {scope:host, clear:true} 提供。
+		// 与 applianceCache 不同：缓存丢失只是性能损失（下次探测重建），凭据丢失不可重建。
+		if err := s.saveBMCStateLocked(); err != nil {
+			// 内存态已清但落盘失败：记录不阻断删除（bmc_credentials.json 会在下次
+			// 凭据变更时整体重写，孤儿条目至多在文件中短暂残留）。
+			s.logger.Printf("node delete: 持久化 BMC 状态失败 node=%s ip=%s: %v", id, bmcIP, err)
+		}
 		s.applianceMu.Unlock()
 	}
 

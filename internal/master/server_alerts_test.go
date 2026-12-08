@@ -574,6 +574,9 @@ func TestNodeDeleteCascadeAndGuards(t *testing.T) {
 	srv.bmcAuth.LastError["10.1.2.3"] = "boom"
 	srv.bmcAuth.LastProbedAt["10.1.2.3"] = 12345
 	srv.applianceMu.Unlock()
+	srv.applianceMu.Lock()
+	srv.bmcAuth.PerHostAuth["10.1.2.3"] = BmcCredential{Username: "root", Password: "pw"}
+	srv.applianceMu.Unlock()
 	srv.alertEval.evalNode(*nodeRecOf(t, store, "n-off"), nil, time.Now()) // 建评估内存态（无启用规则不推进状态机，仅验证清理路径）
 
 	// 在线会话拦截：HasSession=true → 409（Status 非 online 也会被会话防线拦住）。
@@ -618,6 +621,14 @@ func TestNodeDeleteCascadeAndGuards(t *testing.T) {
 	if appGone || errGone || probedGone {
 		t.Fatalf("appliance/bmc state not purged: cache=%v err=%v probed=%v", appGone, errGone, probedGone)
 	}
+	// PerHostAuth 共享 BMC IP 语义：凭据必须保留（另一存活节点/人工探测可能仍用同一 IP）。
+	srv.applianceMu.Lock()
+	cred, credKept := srv.bmcAuth.PerHostAuth["10.1.2.3"]
+	srv.applianceMu.Unlock()
+	if !credKept || cred.Username != "root" || cred.Password != "pw" {
+		t.Fatalf("PerHostAuth credential must be preserved on node delete: kept=%v cred=%+v", credKept, cred)
+	}
+
 	// 断言评估器内存态已清。
 	srv.alertEval.mu.Lock()
 	_, evalGone := srv.alertEval.state["n-off"]
