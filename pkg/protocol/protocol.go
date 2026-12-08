@@ -17,8 +17,8 @@ const (
 	// HeaderNodeSecret carries the issued node secret on WebSocket connect.
 	HeaderNodeSecret = "X-Backplane-Node-Secret"
 
-	// MaxFrameSize guards against malformed or oversized control frames (4 MiB).
-	MaxFrameSize = 4 << 20
+	// MaxFrameSize guards against malformed or oversized control frames (32 MiB).
+	MaxFrameSize = 32 << 20
 )
 
 // FrameType classifies control messages sent over a multiplexed Yamux stream.
@@ -124,10 +124,16 @@ type GPUDynamicMetric struct {
 
 // RAIDMember describes a single physical disk or partition inside a RAID array.
 type RAIDMember struct {
-	Slot   string `json:"slot,omitempty"`
-	Device string `json:"device"`
-	Role   string `json:"role,omitempty"`
-	State  string `json:"state"`
+	Slot         string `json:"slot,omitempty"`
+	Device       string `json:"device"`
+	Role         string `json:"role,omitempty"`
+	State        string `json:"state"`
+	Model        string `json:"model,omitempty"`
+	Serial       string `json:"serial,omitempty"`
+	SizeText     string `json:"size_text,omitempty"`
+	Protocol     string `json:"protocol,omitempty"`
+	TempC        int    `json:"temp_c,omitempty"`
+	PowerOnHours int    `json:"power_on_hours,omitempty"`
 }
 
 // RAIDArray captures software (mdadm/ZFS) or hardware RAID array health and member disks.
@@ -152,6 +158,14 @@ type RAIDArray struct {
 	Members      []RAIDMember `json:"members,omitempty"`
 }
 
+// DmesgEntry represents one parsed line from kernel `dmesg -T -x`.
+type DmesgEntry struct {
+	Facility string `json:"facility,omitempty"`
+	Level    string `json:"level"`
+	Time     string `json:"time,omitempty"`
+	Message  string `json:"message"`
+}
+
 // NodeTopologyReport carries a node's hardware/virtualization subgraph, sensors, and ports.
 type NodeTopologyReport struct {
 	NodeID         string              `json:"node_id"`
@@ -159,8 +173,9 @@ type NodeTopologyReport struct {
 	TopologyHash   string              `json:"topology_hash"`
 	Graph          graph.TopologyGraph `json:"graph"`
 	Sensors        []SensorReading     `json:"sensors,omitempty"`
-	ListeningPorts []PortBinding       `json:"listening_ports,omitempty"`
-	GPUMetrics     []GPUDynamicMetric  `json:"gpu_metrics,omitempty"`
+	ListeningPorts      []PortBinding      `json:"listening_ports,omitempty"`
+	SystemdServiceCount int                `json:"systemd_service_count,omitempty"`
+	GPUMetrics          []GPUDynamicMetric `json:"gpu_metrics,omitempty"`
 	KernelAlerts   []string            `json:"kernel_alerts,omitempty"`
 	RAIDArrays     []RAIDArray         `json:"raid_arrays,omitempty"`
 }
@@ -200,6 +215,9 @@ type HeartbeatPayload struct {
 	StoragePartitions []StoragePartition    `json:"storage_partitions,omitempty"`
 	NetRxBps          float64               `json:"net_rx_bps,omitempty"`
 	NetTxBps          float64               `json:"net_tx_bps,omitempty"`
+	DiskReadBps       uint64                `json:"disk_read_bps,omitempty"`
+	DiskWriteBps      uint64                `json:"disk_write_bps,omitempty"`
+	DiskIOPS          float64               `json:"disk_iops,omitempty"`
 	NetInterfaces     []InterfaceThroughput `json:"net_interfaces,omitempty"`
 	LatencyMs         float64               `json:"latency_ms,omitempty"`
 	Load1             float64               `json:"load1"`
