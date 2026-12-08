@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -123,117 +124,6 @@ func openrcInitScripts() []string {
 		names = append(names, name)
 	}
 	return names
-}
-
-func parseOpenrcBootDefault(output string) bool {
-	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if !strings.HasPrefix(line, "default:") {
-			continue
-		}
-		rest := strings.TrimSpace(strings.TrimPrefix(line, "default:"))
-		for _, tok := range strings.Fields(rest) {
-			if strings.EqualFold(tok, "none") || strings.EqualFold(tok, "boot") {
-				return false
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// openrcRunLevels lists the runlevels a service is wired into, from
-// `rc-update show <name>`.
-func openrcRunLevels(ctx context.Context, name string) []string {
-	out, err := exec.CommandContext(ctx, "rc-update", "show", name).Output()
-	if err != nil {
-		return nil
-	}
-	var levels []string
-	for _, rawLine := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "default:") {
-			continue
-		}
-		if seg, ok := lastPathSegment(line); ok && !containsFold(levels, seg) {
-			levels = append(levels, seg)
-		}
-	}
-	return levels
-}
-
-func containsFold(list []string, s string) bool {
-	for _, item := range list {
-		if strings.EqualFold(item, s) {
-			return true
-		}
-	}
-	return false
-}
-
-// mergeOpenrcServices merges `rc-status -s` runtime states with boot-default
-// enablement and the /etc/init.d inventory into sorted ServiceUnits carrying
-// the frozen start_mode / display_name compatibility fields.
-func mergeOpenrcServices(status map[string]bool, bootDefault bool, initNames []string) []ServiceUnit {
-	byName := make(map[string]ServiceUnit, len(initNames)+len(status))
-	for _, name := range initNames {
-		unit := ServiceUnit{
-			Name:        name,
-			DisplayName: name,
-			LoadState:   "loaded",
-			ActiveState: "inactive",
-			SubState:    "dead",
-		}
-		if running, ok := status[name]; ok {
-			if running {
-				unit.ActiveState = "active"
-				unit.SubState = "running"
-			}
-			unit.UnitFileState = "enabled"
-		}
-		byName[name] = unit
-	}
-	for name, running := range status {
-		if _, exists := byName[name]; exists {
-			continue
-		}
-		unit := ServiceUnit{
-			Name:          name,
-			DisplayName:   name,
-			LoadState:     "loaded",
-			ActiveState:   "inactive",
-			SubState:      "dead",
-			UnitFileState: "enabled",
-		}
-		if running {
-			unit.ActiveState = "active"
-			unit.SubState = "running"
-		}
-		byName[name] = unit
-	}
-
-	out := make([]ServiceUnit, 0, len(byName))
-	for _, u := range byName {
-		if bootDefault {
-			u.UnitFileState = "enabled"
-			u.DisplayStartMode = "enabled"
-		} else {
-			u.DisplayStartMode = "disabled"
-		}
-		out = append(out, u)
-	}
-	sortServicesByName(out)
-	return out
-}
-
-func sortServicesByName(units []ServiceUnit) {
-	for i := range units {
-		for j := i + 1; j < len(units); j++ {
-			if units[j].Name < units[i].Name {
-				units[i], units[j] = units[j], units[i]
-			}
-		}
-	}
 }
 
 // ---- handlers (only compiled on Linux; registered in command_service_linux.go) ----
@@ -378,10 +268,10 @@ func serviceControlOpenRC(ctx context.Context, req protocol.CommandRequest) prot
 		}
 	default: // start / restart
 		if asyncRestart {
-			// Restart the core agent asynchronously so the Yamux/HTTP response
-			// returns before this process is replaced (mirrors systemd --no-block).
-			if err := exec.CommandContext(ctx, "sh", "-c",
-				fmt.Sprintf("nohup rc-service %s restart >/dev/null 2>&1 &", shellQuote(name))).Start(); err != nil {
+			// Queue the restart asynchronously (the OpenRC counterpart of
+			// systemctl --no-block restart) so the command response returns
+			// before rc-service finishes.
+			if err := openrcAsyncRestart(ctx, name); err != nil {
 				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %v", name, err)}
 			}
 			return protocol.CommandResponse{
@@ -401,8 +291,13 @@ func serviceControlOpenRC(ctx context.Context, req protocol.CommandRequest) prot
 	}
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+// openrcAsyncRestart defers the core-agent restart via a detached rc-service
+// invocation (new session) so the command response returns immediately — the
+// OpenRC counterpart of systemd --no-block restart.
+func openrcAsyncRestart(ctx context.Context, name string) error {
+	cmd := exec.CommandContext(context.Background(), "rc-service", name, "restart")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd.Start()
 }
 
 func openrcControlError(op, name string, out []byte, err error) protocol.CommandResponse {
@@ -443,15 +338,35 @@ func openrcUnitAfterUpdate(ctx context.Context, name string) *ServiceUnit {
 	if unit == nil {
 		return nil
 	}
-	levels := openrcRunLevels(ctx, name)
-	if len(levels) > 0 {
+	if enabled, known := openrcServiceBootEnabled(ctx, name); known && enabled {
 		unit.UnitFileState = "enabled"
 		unit.DisplayStartMode = "enabled"
-	} else {
+	} else if known {
 		unit.UnitFileState = "disabled"
 		unit.DisplayStartMode = "disabled"
 	}
 	return unit
+}
+
+// openrcServiceBootEnabled reports whether `rc-update show <name>` lists the
+// service under any runlevel (i.e. it is wired into boot). The second return
+// value reports whether rc-update itself answered.
+func openrcServiceBootEnabled(ctx context.Context, name string) (enabled, known bool) {
+	out, err := exec.CommandContext(ctx, "rc-update", "show", name).Output()
+	if err != nil {
+		return false, false
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "default:") {
+			continue
+		}
+		namePart, _, _ := strings.Cut(line, "|")
+		if strings.TrimSpace(strings.Split(namePart, " ")[0]) == name {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // Systemd implementation of the service_* master commands on Linux.

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -131,11 +130,15 @@ func ParseLaunchctlList(output string) map[string]LaunchdInfo {
 }
 
 // mergeLaunchctlStatus merges `launchctl print <domain>/<label>` status fields
-// (state, "last exit code = N") into the `launchctl list` table.
+// (state, "last exit code = N") into the parsed `launchctl list` table. It is
+// called by the snapshot path (service_darwin.go) for jobs whose `launchctl
+// list` second column is a signal number: the authoritative LastExitStatus
+// then comes from `launchctl print` instead of the signal column.
 func mergeLaunchctlStatus(infos map[string]LaunchdInfo, printOut string) {
 	for _, block := range strings.Split(strings.ReplaceAll(printOut, "\r\n", "\n"), "\n\n") {
 		label := ""
 		state := ""
+		lastExit := ""
 		for _, rawLine := range strings.Split(block, "\n") {
 			k, v, ok := strings.Cut(strings.TrimSpace(rawLine), "=")
 			if !ok {
@@ -151,14 +154,21 @@ func mergeLaunchctlStatus(infos map[string]LaunchdInfo, printOut string) {
 			case "state":
 				state = v
 			case "last exit code":
-				if info, ok := infos[label]; ok && v != "" {
-					info.LastExitStatus = v
-					infos[label] = info
+				if v != "" {
+					lastExit = v
 				}
 			}
 		}
-		if info, ok := infos[label]; ok && state != "" {
-			info.Status = state
+		if label == "" {
+			continue
+		}
+		if info, ok := infos[label]; ok {
+			if state != "" {
+				info.Status = state
+			}
+			if lastExit != "" {
+				info.LastExitStatus = lastExit
+			}
 			infos[label] = info
 		}
 	}
@@ -348,118 +358,8 @@ func launchdLogLevel(messageType any, msg string) string {
 	}
 }
 
-// ParseOpenrcStatusLine parses one line of `rc-status -s` output
-// ("* crond | running" or "- sshd | stopped").
-func ParseOpenrcStatusLine(line string) (name string, level string, running bool) {
-	line = strings.TrimSpace(strings.ReplaceAll(line, "\r", ""))
-	if line == "" || !strings.Contains(line, "|") {
-		return "", "", false
-	}
-	prefix := line[:1]
-	rest, _ := strings.CutPrefix(line, prefix)
-	namePart, _, _ := strings.Cut(rest, "|")
-	name = strings.TrimSpace(namePart)
-	level = strings.TrimSpace(strings.Split(namePart, " ")[0])
-	running = prefix == "*"
-	return name, level, running
-}
-
-// ParseOpenrcStatusList turns full `rc-status -s` output into name -> running.
-func ParseOpenrcStatusList(output string) map[string]bool {
-	out := make(map[string]bool)
-	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
-		name, _, running := ParseOpenrcStatusLine(rawLine)
-		if name == "" || name == "Sysinit" {
-			continue
-		}
-		out[name] = running
-	}
-	return out
-}
-
-// openrcInitNamePattern validates OpenRC service names (script basenames under
-// /etc/init.d): alphanumerics plus hyphen/underscore, no dots or slashes.
-var openrcInitNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$`)
-
-// normalizeOpenrcServiceName validates an OpenRC init script name.
-func normalizeOpenrcServiceName(raw string) (string, error) {
-	name := strings.TrimSpace(raw)
-	if name == "" {
-		return "", fmt.Errorf("请指定服务名称")
-	}
-	if strings.ContainsAny(name, "/ \t\r\n.") || !openrcInitNamePattern.MatchString(name) {
-		return "", fmt.Errorf("无效的 OpenRC 服务名称: %q", raw)
-	}
-	return name, nil
-}
-
-// checkOpenrcControlPolicy mirrors checkServiceControlPolicy for OpenRC init
-// scripts: core Backplane services may only be restarted, never stopped/disabled.
-func checkOpenrcControlPolicy(name, op string) (asyncRestart bool, errMsg string) {
-	if !isCoreBackplaneInitName(name) {
-		return false, ""
-	}
-	switch op {
-	case "stop", "disable":
-		return false, fmt.Sprintf("禁止停止或禁用 Backplane 核心服务 (%s)，仅允许重启", name)
-	case "restart":
-		return true, ""
-	default:
-		return false, ""
-	}
-}
-
-// isCoreBackplaneInitName covers the well-known Backplane service names that
-// double as OpenRC init scripts.
-func isCoreBackplaneInitName(name string) bool {
-	switch name {
-	case "bp-agent", "backplaned":
-		return true
-	default:
-		return false
-	}
-}
-
-// launchdCapabilities / openrcCapabilities / systemdCapabilities pin the
-// per-manager capability table shared by snapshot and control paths.
-func launchdCapabilities() map[string]bool {
-	return map[string]bool{
-		"unit_editor":    false,
-		"start_mode":     true,
-		"restart":        true,
-		"enable_disable": true,
-		"logs":           true,
-	}
-}
-
-func openrcCapabilities() map[string]bool {
-	return map[string]bool{
-		"unit_editor":    false,
-		"start_mode":     true,
-		"restart":        true,
-		"enable_disable": true,
-		"logs":           false,
-	}
-}
-
-func systemdCapabilities() map[string]bool {
-	return map[string]bool{
-		"unit_editor":    true,
-		"start_mode":     true,
-		"restart":        true,
-		"enable_disable": true,
-		"logs":           true,
-	}
-}
-
-// SortLaunchdServices orders parsed jobs failed-first, then running, then the
-// rest by label — matching the systemd service sort intent.
-func SortLaunchdServices(units []ServiceUnit) {
-	sort.SliceStable(units, func(i, j int) bool {
-		ri, rj := serviceSortRank(units[i]), serviceSortRank(units[j])
-		if ri != rj {
-			return ri < rj
-		}
-		return units[i].Name < units[j].Name
-	})
-}
+// OpenRC pure parsing/policy logic (ParseOpenrcStatusLine, ParseOpenrcStatusList,
+// parseOpenrcBootDefault, mergeOpenrcServices, normalizeOpenrcServiceName,
+// checkOpenrcControlPolicy) and the capability tables / SortLaunchdServices
+// live in service_openrc_parse.go (untagged, cross-platform testable); only
+// launchd plist/launchctl/`log show` parsing stays in this file.

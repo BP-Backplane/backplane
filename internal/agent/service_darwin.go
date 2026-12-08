@@ -18,29 +18,55 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // launchdPlistDirs lists the standard daemon/agent plist locations scanned for
-// the snapshot, each paired with the launchd domain label used for
-// `launchctl print` lookups.
+// the snapshot, each paired with a launchd domain template used for
+// `launchctl print` / kickstart / bootout / bootstrap lookups. The agent
+// template carries {uid}: it resolves to the real HOME owner at use time, so
+// root running the agent still targets the user-level LaunchAgents domain
+// instead of guessing from os.Getuid().
 var launchdPlistDirs = []struct {
 	dirs   []string
-	domain string
+	domain string // "system" or "gui/{uid}"
 }{
 	{[]string{"/Library/LaunchDaemons", "/System/Library/LaunchDaemons"}, "system"},
-	{[]string{"/Library/LaunchAgents", "/System/Library/LaunchAgents",
-		filepath.Join(os.Getenv("HOME"), "Library/LaunchAgents")}, "gui/501"},
+	{[]string{"/Library/LaunchAgents", "/System/Library/LaunchAgents"}, "system"},
+	{[]string{"PLACEHOLDER_USER"}, "gui/{uid}"},
+}
+
+// userLaunchAgentsDir returns ~/Library/LaunchAgents for the real HOME owner,
+// read lazily per call (never cached at package init: a daemon may start
+// before HOME is set, and the owner may differ from the running uid).
+// Empty string means "skip this directory" (HOME unset).
+func userLaunchAgentsDir() string {
+	home := os.Getenv("HOME")
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "LaunchAgents")
+}
+
+// launchdDomainFor resolves a domain template for the running uid: "gui/{uid}"
+// becomes "gui/<uid>", "system" stays as-is.
+func launchdDomainFor(tmpl string) string {
+	return strings.ReplaceAll(tmpl, "{uid}", strconv.Itoa(os.Getuid()))
 }
 
 // launchdCoreLabel is the preferred label of the running Backplane agent
-// (resolved from its plist so renamed installs stay protected).
-var launchdCoreLabel = launchdCoreLabelResolve()
+// (resolved from its plist so renamed installs stay protected). It is read
+// lazily per call: package-init resolution can run before HOME / the process
+// image is fully set up, and a stale cache would misroute kickstart targets.
+func launchdCoreLabel() string {
+	return launchdCoreLabelResolve()
+}
 
 func launchdCoreLabelResolve() string {
-	// The running agent's plist label, best-effort: match our executable path
-	// against plists in the standard agent directories.
+	// The running agent's plist label, best-effort: match the executable path
+	// against the plists in the scanned agent/daemon directories.
 	exe, err := os.Executable()
 	if err != nil {
 		return ""
@@ -48,6 +74,12 @@ func launchdCoreLabelResolve() string {
 	exe, _ = filepath.EvalSymlinks(exe)
 	for _, dirSpec := range launchdPlistDirs {
 		for _, dir := range dirSpec.dirs {
+			if dir == "PLACEHOLDER_USER" {
+				dir = userLaunchAgentsDir()
+				if dir == "" {
+					continue
+				}
+			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				continue
@@ -113,6 +145,12 @@ func collectLaunchdServices(ctx context.Context) ([]ServiceUnit, []string) {
 	seen := make(map[string]struct{})
 	for _, dirSpec := range launchdPlistDirs {
 		for _, dir := range dirSpec.dirs {
+			if dir == "PLACEHOLDER_USER" {
+				dir = userLaunchAgentsDir()
+				if dir == "" {
+					continue // HOME unset: no user agent domain to scan
+				}
+			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				continue // user dirs (~/Library/LaunchAgents) may legitimately not exist
@@ -181,15 +219,27 @@ func launchdServiceUnit(label string, detail *LaunchdJobDetail, runtime map[stri
 		unit.UnitFileState = "enabled"
 		unit.DisplayStartMode = "enabled"
 	}
-	if info, ok := runtime[label]; ok {
-		if pid, err := strconv.Atoi(info.PID); err == nil && pid > 0 {
-			unit.MainPID = pid
-			unit.ActiveState = "active"
-			unit.SubState = "running"
-		} else if code, err := strconv.Atoi(info.Status); err == nil && code != 0 {
-			unit.ActiveState = "failed"
-			unit.SubState = "failed"
+	info, ok := runtime[label]
+	if !ok {
+		return unit
+	}
+	// The `launchctl list` second column is a signal number, not an exit code:
+	// merge `launchctl print <domain>/<label>` for the authoritative state /
+	// last exit code before deciding failed vs running. Best-effort: print
+	// failures keep the list-column verdict.
+	if printOut, pErr := runLaunchctl(ctx, "print", launchdDomainFor(domain)+"/"+label); pErr == nil {
+		mergeLaunchctlStatus(runtime, string(printOut))
+		if merged, ok2 := runtime[label]; ok2 {
+			info = merged
 		}
+	}
+	if pid, err := strconv.Atoi(info.PID); err == nil && pid > 0 {
+		unit.MainPID = pid
+		unit.ActiveState = "active"
+		unit.SubState = "running"
+	} else if code, err := strconv.Atoi(info.Status); err == nil && code != 0 && !strings.HasPrefix(info.Status, "-") {
+		unit.ActiveState = "failed"
+		unit.SubState = "failed"
 	}
 	return unit
 }
@@ -221,8 +271,11 @@ func handleServiceControlDarwin(ctx context.Context, req protocol.CommandRequest
 	if strings.ContainsAny(label, " \t\r\n/;|&$`") {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("无效的 launchd label: %q", label)}
 	}
-	if isCoreBackplaneLabel(label) || (launchdCoreLabel != "" && label == launchdCoreLabel) {
-		label = launchdCoreLabel
+	// Map the self-resolved core label onto the well-known constant only when
+	// resolution succeeded; otherwise keep the label as given so protection
+	// still applies without kickstarting an empty target.
+	if core := launchdCoreLabel(); core != "" && (isCoreBackplaneLabel(label) || label == core) {
+		label = core
 	}
 	op, _ := req.Params["operation"].(string)
 	op = strings.ToLower(strings.TrimSpace(op))
@@ -237,10 +290,18 @@ func handleServiceControlDarwin(ctx context.Context, req protocol.CommandRequest
 		return protocol.CommandResponse{OK: false, Error: policyErr}
 	}
 
+	// Resolve the launchd domain from the plist's actual directory so root
+	// managing a user-level LaunchAgents plist (or vice versa) never kickstarts
+	// a "Could not find service" target.
+	plistPath, plistDomain := launchdPlistPathForLabel(label)
+	if plistDomain == "" {
+		plistDomain = launchdDomainFor("system")
+	}
+
 	switch op {
 	case "restart":
 		if asyncRestart {
-			if err := launchdKickstartAsync(ctx, label); err != nil {
+			if err := launchdKickstartAsync(ctx, label, plistDomain); err != nil {
 				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %v", label, err)}
 			}
 			return protocol.CommandResponse{
@@ -249,45 +310,45 @@ func handleServiceControlDarwin(ctx context.Context, req protocol.CommandRequest
 			}
 		}
 		// kickstart -k force-kills and restarts a loaded job.
-		out, err := exec.CommandContext(ctx, "launchctl", "kickstart", "-k", domainPrefix()+"/"+label).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "launchctl", "kickstart", "-k", plistDomain+"/"+label).CombinedOutput()
 		if err != nil {
 			return launchdControlError("kickstart", label, out, err)
 		}
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("%s：已%s", label, serviceOpLabel(op)),
-			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label)},
+			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label, plistDomain)},
 		}
 	case "start":
-		out, err := exec.CommandContext(ctx, "launchctl", "kickstart", domainPrefix()+"/"+label).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "launchctl", "kickstart", plistDomain+"/"+label).CombinedOutput()
 		if err != nil {
 			return launchdControlError("kickstart", label, out, err)
 		}
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("%s：已%s", label, serviceOpLabel(op)),
-			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label)},
+			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label, plistDomain)},
 		}
 	case "stop":
-		out, err := exec.CommandContext(ctx, "launchctl", "bootout", domainPrefix()+"/"+label).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "launchctl", "bootout", plistDomain+"/"+label).CombinedOutput()
 		if err != nil {
 			return launchdControlError("bootout", label, out, err)
 		}
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("%s：已%s", label, serviceOpLabel(op)),
-			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label)},
+			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label, plistDomain)},
 		}
 	case "enable":
 		if err := launchdSetDisabled(ctx, label, false); err != nil {
 			return protocol.CommandResponse{OK: false, Error: err.Error()}
 		}
 		// A disabled-but-loaded job needs a re-bootstrap for Disabled=false to take effect.
-		_, _ = exec.CommandContext(ctx, "launchctl", "bootstrap", domainPrefix(), launchdPlistPathForLabel(label)).CombinedOutput()
+		_, _ = exec.CommandContext(ctx, "launchctl", "bootstrap", plistDomain, plistPath).CombinedOutput()
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("%s：已%s", label, serviceOpLabel(op)),
-			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label)},
+			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label, plistDomain)},
 		}
 	default: // disable
 		if err := launchdSetDisabled(ctx, label, true); err != nil {
@@ -296,23 +357,17 @@ func handleServiceControlDarwin(ctx context.Context, req protocol.CommandRequest
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("%s：已%s", label, serviceOpLabel(op)),
-			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label)},
+			Data:   map[string]any{"service": launchdUnitAfterControl(ctx, label, plistDomain)},
 		}
 	}
 }
 
-func domainPrefix() string {
-	if os.Getuid() == 0 {
-		return "system"
-	}
-	return "gui/" + strconv.Itoa(os.Getuid())
-}
-
-// launchdKickstartAsync defers the restart so this process answers first
-// (mirrors systemctl --no-block for the core agent).
-func launchdKickstartAsync(ctx context.Context, label string) error {
-	script := fmt.Sprintf("nohup sh -c 'sleep 1; launchctl kickstart -k %s/%s' >/dev/null 2>&1 &", domainPrefix(), label)
-	return exec.CommandContext(ctx, "sh", "-c", script).Start()
+// launchdKickstartAsync defers the restart so the command response returns
+// before launchctl finishes (the launchd counterpart of systemd --no-block).
+func launchdKickstartAsync(ctx context.Context, label, domain string) error {
+	cmd := exec.CommandContext(context.Background(), "launchctl", "kickstart", "-k", domain+"/"+label)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd.Start()
 }
 
 func launchdControlError(op, label string, out []byte, err error) protocol.CommandResponse {
@@ -323,14 +378,22 @@ func launchdControlError(op, label string, out []byte, err error) protocol.Comma
 	return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("执行 launchctl %s %s 失败: %s", op, label, msg)}
 }
 
-func launchdUnitAfterControl(ctx context.Context, label string) *ServiceUnit {
-	out, err := runLaunchctl(ctx, "list")
+// launchdUnitAfterControl merges `launchctl print <domain>/<label>` state
+// (authoritative LastExitStatus / state) over the `launchctl list` row so a
+// signal-number column never masks the real failure reason.
+func launchdUnitAfterControl(ctx context.Context, label, domain string) *ServiceUnit {
+	listOut, err := runLaunchctl(ctx, "list")
 	if err != nil {
 		return nil
 	}
-	info, ok := ParseLaunchctlList(string(out))[label]
+	infos := ParseLaunchctlList(string(listOut))
+	info, ok := infos[label]
 	if !ok {
 		return nil
+	}
+	if printOut, pErr := runLaunchctl(ctx, "print", domain+"/"+label); pErr == nil {
+		mergeLaunchctlStatus(infos, string(printOut))
+		info = infos[label]
 	}
 	unit := ServiceUnit{
 		Name:        label,
@@ -343,17 +406,28 @@ func launchdUnitAfterControl(ctx context.Context, label string) *ServiceUnit {
 		unit.MainPID = pid
 		unit.ActiveState = "active"
 		unit.SubState = "running"
+	} else if code, err := strconv.Atoi(info.Status); err == nil && code != 0 && !strings.HasPrefix(info.Status, "-") {
+		unit.ActiveState = "failed"
+		unit.SubState = "failed"
 	}
 	return &unit
 }
 
-// launchdPlistPathForLabel finds the plist whose Label matches.
-func launchdPlistPathForLabel(label string) string {
+// launchdPlistPathForLabel finds the plist whose Label matches and returns it
+// with the launchd domain of its actual directory ("system" for the daemon/
+// system-agent trees, "gui/{uid}" resolved for ~/Library/LaunchAgents).
+func launchdPlistPathForLabel(label string) (string, string) {
 	for _, dirSpec := range launchdPlistDirs {
 		for _, dir := range dirSpec.dirs {
+			if dir == "PLACEHOLDER_USER" {
+				dir = userLaunchAgentsDir()
+				if dir == "" {
+					continue
+				}
+			}
 			cand := filepath.Join(dir, label+".plist")
 			if _, err := os.Stat(cand); err == nil {
-				return cand
+				return cand, launchdDomainFor(dirSpec.domain)
 			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
@@ -366,12 +440,12 @@ func launchdPlistPathForLabel(label string) string {
 				path := filepath.Join(dir, e.Name())
 				detail, err := readLaunchdPlist(path)
 				if err == nil && detail != nil && detail.Label == label {
-					return path
+					return path, launchdDomainFor(dirSpec.domain)
 				}
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // launchdSetDisabled rewrites the plist Disabled key via plutil round-trip,
@@ -380,15 +454,12 @@ func launchdSetDisabled(ctx context.Context, label string, disabled bool) error 
 	if isCoreBackplaneLabel(label) {
 		return fmt.Errorf("禁止停止或禁用 Backplane 核心服务 (%s)，仅允许重启", label)
 	}
-	path := launchdPlistPathForLabel(label)
+	path, _ := launchdPlistPathForLabel(label)
 	if path == "" {
 		return fmt.Errorf("未找到 %s 对应的 plist 文件，无法修改自启状态", label)
 	}
 	if err := checkLaunchdPlistPathPolicy(path); err != nil {
 		return err
-	}
-	if _, err := os.ReadFile(path); err != nil {
-		return fmt.Errorf("读取 %s 失败: %w", path, err)
 	}
 	exported, err := exec.CommandContext(ctx, "plutil", "-convert", "json", "-o", "-", path).Output()
 	if err != nil {
@@ -398,31 +469,41 @@ func launchdSetDisabled(ctx context.Context, label string, disabled bool) error 
 	if err != nil {
 		return err
 	}
-	// Atomic write: temp file next to target, then plutil json -> xml1 into it.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".bp-agent-*")
+	// Two temp files: the JSON payload is fed via stdin while plutil writes the
+	// converted XML into a *separate* temp file (using one file as both stdin
+	// `-` and output would let plutil read its own truncated output).
+	jsonTmp, err := os.CreateTemp(filepath.Dir(path), ".bp-agent-json-*")
 	if err != nil {
 		return fmt.Errorf("创建临时文件失败: %w", err)
 	}
-	tmpName := tmp.Name()
+	jsonTmpName := jsonTmp.Name()
 	defer func() {
-		tmp.Close()
-		os.Remove(tmpName)
+		jsonTmp.Close()
+		os.Remove(jsonTmpName)
 	}()
-	if _, err := tmp.WriteString(updated); err != nil {
+	if _, err := jsonTmp.WriteString(updated); err != nil {
 		return fmt.Errorf("写入临时文件失败: %w", err)
 	}
-	if err := tmp.Close(); err != nil {
+	if err := jsonTmp.Close(); err != nil {
 		return fmt.Errorf("关闭临时文件失败: %w", err)
 	}
-	writeCmd := exec.CommandContext(ctx, "plutil", "-convert", "xml1", "-o", tmpName, "-", tmpName)
-	writeCmd.Stdin = strings.NewReader(updated)
-	if out, err := writeCmd.CombinedOutput(); err != nil {
+	xmlTmp, err := os.CreateTemp(filepath.Dir(path), ".bp-agent-xml-*")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败: %w", err)
+	}
+	xmlTmpName := xmlTmp.Name()
+	defer func() {
+		xmlTmp.Close()
+		os.Remove(xmlTmpName)
+	}()
+	readCmd := exec.CommandContext(ctx, "plutil", "-convert", "xml1", "-o", xmlTmpName, "-", jsonTmpName)
+	if out, err := readCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("plutil 转换 %s 失败: %s", path, strings.TrimSpace(string(out)))
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(xmlTmpName, 0o644); err != nil {
 		return fmt.Errorf("设置权限失败: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(xmlTmpName, path); err != nil {
 		return fmt.Errorf("替换 %s 失败: %w", path, err)
 	}
 	return nil
@@ -480,7 +561,7 @@ func readLaunchdLogFileOutputs(ctx context.Context, label string, limit int) ([]
 	if limit <= 0 {
 		return entries, warnings
 	}
-	path := launchdPlistPathForLabel(label)
+	path, _ := launchdPlistPathForLabel(label)
 	if path == "" {
 		return entries, warnings
 	}
