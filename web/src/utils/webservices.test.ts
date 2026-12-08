@@ -152,6 +152,14 @@ describe("webservicesUnavailableHint", () => {
     expect(webservicesUnavailableHint("platform unsupported for jmx probes")).toContain("不支持");
   });
 
+  it("routes 'target not found' / 'service not found' to the service-missing branch, not the 404 branch", () => {
+    // 回归：两个 reason 同时命中 "not found"，必须明确归属到「未找到目标服务」而非 404
+    expect(webservicesUnavailableHint("target not found: t1")).toContain("未找到目标服务");
+    expect(webservicesUnavailableHint("service not found: php-fpm")).toContain("未找到目标服务");
+    // 纯 404（无 "not found" 关键词）仍落 404 分支
+    expect(webservicesUnavailableHint("HTTP 404 status endpoint disabled")).toContain("404");
+  });
+
   it("passes through unrecognized reasons verbatim", () => {
     expect(webservicesUnavailableHint("some exotic probe failure")).toBe("some exotic probe failure");
   });
@@ -241,7 +249,7 @@ describe("validateWebSvcTargetForm", () => {
 });
 
 describe("webSvcTargetViewToForm", () => {
-  it("never pre-fills password and restores editable fields", () => {
+  it("never pre-fills password / api_key and restores editable fields", () => {
     const f = webSvcTargetViewToForm({
       id: "t1",
       node_id: "n1",
@@ -256,9 +264,10 @@ describe("webSvcTargetViewToForm", () => {
     });
     expect(f.id).toBe("t1");
     expect(f.password).toBe("");
+    // api_key 与密码一致为 write-only 语义：视图即使带回也不回填
+    expect(f.api_key).toBe("");
     expect(f.port).toBe("3306");
     expect(f.enabled).toBe(false);
-    expect(f.api_key).toBe("ak");
     expect(f.status_url).toBe("");
   });
 

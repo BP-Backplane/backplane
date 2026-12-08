@@ -108,14 +108,23 @@ export function webservicesUnavailableHint(reason?: string): string | null {
   if (r.includes("403") || r.includes("forbidden") || r.includes("denied") || r.includes("拒绝")) {
     return "状态端点访问被拒绝（403）：请检查状态页访问白名单（如 stub_status allow/deny 或 MySQL 账号权限）。";
   }
-  if (r.includes("404") || r.includes("not found") || r.includes("不存在")) {
+  // 注意：404 与"服务未找到"必须分开，且"服务未找到"要先于 404 分支判断（
+  // "service not found" 同时包含 "not found"，先去重避免分支顺序产生死代码）
+  if (
+    r.includes("target not found") ||
+    r.includes("service not found") ||
+    r.includes("no such process") ||
+    r.includes("no such") ||
+    r.includes("未找到") ||
+    r.includes("missing")
+  ) {
+    return "未找到目标服务：进程/端口探测未命中，请确认服务正在运行或手动补充目标配置。";
+  }
+  if (r.includes("404") || r.includes("不存在")) {
     return "状态端点不存在（404）：可能未启用 status 模块，请核对 URL 路径或开启 ngx_http_stub_status_module / mod_status。";
   }
   if (r.includes("parse") || r.includes("invalid") || r.includes("解析")) {
     return "状态输出解析失败：端点返回内容与预期格式不符，请确认返回的是标准状态页文本。";
-  }
-  if (r.includes("not found") || r.includes("no such") || r.includes("未找到") || r.includes("missing")) {
-    return "未找到目标服务：进程/端口探测未命中，请确认服务正在运行或手动补充目标配置。";
   }
   if (r.includes("unsupported") || r.includes("not supported") || r.includes("不支持")) {
     return "当前平台/版本不支持该深度探测方式，仅展示进程级指标。";
@@ -160,7 +169,8 @@ export function emptyWebSvcTargetForm(): WebSvcTargetFormInput {
 
 export function webSvcTargetViewToForm(view: WebSvcTargetView): WebSvcTargetFormInput {
   return {
-    // WebSvcTargetView 永不回显密码；表单初始密码恒为空（留空 = 保留服务端已存值）
+    // WebSvcTargetView 对 password 与 api_key 均为 write-only 语义：
+    // 表单初始值恒为空（留空 = 保留服务端已存值），永不回填/回显明文。
     id: view.id,
     kind: view.kind,
     name: view.name,
@@ -170,7 +180,7 @@ export function webSvcTargetViewToForm(view: WebSvcTargetView): WebSvcTargetForm
     port: view.port ? String(view.port) : "",
     username: view.username ?? "",
     password: "",
-    api_key: view.api_key ?? "",
+    api_key: "",
     enabled: view.enabled,
   };
 }
@@ -200,7 +210,7 @@ export function buildWebSvcTargetPayload(nodeId: string, form: WebSvcTargetFormI
   if (Number.isFinite(portNum) && portNum > 0 && portNum <= 65535) payload.port = portNum;
   const user = form.username.trim();
   if (user) payload.username = user;
-  const pwd = form.password; // 密码不做 trim 语义外的处理；空串 = 不覆盖
+  const pwd = form.password; // 密码原样传输，不做 trim；空串 = 不覆盖已存密码
   if (pwd) payload.password = pwd;
   const apiKey = form.api_key.trim();
   if (apiKey) payload.api_key = apiKey;

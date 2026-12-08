@@ -355,10 +355,12 @@ function WebSvcInstanceCard({
   const portsFromTopo = useMemo(() => {
     const pids = new Set(row.discovery?.pids ?? []);
     const portSet = new Set(row.discovery?.listen_ports ?? []);
-    const extra = listeningPorts
-      .filter((p) => (pids.size > 0 ? p.pid && pids.has(p.pid) : portSet.has(p.port)))
-      .map((p) => `${p.proto === "udp" ? "UDP" : "TCP"}:${p.port}`);
-    return Array.from(new Set([...row.discovery?.listen_ports ?? [], ...extra]));
+    // pid 命中优先；pid 集合为空（discovery 缺 pid 字段）时回退按 listen_ports 匹配，
+    // 两类命中结果取并集，避免 discovery 无 pid 时端口信息被完全忽略
+    const byPid = pids.size > 0 ? listeningPorts.filter((p) => p.pid && pids.has(p.pid)) : [];
+    const byPort = listeningPorts.filter((p) => portSet.has(p.port));
+    const extra = [...byPid, ...byPort].map((p) => `${p.proto === "udp" ? "UDP" : "TCP"}:${p.port}`);
+    return Array.from(new Set([...(row.discovery?.listen_ports ?? []), ...extra]));
   }, [row.discovery, listeningPorts]);
 
   return (
@@ -594,7 +596,9 @@ function TargetsModal({
                         </span>
                       )}
                       {t.username && <span>账号 {t.username}</span>}
-                      {t.api_key && <span>API Key 已配置</span>}
+                      {t.api_key && (
+                        <span className="rounded bg-sky-500/10 px-1.5 text-[10px] text-sky-300">API Key 已配置</span>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
