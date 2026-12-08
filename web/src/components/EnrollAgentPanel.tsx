@@ -3,17 +3,41 @@ import clsx from "clsx";
 import { Copy, Plus, RefreshCw, Terminal, X } from "lucide-react";
 import { toast } from "sonner";
 import { copyTextToClipboard } from "../utils/thermal";
+import {
+  AGENT_DOWNLOADS,
+  buildInstallCmd,
+  type InstallPlatform,
+} from "../utils/installCmd";
 
 interface EnrollAgentPanelProps {
   /** Optional discovered target label/IP for contextual copy */
   targetLabel?: string;
 }
 
+const PLATFORM_TABS: { id: InstallPlatform; label: string; hint: string }[] = [
+  {
+    id: "linux",
+    label: "Linux",
+    hint: "自动适配 systemd / OpenRC / SysVinit，识别 x86_64 / ARM64 并校验 SHA-256",
+  },
+  {
+    id: "darwin",
+    label: "macOS",
+    hint: "自动注册 LaunchDaemon（cn.itouc.backplane.bp-agent）实现开机自启与崩溃自拉起",
+  },
+  {
+    id: "windows",
+    label: "Windows",
+    hint: "安装为 Windows 服务（bp-agent），数据目录默认 C:\\ProgramData\\Backplane\\agent",
+  },
+];
+
 export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
   const [reusable, setReusable] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [platform, setPlatform] = useState<InstallPlatform>("linux");
 
   const mintToken = useCallback(async (isReusable: boolean) => {
     setLoading(true);
@@ -43,7 +67,8 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
   }, [reusable, mintToken]);
 
   const masterOrigin = window.location.origin;
-  const installCmd = `curl -fsSL ${masterOrigin}/install-agent.sh | sudo bash -s -- --master ${masterOrigin} --token ${token ?? "<ENROLL_TOKEN>"}`;
+  const installCmd = buildInstallCmd(platform, masterOrigin, token);
+  const platformMeta = PLATFORM_TABS.find((t) => t.id === platform)!;
 
   const handleCopy = async (text: string, label: string) => {
     const ok = await copyTextToClipboard(text);
@@ -59,8 +84,8 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-emerald-300">
           {targetLabel
-            ? `在目标主机（${targetLabel}）以 root 权限执行以下命令即可自动下载并注册：`
-            : "在待接入的 Linux 主机以 root 权限执行以下命令即可自动下载并注册（无需预先在拓扑中发现）："}
+            ? `在目标主机（${targetLabel}）按所选平台执行以下命令即可自动下载并注册：`
+            : "在待接入主机按所选平台执行以下命令即可自动下载并注册（无需预先在拓扑中发现）："}
         </p>
         <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
           <button
@@ -86,7 +111,28 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
         </div>
       </div>
 
-      <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200 select-all">
+      <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+        {PLATFORM_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setPlatform(tab.id)}
+            className={clsx(
+              "rounded-md px-2.5 py-1 transition-colors",
+              platform === tab.id ? "bg-zinc-700/60 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+            )}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <p className="text-[11px] text-zinc-500">
+        {platform === "windows" ? "⚠ 以管理员身份运行 PowerShell 执行：" : "以 root/sudo 权限执行："}
+        {platformMeta.hint}
+      </p>
+
+      <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200 select-all">
         {loading ? "正在从 Master 签发注册令牌..." : installCmd}
       </pre>
 
@@ -114,22 +160,42 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
         )}
       </div>
 
+      <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/40 px-3 py-2">
+        <p className="text-[11px] text-zinc-500">
+          离线下载区（6 平台二进制）：下载后请以{" "}
+          <code className="font-mono text-zinc-400">.sha256</code> 校验文件核对完整性
+          （Linux/macOS 用{" "}
+          <code className="font-mono text-zinc-400">sha256sum -c</code>，Windows 用{" "}
+          <code className="font-mono text-zinc-400">
+            Get-FileHash -Algorithm SHA256
+          </code>
+          ）：
+        </p>
+        <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
+          {AGENT_DOWNLOADS.map((entry) => (
+            <div key={entry.filename} className="flex min-w-0 flex-col">
+              <a
+                href={`/downloads/${entry.filename}`}
+                className="truncate text-[11px] text-zinc-400 underline hover:text-zinc-200"
+                title={entry.filename}
+              >
+                {entry.label}
+              </a>
+              <a
+                href={`/downloads/${entry.filename}.sha256`}
+                className="truncate font-mono text-[10px] text-zinc-600 underline hover:text-zinc-400"
+                title={`${entry.filename}.sha256`}
+              >
+                .sha256
+              </a>
+            </div>
+          ))}
+        </div>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <span className="text-[11px] text-zinc-500">
-          自动识别 x86_64 / ARM64，校验 SHA-256 并配置 systemd；离线环境可直接下载{" "}
-          <a
-            href="/downloads/bp-agent-linux-amd64"
-            className="text-zinc-400 underline hover:text-zinc-200"
-          >
-            amd64
-          </a>
-          {" / "}
-          <a
-            href="/downloads/bp-agent-linux-arm64"
-            className="text-zinc-400 underline hover:text-zinc-200"
-          >
-            arm64
-          </a>
+          自动识别平台架构，校验 SHA-256 后注册系统服务/守护进程；亦可在上方离线下载区手动部署
         </span>
         <div className="flex items-center gap-2">
           <button
@@ -181,7 +247,7 @@ export function EnrollAgentModal({ open, onClose }: EnrollAgentModalProps) {
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">接入新主机 (Agent 一键纳管)</h3>
               <p className="text-[11px] text-zinc-400">
-                适用于跨网段、未触发 ARP 探测或新装系统的 Linux 服务器
+                适用于跨网段、未触发 ARP 探测或新装系统的 Linux / macOS / Windows 主机
               </p>
             </div>
           </div>
