@@ -1,6 +1,10 @@
 package agent
 
 import (
+	"encoding/json"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -135,5 +139,46 @@ func TestParseProcNetDevAndJournalctl(t *testing.T) {
 	}
 	if logs[1].Level != "info" || logs[1].Identifier != "systemd" || logs[1].Message != "hello" {
 		t.Fatalf("unexpected log 1: %+v", logs[1])
+	}
+}
+
+func TestServiceUnitCompatFields(t *testing.T) {
+	u := ServiceUnit{Name: "bp-agent.service", DisplayStartMode: "enabled", DisplayName: "Backplane Agent"}
+	data, err := json.Marshal(u)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if !strings.Contains(string(data), `"start_mode":"enabled"`) || !strings.Contains(string(data), `"display_name":"Backplane Agent"`) {
+		t.Fatalf("compat fields missing from JSON: %s", data)
+	}
+}
+
+func TestServiceSnapshotMetadataHelpers(t *testing.T) {
+	base := serviceSnapshotBase("openrc", openrcCapabilities())
+	if base["service_manager"] != "openrc" || base["platform_supported"] != true {
+		t.Fatalf("unexpected base: %+v", base)
+	}
+	caps, ok := base["capabilities"].(map[string]bool)
+	if !ok || caps["unit_editor"] || !caps["enable_disable"] {
+		t.Fatalf("unexpected capabilities: %+v", base["capabilities"])
+	}
+	unsup := unsupportedSnapshot()
+	if unsup["service_manager"] != "unsupported" || unsup["platform_supported"] != false {
+		t.Fatalf("unexpected unsupported snapshot: %+v", unsup)
+	}
+	if svc, ok := unsup["services"].([]ServiceUnit); !ok || svc == nil || len(svc) != 0 {
+		t.Fatalf("unsupported snapshot must carry a non-nil empty services slice: %+v", unsup["services"])
+	}
+	// On Linux the guard is open; on other GOOS every /proc helper must bail out safely.
+	if runtime.GOOS == "linux" {
+		if !procMetricsSupported() {
+			t.Fatalf("procMetricsSupported must be true on linux")
+		}
+		if _, ok := readProcCPUStat(); !ok && os.Getenv("BP_TEST_NO_PROCFS") == "" {
+			// host without /proc would fail; normal dev hosts have it — only assert here loosely
+			t.Logf("readProcCPUStat returned ok=false (container without procfs?)")
+		}
+	} else if procMetricsSupported() {
+		t.Fatalf("procMetricsSupported must be false on %s", runtime.GOOS)
 	}
 }
