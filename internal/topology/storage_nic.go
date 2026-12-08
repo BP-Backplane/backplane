@@ -212,3 +212,34 @@ func extractNearestBDF(sysfsPath string) string {
 	}
 	return ""
 }
+
+// CollectSystemdServiceCount counts unique loaded/installed systemd .service units on Linux.
+func CollectSystemdServiceCount() int {
+	unitsOut, _ := exec.Command("systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain").Output()
+	filesOut, _ := exec.Command("systemctl", "list-unit-files", "--type=service", "--no-pager", "--no-legend", "--plain").Output()
+	return CountSystemdServices(string(unitsOut), string(filesOut))
+}
+
+// CountSystemdServices computes the deduplicated count of systemd .service units matching the Services view.
+func CountSystemdServices(listUnitsOut, listUnitFilesOut string) int {
+	names := make(map[string]struct{})
+	for _, rawLine := range strings.Split(strings.ReplaceAll(listUnitsOut, "\r\n", "\n"), "\n") {
+		fields := strings.Fields(strings.TrimSpace(rawLine))
+		if len(fields) < 2 {
+			continue
+		}
+		if strings.HasSuffix(fields[0], ".service") && fields[1] != "not-found" {
+			names[fields[0]] = struct{}{}
+		}
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(listUnitFilesOut, "\r\n", "\n"), "\n") {
+		fields := strings.Fields(strings.TrimSpace(rawLine))
+		if len(fields) < 2 {
+			continue
+		}
+		if strings.HasSuffix(fields[0], ".service") && !strings.HasSuffix(fields[0], "@.service") {
+			names[fields[0]] = struct{}{}
+		}
+	}
+	return len(names)
+}

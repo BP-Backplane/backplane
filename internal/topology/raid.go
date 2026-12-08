@@ -81,6 +81,7 @@ func CollectRAIDArrays() []protocol.RAIDArray {
 	if !foundStorCLI {
 		arrays = append(arrays, collectMegaRAIDIoctl()...)
 	}
+	arrays = append(arrays, collectSCSIHostRAID()...)
 
 	sort.Slice(arrays, func(i, j int) bool {
 		return arrays[i].Device < arrays[j].Device
