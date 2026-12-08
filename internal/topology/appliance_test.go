@@ -2,6 +2,7 @@ package topology
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -128,4 +129,132 @@ func TestResolveSNMPIfaceSpeedMbps(t *testing.T) {
 	if got := ResolveSNMPIfaceSpeedMbps(0, 1000000000); got != 1000 {
 		t.Fatalf("expected 1000 Mbps from legacy ifSpeed, got %d", got)
 	}
+}
+
+func TestPickResetTypeMapping(t *testing.T) {
+	cases := []struct {
+		op        string
+		allowable []string
+		wantType  string
+	}{
+		{"on", []string{"On", "ForceOff", "GracefulShutdown", "ForceRestart", "PowerCycle"}, "On"},
+		{"off", []string{"On", "ForceOff", "GracefulShutdown", "ForceRestart"}, "ForceOff"},
+		{"off", []string{"GracefulShutdown", "ForceOff"}, "ForceOff"},
+		{"cycle", []string{"ForceRestart", "PowerCycle"}, "ForceRestart"},
+		{"cycle", []string{"PowerCycle", "GracefulRestart"}, "PowerCycle"},
+		{"on", nil, "On"},
+		{"off", nil, "ForceOff"},
+		{"cycle", nil, "ForceRestart"},
+		{"off", []string{"On", "ForceOn"}, "ForceOff"},
+		{"on", []string{"GracefulRestart"}, "On"},
+	}
+	for _, c := range cases {
+		score, got := pickResetType(c.op, c.allowable)
+		if got != c.wantType || score <= 0 {
+			t.Fatalf("pickResetType(%q, %v) = (%d, %q), want %q", c.op, c.allowable, score, got, c.wantType)
+		}
+	}
+	if _, err := ResetRedfishPower(context.Background(), "10.0.0.1", "u", "p", "reboot"); err == nil {
+		t.Fatal("expected unsupported operation to error")
+	}
+}
+
+func TestResetRedfishPowerDispatch(t *testing.T) {
+	var resetBody map[string]any
+	var resetHits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1":
+			_, _ = w.Write([]byte(`{"RedfishVersion":"1.11.0"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Systems":
+			_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Systems/1":
+			_, _ = w.Write([]byte(`{"Id":"1","PowerState":"On","Actions":{"#ComputerSystem.Reset":{"target":"/redfish/v1/Systems/1/Actions/ComputerSystem.Reset","ResetType@Redfish.AllowableValues":["On","ForceOff","GracefulShutdown","ForceRestart"]}}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset":
+			resetHits++
+			_ = json.NewDecoder(r.Body).Decode(&resetBody)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "https://")
+	res, err := ResetRedfishPower(context.Background(), addr, "admin", "secret", "off")
+	if err != nil {
+		t.Fatalf("expected power off dispatch to succeed, got: %v", err)
+	}
+	if res.ResetType != "ForceOff" || res.Operation != "off" || res.SystemID != "1" {
+		t.Fatalf("unexpected reset result: %+v", res)
+	}
+	if resetHits != 1 || resetBody["ResetType"] != "ForceOff" {
+		t.Fatalf("expected one ForceOff Reset POST, got hits=%d body=%v", resetHits, resetBody)
+	}
+
+	res2, err := ResetRedfishPower(context.Background(), addr, "admin", "secret", "cycle")
+	if err != nil || res2.ResetType != "ForceRestart" {
+		t.Fatalf("expected ForceRestart for cycle, got %+v err=%v", res2, err)
+	}
+}
+
+func TestResetRedfishPowerAuthAndMissingAction(t *testing.T) {
+	t.Run("systems collection rejects with 401", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/redfish/v1":
+				_, _ = w.Write([]byte(`{"RedfishVersion":"1.11.0"}`))
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}))
+		defer srv.Close()
+		_, err := ResetRedfishPower(context.Background(), strings.TrimPrefix(srv.URL, "https://"), "admin", "bad", "on")
+		if err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected auth-classified error, got %v", err)
+		}
+	})
+
+	t.Run("system without reset action reports unsupported", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/redfish/v1":
+				_, _ = w.Write([]byte(`{"RedfishVersion":"1.11.0"}`))
+			case r.URL.Path == "/redfish/v1/Systems":
+				_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`))
+			case r.URL.Path == "/redfish/v1/Systems/1":
+				_, _ = w.Write([]byte(`{"Id":"1","PowerState":"On"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		_, err := ResetRedfishPower(context.Background(), strings.TrimPrefix(srv.URL, "https://"), "admin", "secret", "on")
+		if err == nil || !strings.Contains(err.Error(), "#ComputerSystem.Reset") {
+			t.Fatalf("expected missing-reset-action error, got %v", err)
+		}
+	})
+
+	t.Run("reset POST rejected surfaces HTTP status", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/redfish/v1":
+				_, _ = w.Write([]byte(`{"RedfishVersion":"1.11.0"}`))
+			case r.URL.Path == "/redfish/v1/Systems":
+				_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`))
+			case r.URL.Path == "/redfish/v1/Systems/1":
+				_, _ = w.Write([]byte(`{"Id":"1","Actions":{"#ComputerSystem.Reset":{"target":"/redfish/v1/Systems/1/Actions/ComputerSystem.Reset"}}}`))
+			case r.Method == http.MethodPost:
+				w.WriteHeader(http.StatusLocked)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		_, err := ResetRedfishPower(context.Background(), strings.TrimPrefix(srv.URL, "https://"), "admin", "secret", "on")
+		if err == nil || !strings.Contains(err.Error(), "423") {
+			t.Fatalf("expected HTTP 423 rejection error, got %v", err)
+		}
+	})
 }

@@ -380,6 +380,9 @@ export interface BmcBatchProbeResponse {
   results: BmcBatchProbeItem[];
 }
 
+/** BMC 电源操作（与 pkg/protocol/protocol.go BmcPowerRequest.Operation 冻结契约一致）。 */
+export type BmcPowerOperation = "on" | "off" | "cycle";
+
 export interface NodeTopologyResponse {
   node_id: string;
   collected_at_unix: number;

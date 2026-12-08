@@ -1,4 +1,4 @@
-import type { BmcBatchProbeItem, BmcBatchProbeResponse, BmcErrorKind } from "../types/backplane";
+import type { BmcBatchProbeItem, BmcBatchProbeResponse, BmcErrorKind, BmcPowerOperation } from "../types/backplane";
 
 /**
  * BMC 批量探测辅助纯函数。
@@ -92,7 +92,12 @@ export function failedBatchItems(ips: string[], message: string): BmcBatchProbeI
   }));
 }
 
-/** 单批请求探测：POST /api/v1/bmc/probe-batch，返回该批 results；HTTP/网络错误时抛出。 */
+/**
+ * 单批探测请求（POST /api/v1/bmc/probe-batch 的薄封装），返回该批 results。
+ * 目前仅被 bmcProbe.test.ts 契约回归使用：BmcManagerView 组件内为展示逐批进度
+ * 直接调 fetch（需同步 setState 进度回调），勿因“无组件引用”误删本函数。
+ * HTTP/网络错误时抛出，由调用方转换为失败批次。
+ */
 export async function requestProbeBatch(ips: string[]): Promise<BmcBatchProbeItem[]> {
   const resp = await fetch("/api/v1/bmc/probe-batch", {
     method: "POST",
@@ -111,4 +116,56 @@ export function formatElapsedMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "-";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/**
+ * 危险电源操作（off/cycle）清单：必须经二次确认弹窗且后端要求 confirm:true。
+ * on 为安全操作，可直接下发。
+ */
+export const BMC_DANGEROUS_OPERATIONS: readonly BmcPowerOperation[] = ["off", "cycle"];
+
+/** 是否为危险操作（需 confirm 门槛）。 */
+export function isDangerousPowerOperation(op: BmcPowerOperation): boolean {
+  return BMC_DANGEROUS_OPERATIONS.includes(op);
+}
+
+/** 归一化电源操作文本，非法值回退 null（UI 可直接禁用提交）。 */
+export function normalizePowerOperation(op: string | undefined): BmcPowerOperation | null {
+  return op === "on" || op === "off" || op === "cycle" ? op : null;
+}
+
+/** POST /api/v1/bmc/power 响应体（成功与失败均由 Master 返回 JSON error 字段）。 */
+interface BmcPowerResponse {
+  ok?: boolean;
+  via_node?: string;
+  output?: string;
+  data?: Record<string, unknown>;
+  error?: string;
+}
+
+/**
+ * 下发 BMC 电源指令：POST /api/v1/bmc/power。
+ * off/cycle 自动附加 confirm:true（调用方已负责二次确认）。
+ * HTTP 非 2xx 时抛出携带后端 error 文案的 Error。
+ */
+export async function requestBmcPower(
+  targetIp: string,
+  operation: BmcPowerOperation,
+  confirm = true
+): Promise<BmcPowerResponse> {
+  const body = {
+    target_ip: targetIp.trim(),
+    operation,
+    confirm: isDangerousPowerOperation(operation) ? confirm : false,
+  };
+  const resp = await fetch("/api/v1/bmc/power", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = (await resp.json().catch(() => ({})) as BmcPowerResponse) ?? {};
+  if (!resp.ok || !json.ok) {
+    throw new Error(json.error || `HTTP ${resp.status}`);
+  }
+  return json;
 }

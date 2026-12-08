@@ -351,9 +351,9 @@ export function HardwareTwinCanvas({
                 </span>
                 {node.host.bmc?.ip && (
                   <a
-                    href="/bmc"
+                    href={`/bmc?node=${encodeURIComponent(node.id)}&ip=${encodeURIComponent(node.host.bmc.ip)}`}
                     className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
-                    title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})`}
+                    title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})，点击跳转 BMC 管理页并自动定位`}
                   >
                     BMC {node.host.bmc.ip}
                   </a>

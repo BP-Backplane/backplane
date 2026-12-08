@@ -2,22 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
+  AlertTriangle,
   ExternalLink,
   Fan,
   KeyRound,
+  Lightbulb,
   Plus,
   Power,
   RefreshCw,
+  RotateCw,
   Save,
   Search,
   Server,
   ShieldAlert,
+  ShieldCheck,
   Thermometer,
   X,
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { BmcBatchProbeItem, BmcErrorKind } from "../types/backplane";
+import type { BmcBatchProbeItem, BmcErrorKind, BmcPowerOperation } from "../types/backplane";
 import {
   BMC_BATCH_PROBE_MAX_IPS,
   BMC_ERROR_KIND_META,
@@ -25,7 +29,9 @@ import {
   chunkIps,
   failedBatchItems,
   formatElapsedMs,
+  isDangerousPowerOperation,
   normalizeErrorKind,
+  requestBmcPower,
 } from "../utils/bmcProbe";
 
 interface SensorMetric {
@@ -76,6 +82,12 @@ interface DefaultAuthStatus {
 }
 
 export function BmcManagerView() {
+  // 双向跳转上下文：App.tsx 只识别 pathname="/bmc"，忽略多余 query（冻结不改）；
+  // 本视图自行读 node/ip：ip 自动定位高亮对应记录，node 存在时渲染返回节点链接。
+  const urlQuery = useMemo(() => new URLSearchParams(window.location.search), []);
+  const ctxNodeId = urlQuery.get("node")?.trim() || "";
+  const ctxIp = urlQuery.get("ip")?.trim() || "";
+
   const [bmcs, setBmcs] = useState<BmcDeviceRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
@@ -95,6 +107,13 @@ export function BmcManagerView() {
   const [hostPass, setHostPass] = useState("");
   const [savingHostCreds, setSavingHostCreds] = useState(false);
   const [rowErrorByIP, setRowErrorByIP] = useState<Record<string, string>>({});
+  /** 危险操作开关：默认关闭（电源控制区只读），显式打开后才解锁下发按钮 */
+  const [dangerEnabled, setDangerEnabled] = useState(false);
+  /** 正在下发中的电源操作（IP+operation 锁，避免重复点击） */
+  const [powerBusy, setPowerBusy] = useState<string | null>(null);
+  /** 危险操作二次确认弹窗：需输入目标 BMC IP 文本一致后才可提交 */
+  const [powerConfirm, setPowerConfirm] = useState<{ ip: string; operation: BmcPowerOperation } | null>(null);
+  const [powerConfirmText, setPowerConfirmText] = useState("");
   /** 最近一次（批量/单 IP）探测的逐 IP 结果，驱动行内失败分类徽标与耗时展示 */
   const [probeResults, setProbeResults] = useState<Record<string, BmcBatchProbeItem>>({});
   const probeResultsRef = useRef<Record<string, BmcBatchProbeItem>>({});
@@ -396,6 +415,63 @@ export function BmcManagerView() {
     }
   };
 
+  /**
+   * 下发 BMC 电源指令（POST /api/v1/bmc/power）。
+   * on 直接下发；off/cycle 由调用方先过二次确认弹窗后才进来，此处携带 confirm:true。
+   * 成功后延迟刷新列表以拿回最新 power_state。
+   */
+  const dispatchPower = async (ip: string, operation: BmcPowerOperation) => {
+    const busyKey = `${ip}:${operation}`;
+    setPowerBusy(busyKey);
+    try {
+      const resp = await requestBmcPower(ip, operation, true);
+      toast.success(resp.output || `BMC ${ip} 电源指令 ${operation} 已下发`);
+      await fetchBMCs();
+    } catch (err) {
+      toast.error(`BMC ${ip} 电源指令下发失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPowerBusy(null);
+      setPowerConfirm(null);
+      setPowerConfirmText("");
+    }
+  };
+
+  /** 电源按钮入口：on 直接下发；off/cycle 打开二次确认弹窗。危险开关关闭时 UI 已禁用，这里再堆叠一层防御。 */
+  const handlePowerClick = (ip: string, operation: BmcPowerOperation) => {
+    if (!dangerEnabled) {
+      toast.warning("请先打开「危险操作」开关后才能下发 BMC 电源指令");
+      return;
+    }
+    if (isDangerousPowerOperation(operation)) {
+      setPowerConfirmText("");
+      setPowerConfirm({ ip, operation });
+      return;
+    }
+    void dispatchPower(ip, operation);
+  };
+
+  /** 定位灯：走 /api/v1/nodes/{id}/command 已有机制下发 chassis_identify（与 NodeWorkspace runQuickCommand 同构）。 */
+  const handleChassisIdentify = async (nodeId: string) => {
+    setPowerBusy(`${nodeId}:identify`);
+    try {
+      const resp = await fetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "chassis_identify", params: { seconds: 15 } }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        toast.error(data.error || `定位灯指令失败 (HTTP ${resp.status})`);
+        return;
+      }
+      toast.success(data.output || "已点亮服务器面板 UID 定位灯 15 秒");
+    } catch (err) {
+      toast.error(`定位灯指令异常: ${String(err)}`);
+    } finally {
+      setPowerBusy(null);
+    }
+  };
+
   const nodeWorkspaceHref = (b: BmcDeviceRecord) => {
     const params = new URLSearchParams(window.location.search);
     params.set("node", b.managed_node_id || "");
@@ -405,18 +481,24 @@ export function BmcManagerView() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return bmcs;
-    return bmcs.filter(
-      (b) =>
-        b.ip.toLowerCase().includes(q) ||
-        (b.vendor ?? "").toLowerCase().includes(q) ||
-        (b.managed_hostname ?? "").toLowerCase().includes(q) ||
-        (b.managed_host_ip ?? "").toLowerCase().includes(q) ||
-        (b.mac ?? "").toLowerCase().includes(q) ||
-        (b.redfish?.model ?? "").toLowerCase().includes(q) ||
-        (b.redfish?.serial_number ?? "").toLowerCase().includes(q)
-    );
-  }, [bmcs, search]);
+    if (q) {
+      return bmcs.filter(
+        (b) =>
+          b.ip.toLowerCase().includes(q) ||
+          (b.vendor ?? "").toLowerCase().includes(q) ||
+          (b.managed_hostname ?? "").toLowerCase().includes(q) ||
+          (b.managed_host_ip ?? "").toLowerCase().includes(q) ||
+          (b.mac ?? "").toLowerCase().includes(q) ||
+          (b.redfish?.model ?? "").toLowerCase().includes(q) ||
+          (b.redfish?.serial_number ?? "").toLowerCase().includes(q)
+      );
+    }
+    // 无搜索词时若有上下文 ip，优先将其置顶并仅保留匹配项（自动定位/高亮）。
+    if (ctxIp) {
+      return bmcs.filter((b) => b.ip === ctxIp);
+    }
+    return bmcs;
+  }, [bmcs, search, ctxIp]);
 
   const stats = useMemo(() => {
     const collected = bmcs.filter((b) => Boolean(b.redfish)).length;
@@ -428,6 +510,28 @@ export function BmcManagerView() {
 
   return (
     <div className="space-y-5">
+      {/* 上下文跳转条：从节点工作区带 ?node=&ip= 进入时提供返回链路，ip 已自动定位高亮 */}
+      {(ctxNodeId || ctxIp) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/30 bg-blue-500/10 px-3.5 py-2.5 text-xs">
+          <span className="text-blue-200">
+            已定位 BMC
+            {ctxIp && <span className="ml-1.5 font-mono font-semibold">{ctxIp}</span>}
+            {!bmcs.some((b) => b.ip === ctxIp) && ctxIp && (
+              <span className="ml-1.5 text-amber-300">（列表中暂未发现该 IP，可先在上方「纳管 IP」添加）</span>
+            )}
+          </span>
+          {ctxNodeId && (
+            <a
+              href={`/?node=${encodeURIComponent(ctxNodeId)}`}
+              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-blue-200 hover:bg-blue-500/25"
+            >
+              <Server className="h-3 w-3" />
+              返回节点工作区
+            </a>
+          )}
+        </div>
+      )}
+
       {/* UniSystem-style KPI Header Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <KpiCard
@@ -602,7 +706,10 @@ export function BmcManagerView() {
                   <tr
                     key={b.ip}
                     onClick={() => setInspected(b)}
-                    className="cursor-pointer transition-colors hover:bg-zinc-800/40"
+                    className={clsx(
+                      "cursor-pointer transition-colors hover:bg-zinc-800/40",
+                      ctxIp && b.ip === ctxIp && "bg-blue-500/10 ring-1 ring-blue-500/40 ring-inset"
+                    )}
                   >
                     <td className="px-4 py-3">
                       <span
@@ -937,6 +1044,94 @@ export function BmcManagerView() {
                     </div>
                   </div>
                 </div>
+
+                {/* 电源控制区：默认只读，需显式打开「危险操作」开关才解锁下发 */}
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                      <Power className="h-3.5 w-3.5 text-emerald-400" />
+                      电源控制（Redfish #ComputerSystem.Reset）
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={dangerEnabled}
+                      onClick={() => setDangerEnabled((v) => !v)}
+                      className={clsx(
+                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                        dangerEnabled
+                          ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
+                          : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                      )}
+                      title="关闭时仅展示只读电源状态；打开后才允许下发开机/关机/重启指令"
+                    >
+                      {dangerEnabled ? <ShieldAlert className="h-3 w-3" /> : <ShieldCheck className="h-3 w-3" />}
+                      危险操作
+                      <span
+                        className={clsx(
+                          "relative inline-block h-3.5 w-6 rounded-full transition-colors",
+                          dangerEnabled ? "bg-rose-500/70" : "bg-zinc-700"
+                        )}
+                      >
+                        <span
+                          className={clsx(
+                            "absolute top-0.5 h-2.5 w-2.5 rounded-full bg-zinc-100 transition-all",
+                            dangerEnabled ? "left-3" : "left-0.5"
+                          )}
+                        />
+                      </span>
+                    </button>
+                  </div>
+                  {!dangerEnabled && (
+                    <div className="mt-2 text-[11px] text-zinc-500">
+                      只读模式：打开「危险操作」开关后可下发电源指令（off/cycle 需二次确认并输入目标 IP）
+                    </div>
+                  )}
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!dangerEnabled || powerBusy !== null}
+                      onClick={() => handlePowerClick(inspected.ip, "on")}
+                      className="bp-btn inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                      title="安全操作：直接下发 Redfish ResetType=On"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {powerBusy === `${inspected.ip}:on` ? "下发中..." : "开机"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!dangerEnabled || powerBusy !== null}
+                      onClick={() => handlePowerClick(inspected.ip, "cycle")}
+                      className="bp-btn inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                      title="危险操作：需二次确认（输入目标 BMC IP 文本一致）"
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                      {powerBusy === `${inspected.ip}:cycle` ? "下发中..." : "重启"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!dangerEnabled || powerBusy !== null}
+                      onClick={() => handlePowerClick(inspected.ip, "off")}
+                      className="bp-btn inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                      title="危险操作：需二次确认（输入目标 BMC IP 文本一致）"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {powerBusy === `${inspected.ip}:off` ? "下发中..." : "关机"}
+                    </button>
+                    {inspected.managed_node_id && (
+                      <button
+                        type="button"
+                        disabled={powerBusy !== null}
+                        onClick={() => handleChassisIdentify(inspected.managed_node_id!)}
+                        className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-40"
+                        title={`经节点 ${inspected.managed_node_id} 下发 chassis_identify，点亮面板 UID 定位灯 15 秒`}
+                      >
+                        <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
+                        {powerBusy === `${inspected.managed_node_id}:identify` ? "点亮中..." : "点亮定位灯"}
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950/70 p-4 text-xs text-zinc-400">
@@ -962,6 +1157,64 @@ export function BmcManagerView() {
                 打开带外控制台
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 危险操作二次确认弹窗：需输入目标 BMC IP 文本一致后才可提交 off/cycle */}
+      {powerConfirm && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4"
+          onClick={() => {
+            setPowerConfirm(null);
+            setPowerConfirmText("");
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-rose-500/40 bg-zinc-900 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 text-rose-300">
+              <AlertTriangle className="h-4 w-4" />
+              <span className="text-sm font-semibold">
+                危险操作确认：{powerConfirm.operation === "cycle" ? "重启" : "强制关机"} BMC {powerConfirm.ip}
+              </span>
+            </div>
+            <p className="mt-2 text-xs text-zinc-400">
+              该操作将通过 Redfish 直接控制带外硬件电源
+              {powerConfirm.operation === "cycle" && "，相当于物理拔电重启，可能丢失未落盘数据"}。
+              请在下方输入目标 BMC IP
+              <span className="mx-1 font-mono text-zinc-200">{powerConfirm.ip}</span>
+              以确认。
+            </p>
+            <input
+              type="text"
+              autoFocus
+              value={powerConfirmText}
+              onChange={(e) => setPowerConfirmText(e.target.value)}
+              placeholder={`输入 ${powerConfirm.ip}`}
+              className="mt-3 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 focus:border-rose-500 focus:outline-none"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPowerConfirm(null);
+                  setPowerConfirmText("");
+                }}
+                className="bp-btn rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={powerConfirmText.trim() !== powerConfirm.ip || powerBusy !== null}
+                onClick={() => void dispatchPower(powerConfirm.ip, powerConfirm.operation)}
+                className="bp-btn inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+              >
+                {powerBusy ? "下发中..." : `确认${powerConfirm.operation === "cycle" ? "重启" : "关机"}`}
+              </button>
             </div>
           </div>
         </div>

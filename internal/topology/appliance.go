@@ -1,16 +1,13 @@
 package topology
 
 import (
-	"bytes"
 	"context"
-	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"encoding/json"
 	"io"
 	"math/rand"
 	"net"
-	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -68,66 +65,16 @@ type SNMPTelemetry struct {
 // It tries Redfish Session Auth (X-Auth-Token, required by many Huawei iBMC & Inspur ISBMC firmwares)
 // and falls back to HTTP Basic Auth, cleaning up created Redfish sessions on return.
 func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*RedfishTelemetry, error) {
-	if strings.TrimSpace(targetIP) == "" {
-		return nil, errors.New("请提供目标 IP 地址")
-	}
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			// Disable HTTP/2 ALPN to prevent stalls on embedded BMC web servers, keeping HTTP/1.1 Keep-Alive.
-			TLSNextProto: make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		},
+	cli, err := newRedfishClient(targetIP, 30*time.Second)
+	if err != nil {
+		return nil, err
 	}
 
-	// Redfish requires HTTPS; never silently downgrade to plaintext HTTP and send BMC credentials in clear text.
-	host := strings.TrimSpace(targetIP)
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		host = "[" + host + "]"
-	}
-	baseURL := &url.URL{Scheme: "https", Host: host}
-	var sessionToken, sessionLoc string
-
-	doReq := func(reqCtx context.Context, method, path string, bodyPayload []byte, useToken bool) (*http.Response, error) {
-		var bodyReader io.Reader
-		if bodyPayload != nil {
-			bodyReader = bytes.NewReader(bodyPayload)
-		}
-		targetURL, err := resolveRedfishURL(baseURL, path)
-		if err != nil {
-			return nil, err
-		}
-		req, err := http.NewRequestWithContext(reqCtx, method, targetURL, bodyReader)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Accept", "application/json")
-		if bodyPayload != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if useToken && sessionToken != "" {
-			req.Header.Set("X-Auth-Token", sessionToken)
-		} else if username != "" {
-			req.SetBasicAuth(username, password)
-		}
-		return client.Do(req)
-	}
-
-	getJSONWithTimeout := func(path string, timeout time.Duration) (map[string]any, int, error) {
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		resp, err := doReq(reqCtx, http.MethodGet, path, nil, true)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-		var out map[string]any
-		_ = json.Unmarshal(body, &out)
-		return out, resp.StatusCode, nil
-	}
 	getJSON := func(path string) (map[string]any, int, error) {
-		return getJSONWithTimeout(path, 15*time.Second)
+		return cli.getJSON(ctx, username, password, path, 15*time.Second)
+	}
+	getJSONWithTimeout := func(path string, timeout time.Duration) (map[string]any, int, error) {
+		return cli.getJSON(ctx, username, password, path, timeout)
 	}
 
 	rootDoc, code, err := getJSON("/redfish/v1")
@@ -139,54 +86,9 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 	}
 
 	// Attempt Redfish Session Login when credentials are provided (required by Inspur/Huawei/Enginetech when BasicAuth is disabled)
-	sessionAuthCode := 0
-	if username != "" && password != "" {
-		loginBody, _ := json.Marshal(map[string]string{
-			"UserName": username,
-			"Password": password,
-		})
-		sessionsPath := odataLink(rootDoc, "SessionService")
-		if sessionsPath != "" {
-			sessionsPath = strings.TrimRight(sessionsPath, "/") + "/Sessions"
-		} else {
-			sessionsPath = "/redfish/v1/SessionService/Sessions"
-		}
-		loginCtx, cancelLogin := context.WithTimeout(ctx, 12*time.Second)
-		resp, err := doReq(loginCtx, http.MethodPost, sessionsPath, loginBody, false)
-		cancelLogin()
-		if err == nil {
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				sessionToken = resp.Header.Get("X-Auth-Token")
-				sessionLoc = resp.Header.Get("Location")
-				if sessionLoc == "" {
-					var sdoc map[string]any
-					b, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-					if json.Unmarshal(b, &sdoc) == nil {
-						sessionLoc, _ = sdoc["@odata.id"].(string)
-					}
-				}
-			} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				sessionAuthCode = resp.StatusCode
-			}
-			_ = resp.Body.Close()
-		}
-		if sessionToken != "" && sessionLoc != "" {
-			defer func() {
-				cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				delURL, uerr := resolveRedfishURL(baseURL, sessionLoc)
-				if uerr != nil {
-					return
-				}
-				if delReq, err := http.NewRequestWithContext(cleanCtx, http.MethodDelete, delURL, nil); err == nil {
-					delReq.Header.Set("X-Auth-Token", sessionToken)
-					if dr, err := client.Do(delReq); err == nil {
-						_ = dr.Body.Close()
-					}
-				}
-			}()
-		}
-	}
+	cli.loginSession(ctx, username, password, "/redfish/v1", rootDoc)
+	defer cli.release()
+	sessionAuthCode := cli.sessionAuthCode
 
 	res := &RedfishTelemetry{
 		TargetIP:    targetIP,
@@ -207,10 +109,10 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 	}
 	sysCol, sc, err := getJSON(systemsPath)
 	if err == nil && (sc == 401 || sc == 403) {
-		return nil, fmt.Errorf("Redfish 认证失败 (HTTP %d)：请检查 BMC 用户名/密码", sc)
+		return nil, errors.New(cli.authFailureMessage(sc))
 	}
 	if err == nil && sc >= 500 && sessionAuthCode != 0 {
-		return nil, fmt.Errorf("Redfish 认证失败 (HTTP %d)：请检查 BMC 用户名/密码", sessionAuthCode)
+		return nil, errors.New(cli.authFailureMessage(sc))
 	}
 	if err == nil && sc == 200 {
 		sysLinks := allMemberODataIDs(sysCol, 8)
@@ -404,11 +306,242 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 
 	if res.Model == "" && res.SerialNumber == "" && res.PowerState == "" && res.BiosVersion == "" {
 		if sessionAuthCode != 0 {
-			return nil, fmt.Errorf("Redfish 会话认证失败 (HTTP %d)：请检查 BMC 用户名/密码", sessionAuthCode)
+			return nil, fmt.Errorf("Redfish 会话认证失败 (HTTP %d)：请检查 BMC 用户名/密码", cli.sessionAuthCode)
 		}
 		return nil, errors.New("Redfish 未返回整机资产或电源数据，请检查该 BMC 账号密码及只读权限")
 	}
 	return res, nil
+}
+
+// BMC power operations accepted by ResetRedfishPower (frozen contract with protocol.BmcPowerRequest.Operation).
+const (
+	BmcPowerOperationOn    = "on"
+	BmcPowerOperationOff   = "off"
+	BmcPowerOperationCycle = "cycle"
+)
+
+// BMCResetResult reports which Redfish ResetType was actually dispatched for a power action.
+type BMCResetResult struct {
+	TargetIP  string `json:"target_ip"`
+	Operation string `json:"operation"`
+	// ResetType is the Redfish #ComputerSystem.Reset value that was sent (e.g. "ForceOff", "GracefulRestart").
+	ResetType string `json:"reset_type"`
+	// SystemID identifies the Redfish System resource the action was dispatched to.
+	SystemID string `json:"system_id,omitempty"`
+}
+
+// ResetRedfishPower performs a write power action (on/off/cycle) against a BMC via Redfish
+// ComputerSystem Reset. It reuses the shared Redfish session/Basic auth chain of
+// redfishClient, locates the first reachable /redfish/v1/Systems member, reads its
+// Actions.#ComputerSystem.Reset target plus ResetType@Redfish.AllowableValues, and
+// POSTs the ResetType that best matches the requested operation (falling back to
+// On / ForceOff / ForceRestart when the firmware advertises no AllowableValues).
+// Errors keep the same semantics as probing so ClassifyBMCProbeError can categorize them
+// (401/403 auth, dial errors unreachable, deadlines timeout, x509 tls).
+func ResetRedfishPower(ctx context.Context, targetIP, username, password, operation string) (*BMCResetResult, error) {
+	operation = strings.ToLower(strings.TrimSpace(operation))
+	switch operation {
+	case BmcPowerOperationOn, BmcPowerOperationOff, BmcPowerOperationCycle:
+	default:
+		return nil, fmt.Errorf("不支持的电源操作 %q：仅支持 on/off/cycle", operation)
+	}
+	cli, err := newRedfishClient(targetIP, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	rootDoc, code, err := cli.getJSON(ctx, username, password, "/redfish/v1", 15*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("Redfish HTTPS 连接失败: %w", err)
+	}
+	if code >= 400 {
+		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code)
+	}
+	cli.loginSession(ctx, username, password, "/redfish/v1", rootDoc)
+	defer cli.release()
+
+	// Locate the first System member whose Reset action advertises the requested operation.
+	systemsPath := odataLink(rootDoc, "Systems")
+	if systemsPath == "" {
+		systemsPath = "/redfish/v1/Systems"
+	}
+	sysCol, sc, err := cli.getJSON(ctx, username, password, systemsPath, 15*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("Redfish 读取 Systems 集合失败: %w", err)
+	}
+	if sc == 401 || sc == 403 || (sc >= 500 && cli.sessionAuthCode != 0) {
+		return nil, errors.New(cli.authFailureMessage(sc))
+	}
+	if sc != 200 {
+		return nil, fmt.Errorf("Redfish Systems 集合返回异常状态 (HTTP %d)", sc)
+	}
+
+	memberLinks := allMemberODataIDs(sysCol, 8)
+	if len(memberLinks) == 0 {
+		return nil, errors.New("Redfish Systems 集合未返回任何成员，无法下发电源指令")
+	}
+
+	var (
+		bestLink, bestID, bestResetType string
+		bestScore                       = -1
+		authErr                         error
+		authFailed                     bool
+	)
+	for _, sysLink := range memberLinks {
+		sysDoc, sc2, err2 := cli.getJSON(ctx, username, password, sysLink, 15*time.Second)
+		if err2 != nil {
+			continue
+		}
+		if sc2 == 401 || sc2 == 403 {
+			authFailed = true
+			if authErr == nil {
+				authErr = errors.New(cli.authFailureMessage(sc2))
+			}
+			continue
+		}
+		if sc2 != 200 || sysDoc == nil {
+			continue
+		}
+		if redfishResetAction(sysDoc) == "" {
+			continue
+		}
+		score, resetType := pickResetType(operation, redfishAllowableResetTypes(sysDoc))
+		if score > bestScore {
+			bestScore = score
+			bestLink = sysLink
+			bestID, _ = sysDoc["Id"].(string)
+			bestResetType = resetType
+		}
+	}
+	if authFailed && bestScore <= 0 {
+		return nil, authErr
+	}
+	if bestLink == "" {
+		return nil, errors.New("Redfish Systems 资源未暴露 #ComputerSystem.Reset 电源操作，无法下发该指令")
+	}
+
+	// Dispatch the Reset action with the chosen ResetType.
+	bodyBytes, _ := json.Marshal(map[string]any{"ResetType": bestResetType})
+	resp, err := cli.post(ctx, username, password, bestLink+"/Actions/ComputerSystem.Reset", bodyBytes, 15*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("Redfish 下发电源指令失败: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode >= 500 && cli.sessionAuthCode != 0) {
+		return nil, errors.New(cli.authFailureMessage(resp.StatusCode))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Redfish 电源指令被拒绝 (HTTP %d)：ResetType=%s", resp.StatusCode, bestResetType)
+	}
+
+	return &BMCResetResult{
+		TargetIP:  strings.TrimSpace(targetIP),
+		Operation: operation,
+		ResetType: bestResetType,
+		SystemID:  bestID,
+	}, nil
+}
+
+// redfishResetAction extracts the #ComputerSystem.Reset action target URI from a System document.
+func redfishResetAction(sysDoc map[string]any) string {
+	actions, ok := sysDoc["Actions"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	for key, raw := range actions {
+		if !strings.EqualFold(key, "#ComputerSystem.Reset") {
+			continue
+		}
+		odata, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		target, _ := odata["target"].(string)
+		return strings.TrimSpace(target)
+	}
+	return ""
+}
+
+// redfishAllowableResetTypes extracts ResetType@Redfish.AllowableValues from the
+// #ComputerSystem.Reset action (case-insensitive key match).
+func redfishAllowableResetTypes(sysDoc map[string]any) []string {
+	actions, ok := sysDoc["Actions"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	for key, raw := range actions {
+		if !strings.EqualFold(key, "#ComputerSystem.Reset") {
+			continue
+		}
+		odata, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for akey, aval := range odata {
+			if !strings.Contains(strings.ToLower(akey), "allowablevalues") {
+				continue
+			}
+			list, ok := aval.([]any)
+			if !ok {
+				continue
+			}
+			var out []string
+			for _, item := range list {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+// pickResetType maps an on/off/cycle operation onto the best ResetType advertised by the
+// firmware, returning a score (higher = better match) and the chosen value.
+// Score: exact-ish preference match (case-insensitive) wins; without AllowableValues the
+// standard fallback verbs (On / ForceOff / ForceRestart) score 1 so the Reset still has
+// a chance on firmware that omits the annotation.
+func pickResetType(operation string, allowable []string) (score int, resetType string) {
+	preferred := [][]string{
+		{BmcPowerOperationOn, "On", "ForceOn"},
+		{BmcPowerOperationOff, "ForceOff", "GracefulShutdown"},
+		{BmcPowerOperationCycle, "ForceRestart", "PowerCycle", "GracefulRestart"},
+	}
+	// Fallback verbs dispatched when the firmware advertises no (matching) AllowableValues:
+	// on=On, off=ForceOff, cycle=ForceRestart (graceful variants are only chosen when listed).
+	fallback := map[string]string{
+		BmcPowerOperationOn:    "On",
+		BmcPowerOperationOff:   "ForceOff",
+		BmcPowerOperationCycle: "ForceRestart",
+	}
+	idx := 0
+	switch operation {
+	case BmcPowerOperationOff:
+		idx = 1
+	case BmcPowerOperationCycle:
+		idx = 2
+	}
+	pref := preferred[idx]
+
+	for _, cand := range allowable {
+		lc := strings.ToLower(cand)
+		for rank, p := range pref {
+			if lc == strings.ToLower(p) {
+				s := 100 - rank*10
+				if s > score {
+					score = s
+					resetType = cand
+				}
+			}
+		}
+	}
+	if score > 0 {
+		return score, resetType
+	}
+	// No AllowableValues advertised (or none matched): use the standard fallback verbs.
+	return 1, fallback[operation]
 }
 
 func resolveRedfishURL(base *url.URL, ref string) (string, error) {

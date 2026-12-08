@@ -141,6 +141,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
 	s.mux.HandleFunc("POST /api/v1/bmc/probe-batch", s.handleBatchProbeBMC)
+	s.mux.HandleFunc("POST /api/v1/bmc/power", s.handleBMCPowerPower)
 	s.mux.HandleFunc("GET /api/v1/bmc", s.handleListBMCs)
 	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
