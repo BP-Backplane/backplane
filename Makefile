@@ -3,7 +3,10 @@ BINARY_AGENT  := bp-agent
 BIN_DIR       := bin
 PKG_MOD       := git.itouc.cn/Backplane/backplane
 
-.PHONY: all build build-web build-master build-agent build-linux test vet fmt clean
+# Full cross-compile matrix: {linux,darwin,windows} x {amd64,arm64} agent probes.
+PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+
+.PHONY: all build build-web build-master build-agent build-linux build-all-platforms test vet fmt clean
 
 all: build
 
@@ -26,6 +29,20 @@ build-linux: build-web
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $(BIN_DIR)/$(BINARY_MASTER)-linux-amd64 ./cmd/backplaned
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $(BIN_DIR)/$(BINARY_AGENT)-linux-amd64 ./cmd/bp-agent
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o $(BIN_DIR)/$(BINARY_AGENT)-linux-arm64 ./cmd/bp-agent
+
+# Cross-compile the full platform matrix. The bp-agent probe does not depend on the
+# embedded web assets, so web/ is intentionally not built here. Also emits the
+# backplaned-linux-amd64 master binary as a cross-platform release baseline.
+build-all-platforms:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $(BIN_DIR)/$(BINARY_MASTER)-linux-amd64 ./cmd/backplaned
+	@for platform in $(PLATFORMS); do \
+		goos=$${platform%/*}; goarch=$${platform#*/}; \
+		suffix=""; \
+		if [ "$$goos" = "windows" ]; then suffix=".exe"; fi; \
+		echo "building $(BIN_DIR)/$(BINARY_AGENT)-$$goos-$$goarch$$suffix"; \
+		CGO_ENABLED=0 GOOS=$$goos GOARCH=$$goarch go build -trimpath -o $(BIN_DIR)/$(BINARY_AGENT)-$$goos-$$goarch$$suffix ./cmd/bp-agent || exit 1; \
+	done
 
 test:
 	go test -count=1 -race ./...
