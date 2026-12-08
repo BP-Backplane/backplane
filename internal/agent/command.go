@@ -57,6 +57,11 @@ func commandTimeoutFor(action string) time.Duration {
 // Intended to be called from package-level init functions or TestMain of the
 // module owning the action; commands.go itself never needs modification for
 // later modules to plug in.
+//
+// Registering a handler without a matching registerTimeout call is fine: the
+// action then falls back to the 15s defaultActionTimeout. Call registerTimeout
+// from the same init for actions whose runtime may exceed the default (apt,
+// BMC probes, bulk log reads, ...).
 func registerCommand(action string, handler CommandHandler) {
 	commandRegistryMu.Lock()
 	defer commandRegistryMu.Unlock()
@@ -72,7 +77,8 @@ func unregisterCommand(action string) {
 	delete(commandTimeouts, action)
 }
 
-// registerTimeout overrides the execution timeout for an action.
+// registerTimeout overrides the execution timeout for an action; actions
+// without an override use defaultActionTimeout (15s).
 // Intended to be called from package-level init functions.
 func registerTimeout(action string, d time.Duration) {
 	commandRegistryMu.Lock()

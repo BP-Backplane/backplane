@@ -61,7 +61,7 @@ func TestCommandRegistryRegistration(t *testing.T) {
 	c := &Client{}
 	var seenReq protocol.CommandRequest
 	var seenCreds *Credentials
-	handler := func(ctx context.Context, req protocol.CommandRequest, cctx *CommandContext) protocol.CommandResponse {
+	handler := func(_ context.Context, req protocol.CommandRequest, cctx *CommandContext) protocol.CommandResponse {
 		seenReq = req
 		seenCreds = cctx.Creds
 		if cctx.Client != c {
@@ -100,5 +100,56 @@ func TestServiceActionsUnsupportedOffLinux(t *testing.T) {
 		if resp.OK || resp.Error != "当前平台暂不支持（"+action+" on "+runtime.GOOS+"）" {
 			t.Errorf("action %q on %s: unexpected response %+v", action, runtime.GOOS, resp)
 		}
+	}
+}
+
+// TestKernelLogActionsUnsupportedOffLinux verifies non-Linux builds get the
+// explicit unsupported error for dmesg actions with the exact 全角-parenthesis
+// template, while Linux keeps the real dmesg handlers.
+func TestKernelLogActionsUnsupportedOffLinux(t *testing.T) {
+	klogActions := []string{"dmesg_logs", "dmesg_errors"}
+	c := &Client{}
+	for _, action := range klogActions {
+		resp := c.executeCommand(context.Background(), protocol.CommandRequest{Action: action}, nil, nil, &sync.Mutex{})
+		if runtime.GOOS == "linux" {
+			if strings.Contains(resp.Error, "当前平台暂不支持") {
+				t.Errorf("action %q unexpectedly returns unsupported stub on linux", action)
+			}
+			continue
+		}
+		want := "当前平台暂不支持（" + action + " on " + runtime.GOOS + "）"
+		if resp.OK || resp.Error != want {
+			t.Errorf("action %q on %s: got %+v, want error %q", action, runtime.GOOS, resp, want)
+		}
+	}
+}
+
+func serviceControlHandlerForTest(t *testing.T, op string) protocol.CommandResponse {
+	t.Helper()
+	handler, ok := lookupCommand("service_control")
+	if !ok {
+		t.Fatalf("service_control not registered")
+	}
+	return handler(context.Background(), protocol.CommandRequest{
+		Action: "service_control",
+		Params: map[string]any{"unit": "sshd.service", "operation": op},
+	}, &CommandContext{})
+}
+
+// TestServiceControlUnsupportedOp pins the exact legacy error text for
+// unrecognized operations (incl. apt_* nested ops).
+func TestServiceControlUnsupportedOp(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("real service_control handler only registered on linux")
+	}
+	for _, op := range []string{"apt_update", "apt_sources_list", "apt_mirror_apply"} {
+		resp := serviceControlHandlerForTest(t, op)
+		if resp.OK || resp.Error != "不支持的服务操作: "+op {
+			t.Errorf("operation %q: got %+v, want error %q", op, resp, "不支持的服务操作: "+op)
+		}
+	}
+	resp := serviceControlHandlerForTest(t, "bogus_op")
+	if resp.OK || resp.Error != "不支持的服务操作: bogus_op" {
+		t.Errorf("operation bogus_op: got %+v", resp)
 	}
 }
