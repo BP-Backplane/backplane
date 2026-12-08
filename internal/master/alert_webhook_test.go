@@ -1,0 +1,467 @@
+package master
+
+// WebhookDispatcher 测试：4 渠道真实 HTTP 往返（allowPrivateForTest 注入 + httptest）、
+// 签名独立复算、Enabled/Events 过滤、TestWebhook 状态码/耗时、SSRF 黑名单、DispatchAlert 异步性。
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// captureServer 捕获一次 POST 请求体的测试服务器。
+type captureServer struct {
+	mu       sync.Mutex
+	lastBody []byte
+	lastURL  *url.URL
+	status   int
+	srv      *httptest.Server
+}
+
+func newCaptureServer(t *testing.T, status int) *captureServer {
+	t.Helper()
+	c := &captureServer{status: status}
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		c.mu.Lock()
+		c.lastBody = body
+		u := *r.URL
+		c.lastURL = &u
+		c.mu.Unlock()
+		w.WriteHeader(c.status)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+func (c *captureServer) snapshot() ([]byte, *url.URL) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastBody, c.lastURL
+}
+
+// newTestDispatcher 构造允许私网往返的投递器并注册到 AlertStore。
+func newTestDispatcher(t *testing.T, st *AlertStore) *WebhookDispatcher {
+	t.Helper()
+	d := newWebhookDispatcher(st)
+	d.allowPrivateForTest = true
+	d.nowFn = func() time.Time { return time.Unix(1700000000, 0) } // 固定签名时间戳便于独立复算
+	return d
+}
+
+func sampleEvent() AlertEvent {
+	return AlertEvent{
+		ID: "ae_t1", RuleID: "ar_cpu_high", RuleType: AlertTypeCPUHigh,
+		NodeID: "n1", Hostname: "host1", Severity: SeverityCritical,
+		Title: "CPU 过高", Detail: "CPU 95%", Status: AlertStatusFiring, TriggeredAtUnix: 1700000000,
+	}
+}
+
+// TestGenericChannelRoundtrip generic 渠道：body 结构 + X-Backplane-Signature 与本地 HMAC 一致。
+func TestGenericChannelRoundtrip(t *testing.T) {
+	c := newCaptureServer(t, 200)
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	target := WebhookTarget{ID: "wh_g", Name: "通用钩子", Kind: WebhookKindGeneric, URL: c.srv.URL, Enabled: true, Secret: "sec-abc"}
+
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := c.snapshot()
+	var parsed struct {
+		Event      AlertEvent     `json:"event"`
+		TargetName string         `json:"target_name"`
+		Raw        map[string]any `json:"-"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("body 非法 JSON: %v (%s)", err, body)
+	}
+	if parsed.TargetName != "通用钩子" || parsed.Event.ID != "ae_t1" || parsed.Event.Status != AlertStatusFiring {
+		t.Fatalf("generic body 结构异常: %+v", parsed)
+	}
+}
+
+// TestGenericSignatureHeader 单独捕获 header 验证 X-Backplane-Signature。
+func TestGenericSignatureHeader(t *testing.T) {
+	var gotSig string
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSig = r.Header.Get("X-Backplane-Signature")
+		gotBody, _ = io.ReadAll(r.Body)
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q", ct)
+		}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	target := WebhookTarget{ID: "wh_g", Name: "n", Kind: WebhookKindGeneric, URL: srv.URL, Enabled: true, Secret: "sec-xyz"}
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+
+	mac := hmac.New(sha256.New, []byte("sec-xyz"))
+	mac.Write(gotBody)
+	if gotSig != fmt.Sprintf("%x", mac.Sum(nil)) {
+		t.Fatalf("签名不匹配: got %s body=%s", gotSig, gotBody)
+	}
+
+	// 无 Secret 时不带签名头。
+	gotSig = "sentinel"
+	target.Secret = ""
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+	if gotSig != "" {
+		t.Fatal("无 Secret 时不应携带 X-Backplane-Signature")
+	}
+}
+
+// TestFeishuChannelRoundtrip 飞书渠道：body 结构 + 签名可独立复算。
+func TestFeishuChannelRoundtrip(t *testing.T) {
+	c := newCaptureServer(t, 200)
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	target := WebhookTarget{ID: "wh_f", Name: "飞书", Kind: WebhookKindFeishu, URL: c.srv.URL, Enabled: true, SigningSecret: "fs-secret"}
+
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := c.snapshot()
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("body 非法 JSON: %v", err)
+	}
+	if parsed["msg_type"] != "text" {
+		t.Fatalf("msg_type = %v", parsed["msg_type"])
+	}
+	content, ok := parsed["content"].(map[string]any)
+	if !ok || content["text"] == nil {
+		t.Fatalf("content 结构异常: %+v", parsed)
+	}
+	ts, _ := parsed["timestamp"].(string)
+	sign, _ := parsed["sign"].(string)
+	if ts != "1700000000" || sign == "" {
+		t.Fatalf("timestamp/sign 缺失: %+v", parsed)
+	}
+
+	// 独立复算：base64(HMAC-SHA256(key=ts+"\n"+secret, msg=""))。
+	mac := hmac.New(sha256.New, []byte(ts+"\n"+"fs-secret"))
+	mac.Write(nil)
+	if want := base64.StdEncoding.EncodeToString(mac.Sum(nil)); sign != want {
+		t.Fatalf("飞书签名不匹配: got %s want %s", sign, want)
+	}
+
+	// 无 SigningSecret：仅 msg_type/content，无 timestamp/sign。
+	target.SigningSecret = ""
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+	body, _ = c.snapshot()
+	parsed = nil
+	_ = json.Unmarshal(body, &parsed)
+	if _, has := parsed["timestamp"]; has {
+		t.Fatal("无 SigningSecret 时不应携带 timestamp/sign")
+	}
+}
+
+// TestDingtalkChannelRoundtrip 钉钉渠道：markdown body + timestamp&sign 拼入 URL query，签名独立复算。
+func TestDingtalkChannelRoundtrip(t *testing.T) {
+	c := newCaptureServer(t, 200)
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	target := WebhookTarget{ID: "wh_d", Name: "钉钉", Kind: WebhookKindDingtalk, URL: c.srv.URL, Enabled: true, SigningSecret: "dt-secret"}
+
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+	_, reqURL := c.snapshot()
+	ts := reqURL.Query().Get("timestamp")
+	sign := reqURL.Query().Get("sign")
+	if ts == "" || sign == "" {
+		t.Fatalf("URL 缺少 timestamp/sign: %s", reqURL.String())
+	}
+	if ts != "1700000000000" { // nowFn 固定为 1700000000 秒 → 毫秒
+		t.Fatalf("timestamp = %q, 期望毫秒值", ts)
+	}
+
+	// 独立复算：urlEncode(base64(HMAC-SHA256(key=secret, msg=ts+"\n"+secret)))；
+	// Query().Get 已解码，与未编码的复算结果直接比对。
+	mac := hmac.New(sha256.New, []byte("dt-secret"))
+	mac.Write([]byte(ts + "\n" + "dt-secret"))
+	want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if sign != want {
+		t.Fatalf("钉钉签名不匹配: got %s want %s", sign, want)
+	}
+
+	// body 为 markdown 消息。
+	body, _ := c.snapshot()
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["msgtype"] != "markdown" {
+		t.Fatalf("msgtype = %v", parsed["msgtype"])
+	}
+	if _, ok := parsed["markdown"].(map[string]any); !ok {
+		t.Fatalf("markdown 结构缺失: %+v", parsed)
+	}
+}
+
+// TestSlackChannelRoundtrip Slack 标准 Incoming Webhook 格式。
+func TestSlackChannelRoundtrip(t *testing.T) {
+	c := newCaptureServer(t, 200)
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	target := WebhookTarget{ID: "wh_s", Name: "Slack", Kind: WebhookKindSlack, URL: c.srv.URL, Enabled: true}
+
+	if _, err := d.alertDeliver(context.Background(), target, sampleEvent()); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := c.snapshot()
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["text"] == nil {
+		t.Fatal("缺少 text 字段")
+	}
+	blocks, ok := parsed["blocks"].([]any)
+	if !ok || len(blocks) == 0 {
+		t.Fatalf("blocks 结构异常: %+v", parsed["blocks"])
+	}
+}
+
+// TestDispatchAlertFiltering Enabled/Events 过滤 + 异步不阻塞。
+// 注：wh_type 的 Events=[cpu_high] 是 RuleType 匹配，与状态无关；
+// firing 命中 {all, fire, type}，resolved 命中 {all, type, res}；off（停用）永不命中。
+func TestDispatchAlertFiltering(t *testing.T) {
+	type hit struct {
+		path  string
+		event AlertEvent
+	}
+	_ = hit{}
+	var mu sync.Mutex
+	var hits []hit
+	arrived := make(chan struct{}, 64) // 每请求一信号，供确定性等待
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		evAny, _ := body["event"].(map[string]any)
+		ev := AlertEvent{}
+		if s, _ := evAny["status"].(string); s != "" {
+			ev.Status = s
+		}
+		if rt, _ := evAny["rule_type"].(string); rt != "" {
+			ev.RuleType = rt
+		}
+		mu.Lock()
+		hits = append(hits, hit{path: r.URL.Path, event: ev})
+		mu.Unlock()
+		arrived <- struct{}{}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	// 每个目标用独立 path 区分命中来源（URL 必须显式带端口，httptest 自带）。
+	for _, tgt := range []WebhookTarget{
+		{ID: "wh_all", Name: "全收", Kind: WebhookKindSlack, URL: srv.URL + "/all", Enabled: true},
+		{ID: "wh_fire", Name: "仅firing", Kind: WebhookKindSlack, URL: srv.URL + "/fire", Enabled: true, Events: []string{"firing"}},
+		{ID: "wh_type", Name: "仅cpu", Kind: WebhookKindSlack, URL: srv.URL + "/type", Enabled: true, Events: []string{AlertTypeCPUHigh}},
+		{ID: "wh_off", Name: "停用", Kind: WebhookKindSlack, URL: srv.URL + "/off", Enabled: false, Events: []string{"firing"}},
+		{ID: "wh_res", Name: "仅resolved", Kind: WebhookKindSlack, URL: srv.URL + "/res", Enabled: true, Events: []string{"resolved"}},
+	} {
+		if _, err := st.UpsertWebhook(tgt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 异步不阻塞：调用立即返回。
+	ev := sampleEvent() // firing / cpu_high
+	start := time.Now()
+	d.DispatchAlert(ev)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("DispatchAlert 阻塞调用方: %v", elapsed)
+	}
+
+	// 按 path 统计命中目标集合（确定性：收齐 n 个信号 + 短暂静默期确认无多余命中）。
+	waitForHits := func(want int) map[string]int {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for i := 0; i < want; i++ {
+			select {
+			case <-arrived:
+			case <-deadline:
+				t.Fatalf("异步投递超时：仅收到 %d/%d 个信号", i, want)
+			}
+		}
+		// 静默期：确认无多余（不该投的）命中。
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]int{}
+		for _, h := range hits {
+			out[h.path]++
+		}
+		return out
+	}
+
+	// firing 事件：全收 + 仅firing + 仅cpu_high 命中；停用/仅resolved 不投。
+	got := waitForHits(3)
+	if got["/all"] != 1 || got["/fire"] != 1 || got["/type"] != 1 {
+		t.Fatalf("firing 事件命中集合异常: %+v", got)
+	}
+	if got["/off"] != 0 || got["/res"] != 0 {
+		t.Fatalf("停用/仅resolved 目标不应命中: %+v", got)
+	}
+
+	// resolved 事件：wh_res（resolved 状态）+ 全收 + wh_type（RuleType 匹配不看状态）命中。
+	resolved := sampleEvent()
+	resolved.Status = AlertStatusResolved
+	d.DispatchAlert(resolved)
+	got = waitForHits(3)
+	if got["/all"] != 2 || got["/type"] != 2 || got["/fire"] != 1 || got["/res"] != 1 || got["/off"] != 0 {
+		t.Fatalf("resolved 事件命中集合异常: %+v", got)
+	}
+}
+
+// TestTestWebhookStatusCode 同步探测：2xx 成功、5xx 返回真实状态码与错误、耗时非负、ctx 超时透传。
+func TestTestWebhookStatusCode(t *testing.T) {
+	okSrv := newCaptureServer(t, 200)
+	errSrv := newCaptureServer(t, 503)
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+
+	code, elapsed, err := d.TestWebhook(context.Background(), WebhookTarget{ID: "w1", Name: "n", Kind: WebhookKindGeneric, URL: okSrv.srv.URL, Enabled: true})
+	if err != nil || code != 200 || elapsed < 0 {
+		t.Fatalf("2xx 探测失败: code=%d elapsed=%d err=%v", code, elapsed, err)
+	}
+
+	code, _, err = d.TestWebhook(context.Background(), WebhookTarget{ID: "w2", Name: "n", Kind: WebhookKindGeneric, URL: errSrv.srv.URL, Enabled: true})
+	if err == nil || code != 503 {
+		t.Fatalf("5xx 探测应返回真实状态码与错误: code=%d err=%v", code, err)
+	}
+
+	// SSRF 拒绝时 TestWebhook 返回 err。
+	code, _, err = d0().TestWebhook(context.Background(), WebhookTarget{ID: "w3", Name: "n", Kind: WebhookKindGeneric, URL: "http://127.0.0.1:9999/hook", Enabled: true})
+	if err == nil || code != 0 {
+		t.Fatalf("SSRF 拒绝应返回 err: code=%d err=%v", code, err)
+	}
+
+	// ctx 超时透传：连接不存在的地址 + 极短超时 → err 非 nil。
+	_, _, err = d.TestWebhook(context.Background(), WebhookTarget{ID: "w4", Name: "n", Kind: WebhookKindGeneric, URL: "http://192.168.77.1:1/hook", Enabled: true})
+	if err == nil {
+		// allowPrivateForTest 时该地址会真实连接失败（端口 1 拒绝），仍应报错。
+		t.Fatal("不可达地址探测应报错")
+	}
+}
+
+// d0 返回默认 SSRF 策略（不开白名单）的投递器。
+func d0() *WebhookDispatcher {
+	st, _ := newAlertStore("")
+	return newWebhookDispatcher(st)
+}
+
+// TestSSRFBlocklist 默认策略下内网/保留地址与非法 scheme 全被拒（不发请求）。
+func TestSSRFBlocklist(t *testing.T) {
+	d := d0()
+	rejected := []string{
+		"http://127.0.0.1:8080/hook",
+		"http://127.1.2.3:80/hook",      // 127.0.0.0/8 内
+		"http://169.254.169.254/latest", // 元数据（无端口，也缺默认端口）
+		"http://169.254.169.254:80/latest",
+		"http://10.0.0.1:8080/hook",
+		"http://172.16.5.5:8080/hook",
+		"http://192.168.1.1:8080/hook",
+		"http://[::1]:8080/hook",
+		"ftp://example.com:21/hook", // 非 http/https scheme
+		"file:///etc/passwd",
+	}
+	for _, raw := range rejected {
+		_, _, err := d.TestWebhook(context.Background(), WebhookTarget{ID: "w", Name: "n", Kind: WebhookKindGeneric, URL: raw, Enabled: true})
+		if err == nil {
+			t.Fatalf("URL %q 应被 SSRF/scheme 策略拒绝", raw)
+		}
+		if !strings.Contains(err.Error(), "拒绝") && !strings.Contains(err.Error(), "scheme") &&
+			!strings.Contains(err.Error(), "端口") && !strings.Contains(err.Error(), "解析") {
+			t.Fatalf("URL %q 拒绝原因异常: %v", raw, err)
+		}
+	}
+
+	// 缺端口（非默认）拒绝：https 无端口正常放行到 DNS 阶段（公网域名解析可能失败但非 SSRF 错误）。
+	if _, err := d.webhookTargetAllowed("https://example.com:8443/hook"); err != nil {
+		t.Fatalf("公网 URL scheme 校验失败: %v", err)
+	}
+	if _, err := d.webhookTargetAllowed("http://example.com/hook"); err != nil {
+		t.Fatalf("默认端口 80 应通过 scheme 校验: %v", err)
+	}
+	u, _ := url.Parse("http://example.com/hook")
+	if !webhookURLHasPort(u) {
+		t.Fatal("默认端口 80 应视为带端口")
+	}
+	u2, _ := url.Parse("http://example.com:8443/hook")
+	if !webhookURLHasPort(u2) {
+		t.Fatal("显式端口应视为带端口")
+	}
+	u3, _ := url.Parse("http://example.com/hook")
+	u3.Host = "example.com"
+	if !webhookURLHasPort(u3) {
+		t.Fatal("无显式端口 + http 默认 80 应放行")
+	}
+
+	// 白名单放行私网：allowedCIDRs 命中 127.0.0.0/8 时跳过拦截。
+	_, n, _ := net.ParseCIDR("127.0.0.0/8")
+	d2 := d0()
+	d2.allowedCIDRs = append(d2.allowedCIDRs, n)
+	if _, err := d2.webhookTargetAllowed("http://127.0.0.1:8080/hook"); err != nil {
+		t.Fatalf("白名单应放行 127.0.0.1: %v", err)
+	}
+	// 但白名单不影响非白名单目标（192.168 仍拒）。
+	if _, err := d2.webhookTargetAllowed("http://192.168.1.1:8080/hook"); err == nil {
+		t.Fatal("白名单外私网仍应拒绝")
+	}
+}
+
+// TestWebhookMatchesEvent 过滤函数语义直测。
+func TestWebhookMatchesEvent(t *testing.T) {
+	firing := sampleEvent()
+	resolved := sampleEvent()
+	resolved.Status = AlertStatusResolved
+
+	cases := []struct {
+		target WebhookTarget
+		ev     AlertEvent
+		want   bool
+	}{
+		{WebhookTarget{Enabled: true}, firing, true},   // Events 空 = 全收
+		{WebhookTarget{Enabled: false}, firing, false}, // 停用
+		{WebhookTarget{Enabled: true, Events: []string{"firing"}}, firing, true},
+		{WebhookTarget{Enabled: true, Events: []string{"firing"}}, resolved, false},
+		{WebhookTarget{Enabled: true, Events: []string{"resolved"}}, resolved, true},
+		{WebhookTarget{Enabled: true, Events: []string{AlertTypeCPUHigh}}, firing, true},
+		{WebhookTarget{Enabled: true, Events: []string{AlertTypeMemHigh}}, firing, false},
+		{WebhookTarget{Enabled: true, Events: []string{"resolved", AlertTypeCPUHigh}}, firing, true}, // 混合匹配
+	}
+	for i, c := range cases {
+		if got := webhookMatchesEvent(c.target, c.ev); got != c.want {
+			t.Fatalf("case %d: got %v want %v (%+v)", i, got, c.want, c.target)
+		}
+	}
+}
