@@ -99,6 +99,8 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
 
   const fetchSeqRef = useRef(0);
   const lastSignalRef = useRef<number | null>(null);
+  // 一键确认进行中：防止重入
+  const ackAllInFlightRef = useRef(false);
 
   const fetchEvents = useCallback(
     async (silent = false) => {
@@ -184,24 +186,28 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   const filteredEvents = useMemo(() => filterAlertEvents(events, filter), [events, filter]);
 
   // == 一键确认 ================================================================
-  const handleAck = async (event: AlertEvent) => {
+  // skipOptimistic：一键确认批量场景跳过乐观快照，避免旧快照互相覆盖；
+  // 结束后由 handleAckAllFiring 统一 refetch 对齐服务端状态
+  const handleAck = async (event: AlertEvent, skipOptimistic = false) => {
     if (ackPendingIds.has(event.id)) return;
     setAckPendingIds((prev) => new Set(prev).add(event.id));
-    // 乐观更新：立即置为 acked 并扣减 firing_count
-    const prevEvents = events;
-    const prevFiring = serverFiringCount;
+    const prevEvents = skipOptimistic ? null : events;
+    const prevFiring = skipOptimistic ? null : serverFiringCount;
     const now = Math.floor(Date.now() / 1000);
-    setEvents((list) =>
-      list.map((e) => (e.id === event.id ? { ...e, status: "acked", acked_at_unix: now } : e))
-    );
-    setServerFiringCount((c) => Math.max(0, c - 1));
+    if (!skipOptimistic) {
+      // 乐观更新：立即置为 acked 并扣减 firing_count
+      setEvents((list) =>
+        list.map((e) => (e.id === event.id ? { ...e, status: "acked", acked_at_unix: now } : e))
+      );
+      setServerFiringCount((c) => Math.max(0, c - 1));
+    }
     try {
       const resp = await fetch(`/api/v1/alerts/history/${event.id}/ack`, { method: "POST" });
       const json = await resp.json();
       if (!resp.ok) {
         // 回滚乐观更新
-        setEvents(prevEvents);
-        setServerFiringCount(prevFiring);
+        if (prevEvents) setEvents(prevEvents);
+        if (prevFiring !== null) setServerFiringCount(prevFiring);
         toast.error(json.error || `确认失败 (HTTP ${resp.status})`);
         return;
       }
@@ -212,8 +218,8 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
       }
       toast.success(`已确认告警「${event.title}」`);
     } catch (err) {
-      setEvents(prevEvents);
-      setServerFiringCount(prevFiring);
+      if (prevEvents) setEvents(prevEvents);
+      if (prevFiring !== null) setServerFiringCount(prevFiring);
       toast.error(`确认请求异常: ${String(err)}`);
     } finally {
       setAckPendingIds((prev) => {
@@ -225,11 +231,19 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   };
 
   const handleAckAllFiring = async () => {
+    if (ackAllInFlightRef.current) return;
     const firing = events.filter((e) => e.status === "firing");
     if (firing.length === 0) return;
-    for (const e of firing) {
-      await handleAck(e);
+    ackAllInFlightRef.current = true;
+    try {
+      // 串行逐条提交（不做乐观快照），全部完成后统一 refetch
+      for (const e of firing) {
+        await handleAck(e, true);
+      }
+    } finally {
+      ackAllInFlightRef.current = false;
     }
+    await fetchEvents(true);
   };
 
   // == 规则启停 ==============================================================
@@ -261,7 +275,11 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
     }
   };
 
-  const handleSaveRule = async (rule: AlertRule, draft: RuleDraftInput, onClose: () => void) => {
+  const handleSaveRule = async (
+    rule: AlertRule,
+    draft: RuleDraftInput,
+    onClose: () => void
+  ): Promise<void> => {
     const res = normalizeRuleDraft(draft);
     if (!res.ok) {
       toast.error(res.errors[0] ?? "规则参数非法");
@@ -454,7 +472,7 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
         <RuleEditModal
           rule={editingRule}
           onClose={() => setEditingRule(null)}
-          onSave={(draft, close) => void handleSaveRule(editingRule, draft, close)}
+          onSave={(draft, close) => handleSaveRule(editingRule, draft, close)}
         />
       )}
 
@@ -801,7 +819,7 @@ function RuleEditModal({
 }: {
   rule: AlertRule;
   onClose: () => void;
-  onSave: (draft: RuleDraftInput, close: () => void) => void;
+  onSave: (draft: RuleDraftInput, close: () => void) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<RuleDraftInput>({
     severity: rule.severity,
@@ -813,14 +831,11 @@ function RuleEditModal({
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setSaving(true);
-    // 校验在 alerts.ts 完成；handleSaveRule 内部处理 toast 与回滚
-    onSave(draft, () => {
-      setSaving(false);
-      onClose();
-    });
-    // 保存成功后父组件负责关闭；失败时这里先复位
-    window.setTimeout(() => setSaving(false), 3000);
+    // 校验在 alerts.ts 完成；handleSaveRule 内部处理 toast 与回滚；
+    // onSave 返回 Promise，无论成败均在 finally 复位 saving（取代旧 3s 定时器）
+    void onSave(draft, onClose).finally(() => setSaving(false));
   };
 
   return (

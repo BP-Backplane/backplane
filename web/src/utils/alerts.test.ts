@@ -210,6 +210,16 @@ describe("规则参数校验与归一化", () => {
     });
     expect(rulePatchBody({ severity: "info" })).toEqual({ severity: "info" });
   });
+  it("rulePatchBody keeps explicit threshold 0 in the patch body", () => {
+    // 阈值 0 是合法值，必须原样下发（不能被当作缺省字段丢弃）
+    const res = normalizeRuleDraft({ ...base, threshold: "0" });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const body = rulePatchBody(res.rule);
+    expect(body.threshold).toBe(0);
+    expect("threshold" in body).toBe(true);
+    expect(rulePatchBody(res.rule)).toMatchObject({ threshold: 0 });
+  });
 });
 
 describe("Webhook 表单构造", () => {
