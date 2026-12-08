@@ -62,6 +62,13 @@ type Server struct {
 	bmcAuth        bmcPersistedState
 	// wsTargets 持久化各节点 Web 服务目标配置（含只写凭据，凭据永不回显）。
 	wsTargets *webservicesTargetStore
+	// 告警中心三件套：alertStore 为 nil 表示初始化降级（相关告警 handler 一律 500）；
+	// webhookDisp/alertEval 仅在 alertStore 非 nil 时创建，节点删除级联清理依赖二者非 nil。
+	alertStore   *AlertStore
+	webhookDisp  *WebhookDispatcher
+	alertEval    *AlertEvaluator
+	alertCloseMu sync.Mutex
+	alertClosed  bool
 	// perfMu 保护 perfCache 与 perfFlight；perfFlight 按节点防重入进行中的诊断采集。
 	perfMu     sync.Mutex
 	perfCache  map[string]*protocol.PerfAnalysisReport
@@ -122,9 +129,23 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		s.executor = s.hub
 	}
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
+	s.initAlertSubsystem(logger)
 	s.loadBMCState()
 	s.registerRoutes()
 	return s
+}
+
+// initAlertSubsystem 初始化告警中心（AlertStore → WebhookDispatcher → AlertEvaluator）。
+// AlertStore 初始化失败不阻断 Master 启动：alertStore 保持 nil，相关 handler 降级 500。
+func (s *Server) initAlertSubsystem(logger *log.Logger) {
+	alerts, err := newAlertStore(s.cfg.DataDir)
+	if err != nil {
+		logger.Printf("warning: alert store 初始化失败，告警中心 API 将不可用: %v", err)
+		return
+	}
+	s.alertStore = alerts
+	s.webhookDisp = newWebhookDispatcher(alerts)
+	s.alertEval = newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events)
 }
 
 // NewServerWithExecutor 与 NewServer 一致，但允许注入自定义指令执行器（如批量探测单测中的假 Hub 实现）。
@@ -177,9 +198,49 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /install-agent.ps1", s.handleInstallAgentPS1)
 	s.mux.HandleFunc("GET /downloads/{filename}", s.handleDownloadAgentBinary)
 
+	s.registerAlertsRoutes(s.mux)
+
 	if s.cfg.WebFS != nil {
 		s.mux.Handle("/", s.handleSPA(s.cfg.WebFS))
 	}
+}
+
+// StartAlertEvaluator 启动告警评估后台循环（interval<=0 时用默认间隔）。
+// 幂等（内部 startOnce），未初始化 alertStore 时静默跳过。
+func (s *Server) StartAlertEvaluator(interval time.Duration) {
+	if s.alertEval == nil {
+		return
+	}
+	s.alertEval.Start(interval)
+}
+
+// AlertEvaluator 返回评估器实例（可能为 nil，表示 alertStore 初始化降级）。
+func (s *Server) AlertEvaluator() *AlertEvaluator {
+	return s.alertEval
+}
+
+// Close 优雅关闭告警子系统：先停评估循环（内部含 AlertStore 落盘 Close），
+// 再把 alertStore 置 nil 使并发中的告警 handler 走 500 降级路径而非触碰已关闭的 store。
+// 幂等安全：重复调用直接返回。
+func (s *Server) Close() error {
+	s.alertCloseMu.Lock()
+	if s.alertClosed {
+		s.alertCloseMu.Unlock()
+		return nil
+	}
+	s.alertClosed = true
+	ev := s.alertEval
+	s.alertEval = nil
+	s.alertCloseMu.Unlock()
+	if ev != nil {
+		// ev.Close 内部会执行 alerts.Close()（Stop 之后）。
+		if err := ev.Close(); err != nil {
+			return err
+		}
+	}
+	// alertEval 为 nil 但 alertStore 已创建的边角场景（理论上不存在，防御式兜底）。
+	s.alertStore = nil
+	return nil
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

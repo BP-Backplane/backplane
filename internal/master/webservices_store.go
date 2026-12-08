@@ -178,6 +178,25 @@ func (st *webservicesTargetStore) deleteTarget(nodeID, targetID string) (bool, e
 	return true, nil
 }
 
+// deleteNode 删除 nodeID 的全部目标配置（节点删除级联清理场景）；
+// 节点无目标也返回 nil（幂等）。锁内快照 → 删键 → persistLocked 失败回滚，与 deleteTarget 风格一致。
+func (st *webservicesTargetStore) deleteNode(nodeID string) (bool, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	list, had := st.targets[nodeID]
+	if !had {
+		return false, nil
+	}
+	// 快照旧状态供持久化失败回滚（红线：落盘失败绝不丢失已存数据）。
+	snapshotList := cloneTargetList(list)
+	delete(st.targets, nodeID)
+	if err := st.persistLocked(); err != nil {
+		st.targets[nodeID] = snapshotList
+		return false, err
+	}
+	return true, nil
+}
+
 // persist 将当前全部目标配置以 0600 临时文件 + 原子 rename 落盘。
 // 调用方若已持有 st.mu（如 upsert/deleteTarget 的锁内落盘），必须使用 persistLocked 避免死锁。
 func (st *webservicesTargetStore) persist() error {
