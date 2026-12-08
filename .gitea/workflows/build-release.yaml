@@ -43,8 +43,11 @@ jobs:
           cache: true
 
       - name: Install web dependencies & run frontend tests + build
+        env:
+          npm_config_strict_dep_builds: "false"
         run: |
           cd web
+          pnpm --version
           pnpm install --frozen-lockfile
           pnpm test
           pnpm build
