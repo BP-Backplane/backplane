@@ -51,3 +51,34 @@ func TestParseDarwinBoottime(t *testing.T) {
 		t.Fatal("expected parse failure for non-numeric sec")
 	}
 }
+
+func TestParseMacSystemVersionPlist(t *testing.T) {
+	plist := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BuildProductVersion</key>
+	<string>23E224</string>
+	<key>ProductBrowserVersion</key>
+	<string>10.0 (14.4.1)</string>
+	<key>ProductVersion</key>
+	<string>14.4.1</string>
+	<key>ProductName</key>
+	<string>macOS</string>
+	<key>ProductUserVisibleVersion</key>
+	<string>14.4.1</string>
+</dict>
+</plist>`
+	name, ver := ParseMacSystemVersionPlist(plist)
+	if name != "macOS" || ver != "14.4.1" {
+		t.Fatalf("unexpected plist parse: name=%q ver=%q", name, ver)
+	}
+
+	// Empty/irrelevant content yields empty strings, never a wrong key's value.
+	if name, ver := ParseMacSystemVersionPlist(""); name != "" || ver != "" {
+		t.Fatalf("expected empty plist parse, got name=%q ver=%q", name, ver)
+	}
+	if name, ver := ParseMacSystemVersionPlist("<key>BuildVersion</key>\n<string>23E224</string>\n"); name != "" || ver != "" {
+		t.Fatalf("expected empty for unrelated key, got name=%q ver=%q", name, ver)
+	}
+}

@@ -205,17 +205,86 @@ func ParseSwVersSoftware(content string) string {
 	return ""
 }
 
+// ParseWindowsCPUName extracts the first non-empty data row from `wmic cpu get Name` output.
+func ParseWindowsCPUName(content string) string {
+	lines := wmicDataLines(content)
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(strings.Fields(lines[0]), " ")
+}
+
+// ParseWindowsOSVersion extracts the Version column from `wmic os get Caption,Version` output.
+func ParseWindowsOSVersion(content string) string {
+	lines := wmicDataLines(content)
+	if len(lines) == 0 {
+		return ""
+	}
+	// Two requested columns: Caption, Version -> last whitespace-separated field is Version.
+	fields := strings.Fields(strings.TrimRight(lines[0], " \r"))
+	if len(fields) < 2 {
+		return ""
+	}
+	return fields[len(fields)-1]
+}
+
+// ParseWindowsUptimeSec parses whole uptime seconds printed by PowerShell.
+func ParseWindowsUptimeSec(content string) uint64 {
+	trimmed := strings.TrimSpace(strings.TrimRight(content, "\r\n"))
+	v, err := strconv.ParseUint(trimmed, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// ParseWindowsMemUsedBytes parses used-memory bytes printed by PowerShell.
+func ParseWindowsMemUsedBytes(content string) uint64 {
+	trimmed := strings.TrimSpace(strings.TrimRight(content, "\r\n"))
+	v, err := strconv.ParseUint(trimmed, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// wmicDataLines returns data rows of wmic `get` output: skip blank lines and the header row.
+func wmicDataLines(content string) []string {
+	var out []string
+	for _, line := range strings.Split(content, "\r\n") {
+		line = strings.TrimRight(line, "\r\n ")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "name") || strings.HasPrefix(lower, "caption") {
+			continue // header row
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // ParseWinRegProductName extracts `ProductName` / display version values from `reg query` output (Windows).
+// Data rows look like `    ProductName    REG_SZ    Windows 11 Pro`:
+// after the matched key we skip the value-type marker (REG_SZ/REG_DWORD/...)
+// and join the remaining fields so values containing spaces survive.
 func ParseWinRegProductName(content string) string {
 	for _, line := range strings.Split(content, "\n") {
 		fields := strings.Fields(line)
-		for i, f := range fields {
-			lower := strings.ToLower(strings.TrimSuffix(f, "\r"))
-			switch lower {
-			case "productname", "displayversion":
-				if i+1 < len(fields) {
-					return strings.TrimSpace(fields[i+1])
-				}
+		if len(fields) < 2 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(fields[0], "\r"), ":"))
+		switch key {
+		case "productname", "displayversion":
+			rest := fields[1:]
+			if len(rest) > 0 && strings.HasPrefix(strings.ToUpper(rest[0]), "REG_") {
+				rest = rest[1:]
+			}
+			if len(rest) > 0 {
+				return strings.Join(rest, " ")
 			}
 		}
 	}
@@ -281,6 +350,49 @@ func ParseLoadAvg(content string) (l1, l5, l15 float64) {
 	l5, _ = strconv.ParseFloat(fields[1], 64)
 	l15, _ = strconv.ParseFloat(fields[2], 64)
 	return l1, l5, l15
+}
+
+// ParseMacSystemVersionPlist extracts ProductName and ProductVersion from the
+// plain-text XML of /System/Library/CoreServices/SystemVersion.plist.
+// It is exposed as a neutral parser so it can be unit-tested from any host OS.
+func ParseMacSystemVersionPlist(content string) (productName, productVersion string) {
+	current := ""
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "<key>") {
+			current = strings.TrimSuffix(strings.TrimPrefix(line, "<key>"), "</key>")
+			continue
+		}
+		if strings.HasPrefix(line, "<string>") {
+			val := strings.TrimSuffix(strings.TrimPrefix(line, "<string>"), "</string>")
+			switch current {
+			case "ProductName":
+				productName = val
+			case "ProductVersion":
+				productVersion = val
+			}
+		}
+	}
+	return productName, productVersion
+}
+
+// ParseDarwinBoottime extracts the `sec = NNN;` field from `sysctl kern.boottime` output,
+// e.g. `{ sec = 1710000000, usec = 123456 } Tue May  7 ...`. Kept platform-neutral for testing.
+func ParseDarwinBoottime(content string) (sec uint64, ok bool) {
+	idx := strings.Index(content, "sec = ")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := content[idx+len("sec = "):]
+	end := strings.IndexAny(rest, ",} \t\r\n")
+	if end < 0 {
+		end = len(rest)
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(rest[:end]), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 // ParseProcStatCPU extracts aggregate (totalJiffies, idlePlusIOWaitJiffies) from /proc/stat.

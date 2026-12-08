@@ -1,6 +1,9 @@
 package hostinfo
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // These tests cover parsers introduced for the Windows platform file.
 // All Parse* helpers are platform-neutral, so they run on any host OS,
@@ -15,6 +18,20 @@ func TestParseWinRegProductName(t *testing.T) {
 	regOut2 := "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\r\n\r\n    DisplayVersion    REG_SZ    24H2\r\n\r\n"
 	if got := ParseWinRegProductName(regOut2); got != "24H2" {
 		t.Fatalf("unexpected DisplayVersion: %q", got)
+	}
+
+	// REG_DWORD-typed rows and values without spaces must also parse.
+	regOut3 := "    CurrentBuild    REG_DWORD    0x6df\r\n"
+	if got := ParseWinRegProductName(regOut3); got != "" {
+		t.Fatalf("expected empty for non-target key, got %q", got)
+	}
+	regOut4 := "    ProductName    REG_SZ    Windows Server 2022 Datacenter\r\n"
+	if got := ParseWinRegProductName(regOut4); got != "Windows Server 2022 Datacenter" {
+		t.Fatalf("unexpected multi-word ProductName: %q", got)
+	}
+	// Regression guard: the old buggy implementation returned "REG_SZ" here.
+	if got := ParseWinRegProductName(regOut4); strings.EqualFold(got, "REG_SZ") {
+		t.Fatal("parser returned the value-type marker instead of the value")
 	}
 
 	if got := ParseWinRegProductName("The operation completed successfully.\r\n\r\n"); got != "" {

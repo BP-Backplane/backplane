@@ -5,7 +5,6 @@ package hostinfo
 import (
 	"context"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
@@ -63,65 +62,4 @@ func runWindowsCmd(timeout time.Duration, name string, args ...string) ([]byte, 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	return cmd.Output()
-}
-
-// ParseWindowsCPUName extracts the first non-empty data row from `wmic cpu get Name` output.
-func ParseWindowsCPUName(content string) string {
-	lines := wmicDataLines(content)
-	if len(lines) == 0 {
-		return ""
-	}
-	return strings.Join(strings.Fields(lines[0]), " ")
-}
-
-// ParseWindowsOSVersion extracts the Version column from `wmic os get Caption,Version` output.
-func ParseWindowsOSVersion(content string) string {
-	lines := wmicDataLines(content)
-	if len(lines) == 0 {
-		return ""
-	}
-	// Two requested columns: Caption, Version -> last whitespace-separated field is Version.
-	fields := strings.Fields(strings.TrimRight(lines[0], " \r"))
-	if len(fields) < 2 {
-		return ""
-	}
-	return fields[len(fields)-1]
-}
-
-// ParseWindowsUptimeSec parses whole uptime seconds printed by PowerShell.
-func ParseWindowsUptimeSec(content string) uint64 {
-	trimmed := strings.TrimSpace(strings.TrimRight(content, "\r\n"))
-	v, err := strconv.ParseUint(trimmed, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return v
-}
-
-// ParseWindowsMemUsedBytes parses used-memory bytes printed by PowerShell.
-func ParseWindowsMemUsedBytes(content string) uint64 {
-	trimmed := strings.TrimSpace(strings.TrimRight(content, "\r\n"))
-	v, err := strconv.ParseUint(trimmed, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return v
-}
-
-// wmicDataLines returns data rows of wmic `get` output: skip blank lines and the header row.
-func wmicDataLines(content string) []string {
-	var out []string
-	for _, line := range strings.Split(content, "\r\n") {
-		line = strings.TrimRight(line, "\r\n ")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "name") || strings.HasPrefix(lower, "caption") {
-			continue // header row
-		}
-		out = append(out, trimmed)
-	}
-	return out
 }

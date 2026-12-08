@@ -56,30 +56,6 @@ func runDarwinCmd(name string, args ...string) ([]byte, error) {
 	return cmd.Output()
 }
 
-// ParseMacSystemVersionPlist extracts ProductName and ProductVersion from the
-// plain-text XML of /System/Library/CoreServices/SystemVersion.plist.
-// It is exposed as a neutral parser so it can be unit-tested from any host OS.
-func ParseMacSystemVersionPlist(content string) (productName, productVersion string) {
-	current := ""
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "<key>") {
-			current = strings.TrimSuffix(strings.TrimPrefix(line, "<key>"), "</key>")
-			continue
-		}
-		if strings.HasPrefix(line, "<string>") {
-			val := strings.TrimSuffix(strings.TrimPrefix(line, "<string>"), "</string>")
-			switch current {
-			case "ProductName":
-				productName = val
-			case "ProductVersion":
-				productVersion = val
-			}
-		}
-	}
-	return productName, productVersion
-}
-
 // queryDarwinMemTotalBytes reads hw.memsize via sysctl.
 func queryDarwinMemTotalBytes() uint64 {
 	out, err := runDarwinCmd("sysctl", "-n", "hw.memsize")
@@ -139,23 +115,4 @@ func queryDarwinUptimeSec() uint64 {
 		return 0
 	}
 	return nowSec - bootSec
-}
-
-// ParseDarwinBoottime extracts the `sec = NNN;` field from `sysctl kern.boottime` output,
-// e.g. `{ sec = 1710000000, usec = 123456 } Tue May  7 ...`. Kept platform-neutral for testing.
-func ParseDarwinBoottime(content string) (sec uint64, ok bool) {
-	idx := strings.Index(content, "sec = ")
-	if idx < 0 {
-		return 0, false
-	}
-	rest := content[idx+len("sec = "):]
-	end := strings.IndexAny(rest, ",} \t\r\n")
-	if end < 0 {
-		end = len(rest)
-	}
-	v, err := strconv.ParseUint(strings.TrimSpace(rest[:end]), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
 }
