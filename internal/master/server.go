@@ -53,6 +53,7 @@ type Server struct {
 	hub            *Hub
 	executor       CommandExecutor
 	events         *EventBroadcaster
+	aiMonitor      *AIMonitor
 	logger         *log.Logger
 	upgrader       websocket.Upgrader
 	mux            *http.ServeMux
@@ -107,6 +108,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	if s.executor == nil {
 		s.executor = s.hub
 	}
+	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
 	s.loadBMCState()
 	s.registerRoutes()
 	return s
@@ -117,8 +119,14 @@ func NewServerWithExecutor(cfg Config, store Store, hub *Hub, executor CommandEx
 	s := NewServer(cfg, store, hub, logger, events...)
 	if executor != nil {
 		s.executor = executor
+		s.aiMonitor.SetExecutor(executor)
 	}
 	return s
+}
+
+// AIMonitor returns the server's AI service monitor & 30-minute trend collector.
+func (s *Server) AIMonitor() *AIMonitor {
+	return s.aiMonitor
 }
 
 // Handler returns the root http.Handler.
@@ -137,8 +145,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/ai", s.handleNodeAI)
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
+	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
+	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
+	s.mux.HandleFunc("POST /api/v1/ai/endpoints", s.handleUpsertManualAIEndpoint)
+	s.mux.HandleFunc("DELETE /api/v1/ai/endpoints/{id}", s.handleDeleteManualAIEndpoint)
 	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
 	s.mux.HandleFunc("POST /api/v1/bmc/probe-batch", s.handleBatchProbeBMC)
 	s.mux.HandleFunc("POST /api/v1/bmc/power", s.handleBMCPowerPower)
@@ -1062,17 +1075,43 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if req.Action == "ai_service_benchmark" && req.Params != nil {
+		manualID, _ := req.Params["manual_id"].(string)
+		existingKey, _ := req.Params["api_key"].(string)
+		if manualID != "" && existingKey == "" {
+			if ep, ok := s.store.GetManualAIEndpoint(manualID); ok && ep.APIKey != "" {
+				req.Params["api_key"] = ep.APIKey
+			}
+		}
+	}
 	cmdCtx := r.Context()
-	if req.Action == "apt_update" || req.Action == "apt_mirror_apply" || req.Action == "apt_sources_save" ||
-		req.Action == "pkg_update" || req.Action == "pkg_mirror_apply" || req.Action == "pkg_sources_save" {
+	switch req.Action {
+	case "apt_update", "apt_mirror_apply", "apt_sources_save",
+		"pkg_update", "pkg_mirror_apply", "pkg_sources_save",
+		"ai_ollama_action":
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 125*time.Second)
 		defer cancel()
+	case "ai_service_benchmark":
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 50*time.Second)
+		defer cancel()
+	case "ai_service_control":
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 40*time.Second)
+		defer cancel()
 	}
-	resp, err := s.hub.ExecuteCommand(cmdCtx, nodeID, req)
+	resp, err := s.executor.ExecuteCommand(cmdCtx, nodeID, req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
 		return
+	}
+	if resp != nil && resp.OK && (req.Action == "ai_service_control" || req.Action == "ai_ollama_action") {
+		go func(id string) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			s.aiMonitor.PollNode(bgCtx, id)
+		}(nodeID)
 	}
 	if req.Action == "dmesg_logs" && resp != nil && resp.OK && resp.Data != nil {
 		if rawBytes, mErr := json.Marshal(resp.Data); mErr == nil {

@@ -53,6 +53,7 @@ func main() {
 	defer stop()
 
 	go hub.StartReaper(ctx, *hbTimeout)
+	go srv.AIMonitor().Start(ctx)
 
 	httpSrv := &http.Server{
 		Addr:              *listenAddr,

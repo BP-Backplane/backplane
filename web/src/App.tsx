@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Menu } from "lucide-react";
 import { Toaster } from "sonner";
+import { AIServicesView } from "./components/AIServicesView";
 import { BackplaneMark } from "./components/BackplaneLogo";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
@@ -31,6 +32,7 @@ export function App() {
   const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [routeView, setRouteView] = useState<RouteView>(() => {
     const p = window.location.pathname;
+    if (p === "/ai") return "ai";
     if (p === "/bmc") return "bmc";
     if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
       return "topology";
@@ -59,7 +61,9 @@ export function App() {
     const url = new URL(window.location.href);
     url.searchParams.delete("node");
     url.searchParams.delete("view");
-    if (view === "bmc") {
+    if (view === "ai") {
+      url.pathname = "/ai";
+    } else if (view === "bmc") {
       url.pathname = "/bmc";
     } else if (view === "topology") {
       url.pathname = "/topology";
@@ -69,13 +73,18 @@ export function App() {
     window.history.pushState(null, "", url.toString());
   }, []);
 
-  const selectNode = useCallback((id: string | null) => {
+  const selectNode = useCallback((id: string | null, tab?: string) => {
     setSelectedNodeId(id);
     const url = new URL(window.location.href);
     url.pathname = "/";
     url.searchParams.delete("view");
     if (id) {
       url.searchParams.set("node", id);
+      if (tab) {
+        url.searchParams.set("tab", tab);
+      } else {
+        url.searchParams.delete("tab");
+      }
     } else {
       url.searchParams.delete("node");
       url.searchParams.delete("tab");
@@ -88,7 +97,9 @@ export function App() {
       const nodeParam = new URLSearchParams(window.location.search).get("node");
       setSelectedNodeId(nodeParam);
       const p = window.location.pathname;
-      if (p === "/bmc") {
+      if (p === "/ai") {
+        setRouteView("ai");
+      } else if (p === "/bmc") {
         setRouteView("bmc");
       } else if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
         setRouteView("topology");
@@ -341,6 +352,8 @@ export function App() {
                     setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
                   }
                 />
+              ) : routeView === "ai" ? (
+                <AIServicesView nodes={nodes} onSelectNode={(id, tab) => selectNode(id, tab)} />
               ) : routeView === "bmc" ? (
                 <BmcManagerView />
               ) : routeView === "topology" ? (

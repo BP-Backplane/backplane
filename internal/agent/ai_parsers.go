@@ -1,0 +1,584 @@
+package agent
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+var (
+	promLineRe   = regexp.MustCompile(`^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|NaN|\+Inf|-Inf)`)
+	ansiCleanRe  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	flagPortRe   = regexp.MustCompile(`(?:--port|-p)(?:=|\s+)(\d+)`)
+	flagTPRe     = regexp.MustCompile(`(?:--tensor-parallel-size|--tp-size|-tp)(?:=|\s+)(\d+)`)
+	flagMaxLenRe = regexp.MustCompile(`(?:--max-model-len|--context-length|-c)(?:=|\s+)(\d+)`)
+	flagServedRe = regexp.MustCompile(`--served-model-name(?:=|\s+)([^\s"']+)`)
+)
+
+// ParseNvidiaComputeApps parses `nvidia-smi --query-compute-apps=pid,gpu_uuid,gpu_name,process_name,used_memory --format=csv,noheader,nounits`
+// using an optional uuidToIndex map obtained from `nvidia-smi --query-gpu=index,uuid --format=csv,noheader`.
+func ParseNvidiaComputeApps(output string, uuidToIndex map[string]int) []protocol.AIGPUProcess {
+	var out []protocol.AIGPUProcess
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(strings.ToLower(line), "pid,") || strings.Contains(line, "No running processes") {
+			continue
+		}
+		parts := strings.Split(line, ",")
+		if len(parts) < 5 {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		uuid := strings.TrimSpace(parts[1])
+		idx := 0
+		if uuidToIndex != nil {
+			if mapped, ok := uuidToIndex[uuid]; ok {
+				idx = mapped
+			}
+		}
+		procName := filepath.Base(strings.TrimSpace(parts[3]))
+		memMB := parseUintPrefix(strings.TrimSpace(parts[4]))
+		out = append(out, protocol.AIGPUProcess{
+			Vendor:      "nvidia",
+			GPUIndex:    idx,
+			PID:         pid,
+			ProcessName: procName,
+			VRAMUsedMB:  memMB,
+		})
+	}
+	return out
+}
+
+// ParseNvidiaUUIDIndexMap parses `nvidia-smi --query-gpu=index,uuid --format=csv,noheader`.
+func ParseNvidiaUUIDIndexMap(output string) map[string]int {
+	m := make(map[string]int)
+	for _, raw := range strings.Split(output, "\n") {
+		parts := strings.Split(strings.TrimSpace(raw), ",")
+		if len(parts) < 2 {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			continue
+		}
+		uuid := strings.TrimSpace(parts[1])
+		if uuid != "" {
+			m[uuid] = idx
+		}
+	}
+	return m
+}
+
+// ParseMetaXShowProcess parses `mx-smi --show-process` output:
+// |  0                    32525         python3                      47168          |
+func ParseMetaXShowProcess(output string) []protocol.AIGPUProcess {
+	var out []protocol.AIGPUProcess
+	inTable := false
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(ansiCleanRe.ReplaceAllString(raw, ""))
+		if strings.HasPrefix(line, "|===") {
+			inTable = true
+			continue
+		}
+		if strings.HasPrefix(line, "+---") {
+			inTable = false
+			continue
+		}
+		if !inTable || !strings.HasPrefix(line, "|") {
+			continue
+		}
+		inner := strings.TrimSpace(strings.Trim(line, "|"))
+		fields := strings.Fields(inner)
+		if len(fields) < 4 {
+			continue
+		}
+		gpuIdx, err1 := strconv.Atoi(fields[0])
+		pid, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil || pid <= 0 {
+			continue
+		}
+		memMB := parseUintPrefix(fields[len(fields)-1])
+		procName := strings.Join(fields[2:len(fields)-1], " ")
+		out = append(out, protocol.AIGPUProcess{
+			Vendor:      "metax",
+			GPUIndex:    gpuIdx,
+			PID:         pid,
+			ProcessName: filepath.Base(procName),
+			VRAMUsedMB:  memMB,
+		})
+	}
+	return out
+}
+
+// ParseNPUSMIProcesses parses the bottom process table of Huawei `npu-smi info`:
+// | 0       0                 | 1531983       | VLLMWorker_TP      | 28050                 | NA                      |
+func ParseNPUSMIProcesses(output string) []protocol.AIGPUProcess {
+	var out []protocol.AIGPUProcess
+	inProcSection := false
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(ansiCleanRe.ReplaceAllString(raw, ""))
+		if strings.Contains(line, "Process id") && strings.Contains(line, "Process name") {
+			inProcSection = true
+			continue
+		}
+		if !inProcSection || !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+			continue
+		}
+		cells := strings.Split(strings.Trim(line, "|"), "|")
+		if len(cells) < 4 {
+			continue
+		}
+		c0 := strings.Fields(cells[0])
+		if len(c0) == 0 {
+			continue
+		}
+		npuIdx, err1 := strconv.Atoi(c0[0])
+		pid, err2 := strconv.Atoi(strings.TrimSpace(cells[1]))
+		if err1 != nil || err2 != nil || pid <= 0 {
+			continue
+		}
+		procName := strings.TrimSpace(cells[2])
+		memMB := parseUintPrefix(strings.TrimSpace(cells[3]))
+		out = append(out, protocol.AIGPUProcess{
+			Vendor:      "huawei",
+			GPUIndex:    npuIdx,
+			PID:         pid,
+			ProcessName: procName,
+			VRAMUsedMB:  memMB,
+		})
+	}
+	return out
+}
+
+// PromRawMetrics holds aggregated Prometheus counters/gauges scraped from an AI inference engine.
+type PromRawMetrics struct {
+	RequestsRunning  float64
+	RequestsWaiting  float64
+	KVCacheSum       float64
+	KVCacheCount     int
+	PromptTokens     float64
+	GenTokens        float64
+	TTFTSum          float64
+	TTFTCount        float64
+	E2ESum           float64
+	E2ECount         float64
+	SpecAccepted     float64
+	SpecDrafted      float64
+	MatchedAnyMetric bool
+}
+
+// ParseAIPrometheusMetrics parses text-exposition `/metrics` from vLLM, SGLang, llama.cpp, or Triton.
+func ParseAIPrometheusMetrics(body string) PromRawMetrics {
+	var m PromRawMetrics
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		match := promLineRe.FindStringSubmatch(line)
+		if len(match) != 3 {
+			continue
+		}
+		name := match[1]
+		val, err := strconv.ParseFloat(match[2], 64)
+		if err != nil {
+			continue
+		}
+		switch name {
+		case "vllm:num_requests_running", "sglang:num_running_reqs", "llamacpp:requests_processing":
+			m.RequestsRunning += val
+			m.MatchedAnyMetric = true
+		case "vllm:num_requests_waiting", "sglang:num_queue_reqs", "llamacpp:requests_deferred":
+			m.RequestsWaiting += val
+			m.MatchedAnyMetric = true
+		case "vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc", "sglang:token_usage", "llamacpp:kv_cache_usage_ratio":
+			// vLLM/SGLang/llama.cpp expose ratio in [0, 1]; normalize to percentage [0, 100].
+			pct := val
+			if pct <= 1.0 && pct >= 0 {
+				pct *= 100.0
+			}
+			m.KVCacheSum += pct
+			m.KVCacheCount++
+			m.MatchedAnyMetric = true
+		case "vllm:prompt_tokens_total", "sglang:prompt_tokens_total", "llamacpp:prompt_tokens_total":
+			m.PromptTokens += val
+			m.MatchedAnyMetric = true
+		case "vllm:generation_tokens_total", "sglang:generation_tokens_total", "llamacpp:tokens_predicted_total":
+			m.GenTokens += val
+			m.MatchedAnyMetric = true
+		case "vllm:time_to_first_token_seconds_sum", "sglang:time_to_first_token_seconds_sum":
+			m.TTFTSum += val
+			m.MatchedAnyMetric = true
+		case "vllm:time_to_first_token_seconds_count", "sglang:time_to_first_token_seconds_count":
+			m.TTFTCount += val
+			m.MatchedAnyMetric = true
+		case "vllm:e2e_request_latency_seconds_sum", "sglang:e2e_request_latency_seconds_sum":
+			m.E2ESum += val
+			m.MatchedAnyMetric = true
+		case "vllm:e2e_request_latency_seconds_count", "sglang:e2e_request_latency_seconds_count":
+			m.E2ECount += val
+			m.MatchedAnyMetric = true
+		case "vllm:spec_decode_num_accepted_tokens_total":
+			m.SpecAccepted += val
+			m.MatchedAnyMetric = true
+		case "vllm:spec_decode_num_draft_tokens_total":
+			m.SpecDrafted += val
+			m.MatchedAnyMetric = true
+		case "nv_inference_request_success":
+			m.MatchedAnyMetric = true
+		}
+	}
+	return m
+}
+
+// ParseOpenAIModelsJSON parses OpenAI-compatible `GET /v1/models` responses (vLLM, SGLang, llama.cpp, Xinference, routers).
+func ParseOpenAIModelsJSON(body []byte) []protocol.AIModelInfo {
+	var doc struct {
+		Data []struct {
+			ID          string `json:"id"`
+			OwnedBy     string `json:"owned_by"`
+			Root        string `json:"root"`
+			MaxModelLen int    `json:"max_model_len"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil
+	}
+	var out []protocol.AIModelInfo
+	for _, item := range doc.Data {
+		if strings.TrimSpace(item.ID) == "" {
+			continue
+		}
+		out = append(out, protocol.AIModelInfo{
+			ID:          item.ID,
+			Name:        item.ID,
+			RootPath:    item.Root,
+			OwnedBy:     item.OwnedBy,
+			MaxModelLen: item.MaxModelLen,
+			Loaded:      true,
+		})
+	}
+	return out
+}
+
+// ParseOllamaModels merges Ollama `GET /api/tags` (all installed models) and `GET /api/ps` (currently loaded models & VRAM).
+func ParseOllamaModels(tagsBody, psBody []byte) []protocol.AIModelInfo {
+	byName := make(map[string]*protocol.AIModelInfo)
+	var order []string
+
+	var tagsDoc struct {
+		Models []struct {
+			Name    string `json:"name"`
+			Size    uint64 `json:"size"`
+			Details struct {
+				QuantizationLevel string `json:"quantization_level"`
+			} `json:"details"`
+		} `json:"models"`
+	}
+	if len(tagsBody) > 0 && json.Unmarshal(tagsBody, &tagsDoc) == nil {
+		for _, m := range tagsDoc.Models {
+			if m.Name == "" {
+				continue
+			}
+			rec := &protocol.AIModelInfo{
+				ID:           m.Name,
+				Name:         m.Name,
+				OwnedBy:      "ollama",
+				SizeBytes:    m.Size,
+				Quantization: m.Details.QuantizationLevel,
+				Loaded:       false,
+			}
+			byName[m.Name] = rec
+			order = append(order, m.Name)
+		}
+	}
+
+	var psDoc struct {
+		Models []struct {
+			Name      string `json:"name"`
+			Size      uint64 `json:"size"`
+			SizeVRAM  uint64 `json:"size_vram"`
+			ExpiresAt string `json:"expires_at"`
+			Details   struct {
+				QuantizationLevel string `json:"quantization_level"`
+			} `json:"details"`
+		} `json:"models"`
+	}
+	if len(psBody) > 0 && json.Unmarshal(psBody, &psDoc) == nil {
+		for _, m := range psDoc.Models {
+			if m.Name == "" {
+				continue
+			}
+			rec, ok := byName[m.Name]
+			if !ok {
+				rec = &protocol.AIModelInfo{
+					ID:           m.Name,
+					Name:         m.Name,
+					OwnedBy:      "ollama",
+					SizeBytes:    m.Size,
+					Quantization: m.Details.QuantizationLevel,
+				}
+				byName[m.Name] = rec
+				order = append(order, m.Name)
+			}
+			rec.Loaded = true
+			rec.VRAMBytes = m.SizeVRAM
+			rec.ExpiresAt = m.ExpiresAt
+		}
+	}
+
+	out := make([]protocol.AIModelInfo, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byName[k])
+	}
+	// Put loaded models first.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Loaded != out[j].Loaded {
+			return out[i].Loaded
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// ParseComfyUIQueue parses ComfyUI `GET /queue` JSON.
+func ParseComfyUIQueue(body []byte) (running, pending int, ok bool) {
+	var doc struct {
+		QueueRunning []any `json:"queue_running"`
+		QueuePending []any `json:"queue_pending"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return 0, 0, false
+	}
+	if doc.QueueRunning == nil && doc.QueuePending == nil {
+		return 0, 0, false
+	}
+	return len(doc.QueueRunning), len(doc.QueuePending), true
+}
+
+// ClassifiedAIProcess holds engine/role/metadata extracted from a process cmdline & container context.
+type ClassifiedAIProcess struct {
+	Matched     bool
+	Engine      string
+	Role        string
+	APIType     string
+	Name        string
+	Port        int
+	TensorPar   int
+	MaxModelLen int
+	ModelHint   string
+}
+
+// ClassifyAIProcess inspects a process cmdline, container name, and listening port to identify AI engines & training jobs.
+func ClassifyAIProcess(cmdline, containerName string, listenPort int, vramMB uint64) ClassifiedAIProcess {
+	low := strings.ToLower(cmdline)
+	cLow := strings.ToLower(containerName)
+
+	// Skip host shell wrappers (e.g. `bash -c "chmod +x train_lora.py && ..."` or `setsid bash ...`)
+	// that hold neither GPU memory nor a listening service port.
+	if fields := strings.Fields(low); len(fields) > 0 && vramMB == 0 && listenPort == 0 {
+		bin := fields[0]
+		if idx := strings.LastIndex(bin, "/"); idx >= 0 {
+			bin = bin[idx+1:]
+		}
+		switch bin {
+		case "sh", "bash", "dash", "zsh", "setsid", "nohup", "sudo", "timeout", "env", "tail", "less", "cat", "grep", "vi", "vim", "nano":
+			return ClassifiedAIProcess{}
+		}
+	}
+
+	res := ClassifiedAIProcess{
+		Port: listenPort,
+	}
+	if m := flagPortRe.FindStringSubmatch(cmdline); len(m) == 2 && res.Port == 0 {
+		res.Port, _ = strconv.Atoi(m[1])
+	}
+	if m := flagTPRe.FindStringSubmatch(cmdline); len(m) == 2 {
+		res.TensorPar, _ = strconv.Atoi(m[1])
+	}
+	if m := flagMaxLenRe.FindStringSubmatch(cmdline); len(m) == 2 {
+		res.MaxModelLen, _ = strconv.Atoi(m[1])
+	}
+	if m := flagServedRe.FindStringSubmatch(cmdline); len(m) == 2 {
+		res.ModelHint = m[1]
+	}
+
+	switch {
+	case strings.Contains(low, "vllm serve") || strings.Contains(low, "vllm.entrypoints") || strings.Contains(low, "/bin/vllm"):
+		res.Matched = true
+		res.Engine = "vllm"
+		res.APIType = "openai"
+		res.Role = "inference"
+		if strings.Contains(low, "kv_producer") || strings.Contains(cLow, "prefill") {
+			res.Role = "prefill"
+		} else if strings.Contains(low, "kv_consumer") || strings.Contains(cLow, "decode") {
+			res.Role = "decode"
+		}
+		if res.Port == 0 {
+			res.Port = 8000
+		}
+		res.Name = pickServiceDisplayName(containerName, "vLLM", res.ModelHint, res.Role)
+		return res
+
+	case strings.Contains(low, "sglang.launch_server") || strings.Contains(low, "sglang_router"):
+		res.Matched = true
+		res.Engine = "sglang"
+		res.APIType = "openai"
+		res.Role = "inference"
+		if strings.Contains(low, "router") {
+			res.Role = "router"
+		}
+		if res.Port == 0 {
+			res.Port = 30000
+		}
+		res.Name = pickServiceDisplayName(containerName, "SGLang", res.ModelHint, res.Role)
+		return res
+
+	case strings.Contains(low, "ollama serve") || strings.HasSuffix(strings.Fields(low + " x")[0], "/ollama") || strings.HasPrefix(low, "ollama "):
+		res.Matched = true
+		res.Engine = "ollama"
+		res.APIType = "ollama"
+		res.Role = "inference"
+		if res.Port == 0 {
+			res.Port = 11434
+		}
+		res.Name = pickServiceDisplayName(containerName, "Ollama", "", "")
+		return res
+
+	case strings.Contains(low, "llama-server") || strings.Contains(low, "llama_cpp.server"):
+		res.Matched = true
+		res.Engine = "llama.cpp"
+		res.APIType = "openai"
+		res.Role = "inference"
+		if res.Port == 0 {
+			res.Port = 8080
+		}
+		res.Name = pickServiceDisplayName(containerName, "llama.cpp", res.ModelHint, "")
+		return res
+
+	case strings.Contains(low, "xinference"):
+		res.Matched = true
+		res.Engine = "xinference"
+		res.APIType = "openai"
+		res.Role = "inference"
+		if res.Port == 0 {
+			res.Port = 9997
+		}
+		res.Name = pickServiceDisplayName(containerName, "Xinference", "", "")
+		return res
+
+	case strings.Contains(low, "comfyui") || (strings.Contains(low, "main.py") && listenPort == 8188):
+		res.Matched = true
+		res.Engine = "comfyui"
+		res.APIType = "comfyui"
+		res.Role = "inference"
+		if res.Port == 0 {
+			res.Port = 8188
+		}
+		res.Name = pickServiceDisplayName(containerName, "ComfyUI", "", "")
+		return res
+
+	case strings.Contains(low, "tritonserver"):
+		res.Matched = true
+		res.Engine = "triton"
+		res.APIType = "triton"
+		res.Role = "inference"
+		if res.Port == 0 {
+			res.Port = 8000
+		}
+		res.Name = pickServiceDisplayName(containerName, "Triton", "", "")
+		return res
+
+	case strings.Contains(cLow, "router") && (strings.Contains(cLow, "vllm") || strings.Contains(cLow, "sglang") || strings.Contains(cLow, "llm") || listenPort > 0):
+		res.Matched = true
+		res.Engine = "router"
+		res.APIType = "openai"
+		res.Role = "router"
+		res.Name = pickServiceDisplayName(containerName, "LLM Router", "", "")
+		return res
+
+	case isTrainingCmdline(low, cLow):
+		res.Matched = true
+		res.Engine = "training"
+		res.APIType = "none"
+		res.Role = "training"
+		res.Name = pickTrainingName(containerName, cmdline)
+		return res
+
+	case vramMB >= 128 && (strings.Contains(low, "python") || strings.Contains(low, "torch") || strings.Contains(low, "uvicorn") || strings.Contains(low, "fastapi")):
+		res.Matched = true
+		res.Engine = "custom"
+		res.APIType = "none"
+		if listenPort > 0 {
+			res.APIType = "openai"
+			res.Role = "inference"
+		} else {
+			res.Role = "training"
+		}
+		res.Name = pickTrainingName(containerName, cmdline)
+		return res
+	}
+	return res
+}
+
+func isTrainingCmdline(low, cLow string) bool {
+	if strings.Contains(cLow, "train") || strings.Contains(cLow, "dpo") || strings.Contains(cLow, "sft") || strings.Contains(cLow, "lora") || strings.Contains(cLow, "finetune") {
+		return true
+	}
+	for _, kw := range []string{"train_lora", "train.py", "finetune", "torchrun", "deepspeed", "accelerate launch", "llamafactory", "swift sft", "swift rlhf", "verl"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func pickServiceDisplayName(containerName, engineLabel, modelHint, role string) string {
+	if strings.TrimSpace(containerName) != "" {
+		return strings.TrimSpace(containerName)
+	}
+	if modelHint != "" {
+		if role == "prefill" || role == "decode" {
+			return engineLabel + " · " + modelHint + " (" + role + ")"
+		}
+		return engineLabel + " · " + modelHint
+	}
+	return engineLabel
+}
+
+func pickTrainingName(containerName, cmdline string) string {
+	if strings.TrimSpace(containerName) != "" {
+		return strings.TrimSpace(containerName)
+	}
+	for _, tok := range strings.Fields(cmdline) {
+		if strings.HasSuffix(tok, ".py") {
+			return filepath.Base(tok)
+		}
+	}
+	fields := strings.Fields(cmdline)
+	if len(fields) > 0 {
+		return filepath.Base(fields[0])
+	}
+	return "GPU Workload"
+}
+
+func parseUintPrefix(s string) uint64 {
+	s = strings.TrimSpace(s)
+	end := 0
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	v, _ := strconv.ParseUint(s[:end], 10, 64)
+	return v
+}

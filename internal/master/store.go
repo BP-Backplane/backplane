@@ -137,13 +137,18 @@ type Store interface {
 	GetNodeLayout(nodeID string) map[string]NodeLayoutOverride
 	SetNodeStatus(nodeID string, status graph.NodeStatus) error
 	MarkOfflineIfExpired(cutoff time.Time) []string
+	ListManualAIEndpoints(nodeID string) []protocol.ManualAIEndpoint
+	GetManualAIEndpoint(id string) (protocol.ManualAIEndpoint, bool)
+	UpsertManualAIEndpoint(ep protocol.ManualAIEndpoint) (protocol.ManualAIEndpoint, error)
+	DeleteManualAIEndpoint(id string) error
 }
 
 type persistedState struct {
-	Nodes      map[string]*NodeRecord                   `json:"nodes"`
-	Tokens     map[string]*TokenRecord                  `json:"tokens"`
-	Topologies map[string]*protocol.NodeTopologyReport  `json:"topologies,omitempty"`
-	Layouts    map[string]map[string]NodeLayoutOverride `json:"layouts,omitempty"`
+	Nodes             map[string]*NodeRecord                   `json:"nodes"`
+	Tokens            map[string]*TokenRecord                  `json:"tokens"`
+	Topologies        map[string]*protocol.NodeTopologyReport  `json:"topologies,omitempty"`
+	Layouts           map[string]map[string]NodeLayoutOverride `json:"layouts,omitempty"`
+	ManualAIEndpoints []protocol.ManualAIEndpoint              `json:"manual_ai_endpoints,omitempty"`
 }
 
 // FileStore implements Store with in-memory locking and atomic JSON file persistence.
@@ -1179,6 +1184,97 @@ func (s *FileStore) persistLocked() error {
 		return err
 	}
 	return s.writeBytesAtomic(s.filePath, data)
+}
+
+// ListManualAIEndpoints returns persisted custom AI endpoints (optionally filtered by nodeID).
+// Returned records include raw APIKey for internal agent probing; HTTP handlers must mask it before serializing.
+func (s *FileStore) ListManualAIEndpoints(nodeID string) []protocol.ManualAIEndpoint {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]protocol.ManualAIEndpoint, 0, len(s.state.ManualAIEndpoints))
+	for _, ep := range s.state.ManualAIEndpoints {
+		if nodeID != "" && ep.NodeID != nodeID {
+			continue
+		}
+		ep.HasKey = ep.APIKey != ""
+		out = append(out, ep)
+	}
+	return out
+}
+
+// GetManualAIEndpoint fetches a single persisted custom AI endpoint by ID.
+func (s *FileStore) GetManualAIEndpoint(id string) (protocol.ManualAIEndpoint, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, ep := range s.state.ManualAIEndpoints {
+		if ep.ID == id {
+			ep.HasKey = ep.APIKey != ""
+			return ep, true
+		}
+	}
+	return protocol.ManualAIEndpoint{}, false
+}
+
+// UpsertManualAIEndpoint creates or updates a custom AI endpoint and persists state.json atomically.
+func (s *FileStore) UpsertManualAIEndpoint(ep protocol.ManualAIEndpoint) (protocol.ManualAIEndpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if ep.ID == "" {
+		suffix, err := randomHex(6)
+		if err != nil {
+			return protocol.ManualAIEndpoint{}, err
+		}
+		ep.ID = "ai_ep_" + suffix
+	}
+	if ep.Created == "" {
+		ep.Created = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	updated := false
+	for i := range s.state.ManualAIEndpoints {
+		if s.state.ManualAIEndpoints[i].ID == ep.ID {
+			if ep.APIKey == "" && ep.HasKey {
+				ep.APIKey = s.state.ManualAIEndpoints[i].APIKey
+			}
+			if s.state.ManualAIEndpoints[i].Created != "" {
+				ep.Created = s.state.ManualAIEndpoints[i].Created
+			}
+			ep.HasKey = ep.APIKey != ""
+			s.state.ManualAIEndpoints[i] = ep
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		ep.HasKey = ep.APIKey != ""
+		s.state.ManualAIEndpoints = append(s.state.ManualAIEndpoints, ep)
+	}
+	if err := s.persistLocked(); err != nil {
+		return protocol.ManualAIEndpoint{}, err
+	}
+	return ep, nil
+}
+
+// DeleteManualAIEndpoint removes a custom AI endpoint by ID and persists state.json atomically.
+func (s *FileStore) DeleteManualAIEndpoint(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := -1
+	for i := range s.state.ManualAIEndpoints {
+		if s.state.ManualAIEndpoints[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("未找到指定的 AI 端点 (%s)", id)
+	}
+	s.state.ManualAIEndpoints = append(s.state.ManualAIEndpoints[:idx], s.state.ManualAIEndpoints[idx+1:]...)
+	return s.persistLocked()
 }
 
 func randomHex(numBytes int) (string, error) {

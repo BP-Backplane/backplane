@@ -623,3 +623,183 @@ export interface MasterEvent {
   timestamp: number;
   payload?: unknown;
 }
+
+export interface AIGPUProcess {
+  vendor?: string;
+  gpu_index: number;
+  pid: number;
+  process_name?: string;
+  vram_used_mb: number;
+}
+
+export interface AIModelInfo {
+  id: string;
+  name?: string;
+  root_path?: string;
+  owned_by?: string;
+  max_model_len?: number;
+  quantization?: string;
+  size_bytes?: number;
+  vram_bytes?: number;
+  loaded?: boolean;
+  expires_at?: string;
+}
+
+export interface AIMetricsSnapshot {
+  requests_running: number;
+  requests_waiting: number;
+  kv_cache_usage_pct: number;
+  prompt_tokens_total?: number;
+  generation_tokens_total?: number;
+  prompt_toks_per_sec: number;
+  gen_toks_per_sec: number;
+  avg_ttft_ms?: number;
+  avg_e2e_ms?: number;
+  spec_accept_rate_pct?: number;
+  queue_pending?: number;
+  queue_running?: number;
+  has_prometheus_metrics?: boolean;
+}
+
+export interface AIServiceCapabilities {
+  can_stop: boolean;
+  can_restart: boolean;
+  can_logs: boolean;
+  can_benchmark: boolean;
+  can_manage_models: boolean;
+}
+
+export interface AIServiceRecord {
+  id: string;
+  node_id?: string;
+  hostname?: string;
+  name: string;
+  engine: string;
+  role: string;
+  source: string;
+  status: string;
+  pid?: number;
+  container_name?: string;
+  container_id?: string;
+  image?: string;
+  systemd_unit?: string;
+  listen_addr?: string;
+  port?: number;
+  endpoint?: string;
+  api_type?: string;
+  tensor_parallel?: number;
+  max_model_len?: number;
+  models?: AIModelInfo[];
+  gpu_vendor?: string;
+  gpu_indices?: number[];
+  vram_used_mb?: number;
+  gpu_processes?: AIGPUProcess[];
+  metrics?: AIMetricsSnapshot;
+  cpu_pct?: number;
+  rss_bytes?: number;
+  uptime_sec?: number;
+  cmdline?: string;
+  capabilities: AIServiceCapabilities;
+  error?: string;
+  manual_id?: string;
+}
+
+export interface ManualAIEndpoint {
+  id: string;
+  node_id: string;
+  name: string;
+  engine: string;
+  url: string;
+  api_key?: string;
+  has_key?: boolean;
+  created_at?: string;
+}
+
+export interface AIBenchmarkResult {
+  ok: boolean;
+  endpoint: string;
+  model: string;
+  api_type: string;
+  http_status: number;
+  ttft_ms: number;
+  total_ms: number;
+  completion_tokens: number;
+  toks_per_sec: number;
+  output_preview?: string;
+  error?: string;
+}
+
+export interface AITrendPoint {
+  timestamp_unix: number;
+  gpu_util_avg_pct: number;
+  vram_used_mb: number;
+  vram_total_mb: number;
+  vram_util_pct: number;
+  gen_toks_per_sec: number;
+  prompt_toks_per_sec: number;
+  requests_running: number;
+  requests_waiting: number;
+  kv_cache_avg_pct: number;
+  active_services: number;
+  training_jobs: number;
+}
+
+export interface AIOverviewSummary {
+  total_services: number;
+  inference_services: number;
+  training_jobs: number;
+  healthy_services: number;
+  degraded_services: number;
+  loaded_models: number;
+  total_gpus: number;
+  gpu_util_avg_pct: number;
+  vram_used_mb: number;
+  vram_total_mb: number;
+  vram_util_pct: number;
+  gen_toks_per_sec: number;
+  prompt_toks_per_sec: number;
+  requests_running: number;
+  requests_waiting: number;
+  kv_cache_avg_pct: number;
+  nodes_with_ai: number;
+  online_nodes: number;
+}
+
+export interface AINodeSummary {
+  node_id: string;
+  hostname: string;
+  status: string;
+  collected_at_unix: number;
+  error?: string;
+  gpu_count: number;
+  gpu_util_avg_pct: number;
+  vram_used_mb: number;
+  vram_total_mb: number;
+  service_count: number;
+  training_count: number;
+  gpus?: GPUDynamicMetric[];
+  gpu_processes?: AIGPUProcess[];
+}
+
+export interface AIOverviewResponse {
+  collected_at_unix: number;
+  summary: AIOverviewSummary;
+  services: AIServiceRecord[];
+  nodes: AINodeSummary[];
+  trends: AITrendPoint[];
+  manual_endpoints: ManualAIEndpoint[];
+}
+
+export interface AINodeDetailResponse {
+  node_id: string;
+  hostname: string;
+  status: string;
+  collected_at_unix: number;
+  error?: string;
+  summary: AIOverviewSummary;
+  services: AIServiceRecord[];
+  gpus?: GPUDynamicMetric[];
+  gpu_processes?: AIGPUProcess[];
+  trends: AITrendPoint[];
+  manual_endpoints: ManualAIEndpoint[];
+}

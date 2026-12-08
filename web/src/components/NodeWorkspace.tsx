@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
+import { AIServicesView } from "./AIServicesView";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
@@ -11,7 +12,7 @@ import { NodeKernelLogsView } from "./NodeKernelLogsView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
 
-export type NodeTab = "topology" | "sensors" | "disks" | "services" | "kernel" | "pkg";
+export type NodeTab = "topology" | "ai" | "sensors" | "disks" | "services" | "kernel" | "pkg";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -28,7 +29,7 @@ function readTabFromURL(): NodeTab {
   if (t === "pkg" || t === "apt") {
     return "pkg";
   }
-  if (t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
+  if (t === "ai" || t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
     return t;
   }
   return "topology";
@@ -37,6 +38,10 @@ function readTabFromURL(): NodeTab {
 export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<NodeTab>(() => readTabFromURL());
   const [runningAction, setRunningAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveTab(readTabFromURL());
+  }, [node.id]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -162,6 +167,12 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             onClick={() => switchTab("topology")}
           />
           <TabButton
+            active={effectiveTab === "ai"}
+            icon={<Sparkles className="h-3.5 w-3.5" />}
+            label="AI 服务"
+            onClick={() => switchTab("ai")}
+          />
+          <TabButton
             active={effectiveTab === "sensors"}
             icon={<Thermometer className="h-3.5 w-3.5" />}
             label="传感器"
@@ -206,7 +217,9 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       </div>
 
       {/* Active sub-view */}
-      {effectiveTab === "sensors" ? (
+      {effectiveTab === "ai" ? (
+        <AIServicesView nodes={[node]} nodeId={node.id} />
+      ) : effectiveTab === "sensors" ? (
         <NodeSensorsView topo={topo} />
       ) : effectiveTab === "disks" ? (
         <NodeDisksView node={node} topo={topo} />
