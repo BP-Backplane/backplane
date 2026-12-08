@@ -1,0 +1,137 @@
+name: CI/CD Build & Release Latest
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: |
+          corepack enable || true
+          if ! command -v pnpm >/dev/null 2>&1; then
+            npm install -g pnpm@10
+          fi
+          pnpm --version
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install web dependencies & run frontend tests + build
+        run: |
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+
+      - name: Run Go vet and unit tests
+        run: |
+          go vet ./...
+          if command -v gcc >/dev/null 2>&1; then
+            CGO_ENABLED=1 go test -count=1 -race ./...
+          else
+            go test -count=1 ./...
+          fi
+
+      - name: Build cross-platform release binaries
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE:-branch}" = "tag" ]; then
+            BUILD_VERSION="${GITHUB_REF_NAME}"
+          else
+            BUILD_VERSION="latest-${SHORT_SHA}"
+          fi
+          echo "BUILD_VERSION=${BUILD_VERSION}" >> "$GITHUB_ENV"
+
+          # Master binaries (web/dist embedded via go:embed)
+          for arch in amd64 arm64; do
+            echo "Building backplaned-linux-${arch}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -ldflags "-s -w" -o "dist/backplaned-linux-${arch}" ./cmd/backplaned
+          done
+
+          # Agent binaries across all supported OS/Arch targets
+          PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
+          for platform in $PLATFORMS; do
+            goos="${platform%/*}"
+            goarch="${platform#*/}"
+            suffix=""
+            if [ "$goos" = "windows" ]; then
+              suffix=".exe"
+            fi
+            out="dist/bp-agent-${goos}-${goarch}${suffix}"
+            echo "Building ${out} (version=${BUILD_VERSION})"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags "-s -w -X main.version=${BUILD_VERSION}" -o "${out}" ./cmd/bp-agent
+          done
+
+          # Generate per-file .sha256 and consolidated SHA256SUMS.txt
+          (
+            cd dist
+            sha256sum backplaned-* bp-agent-* > SHA256SUMS.txt
+            for f in backplaned-* bp-agent-*; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+          )
+          ls -lh dist
+
+      - name: Publish rolling 'latest' or tagged release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          DIST_DIR: dist
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE:-branch}" = "tag" ]; then
+            export TAG="${GITHUB_REF_NAME}"
+            export PRERELEASE="false"
+            export RELEASE_NAME="Backplane ${GITHUB_REF_NAME}"
+          else
+            export TAG="latest"
+            export PRERELEASE="true"
+            export RELEASE_NAME="Backplane latest (${SHORT_SHA})"
+          fi
+
+          COMMIT_SUBJECT="$(git log -1 --pretty=%s "${GITHUB_SHA}" || true)"
+          SUMS="$(cat dist/SHA256SUMS.txt)"
+          export RELEASE_BODY="Automated build from \`${GITHUB_REF_NAME:-main}\` (\`${SHORT_SHA}\`): ${COMMIT_SUBJECT}
+
+          ### Checksums (SHA256)
+          \`\`\`
+          ${SUMS}
+          \`\`\`"
+
+          bash .gitea/scripts/publish-release.sh
