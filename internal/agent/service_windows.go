@@ -34,8 +34,9 @@ const windowsPowerShellTimeout = 12 * time.Second
 func winRunPowerShell(ctx context.Context, timeout time.Duration, script string) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	utf8Script := `try { $utf8 = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = $utf8; [Console]::OutputEncoding = $utf8 } catch {}; ` + script
 	cmd := exec.CommandContext(cctx,
-		"powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+		"powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8Script)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

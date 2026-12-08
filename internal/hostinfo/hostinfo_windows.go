@@ -17,12 +17,16 @@ func collectPlatformDetails(summary *protocol.HostSummary) {
 	if out, err := runWindowsCmd(6*time.Second, "cmd", "/C", "reg", "query",
 		`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, "/v", "ProductName"); err == nil {
 		if name := ParseWinRegProductName(string(out)); name != "" {
-			summary.OSPretty = "Windows " + name
+			if strings.HasPrefix(strings.ToLower(name), "windows") {
+				summary.OSPretty = name
+			} else {
+				summary.OSPretty = "Windows " + name
+			}
 		}
 	}
 	if summary.OSPretty == "" {
 		if out, err := runWindowsCmd(4*time.Second, "powershell", "-NoProfile", "-Command",
-			"(Get-CimInstance Win32_OperatingSystem).Caption"); err == nil {
+			"try { $utf8 = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = $utf8; [Console]::OutputEncoding = $utf8 } catch {}; (Get-CimInstance Win32_OperatingSystem).Caption"); err == nil {
 			if cap := strings.TrimSpace(string(out)); cap != "" && !strings.Contains(cap, "cannot be found") {
 				summary.OSPretty = cap
 			}

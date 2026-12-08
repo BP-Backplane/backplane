@@ -1,4 +1,9 @@
-![Backplane](docs/brand-banner.svg)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand-banner-light.svg" />
+    <img src="docs/brand-banner-dark.svg" alt="Backplane" width="560" />
+  </picture>
+</p>
 
 <div align="center">
 

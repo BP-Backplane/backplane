@@ -22,7 +22,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,12 +35,14 @@ const serviceName = "bp-agent"
 
 // Win32 service constants (SERVICE_STATUS / control codes per MSDN).
 const (
+	serviceWin32OwnProcess = 0x00000010 // SERVICE_WIN32_OWN_PROCESS
 	serviceAcceptStop      = 0x00000001 // SERVICE_ACCEPT_STOP
 	serviceAcceptShutdown  = 0x00000080 // SERVICE_ACCEPT_SHUTDOWN
 	serviceControlStop     = 1          // SERVICE_CONTROL_STOP
 	serviceControlShutdown = 5          // SERVICE_CONTROL_SHUTDOWN
 	serviceStoppedState    = 1          // SERVICE_STOPPED
 	serviceStartPending    = 2          // SERVICE_START_PENDING
+	serviceStopPending     = 3          // SERVICE_STOP_PENDING
 	serviceRunningState    = 4          // SERVICE_RUNNING
 	noError                = 0          // NO_ERROR / ERROR_SUCCESS
 	infiniteWait           = 0xFFFFFFFF
@@ -74,9 +78,16 @@ var (
 )
 
 // stopEvent is the manual-reset event the SCM control handler signals to
-// unblock the MAINUNCTION. It is created once per process so repeated dispatcher
+// unblock serviceMain. It is created once per process so repeated dispatcher
 // attempts reuse the same event.
-var stopEvent uintptr
+var (
+	stopEvent        uintptr
+	statusHandle     uintptr
+	serviceNameUTF16 *uint16
+	serviceStartedCh chan error
+	serviceDoneCh    chan struct{}
+	serviceCtxCancel context.CancelFunc
+)
 
 // setupContext returns the agent runtime context and its cancel function.
 //
@@ -91,25 +102,75 @@ func setupContext(runService bool, logger *log.Logger) (context.Context, context
 	return scmContext(logger)
 }
 
-// scmContext attaches the process to the SCM control dispatcher and applies the
-// decideContext decision. Failures proving the process was not SCM-launched
-// (87/1062) degrade gracefully to a signal-driven foreground context instead of
-// exiting fatally; the real error code is always included in the log.
+// scmContext attaches the process to the Windows SCM control dispatcher on a
+// dedicated OS thread so StartServiceCtrlDispatcherW runs concurrently with
+// client.Run(ctx). Once serviceMain reports SERVICE_RUNNING, scmContext returns
+// a live context that cancels when SCM sends STOP or SHUTDOWN. If the process
+// was not started by the SCM (win32 1063/1062/87), it gracefully falls back to
+// foreground signal handling.
 func scmContext(logger *log.Logger) (context.Context, context.CancelFunc) {
-	err := dispatchToScm()
-	switch decideContext(dispatcherFailure(err)).mode {
-	case "":
-		logger.Println("service control dispatcher finished; agent stopping")
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		return ctx, cancel
-	case "not-scm-launched":
-		logger.Printf("-service passed but process was not started by the SCM (%v); falling back to foreground mode", err)
-	default:
-		logger.Printf("service dispatcher failed (%v); falling back to foreground mode", err)
+	if err := ensureStopEvent(); err != nil {
+		logger.Printf("create stop event failed (%v); falling back to foreground mode", err)
+		return signalNotifyContext()
 	}
-	ctx, stop := signalNotifyContext()
-	return ctx, stop
+	namePtr, err := syscall.UTF16PtrFromString(serviceName)
+	if err != nil {
+		logger.Printf("encode service name failed (%v); falling back to foreground mode", err)
+		return signalNotifyContext()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serviceNameUTF16 = namePtr
+	serviceStartedCh = make(chan error, 1)
+	serviceDoneCh = make(chan struct{})
+	serviceCtxCancel = cancel
+
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		table := []serviceTableEntry{
+			{serviceName: serviceNameUTF16, serviceProc: syscall.NewCallback(serviceMain)},
+			{serviceName: nil, serviceProc: 0},
+		}
+		r, _, derr := procStartServiceCtrlDispatcherW.Call(uintptr(unsafe.Pointer(&table[0])))
+		if r == 0 {
+			var dispatchErr error
+			if dispatcherFailure(derr) == outcomeNotSCMLaunched {
+				dispatchErr = fmt.Errorf("%w (win32 code %d)", errServiceNotActive, uint32(derr.(syscall.Errno)))
+			} else {
+				dispatchErr = fmt.Errorf("StartServiceCtrlDispatcherW: %w", derr)
+			}
+			select {
+			case serviceStartedCh <- dispatchErr:
+			default:
+			}
+		}
+	}()
+
+	startErr := <-serviceStartedCh
+	if startErr == nil {
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				cancel()
+				close(serviceDoneCh)
+				if stopEvent != 0 {
+					procSetEvent.Call(stopEvent)
+				}
+			})
+		}
+		return ctx, stop
+	}
+
+	cancel()
+	switch decideContext(dispatcherFailure(startErr)).mode {
+	case "not-scm-launched":
+		logger.Printf("-service passed but process was not started by the SCM (%v); falling back to foreground mode", startErr)
+	default:
+		logger.Printf("service dispatcher failed (%v); falling back to foreground mode", startErr)
+	}
+	return signalNotifyContext()
 }
 
 // signalNotifyContext is the plain SIGINT/SIGTERM context used in foreground
@@ -118,50 +179,12 @@ func signalNotifyContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 }
 
-// dispatchToScm creates the stop event, registers the control handler, builds
-// the service table, and calls StartServiceCtrlDispatcherW. It blocks until the
-// service stops and only returns once.
-func dispatchToScm() error {
-	if err := ensureStopEvent(); err != nil {
-		return fmt.Errorf("create stop event: %w", err)
-	}
-
-	// Register the control handler before dispatching: SCM may deliver
-	// SERVICE_CONTROL_STOP almost immediately after the dispatcher starts.
-	hand, _, err := procRegisterServiceCtrlHandlerW.Call(0, syscall.NewCallback(serviceCtrlHandler))
-	if hand == 0 {
-		return fmt.Errorf("RegisterServiceCtrlHandlerW: %w", err)
-	}
-	statusHandle = hand
-
-	// Keep the table (and its UTF-16 name buffer) alive for the whole
-	// dispatcher call: syscall.StringToUTF16Ptr copies into the heap.
-	namePtr, err := syscall.UTF16PtrFromString(serviceName)
-	if err != nil {
-		return err
-	}
-	table := []serviceTableEntry{
-		{serviceName: namePtr, serviceProc: syscall.NewCallback(serviceMain)},
-		{serviceName: nil, serviceProc: 0},
-	}
-
-	r, _, derr := procStartServiceCtrlDispatcherW.Call(uintptr(unsafe.Pointer(&table[0])))
-	if r == 0 {
-		if dispatcherFailure(derr) == outcomeNotSCMLaunched {
-			// Preserve the real Win32 code in the wrapped message for logging.
-			return fmt.Errorf("%w (win32 code %d)", errServiceNotActive, uint32(derr.(syscall.Errno)))
-		}
-		return fmt.Errorf("StartServiceCtrlDispatcherW: %w", derr)
-	}
-	return nil
-}
-
 // ensureStopEvent creates the manual-reset stop event exactly once.
 func ensureStopEvent() error {
 	if stopEvent != 0 {
 		return nil
 	}
-	h, _, err := procCreateEventW.Call(0, 1, 0, uintptr(unsafe.Pointer(nil))) // manual-reset, initially non-signalled
+	h, _, err := procCreateEventW.Call(0, 1, 0, 0) // manual-reset, initially non-signalled
 	if h == 0 {
 		return err
 	}
@@ -169,27 +192,49 @@ func ensureStopEvent() error {
 	return nil
 }
 
-// statusHandle is the SERVICE_STATUS handle returned by RegisterServiceCtrlHandlerW.
-var statusHandle uintptr
-
-// serviceMain is the SCM MAINUNCTION callback. It must never return while the
-// service is running; it blocks on the stop event until STOP/SHUTDOWN arrives.
-func serviceMain(argc int32, argv **uint16) uintptr {
-	// Report SERVICE_RUNNING immediately — this is what keeps the SCM
-	// Error 1053 deadline (~30s from process start).
+// serviceMain is the SCM ServiceMain callback (all parameters MUST be uintptr
+// for Go's syscall.NewCallback on 64-bit Windows). It registers the control
+// handler, reports SERVICE_RUNNING so SCM doesn't hit Error 1053, unblocks
+// scmContext so client.Run starts, and waits until STOP/SHUTDOWN arrives.
+func serviceMain(argc, argv uintptr) uintptr {
+	hand, _, err := procRegisterServiceCtrlHandlerW.Call(
+		uintptr(unsafe.Pointer(serviceNameUTF16)),
+		syscall.NewCallback(serviceCtrlHandler),
+	)
+	if hand == 0 {
+		select {
+		case serviceStartedCh <- fmt.Errorf("RegisterServiceCtrlHandlerW: %w", err):
+		default:
+		}
+		return 1
+	}
+	statusHandle = hand
+	reportStatus(serviceStartPending, noError, 3000)
 	reportStatus(serviceRunningState, noError, 0)
+
+	select {
+	case serviceStartedCh <- nil:
+	default:
+	}
 
 	procWaitForSingleObject.Call(stopEvent, infiniteWait)
 
+	reportStatus(serviceStopPending, noError, 5000)
+	if serviceCtxCancel != nil {
+		serviceCtxCancel()
+	}
+	select {
+	case <-serviceDoneCh:
+	case <-time.After(4 * time.Second):
+	}
 	reportStatus(serviceStoppedState, noError, 0)
 	return noError
 }
 
-// serviceCtrlHandler is the SCM HANDLER_ROUTINE. On STOP/SHUTDOWN it signals
-// the stop event so the blocking serviceMain unblocks; the dispatcher then
-// returns and the process shuts down.
-func serviceCtrlHandler(control uint32) uintptr {
-	switch control {
+// serviceCtrlHandler is the SCM HANDLER_ROUTINE (uintptr parameter required by
+// syscall.NewCallback on 64-bit Windows). On STOP/SHUTDOWN it signals stopEvent.
+func serviceCtrlHandler(control uintptr) uintptr {
+	switch uint32(control) {
 	case serviceControlStop, serviceControlShutdown:
 		if stopEvent != 0 {
 			procSetEvent.Call(stopEvent)
@@ -205,19 +250,17 @@ func reportStatus(state uint32, exitCode uint32, waitHint uint32) {
 		return
 	}
 	accepted := uint32(0)
-	switch state {
-	case serviceStartPending, serviceRunningState:
+	if state == serviceRunningState {
 		accepted = serviceAcceptStop | serviceAcceptShutdown
 	}
 	st := serviceStatus{
+		dwServiceType:      serviceWin32OwnProcess,
 		dwCurrentState:     state,
 		dwControlsAccepted: accepted,
 		dwWin32ExitCode:    exitCode,
 		dwWaitHint:         waitHint,
 	}
-	procSetServiceStatus.Call(statusHandle,
-		uintptr(unsafe.Pointer(&st)),
-		uintptr(unsafe.Sizeof(st)))
+	procSetServiceStatus.Call(statusHandle, uintptr(unsafe.Pointer(&st)))
 }
 
 // getStateDirDefault returns the default credential persistence directory.

@@ -2292,7 +2292,7 @@ if ($expected -ne $actual) {
   Remove-Item -Force $binPath -ErrorAction SilentlyContinue
   exit 1
 }
-Write-Host "[bp-agent] SHA-256 校验通过: $($actual.Substring(0, 16)...)"
+Write-Host "[bp-agent] SHA-256 校验通过: $($actual.Substring(0, 16))..."
 Remove-Item -Force $tmpSha -ErrorAction SilentlyContinue
 
 # ---- 注册并启动 Windows 服务 ----
@@ -2312,7 +2312,7 @@ Write-Host "[bp-agent] 安装完成：服务 bp-agent 已安装并启动（数�
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(script))
+	_, _ = w.Write([]byte("\xef\xbb\xbf" + script))
 }
 
 // psSingleQuote 将字符串包装为 PowerShell 单引号字面量：内部单引号按 PowerShell 规则

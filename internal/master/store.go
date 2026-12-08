@@ -1074,8 +1074,12 @@ func (s *FileStore) SetNodeStatus(nodeID string, status graph.NodeStatus) error 
 		s.mu.Unlock()
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
+	now := time.Now().UTC()
 	rec.Status = status
-	recordStatusBucketLocked(rec, time.Now().UTC(), status == graph.StatusOnline)
+	if status == graph.StatusOnline {
+		rec.LastSeen = now
+	}
+	recordStatusBucketLocked(rec, now, status == graph.StatusOnline)
 	data, err := s.marshalStateLocked()
 	s.mu.Unlock()
 	if err != nil {

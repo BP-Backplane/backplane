@@ -7,8 +7,9 @@ import (
 
 // Win32 error codes used by the SCM dispatcher fallback decision.
 const (
-	errorServiceNotActive = 1062 // ERROR_SERVICE_NOT_ACTIVE
-	errorInvalidParameter = 87   // ERROR_INVALID_PARAMETER (non-SCM launch via Go runtime)
+	errorServiceNotActive               = 1062 // ERROR_SERVICE_NOT_ACTIVE
+	errorFailedServiceControllerConnect = 1063 // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+	errorInvalidParameter               = 87   // ERROR_INVALID_PARAMETER (non-SCM launch via Go runtime)
 )
 
 // errServiceNotActive marks the dispatcher failure that proves the process was
@@ -47,7 +48,8 @@ func dispatcherFailure(err error) dispatcherOutcome {
 	if errors.As(err, &errno) {
 		switch int(errno) {
 		case errorServiceNotActive, // 1062 ERROR_SERVICE_NOT_ACTIVE
-			errorInvalidParameter: // 87   ERROR_INVALID_PARAMETER (runtime consumed SCM flags)
+			errorFailedServiceControllerConnect, // 1063 ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+			errorInvalidParameter:               // 87   ERROR_INVALID_PARAMETER (runtime consumed SCM flags)
 			return outcomeNotSCMLaunched
 		}
 	}

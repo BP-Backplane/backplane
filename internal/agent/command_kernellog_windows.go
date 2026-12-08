@@ -34,7 +34,7 @@ const windowsKernelEventFilter = `@{ LogName = 'System'; ProviderName = @('Micro
 // Windows (e.g. zh-CN) LevelDisplayName is 「错误/警告/信息」, so the numeric
 // Level is what guarantees stable crit/err/warn mapping in the Go parser.
 func buildWindowsKernelLogScript(filter string) string {
-	prefix := `$ErrorActionPreference = 'Stop'; `
+	prefix := `$ErrorActionPreference = 'Stop'; try { $utf8 = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = $utf8; [Console]::OutputEncoding = $utf8 } catch {}; `
 	mid := ` -MaxEvents 500 -ErrorAction SilentlyContinue | Sort-Object TimeCreated; `
 	suffix := "foreach ($e in $ev) { " +
 		"$o = [ordered]@{ TimeCreated = $e.TimeCreated.ToString('o'); Level = [int]$e.Level; LevelDisplayName = $e.LevelDisplayName; " +
