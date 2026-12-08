@@ -2,6 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Fan, Flame, RotateCcw, Thermometer, Zap, ZoomIn, ZoomOut } from "lucide-react";
 import type { NodeTopologyResponse, SensorSnapshot } from "../types/backplane";
+import {
+  CHART_RANGE_PRESETS,
+  DEFAULT_CHART_PRESET,
+  MAX_CHART_SPAN_SEC,
+  MIN_CHART_SPAN_SEC,
+  computeTimeDomain,
+  findNearestIndexByTS,
+  formatChartClock,
+  type ChartRangePreset,
+} from "../utils/chartTime";
 
 interface NodeSensorsViewProps {
   topo: NodeTopologyResponse;
@@ -25,8 +35,9 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [chartWidth, setChartWidth] = useState(960);
-  // Zoom window [startIdx, endIdx] inclusive; null means full range.
+  // Time-domain [startTS, endTS] when zoomed/panned manually; null means follow preset.
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
+  const [preset, setPreset] = useState<ChartRangePreset | null>(DEFAULT_CHART_PRESET);
   const dragPanRef = useRef<{
     startX: number;
     origStart: number;
@@ -50,19 +61,49 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
 
   useEffect(() => {
     const base = topo.sensor_history ?? [];
+    const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600;
     setLiveHistory((prev) => {
       if (base.length === 0) return prev;
-      // Merge server history with any newer local snapshots
       const byTs = new Map<number, SensorSnapshot>();
-      for (const s of base) byTs.set(s.ts, s);
       for (const s of prev) {
-        if (!byTs.has(s.ts)) byTs.set(s.ts, s);
+        if (s.ts >= cutoff) byTs.set(s.ts, s);
+      }
+      for (const s of base) {
+        if (s.ts >= cutoff) byTs.set(s.ts, s);
       }
       return Array.from(byTs.values())
         .sort((a, b) => a.ts - b.ts)
-        .slice(-90);
+        .slice(-900);
     });
   }, [topo.node_id, topo.sensor_history]);
+
+  // Hydrate full 24h downsampled temperature history once per selected node
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/v1/nodes/${topo.node_id}/topology?history=24h`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !Array.isArray(data.sensor_history)) return;
+        const hist24 = data.sensor_history as SensorSnapshot[];
+        const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600;
+        setLiveHistory((prev) => {
+          const byTs = new Map<number, SensorSnapshot>();
+          for (const s of hist24) {
+            if (s.ts >= cutoff) byTs.set(s.ts, s);
+          }
+          for (const s of prev) {
+            if (s.ts >= cutoff) byTs.set(s.ts, s);
+          }
+          return Array.from(byTs.values())
+            .sort((a, b) => a.ts - b.ts)
+            .slice(-900);
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [topo.node_id]);
 
   useEffect(() => {
     setLiveHistory((prev) => {
@@ -84,7 +125,8 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
       const ts = topo.collected_at_unix || Math.floor(Date.now() / 1000);
       const last = prev[prev.length - 1];
       if (last && last.ts >= ts) return prev;
-      return [...prev, { ts, temps }].slice(-90);
+      const cutoff = ts - 24 * 3600;
+      return [...prev.filter((p) => p.ts >= cutoff), { ts, temps }].slice(-900);
     });
   }, [topo.collected_at_unix, topo.sensors, topo.gpu_metrics]);
 
@@ -93,6 +135,7 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
     setHiddenSeries({});
     setHoverIdx(null);
     setZoomRange(null);
+    setPreset(DEFAULT_CHART_PRESET);
   }, [topo.node_id]);
 
   const seriesNames = useMemo(() => {
@@ -131,48 +174,57 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
   };
 
   const totalPts = liveHistory.length;
-  const [viewStart, viewEnd] = useMemo<[number, number]>(() => {
-    if (totalPts <= 1) return [0, Math.max(0, totalPts - 1)];
-    if (!zoomRange) return [0, totalPts - 1];
-    const s = Math.max(0, Math.min(totalPts - 2, zoomRange[0]));
-    const e = Math.max(s + 1, Math.min(totalPts - 1, zoomRange[1]));
-    return [s, e];
-  }, [totalPts, zoomRange]);
+  const latestTS = totalPts > 0 ? liveHistory[totalPts - 1].ts : 0;
 
-  const visibleHistory = useMemo(
-    () => (totalPts === 0 ? [] : liveHistory.slice(viewStart, viewEnd + 1)),
-    [liveHistory, viewStart, viewEnd]
+  const [domainStart, domainEnd] = useMemo(
+    () => computeTimeDomain(latestTS, preset, zoomRange),
+    [latestTS, preset, zoomRange]
   );
 
-  const isZoomed = zoomRange !== null && totalPts > 2 && (viewStart > 0 || viewEnd < totalPts - 1);
+  const visibleHistory = useMemo(() => {
+    if (totalPts === 0) return [];
+    let firstIn = liveHistory.findIndex((p) => p.ts >= domainStart);
+    if (firstIn < 0) firstIn = totalPts - 1;
+    else if (firstIn > 0) firstIn -= 1;
+    let lastIn = totalPts - 1;
+    while (lastIn > firstIn && liveHistory[lastIn].ts > domainEnd) lastIn--;
+    return liveHistory.slice(firstIn, lastIn + 1);
+  }, [liveHistory, totalPts, domainStart, domainEnd]);
+
+  const domainSpan = Math.max(1, domainEnd - domainStart);
+  const showDateInTicks = domainSpan > 10 * 3600;
+  const showSecInTicks = domainSpan <= 2 * 3600;
+  const canZoomOut = totalPts > 0 && domainSpan < MAX_CHART_SPAN_SEC;
+  const canReset = preset !== DEFAULT_CHART_PRESET || zoomRange !== null;
 
   const zoomAround = (factor: number, anchorRatio = 0.5) => {
-    if (totalPts <= 2) return;
-    const curSpan = viewEnd - viewStart;
-    const minSpan = Math.min(3, totalPts - 1);
-    const nextSpan = Math.round(curSpan * factor);
-    if (nextSpan >= totalPts - 1) {
+    if (totalPts === 0) return;
+    const nextSpan = Math.round(domainSpan * factor);
+    if (nextSpan >= MAX_CHART_SPAN_SEC) {
       setZoomRange(null);
+      setPreset("24h");
       return;
     }
-    const clampedSpan = Math.max(minSpan, Math.min(totalPts - 1, nextSpan));
-    const anchor = viewStart + curSpan * Math.max(0, Math.min(1, anchorRatio));
+    const clampedSpan = Math.max(MIN_CHART_SPAN_SEC, nextSpan);
+    const anchor = domainStart + domainSpan * Math.max(0, Math.min(1, anchorRatio));
     let newStart = Math.round(anchor - clampedSpan * anchorRatio);
     let newEnd = newStart + clampedSpan;
-    if (newStart < 0) {
-      newStart = 0;
-      newEnd = clampedSpan;
+    const minAllowed = latestTS - MAX_CHART_SPAN_SEC;
+    if (newEnd > latestTS) {
+      newStart -= newEnd - latestTS;
+      newEnd = latestTS;
     }
-    if (newEnd > totalPts - 1) {
-      newEnd = totalPts - 1;
-      newStart = Math.max(0, newEnd - clampedSpan);
+    if (newStart < minAllowed) {
+      newEnd += minAllowed - newStart;
+      newStart = minAllowed;
     }
-    setZoomRange([newStart, newEnd]);
+    setPreset(null);
+    setZoomRange([newStart, Math.min(latestTS, newEnd)]);
   };
 
   useEffect(() => {
     const svg = svgRef.current;
-    if (!svg || totalPts <= 2) return;
+    if (!svg || totalPts === 0) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const ctm = svg.getScreenCTM();
@@ -186,32 +238,11 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
       const padL = 44;
       const innerW = Math.max(1, chartWidth - padL - 20);
       const anchorRatio = Math.max(0, Math.min(1, (relX - padL) / innerW));
-      const factor = e.deltaY < 0 ? 0.72 : 1.38;
-      setZoomRange((prev) => {
-        const curS = prev ? Math.max(0, Math.min(totalPts - 2, prev[0])) : 0;
-        const curE = prev ? Math.max(curS + 1, Math.min(totalPts - 1, prev[1])) : totalPts - 1;
-        const curSpan = curE - curS;
-        const minSpan = Math.min(3, totalPts - 1);
-        const nextSpan = Math.round(curSpan * factor);
-        if (nextSpan >= totalPts - 1) return null;
-        const clampedSpan = Math.max(minSpan, Math.min(totalPts - 1, nextSpan));
-        const anchor = curS + curSpan * anchorRatio;
-        let newS = Math.round(anchor - clampedSpan * anchorRatio);
-        let newE = newS + clampedSpan;
-        if (newS < 0) {
-          newS = 0;
-          newE = clampedSpan;
-        }
-        if (newE > totalPts - 1) {
-          newE = totalPts - 1;
-          newS = Math.max(0, newE - clampedSpan);
-        }
-        return [newS, newE];
-      });
+      zoomAround(e.deltaY < 0 ? 0.65 : 1.5, anchorRatio);
     };
     svg.addEventListener("wheel", onWheel, { passive: false });
     return () => svg.removeEventListener("wheel", onWheel);
-  }, [totalPts, chartWidth, seriesNames.length]);
+  });
 
   const chart = useMemo(() => {
     const W = chartWidth;
@@ -241,8 +272,10 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
       if (maxV <= minV) maxV = minV + 10;
     }
 
-    const n = visibleHistory.length;
-    const xOf = (idx: number) => (n <= 1 ? padL + innerW / 2 : padL + (idx / (n - 1)) * innerW);
+    const xOfTS = (ts: number) => {
+      const clampedTS = Math.max(domainStart, Math.min(domainEnd, ts));
+      return padL + ((clampedTS - domainStart) / domainSpan) * innerW;
+    };
     const yOf = (val: number) => padT + innerH - ((val - minV) / (maxV - minV)) * innerH;
 
     const lines = activeSeries.map((name) => {
@@ -251,7 +284,7 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
       visibleHistory.forEach((snap, idx) => {
         const found = snap.temps.find((t) => t.name === name);
         if (found) {
-          pts.push({ x: xOf(idx), y: yOf(found.value), val: found.value, idx });
+          pts.push({ x: xOfTS(snap.ts), y: yOf(found.value), val: found.value, idx });
         }
       });
       const d = pts
@@ -265,34 +298,26 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
       return { v, y: yOf(v) };
     });
 
-    const xTicks: Array<{ x: number; label: string }> = [];
-    if (n >= 2) {
-      const step = Math.max(1, Math.floor((n - 1) / 4));
-      for (let i = 0; i < n; i += step) {
-        xTicks.push({
-          x: xOf(i),
-          label: new Date(visibleHistory[i].ts * 1000).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-            hour12: false,
-          }),
-        });
-      }
-    } else if (n === 1) {
-      xTicks.push({
-        x: xOf(0),
-        label: new Date(visibleHistory[0].ts * 1000).toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-          hour12: false,
-        }),
-      });
-    }
+    const xTicks = Array.from({ length: 5 }, (_, i) => {
+      const ts = Math.round(domainStart + (domainSpan * i) / 4);
+      return {
+        x: xOfTS(ts),
+        label: formatChartClock(ts, showDateInTicks, showSecInTicks),
+      };
+    });
 
-    return { W, H, padL, padR, padT, padB, innerW, innerH, lines, yTicks, xTicks, xOf };
-  }, [visibleHistory, activeSeries, seriesNames, chartWidth]);
+    return { W, H, padL, padR, padT, padB, innerW, innerH, lines, yTicks, xTicks, xOfTS };
+  }, [
+    visibleHistory,
+    activeSeries,
+    seriesNames,
+    chartWidth,
+    domainStart,
+    domainEnd,
+    domainSpan,
+    showDateInTicks,
+    showSecInTicks,
+  ]);
 
   const tempSensors = (topo.sensors ?? []).filter((s) => s.kind === "temp");
   const fanSensors = (topo.sensors ?? []).filter((s) => s.kind === "fan");
@@ -314,13 +339,33 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
           <div className="flex flex-wrap items-center gap-2">
             {hoveredSnap && (
               <span className="text-xs text-zinc-300 tabular-nums">
-                {new Date(hoveredSnap.ts * 1000).toLocaleTimeString([], { hour12: false })}
+                {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
               </span>
             )}
+            <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5">
+              {CHART_RANGE_PRESETS.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => {
+                    setPreset(r.id);
+                    setZoomRange(null);
+                  }}
+                  className={clsx(
+                    "rounded px-1.5 py-0.5 text-[11px] transition-colors",
+                    preset === r.id
+                      ? "bg-blue-500/20 text-blue-200"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  )}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
             <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-0.5">
               <button
                 type="button"
-                disabled={totalPts <= 2 || viewEnd - viewStart <= 3}
+                disabled={totalPts === 0 || domainSpan <= MIN_CHART_SPAN_SEC}
                 onClick={() => zoomAround(0.65)}
                 title="放大时间轴"
                 className="bp-btn rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-35"
@@ -329,7 +374,7 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
               </button>
               <button
                 type="button"
-                disabled={!isZoomed}
+                disabled={!canZoomOut}
                 onClick={() => zoomAround(1.5)}
                 title="缩小时间轴"
                 className="bp-btn rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-35"
@@ -338,9 +383,12 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
               </button>
               <button
                 type="button"
-                disabled={!isZoomed}
-                onClick={() => setZoomRange(null)}
-                title="重置缩放"
+                disabled={!canReset}
+                onClick={() => {
+                  setZoomRange(null);
+                  setPreset(DEFAULT_CHART_PRESET);
+                }}
+                title="重置为近 15 分钟"
                 className="bp-btn rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-35"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -361,7 +409,7 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                 viewBox={`0 0 ${chart.W} ${chart.H}`}
                 className={clsx(
                   "h-64 w-full select-none",
-                  isZoomed ? (isPanning ? "cursor-grabbing" : "cursor-grab") : "cursor-crosshair"
+                  canZoomOut ? (isPanning ? "cursor-grabbing" : "cursor-grab") : "cursor-crosshair"
                 )}
                 onMouseLeave={() => {
                   setHoverIdx(null);
@@ -369,12 +417,12 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                   setIsPanning(false);
                 }}
                 onPointerDown={(e) => {
-                  if (!isZoomed || e.button !== 0) return;
+                  if (!canZoomOut || e.button !== 0) return;
                   e.currentTarget.setPointerCapture(e.pointerId);
                   dragPanRef.current = {
                     startX: e.clientX,
-                    origStart: viewStart,
-                    origEnd: viewEnd,
+                    origStart: domainStart,
+                    origEnd: domainEnd,
                     moved: false,
                   };
                   setIsPanning(true);
@@ -391,22 +439,12 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                   if (visibleHistory.length === 0) return;
                   const drag = dragPanRef.current;
                   if (drag) {
+                    setPreset(null);
                     const dx = e.clientX - drag.startX;
                     if (Math.abs(dx) > 3) drag.moved = true;
                     const span = drag.origEnd - drag.origStart;
-                    const pxPerPt = Math.max(1, chart.innerW / Math.max(1, span));
-                    const shift = Math.round(-dx / pxPerPt);
-                    let nextS = drag.origStart + shift;
-                    let nextE = drag.origEnd + shift;
-                    if (nextS < 0) {
-                      nextS = 0;
-                      nextE = span;
-                    }
-                    if (nextE > totalPts - 1) {
-                      nextE = totalPts - 1;
-                      nextS = Math.max(0, nextE - span);
-                    }
-                    setZoomRange([nextS, nextE]);
+                    const dt = Math.round((-dx / Math.max(1, chart.innerW)) * span);
+                    setZoomRange([drag.origStart + dt, drag.origEnd + dt]);
                     return;
                   }
                   const svg = e.currentTarget;
@@ -422,11 +460,9 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                     relX = ((e.clientX - rect.left) / rect.width) * chart.W;
                   }
                   const clamped = Math.max(chart.padL, Math.min(chart.W - chart.padR, relX));
-                  const idx =
-                    visibleHistory.length <= 1
-                      ? 0
-                      : Math.round(((clamped - chart.padL) / chart.innerW) * (visibleHistory.length - 1));
-                  setHoverIdx(idx);
+                  const targetTS = domainStart + ((clamped - chart.padL) / chart.innerW) * domainSpan;
+                  const idx = findNearestIndexByTS(visibleHistory, targetTS);
+                  setHoverIdx(idx >= 0 ? idx : null);
                 }}
               >
                 {/* Horizontal grid lines */}
@@ -457,7 +493,7 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                     key={i}
                     x={t.x}
                     y={chart.H - 6}
-                    textAnchor="middle"
+                    textAnchor={i === 0 ? "start" : i === chart.xTicks.length - 1 ? "end" : "middle"}
                     className="fill-zinc-500 text-[11px] tabular-nums"
                   >
                     {t.label}
@@ -467,9 +503,9 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                 {/* Hover vertical guide */}
                 {hoverIdx !== null && visibleHistory[hoverIdx] && (
                   <line
-                    x1={chart.xOf(hoverIdx)}
+                    x1={chart.xOfTS(visibleHistory[hoverIdx].ts)}
                     y1={chart.padT}
-                    x2={chart.xOf(hoverIdx)}
+                    x2={chart.xOfTS(visibleHistory[hoverIdx].ts)}
                     y2={chart.H - chart.padB}
                     stroke="#52525b"
                     strokeWidth={1}

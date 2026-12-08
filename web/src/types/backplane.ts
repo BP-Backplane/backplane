@@ -109,6 +109,9 @@ export interface HeartbeatPayload {
   storage_partitions?: StoragePartition[];
   net_rx_bps?: number;
   net_tx_bps?: number;
+  disk_read_bps?: number;
+  disk_write_bps?: number;
+  disk_iops?: number;
   net_interfaces?: InterfaceThroughput[];
   latency_ms?: number;
   load1: number;
@@ -216,6 +219,12 @@ export interface RAIDMember {
   device: string;
   role?: string;
   state: string;
+  model?: string;
+  serial?: string;
+  size_text?: string;
+  protocol?: string;
+  temp_c?: number;
+  power_on_hours?: number;
 }
 
 export interface RAIDArray {
@@ -239,6 +248,97 @@ export interface RAIDArray {
   members?: RAIDMember[];
 }
 
+export interface ServiceUnit {
+  name: string;
+  description?: string;
+  load_state: string;
+  active_state: string;
+  sub_state: string;
+  unit_file_state?: string;
+  main_pid?: number;
+  memory_bytes?: number;
+  cpu_usage_nsec?: number;
+  restarts?: number;
+  active_since?: string;
+  disk_read_bps?: number;
+  disk_write_bps?: number;
+  net_rx_bps?: number;
+  net_tx_bps?: number;
+  tcp_conns?: number;
+}
+
+export interface ProcessMetric {
+  pid: number;
+  ppid: number;
+  command: string;
+  cpu_pct: number;
+  mem_pct: number;
+  rss_bytes: number;
+  stat: string;
+  unit?: string;
+  disk_read_bps?: number;
+  disk_write_bps?: number;
+  net_rx_bps?: number;
+  net_tx_bps?: number;
+}
+
+export interface NetInterfaceStat {
+  name: string;
+  rx_bytes: number;
+  rx_packets: number;
+  rx_errs: number;
+  rx_drop: number;
+  tx_bytes: number;
+  tx_packets: number;
+  tx_errs: number;
+  tx_drop: number;
+  rx_bps?: number;
+  tx_bps?: number;
+}
+
+export interface DiskIOStat {
+  name: string;
+  kind?: string;
+  model?: string;
+  size_bytes?: number;
+  read_bps: number;
+  write_bps: number;
+  read_iops: number;
+  write_iops: number;
+  in_flight: number;
+  util_pct: number;
+  await_ms?: number;
+}
+
+export interface HostMetricSample {
+  ts: number;
+  cpu_pct: number;
+  mem_used_pct: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+  disk_read_bps: number;
+  disk_write_bps: number;
+  disk_iops: number;
+}
+
+export interface ServiceLogEntry {
+  time?: string;
+  level: string;
+  pid?: string;
+  identifier?: string;
+  message: string;
+}
+
+export interface ServicesSnapshot {
+  services: ServiceUnit[];
+  processes: ProcessMetric[];
+  ports: PortBinding[];
+  interfaces: NetInterfaceStat[];
+  disks: DiskIOStat[];
+}
+
 export interface NodeTopologyResponse {
   node_id: string;
   collected_at_unix: number;
@@ -247,6 +347,7 @@ export interface NodeTopologyResponse {
   sensors?: SensorReading[];
   sensor_history?: SensorSnapshot[];
   listening_ports?: PortBinding[];
+  systemd_service_count?: number;
   gpu_metrics?: GPUDynamicMetric[];
   kernel_alerts?: string[];
   raid_arrays?: RAIDArray[];
