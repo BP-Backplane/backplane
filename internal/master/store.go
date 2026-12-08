@@ -469,7 +469,8 @@ func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolo
 }
 
 // UpdateNodeMeta replaces a node's display metadata, persists state.json atomically,
-// and returns a public view copy with secrets stripped.
+// and returns a public view copy with secrets stripped. The input meta is deep-copied
+// into the store, so later caller mutations of meta.Tags cannot rewrite stored state.
 func (s *FileStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, error) {
 	s.mu.Lock()
 	rec, ok := s.state.Nodes[nodeID]
@@ -481,6 +482,7 @@ func (s *FileStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, e
 	if len(meta.Tags) > 0 {
 		rec.Meta.Tags = append([]string(nil), meta.Tags...)
 	}
+	view := rec.PublicView()
 	data, err := s.marshalStateLocked()
 	s.mu.Unlock()
 	if err != nil {
@@ -489,18 +491,15 @@ func (s *FileStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, e
 	if err := s.writeBytesAtomic(s.filePath, data); err != nil {
 		return nil, err
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	stored, ok := s.state.Nodes[nodeID]
-	if !ok {
-		return nil, fmt.Errorf("unknown node %q", nodeID)
-	}
-	view := stored.PublicView()
 	return &view, nil
 }
 
 // DeleteNode cascades removal of a node's persisted and in-memory state.
 // Online nodes are never deleted; kernel_logs/{id}.json is removed when present.
+// Persistence strategy: sensor_history.json and metrics_history.json are rewritten
+// whole (re-marshaled after the entry is dropped) whenever the node had an entry,
+// since both files are flat per-node maps; only os.ErrNotExist is tolerated on
+// the kernel-log removal, other removal errors propagate.
 func (s *FileStore) DeleteNode(nodeID string) error {
 	s.mu.Lock()
 	rec, ok := s.state.Nodes[nodeID]
@@ -512,6 +511,10 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 		s.mu.Unlock()
 		return ErrNodeOnlineDeleteForbidden
 	}
+	_, hadSensor := s.sensorArchive[nodeID]
+	_, hadSensorRecent := s.sensorHistory[nodeID]
+	_, hadMetric := s.metricArchive[nodeID]
+	_, hadMetricRecent := s.metricHistory[nodeID]
 	delete(s.state.Nodes, nodeID)
 	delete(s.state.Topologies, nodeID)
 	delete(s.state.Layouts, nodeID)
@@ -523,14 +526,31 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 	delete(s.kernelLogs, nodeID)
 	logPath := s.kernelLogFilePath(nodeID)
 	data, err := s.marshalStateLocked()
+	var sensorData, metricsData []byte
+	if hadSensor || hadSensorRecent {
+		sensorData, _ = json.Marshal(s.sensorArchive)
+	}
+	if hadMetric || hadMetricRecent {
+		metricsData, _ = json.Marshal(s.metricArchive)
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	if logPath != "" {
-		_ = os.Remove(logPath)
+		if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove kernel log file: %w", err)
+		}
 	}
-	return s.writeBytesAtomic(s.filePath, data)
+	if err := s.writeBytesAtomic(s.filePath, data); err != nil {
+		return err
+	}
+	// Whole-file rewrites keep the archives free of deleted-node entries;
+	// writeBytesAtomic tolerates empty payloads, so a now-empty archive clears the file.
+	if err := s.writeBytesAtomic(s.sensorPath, sensorData); err != nil {
+		return err
+	}
+	return s.writeBytesAtomic(s.metricsPath, metricsData)
 }
 
 func (s *FileStore) recordSensorSampleLocked(nodeID string, report protocol.NodeTopologyReport) {
