@@ -60,6 +60,12 @@ type Server struct {
 	applianceMu    sync.RWMutex
 	applianceCache map[string]map[string]any
 	bmcAuth        bmcPersistedState
+	// wsTargets 持久化各节点 Web 服务目标配置（含只写凭据，凭据永不回显）。
+	wsTargets *webservicesTargetStore
+	// perfMu 保护 perfCache 与 perfFlight；perfFlight 按节点防重入进行中的诊断采集。
+	perfMu     sync.Mutex
+	perfCache  map[string]*protocol.PerfAnalysisReport
+	perfFlight map[string]*perfAnalysisTask
 }
 
 // BmcCredential stores Redfish/BMC access credentials on Master.
@@ -104,7 +110,10 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 			LastError:    make(map[string]string),
 			LastProbedAt: make(map[string]int64),
 		},
+		perfCache:  make(map[string]*protocol.PerfAnalysisReport),
+		perfFlight: make(map[string]*perfAnalysisTask),
 	}
+	s.wsTargets = newWebservicesTargetStore(cfg.DataDir)
 	if s.executor == nil {
 		s.executor = s.hub
 	}
@@ -159,6 +168,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+	s.registerWebservicesRoutes(s.mux)
 	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
 	s.mux.HandleFunc("GET /install-agent.ps1", s.handleInstallAgentPS1)
 	s.mux.HandleFunc("GET /downloads/{filename}", s.handleDownloadAgentBinary)
