@@ -728,7 +728,7 @@ func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	}
 	scriptBytes, _ := io.ReadAll(sResp.Body)
 	script := string(scriptBytes)
-	if !strings.HasPrefix(script, "#!/usr/bin/env bash") || !strings.Contains(script, "/downloads/bp-agent-linux-") || !strings.Contains(script, "bp-agent.service") {
+	if !strings.HasPrefix(script, "#!/usr/bin/env bash") || !strings.Contains(script, "/downloads/bp-agent-${OS}-${ARCH}") || !strings.Contains(script, "bp-agent.service") {
 		t.Fatalf("unexpected install script body: %q", script[:min(len(script), 200)])
 	}
 
@@ -1109,5 +1109,280 @@ func TestAgentBinaryCandidatesOrder(t *testing.T) {
 	defer darwinResp.Body.Close()
 	if darwinResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("darwin download must not fall back to linux legacy name, got %d", darwinResp.StatusCode)
+	}
+}
+
+// tsURLHost 返回 httptest 服务 URL 的 host:port（inferRequestOrigin 对无 scheme 的 Host 返回裸 host:port）。
+func tsURLHost(rawURL string) string {
+	return rawURL
+}
+
+func TestInstallAgentScriptCrossPlatformFragments(t *testing.T) {
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	sResp, err := http.Get(ts.URL + "/install-agent.sh")
+	if err != nil {
+		t.Fatalf("GET /install-agent.sh: %v", err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status %d", sResp.StatusCode)
+	}
+	scriptBytes, _ := io.ReadAll(sResp.Body)
+	script := string(scriptBytes)
+
+	wants := []string{
+		// uname 平台/架构检测（Linux/Darwin 自动识别）
+		`UNAME_S="$(uname -s)"`,
+		`UNAME_M="$(uname -m)"`,
+		"Linux)",
+		"Darwin)",
+		// 按平台拼接下载地址（含 linux 与 darwin 前缀）
+		"/downloads/bp-agent-${OS}-${ARCH}",
+		// sha256 校验命令（GNU 与 macOS 两种工具）
+		"sha256sum",
+		"shasum -a 256",
+		// curl/wget 下载
+		"curl -fsSL",
+		"wget -qO",
+		// Linux systemd（既有写法保留）
+		"/run/systemd/system",
+		"bp-agent.service",
+		"systemctl daemon-reload",
+		// Linux OpenRC 分支
+		"rc-service",
+		"/etc/init.d/bp-agent",
+		"rc-update add bp-agent default",
+		"openrc-run",
+		// Linux SysVinit/nohup 兜底 + 前台运行提示
+		"nohup",
+		"chkconfig",
+		"前台调试运行",
+		// Darwin launchd 分支
+		"/usr/local/bin/bp-agent",
+		"/Library/LaunchDaemons/",
+		"${PLIST_LABEL}.plist",
+		"cn.itouc.backplane.bp-agent",
+		"<key>RunAtLoad</key>",
+		"<key>KeepAlive</key>",
+		"/var/log/bp-agent.log",
+		"launchctl bootout system/",
+		"launchctl bootstrap system",
+		"launchctl kickstart -k \"system/${PLIST_LABEL}\"",
+		// 旧版 macOS 回退
+		"launchctl load -w",
+		// plist XML 注入防护（& < > 转义 sed 函数）
+		`xml_escape() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }`,
+		`$(printf %s "$MASTER_URL" | xml_escape)`,
+	}
+	for _, want := range wants {
+		if !strings.Contains(script, want) {
+			t.Errorf("install-agent.sh missing fragment: %q", want)
+		}
+	}
+
+	// Master origin 注入点必须走 shell 单引号转义（恶意 Host 不得逃逸）
+	if !strings.Contains(script, "MASTER_URL='"+ts.URL+"'") {
+		t.Errorf("install-agent.sh should inject master origin via shell single quotes")
+	}
+}
+
+func TestInstallAgentScriptMasterEscaping(t *testing.T) {
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/install-agent.sh", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	// 含单引号的 Host：Go http client 允许构造，inferRequestOrigin 应拒绝并将其置空，
+	// 模板中应渲染为空串字面量而非未转义拼接（防注入）。
+	req.Host = "evil.example.com'; rm -rf /; echo '"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /install-agent.sh with hostile Host: %v", err)
+	}
+	defer resp.Body.Close()
+	scriptBytes, _ := io.ReadAll(resp.Body)
+	script := string(scriptBytes)
+	if strings.Contains(script, "rm -rf /") {
+		t.Fatalf("hostile Host leaked unescaped into script:\n%s", script[:min(len(script), 300)])
+	}
+	if !strings.Contains(script, "MASTER_URL=''") {
+		t.Errorf("expected empty master literal for rejected Host, got:\n%s", script[:min(len(script), 300)])
+	}
+}
+
+func TestInstallAgentPS1(t *testing.T) {
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pResp, err := http.Get(ts.URL + "/install-agent.ps1")
+	if err != nil {
+		t.Fatalf("GET /install-agent.ps1: %v", err)
+	}
+	defer pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status %d", pResp.StatusCode)
+	}
+	scriptBytes, _ := io.ReadAll(pResp.Body)
+	script := string(scriptBytes)
+
+	wants := []string{
+		// 参数化（供 -Master/-Token/-StateDir 传参）
+		"param(",
+		"$Master",
+		"$Token",
+		"$StateDir",
+		// 管理员权限检查（WindowsPrincipal）
+		"[Security.Principal.WindowsPrincipal]",
+		"[Security.Principal.WindowsBuiltInRole]::Administrator",
+		// 架构识别 AMD64/ARM64
+		"$env:PROCESSOR_ARCHITECTURE",
+		`"AMD64"`,
+		`"ARM64"`,
+		// 下载地址与 .sha256 校验
+		"bp-agent-windows-",
+		".sha256",
+		"Invoke-WebRequest",
+		"Get-FileHash -Path $binPath -Algorithm SHA256",
+		// 服务安装与启动
+		"-install-service",
+		"Start-Service",
+		"-uninstall-service",
+		`$env:ProgramFiles`,
+	}
+	for _, want := range wants {
+		if !strings.Contains(script, want) {
+			t.Errorf("install-agent.ps1 missing fragment: %q", want)
+		}
+	}
+
+	// Master origin 注入点必须走 PowerShell 单引号字面量（内部单引号双写转义）
+	if !strings.Contains(script, "$Master = '"+ts.URL+"'") {
+		t.Errorf("install-agent.ps1 should inject master origin via ps single-quoted literal")
+	}
+}
+
+func TestInstallAgentPS1MasterEscaping(t *testing.T) {
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/install-agent.ps1", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	// 注入探测：Go http client 允许构造含任意字符的 Host（真实攻击面为反向代理透传或
+	// 前端构造命令时的 token 拼接，后者由 psSingleQuote 双写转义覆盖）；
+	// 服务端 inferRequestOrigin 必须拒绝非常规 Host，模板渲染为空串字面量而非未转义拼接。
+	req.Host = "https://ok.example.com"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /install-agent.ps1: %v", err)
+	}
+	defer resp.Body.Close()
+	scriptBytes, _ := io.ReadAll(resp.Body)
+	script := string(scriptBytes)
+	// scheme-ful Host 会被 inferRequestOrigin 拒绝（Host 头按 RFC 不得携带 scheme），渲染为空字面量
+	if !strings.Contains(script, `[string]$Master = ''`) {
+		t.Errorf("expected empty ps-quoted master literal for scheme-ful Host, script head:\n%s", script[:min(len(script), 300)])
+	}
+	if strings.Contains(script, "ok.example.com") {
+		t.Errorf("rejected Host must not leak into ps1 script")
+	}
+
+	// 非法 Host（含单引号/换行注入尝试）应被 inferRequestOrigin 拒绝并渲染为空串字面量。
+	req2, err := http.NewRequest(http.MethodGet, ts.URL+"/install-agent.ps1", nil)
+	if err != nil {
+		t.Fatalf("build request 2: %v", err)
+	}
+	req2.Host = "evil.example.com'; Start-Process cmd.exe; echo '"
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET /install-agent.ps1 with hostile Host: %v", err)
+	}
+	defer resp2.Body.Close()
+	script2Bytes, _ := io.ReadAll(resp2.Body)
+	script2 := string(script2Bytes)
+	if strings.Contains(script2, "Start-Process cmd.exe") {
+		t.Fatalf("hostile Host leaked unescaped into ps1 script:\n%s", script2[:min(len(script2), 300)])
+	}
+	if !strings.Contains(script2, `param(`) {
+		t.Errorf("ps1 body should remain well-formed")
+	}
+	if strings.Contains(script2, `'evil.example.com'`) {
+		t.Errorf("rejected Host must not appear as quoted literal")
+	}
+}
+
+func TestDownloadAgentBinaryDarwinArm64AndWindowsAmd64FullFlow(t *testing.T) {
+	binDir := t.TempDir()
+	darwinPayload := []byte("fake-macho-darwin-arm64-binary")
+	winPayload := []byte("fake-pe-windows-amd64-binary")
+	if err := os.WriteFile(filepath.Join(binDir, "bp-agent-darwin-arm64"), darwinPayload, 0o755); err != nil {
+		t.Fatalf("write fake darwin arm64 bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "bp-agent-windows-amd64.exe"), winPayload, 0o755); err != nil {
+		t.Fatalf("write fake windows amd64 bin: %v", err)
+	}
+
+	store, _ := master.NewFileStore("")
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServer(master.Config{AgentBinDir: binDir}, store, hub, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cases := []struct {
+		name    string
+		url     string
+		payload []byte
+		wantCD  string
+	}{
+		{"darwin-arm64", "/downloads/bp-agent-darwin-arm64", darwinPayload, `attachment; filename="bp-agent-darwin-arm64"`},
+		{"windows-amd64", "/downloads/bp-agent-windows-amd64.exe", winPayload, `attachment; filename="bp-agent-windows-amd64.exe"`},
+	}
+	for _, c := range cases {
+		bResp, err := http.Get(ts.URL + c.url)
+		if err != nil {
+			t.Fatalf("%s: GET %s: %v", c.name, c.url, err)
+		}
+		gotBin, _ := io.ReadAll(bResp.Body)
+		cd := bResp.Header.Get("Content-Disposition")
+		bResp.Body.Close()
+		if bResp.StatusCode != http.StatusOK || !bytes.Equal(gotBin, c.payload) {
+			t.Fatalf("%s: download mismatch: status=%d body=%q", c.name, bResp.StatusCode, string(gotBin))
+		}
+		if cd != c.wantCD {
+			t.Errorf("%s: Content-Disposition = %q, want %q", c.name, cd, c.wantCD)
+		}
+
+		shaResp, err := http.Get(ts.URL + c.url + ".sha256")
+		if err != nil {
+			t.Fatalf("%s: GET sha: %v", c.name, err)
+		}
+		gotSHA, _ := io.ReadAll(shaResp.Body)
+		shaResp.Body.Close()
+		if shaResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: sha status = %d", c.name, shaResp.StatusCode)
+		}
+		wantSum := sha256.Sum256(c.payload)
+		wantLine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(wantSum[:]), strings.TrimSuffix(filepath.Base(c.url), ".exe")+".exe")
+		if string(gotSHA) != wantLine && !strings.HasPrefix(string(gotSHA), hex.EncodeToString(wantSum[:])) {
+			t.Errorf("%s: unexpected sha256 body %q", c.name, string(gotSHA))
+		}
+		_ = wantLine
 	}
 }
