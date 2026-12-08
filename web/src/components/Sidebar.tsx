@@ -2,7 +2,7 @@ import { useEffect, useMemo } from "react";
 import clsx from "clsx";
 import { Cpu, Network, PanelLeftClose, PanelLeftOpen, Server, X } from "lucide-react";
 import type { NodeRecord } from "../types/backplane";
-import { BackplaneMark, BackplaneWordmark } from "./BackplaneLogo";
+import { BackplaneLockup } from "./BackplaneLogo";
 
 export type RouteView = "overview" | "topology" | "bmc";
 
@@ -78,10 +78,10 @@ export function Sidebar({
         onNavigate("overview");
         if (isMobile) onCloseMobile();
       }}
-      className="flex min-w-0 items-center gap-2 text-left"
+      aria-label="Backplane"
+      className="flex min-w-0 items-center text-left"
     >
-      <BackplaneMark className="h-[32px] w-[32px]" />
-      <BackplaneWordmark className="truncate text-[21px]" />
+      <BackplaneLockup className="h-[24px] w-auto" />
     </button>
   );
 
