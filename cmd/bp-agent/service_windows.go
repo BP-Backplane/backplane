@@ -9,9 +9,9 @@
 //     sc query bp-agent 显示 RUNNING。
 //  3. 停止服务：sc stop bp-agent（以及系统 shutdown 事件）
 //     预期：干净停止，日志 "service control dispatcher finished"，状态 STOPPED。
-//  4. 核对故障自愈：sc qc bp-agent
-//     预期：FAILURE COMMANDS 为 restart/5000 restart/5000（空第三段表示放弃），
-//     RESET FAILURE COUNT 60000ms。
+//  4. 核对故障自愈：sc qfailure bp-agent（sc qc 不显示恢复动作）
+//     预期：ACTIONS 为 restart/5000 restart/5000（空第三段表示放弃），
+//     RESET FAILURE COUNT 60000ms；sc failure 安装后一律用 sc qfailure 核对。
 package main
 
 import (
@@ -279,16 +279,15 @@ func buildScDeleteArgs() []string {
 	return []string{"delete", serviceName}
 }
 
-// buildScConfigArgs returns the sc.exe failure-recovery argument vector so the
-// SCM restarts the agent on crash (twice, then give up; counter reset after 60s).
+// buildScFailureArgs returns the dedicated sc.exe failure subcommand that
+// configures crash recovery: reset the failure counter after 60s, then run
+// restart/5000 twice and give up (the empty third action token).
 //
-// sc.exe splits the failure= value on spaces, so the value is wrapped in literal
-// double quotes (the form sc.exe's own documentation uses) to survive parsing.
-func buildScConfigArgs() []string {
-	return []string{"config", serviceName,
-		"start=", "auto",
-		`failure="reset= 60/ actions= restart/5000/restart/5000/"`,
-	}
+// Per sc failure documentation the reset= and actions= values are separate
+// argv tokens separated by spaces (not a single quoted failure= value, which
+// sc config does not accept), so no inner quoting is needed here.
+func buildScFailureArgs() []string {
+	return []string{"failure", serviceName, "reset=", "60", "actions=", "restart/5000/restart/5000/"}
 }
 
 // installOptions carries the runtime flags baked into the service binPath.
@@ -311,9 +310,12 @@ func installServiceWindows(opts installOptions, logger *log.Logger) error {
 	if err := runSc(buildScCreateArgs(exe, opts.masterURL, opts.token, opts.stateDir, opts.hbInterval)...); err != nil {
 		return err
 	}
-	// Failure recovery is best-effort: report but do not fail the install.
-	if err := runSc(buildScConfigArgs()...); err != nil {
-		logger.Printf("warning: sc.exe config failed: %v", err)
+	// Failure recovery is best-effort: report clearly but do not fail the
+	// install (the service works without it, just without crash restart).
+	if err := runSc(buildScFailureArgs()...); err != nil {
+		logger.Printf("warning: sc failure %s failed (crash auto-restart disabled): %v", serviceName, err)
+	} else {
+		logger.Printf("crash auto-restart configured (verify with: sc qfailure %s)", serviceName)
 	}
 	logger.Printf("service %q installed (executable %s, state-dir %s)", serviceName, exe, opts.stateDir)
 	return nil
