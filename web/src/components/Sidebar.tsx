@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import clsx from "clsx";
 import { Cpu, Layers, Network, PanelLeftClose, PanelLeftOpen, Server, X } from "lucide-react";
+import type { NodeRecord } from "../types/backplane";
 
 export type RouteView = "overview" | "topology" | "bmc";
 
@@ -8,7 +9,6 @@ interface NavItem {
   id: RouteView;
   label: string;
   icon: typeof Server;
-  tone?: "default" | "rose";
 }
 
 export const VIEW_TITLES: Record<RouteView, string> = {
@@ -18,32 +18,36 @@ export const VIEW_TITLES: Record<RouteView, string> = {
 };
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "概览", icon: Server, tone: "default" },
-  { id: "topology", label: "全网拓扑", icon: Network, tone: "default" },
-  { id: "bmc", label: "BMC 带外管理", icon: Cpu, tone: "rose" },
+  { id: "overview", label: "概览", icon: Server },
+  { id: "topology", label: "全网拓扑", icon: Network },
+  { id: "bmc", label: "BMC 带外管理", icon: Cpu },
 ];
 
 interface SidebarProps {
   activeView: RouteView;
-  hasSelectedNode: boolean;
+  nodes: NodeRecord[];
+  selectedNodeId: string | null;
   collapsed: boolean;
   mobileOpen: boolean;
   onlineCount: number;
   totalCount: number;
   onToggleCollapse: () => void;
   onNavigate: (view: RouteView) => void;
+  onSelectNode: (id: string) => void;
   onCloseMobile: () => void;
 }
 
 export function Sidebar({
   activeView,
-  hasSelectedNode,
+  nodes,
+  selectedNodeId,
   collapsed,
   mobileOpen,
   onlineCount,
   totalCount,
   onToggleCollapse,
   onNavigate,
+  onSelectNode,
   onCloseMobile,
 }: SidebarProps) {
   useEffect(() => {
@@ -55,158 +59,240 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileOpen, onCloseMobile]);
 
-  const renderNavItems = (isCollapsed: boolean) => (
-    <nav className="flex flex-col gap-1.5" aria-label="主导航">
-      {!isCollapsed && (
-        <div className="px-3 pb-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-          控制台视图
+  const sortedNodes = useMemo(
+    () =>
+      [...nodes].sort((a, b) => {
+        if (a.status !== b.status) return a.status === "online" ? -1 : 1;
+        return (a.host.hostname || a.id).localeCompare(b.host.hostname || b.id, undefined, { numeric: true });
+      }),
+    [nodes]
+  );
+
+  const hasSelectedNode = Boolean(selectedNodeId);
+
+  const renderBrand = (isMobile = false) => (
+    <button
+      type="button"
+      onClick={() => {
+        onNavigate("overview");
+        if (isMobile) onCloseMobile();
+      }}
+      className="flex min-w-0 items-center gap-2.5 text-left"
+    >
+      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white shadow-[0_2px_10px_rgba(56,189,248,0.28)] ring-1 ring-white/20">
+        <Layers className="h-3.5 w-3.5" strokeWidth={2.2} />
+      </div>
+      <span className="truncate text-[15px] font-semibold tracking-tight text-white">Backplane</span>
+    </button>
+  );
+
+  const renderNavContent = (isCollapsed: boolean, isMobile = false) => (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <nav className="flex flex-col gap-1" aria-label="主导航">
+        {!isCollapsed && (
+          <div className="px-3.5 pb-1.5 text-[12px] font-medium text-zinc-500">
+            控制台
+          </div>
+        )}
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const isActive = !hasSelectedNode && activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              title={isCollapsed ? item.label : undefined}
+              aria-label={item.label}
+              aria-current={isActive ? "page" : undefined}
+              onClick={() => {
+                onNavigate(item.id);
+                if (isMobile) onCloseMobile();
+              }}
+              className={clsx(
+                "bp-btn group flex items-center rounded-full text-[14px] font-medium transition-colors",
+                isCollapsed
+                  ? "h-10 w-10 justify-center self-center px-0"
+                  : "h-10 w-full gap-3 px-3.5 text-left",
+                isActive
+                  ? "bg-sky-500/[0.15] text-sky-200"
+                  : "text-zinc-300 hover:bg-white/[0.05] hover:text-white"
+              )}
+            >
+              <Icon
+                strokeWidth={1.8}
+                className={clsx(
+                  "h-[18px] w-[18px] shrink-0 transition-colors",
+                  isActive ? "text-sky-400" : "text-zinc-400 group-hover:text-zinc-200"
+                )}
+              />
+              {!isCollapsed && <span className="truncate">{item.label}</span>}
+            </button>
+          );
+        })}
+      </nav>
+
+      {!isCollapsed && sortedNodes.length > 0 && (
+        <div className="mt-6 flex min-h-0 flex-1 flex-col">
+          <div className="flex items-center justify-between px-3.5 pb-1.5 text-[12px] font-medium text-zinc-500">
+            <span>节点</span>
+            <span className="tabular-nums text-[11px] text-zinc-500">
+              {onlineCount}/{totalCount}
+            </span>
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
+            {sortedNodes.map((n) => {
+              const isActive = selectedNodeId === n.id;
+              const isOnline = n.status === "online";
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectNode(n.id);
+                    if (isMobile) onCloseMobile();
+                  }}
+                  className={clsx(
+                    "bp-btn group flex h-9 w-full shrink-0 items-center gap-2.5 rounded-full px-3.5 text-left text-[13px] font-medium transition-colors",
+                    isActive
+                      ? "bg-sky-500/[0.15] text-sky-200"
+                      : "text-zinc-300/90 hover:bg-white/[0.05] hover:text-white"
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      isOnline
+                        ? isActive
+                          ? "bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.8)]"
+                          : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.55)]"
+                        : "bg-zinc-600"
+                    )}
+                  />
+                  <span className="truncate">{n.host.hostname || n.id}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
-      {NAV_ITEMS.map((item) => {
-        const Icon = item.icon;
-        const isActive = !hasSelectedNode && activeView === item.id;
-        return (
-          <button
-            key={item.id}
-            type="button"
-            title={isCollapsed ? item.label : undefined}
-            aria-label={item.label}
-            aria-current={isActive ? "page" : undefined}
-            onClick={() => {
-              onNavigate(item.id);
-              onCloseMobile();
-            }}
+    </div>
+  );
+
+  const renderStatusPill = (isCollapsed: boolean) => {
+    const allOnline = totalCount > 0 && onlineCount === totalCount;
+    return (
+      <div
+        className={clsx(
+          "px-3 pb-3 pt-2 text-xs",
+          isCollapsed ? "flex justify-center" : "flex items-center justify-between px-4"
+        )}
+        title={`在线节点 ${onlineCount} / ${totalCount}`}
+      >
+        {isCollapsed ? (
+          <span
             className={clsx(
-              "bp-btn flex items-center rounded-lg text-sm font-medium transition-colors",
-              isCollapsed ? "h-10 w-10 justify-center self-center px-0" : "gap-3 px-3 py-2.5 text-left",
-              isActive
-                ? item.tone === "rose"
-                  ? "border border-rose-500/35 bg-rose-600/20 text-rose-200"
-                  : "border border-zinc-700/80 bg-zinc-800/90 text-zinc-100"
-                : "border border-transparent text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+              "rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
+              allOnline
+                ? "bg-emerald-500/12 text-emerald-400"
+                : "bg-zinc-800/80 text-zinc-400"
             )}
           >
-            <Icon
+            {onlineCount}
+          </span>
+        ) : (
+          <>
+            <span className="text-zinc-500">集群状态</span>
+            <span
               className={clsx(
-                "h-[18px] w-[18px] shrink-0",
-                isActive && item.tone === "rose" ? "text-rose-300" : isActive ? "text-blue-400" : "text-zinc-400"
+                "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
+                allOnline
+                  ? "bg-emerald-500/12 text-emerald-400 ring-1 ring-emerald-500/20"
+                  : "bg-amber-500/12 text-amber-300 ring-1 ring-amber-500/20"
               )}
-            />
-            {!isCollapsed && <span className="truncate">{item.label}</span>}
-          </button>
-        );
-      })}
-    </nav>
-  );
+            >
+              <span
+                className={clsx(
+                  "h-1.5 w-1.5 rounded-full",
+                  allOnline ? "bg-emerald-400" : "bg-amber-400"
+                )}
+              />
+              {onlineCount}/{totalCount} 在线
+            </span>
+          </>
+        )}
+      </div>
+    );
+  };
 
   return (
     <>
-      {/* Desktop full-height collapsible sidebar */}
+      {/* Desktop full-height collapsible sidebar on matte dark canvas */}
       <aside
         className={clsx(
-          "hidden shrink-0 border-r border-zinc-800/80 bg-zinc-950 md:flex md:flex-col md:justify-between",
+          "hidden shrink-0 bg-[#0d0d10] md:flex md:flex-col md:justify-between",
           "sticky top-0 h-screen transition-[width] duration-200",
-          collapsed ? "w-16" : "w-60"
+          collapsed ? "w-[68px]" : "w-60"
         )}
       >
-        <div>
+        <div className="flex min-h-0 flex-1 flex-col">
           <div
             className={clsx(
-              "flex h-14 items-center border-b border-zinc-800/80",
-              collapsed ? "justify-center px-2" : "justify-between px-3.5"
+              "flex h-14 shrink-0 items-center",
+              collapsed ? "justify-center px-2" : "gap-2.5 px-3.5"
             )}
           >
-            {!collapsed && (
-              <button
-                type="button"
-                onClick={() => onNavigate("overview")}
-                className="flex min-w-0 items-center gap-2.5 text-left"
-              >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400">
-                  <Layers className="h-4 w-4" />
-                </div>
-                <span className="truncate text-base font-semibold tracking-tight text-zinc-100">Backplane</span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={onToggleCollapse}
               aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
               title={collapsed ? "展开侧边栏" : "收起侧边栏"}
-              className="bp-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+              className="bp-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
             >
-              {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              {collapsed ? (
+                <PanelLeftOpen className="h-[18px] w-[18px]" strokeWidth={1.8} />
+              ) : (
+                <PanelLeftClose className="h-[18px] w-[18px]" strokeWidth={1.8} />
+              )}
             </button>
+
+            {!collapsed && renderBrand(false)}
           </div>
 
-          <div className={clsx(collapsed ? "px-2 py-3.5" : "px-3 py-4")}>{renderNavItems(collapsed)}</div>
+          <div className={clsx("flex min-h-0 flex-1 flex-col", collapsed ? "px-2 py-2" : "px-2.5 py-2")}>
+            {renderNavContent(collapsed, false)}
+          </div>
         </div>
 
-        <div
-          className={clsx(
-            "border-t border-zinc-800/70 py-3.5 text-xs text-zinc-500",
-            collapsed ? "flex justify-center px-2" : "flex items-center justify-between px-4"
-          )}
-          title={`在线节点 ${onlineCount} / ${totalCount}`}
-        >
-          {collapsed ? (
-            <span className="tabular-nums font-medium text-zinc-400">
-              {onlineCount}/{totalCount}
-            </span>
-          ) : (
-            <>
-              <span>在线节点</span>
-              <span className="tabular-nums font-medium text-zinc-300">
-                {onlineCount} / {totalCount}
-              </span>
-            </>
-          )}
-        </div>
+        {renderStatusPill(collapsed)}
       </aside>
 
       {/* Mobile drawer sidebar */}
       {mobileOpen && (
         <div className="fixed inset-0 z-40 flex md:hidden">
           <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-black/65 backdrop-blur-[2px]"
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative z-10 flex w-56 max-w-[75vw] flex-col justify-between border-r border-zinc-800 bg-zinc-950 shadow-2xl">
-            <div>
-              <div className="flex h-12 items-center justify-between border-b border-zinc-800/80 px-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNavigate("overview");
-                    onCloseMobile();
-                  }}
-                  className="flex items-center gap-2 text-left"
-                >
-                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400">
-                    <Layers className="h-4 w-4" />
-                  </div>
-                  <span className="text-sm font-semibold tracking-tight text-zinc-100">Backplane</span>
-                </button>
+          <aside className="relative z-10 flex w-64 max-w-[78vw] flex-col justify-between border-r border-white/[0.07] bg-[#0d0d10] shadow-2xl">
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex h-14 shrink-0 items-center justify-between px-3.5">
+                {renderBrand(true)}
                 <button
                   type="button"
                   onClick={onCloseMobile}
                   aria-label="关闭菜单"
-                  className="rounded-md p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+                  className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <div className="px-3 py-4">{renderNavItems(false)}</div>
+              <div className="flex min-h-0 flex-1 flex-col px-2.5 py-2">
+                {renderNavContent(false, true)}
+              </div>
             </div>
 
-            <div className="flex items-center justify-between border-t border-zinc-800/70 px-4 py-3 text-[11px] text-zinc-500">
-              <span>在线节点</span>
-              <span className="tabular-nums font-medium text-zinc-300">
-                {onlineCount} / {totalCount}
-              </span>
-            </div>
+            {renderStatusPill(false)}
           </aside>
         </div>
       )}
