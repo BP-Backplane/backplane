@@ -294,6 +294,7 @@ func (c *Client) sendTopologyReport(w io.Writer, nodeID string, summary protocol
 
 func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
 	stats := hostinfo.CollectRuntimeStats()
+	diskReadBps, diskWriteBps, diskIOPS := CollectDiskThroughputDelta()
 	hb := protocol.HeartbeatPayload{
 		NodeID:            nodeID,
 		TimestampUnix:     time.Now().UTC().Unix(),
@@ -305,6 +306,9 @@ func (c *Client) sendHeartbeat(w io.Writer, nodeID string) error {
 		StoragePartitions: stats.StoragePartitions,
 		NetRxBps:          stats.NetRxBps,
 		NetTxBps:          stats.NetTxBps,
+		DiskReadBps:       diskReadBps,
+		DiskWriteBps:      diskWriteBps,
+		DiskIOPS:          diskIOPS,
 		NetInterfaces:     stats.NetInterfaces,
 		LatencyMs:         c.currentLatencyMs(),
 		Load1:             stats.Load1,

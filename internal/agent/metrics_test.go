@@ -1,0 +1,67 @@
+package agent
+
+import "testing"
+
+func TestParseProcStatCPU(t *testing.T) {
+	raw := `cpu  1000 50 500 8400 50 0 0 0 0 0
+cpu0 500 25 250 4200 25 0 0 0 0 0
+`
+	st, ok := ParseProcStatCPU(raw)
+	if !ok {
+		t.Fatalf("expected cpu line parsed")
+	}
+	if st.total != 10000 || st.idle != 8450 {
+		t.Fatalf("unexpected cpu counters: %+v", st)
+	}
+}
+
+func TestParseProcDiskstatsAndBuildRates(t *testing.T) {
+	raw0 := `   8       0 sda 100 0 2000 500 50 0 1000 200 0 400 700
+   9       0 md0 80 0 1600 100 40 0 800 100 0 200 200
+   7       0 loop0 1 0 2 0 0 0 0 0 0 0 0
+`
+	raw1 := `   8       0 sda 120 0 4048 700 60 0 3048 300 2 900 1000
+   9       0 md0 90 0 2624 150 45 0 1824 150 0 450 300
+`
+	kinds := map[string]string{"sda": "disk", "md0": "raid"}
+	d0 := ParseProcDiskstats(raw0, kinds)
+	d1 := ParseProcDiskstats(raw1, kinds)
+	if len(d0) != 2 || len(d1) != 2 {
+		t.Fatalf("expected 2 allowed devs, got %d / %d", len(d0), len(d1))
+	}
+
+	readBps, writeBps, iops := sumPhysicalDiskRateDelta(d0, d1, kinds, 1.0)
+	// Only sda (disk) counted in physical sum: (4048-2000)*512 = 1048576, writes = 1048576, iops = 20+10 = 30
+	if readBps != 1048576 || writeBps != 1048576 || iops != 30 {
+		t.Fatalf("unexpected physical disk sum: read=%d write=%d iops=%v", readBps, writeBps, iops)
+	}
+
+	stats := buildDiskIOStats(d0, d1, kinds, 1.0)
+	if len(stats) != 2 {
+		t.Fatalf("expected 2 stats, got %d", len(stats))
+	}
+	if stats[0].Name != "sda" || stats[0].UtilPct != 50.0 || stats[0].InFlight != 2 {
+		t.Fatalf("unexpected sda stats: %+v", stats[0])
+	}
+}
+
+func TestParseProcIOAndSSTinp(t *testing.T) {
+	c, ok := ParseProcIO("rchar: 123\nwchar: 456\nread_bytes: 4096\nwrite_bytes: 8192\n")
+	if !ok || c.readBytes != 4096 || c.writeBytes != 8192 {
+		t.Fatalf("unexpected proc io: %+v ok=%v", c, ok)
+	}
+
+	ssOut := `ESTAB 0      0               100.69.1.1:52552            100.69.0.1:80    users:(("bp-agent",pid=3507349,fd=3))
+	 cubic wscale:7,10 bytes_sent:1024 bytes_acked:1024 bytes_received:2048 segs_out:10
+ESTAB 0      0               100.69.1.1:673              100.69.1.4:2049
+	 cubic bytes_sent:5000 bytes_received:6000
+`
+	socks := ParseSSTinpOutput(ssOut)
+	if len(socks) != 1 {
+		t.Fatalf("expected 1 attributed socket, got %d (%+v)", len(socks), socks)
+	}
+	s, exists := socks["100.69.1.1:52552|100.69.0.1:80|3507349"]
+	if !exists || s.pid != 3507349 || s.sent != 1024 || s.recv != 2048 {
+		t.Fatalf("unexpected parsed socket: %+v exists=%v", s, exists)
+	}
+}

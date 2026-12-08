@@ -42,7 +42,7 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	if frame.Type != protocol.FrameCommandReq {
 		respFrame, _ := protocol.NewFrame(protocol.FrameCommandResp, frame.Seq, protocol.CommandResponse{
 			OK:    false,
-			Error: "unsupported command frame type",
+			Error: "不支持的指令帧类型",
 		})
 		if respFrame != nil {
 			_ = protocol.WriteFrame(stream, respFrame)
@@ -54,7 +54,7 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	if err := json.Unmarshal(frame.Payload, &req); err != nil {
 		respFrame, _ := protocol.NewFrame(protocol.FrameCommandResp, frame.Seq, protocol.CommandResponse{
 			OK:    false,
-			Error: "invalid command request json: " + err.Error(),
+			Error: "无效的指令请求 JSON: " + err.Error(),
 		})
 		if respFrame != nil {
 			_ = protocol.WriteFrame(stream, respFrame)
@@ -65,6 +65,8 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	timeout := 15 * time.Second
 	if req.Action == "probe_redfish" || req.Action == "probe_snmp" {
 		timeout = 70 * time.Second
+	} else if req.Action == "dmesg_logs" {
+		timeout = 30 * time.Second
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -90,27 +92,32 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			secs = 255
 		}
 		out, err := exec.CommandContext(ctx, "ipmitool", "chassis", "identify", strconv.Itoa(secs)).CombinedOutput()
+		rawOut := strings.TrimSpace(string(out))
 		if err != nil {
+			errDetail := err.Error()
+			if rawOut != "" {
+				errDetail = fmt.Sprintf("%s (%v)", rawOut, err)
+			}
 			return protocol.CommandResponse{
 				OK:     false,
-				Output: strings.TrimSpace(string(out)),
-				Error:  fmt.Sprintf("ipmitool failed: %v", err),
+				Output: rawOut,
+				Error:  "定位指示灯控制失败: " + errDetail,
 			}
 		}
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			if secs == 0 {
-				msg = "定位指示灯已关闭"
-			} else {
-				msg = fmt.Sprintf("定位指示灯已点亮 %d 秒", secs)
-			}
+		msg := fmt.Sprintf("定位指示灯已点亮 %d 秒", secs)
+		if secs == 0 {
+			msg = "定位指示灯已关闭"
 		}
-		return protocol.CommandResponse{OK: true, Output: msg}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: msg,
+			Data:   map[string]any{"raw": rawOut, "seconds": secs},
+		}
 
 	case "dmesg_errors":
 		out, err := exec.CommandContext(ctx, "dmesg", "-T", "-l", "err,crit,alert,emerg").CombinedOutput()
 		if err != nil && len(out) == 0 {
-			return protocol.CommandResponse{OK: false, Error: err.Error()}
+			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v", err)}
 		}
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if len(lines) > 80 {
@@ -123,12 +130,9 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 		}
 
 	case "dmesg_logs":
-		limit := 500
+		limit := 0
 		if v, ok := req.Params["limit"].(float64); ok && v > 0 {
 			limit = int(v)
-			if limit > 1500 {
-				limit = 1500
-			}
 		}
 		out, err := exec.CommandContext(ctx, "dmesg", "-T", "-x").CombinedOutput()
 		decoded := true
@@ -136,13 +140,13 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			decoded = false
 			out, err = exec.CommandContext(ctx, "dmesg", "-T").CombinedOutput()
 			if err != nil && len(out) == 0 {
-				return protocol.CommandResponse{OK: false, Error: err.Error()}
+				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取内核日志失败: %v", err)}
 			}
 		}
 		entries := ParseDmesgOutput(string(out), decoded, limit)
 		return protocol.CommandResponse{
 			OK:     true,
-			Output: fmt.Sprintf("loaded %d kernel log lines", len(entries)),
+			Output: fmt.Sprintf("已加载 %d 条内核日志", len(entries)),
 			Data:   map[string]any{"entries": entries, "total": len(entries)},
 		}
 
@@ -154,7 +158,7 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 		err2 := c.sendTopologyReport(controlStream, creds.NodeID, summary)
 		sendMu.Unlock()
 		if err1 != nil || err2 != nil {
-			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("refresh error: %v / %v", err1, err2)}
+			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("刷新上报失败: %v / %v", err1, err2)}
 		}
 		return protocol.CommandResponse{OK: true, Output: "主机快照与拓扑已立即刷新上报"}
 
@@ -185,18 +189,207 @@ func (c *Client) executeCommand(ctx context.Context, req protocol.CommandRequest
 			Data:   map[string]any{"snmp": tel},
 		}
 
+	case "services_snapshot":
+		snap := collectServicesSnapshot(ctx)
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: "服务与端口快照采集成功",
+			Data:   snap,
+		}
+
+	case "service_logs":
+		rawUnit, _ := req.Params["unit"].(string)
+		unit, err := normalizeAndValidateUnitName(rawUnit)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		limit := 200
+		if v, ok := req.Params["lines"].(float64); ok && v > 0 {
+			limit = int(v)
+			if limit > 1000 {
+				limit = 1000
+			}
+			if limit < 20 {
+				limit = 20
+			}
+		}
+		out, err := exec.CommandContext(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(limit), "--no-pager", "-o", "json").CombinedOutput()
+		var entries []ServiceLogEntry
+		if err == nil {
+			entries = ParseJournalctlJSONOutput(string(out))
+		} else {
+			outText, errText := exec.CommandContext(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(limit), "--no-pager", "-o", "short-iso").CombinedOutput()
+			if errText != nil && len(outText) == 0 {
+				msg := strings.TrimSpace(string(outText))
+				if msg == "" {
+					msg = errText.Error()
+				}
+				return protocol.CommandResponse{OK: false, Error: "读取服务日志 (journalctl) 失败: " + msg}
+			}
+			entries = ParseJournalctlTextOutput(string(outText))
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("已加载 %s 的 %d 条日志", unit, len(entries)),
+			Data:   map[string]any{"unit": unit, "entries": entries, "total": len(entries)},
+		}
+
+	case "service_control":
+		rawUnit, _ := req.Params["unit"].(string)
+		unit, err := normalizeAndValidateUnitName(rawUnit)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		op, _ := req.Params["operation"].(string)
+		op = strings.ToLower(strings.TrimSpace(op))
+		switch op {
+		case "start", "stop", "restart", "reload", "enable", "disable":
+		default:
+			return protocol.CommandResponse{OK: false, Error: "不支持的服务操作: " + op}
+		}
+		asyncRestart, policyErr := checkServiceControlPolicy(unit, op)
+		if policyErr != "" {
+			return protocol.CommandResponse{
+				OK:    false,
+				Error: policyErr,
+			}
+		}
+		if asyncRestart {
+			// Queue restart asynchronously via --no-block so the Yamux/HTTP response returns before service restarts.
+			out, err := exec.CommandContext(ctx, "systemctl", "--no-block", "restart", unit).CombinedOutput()
+			if err != nil {
+				detail := strings.TrimSpace(string(out))
+				if detail == "" {
+					detail = err.Error()
+				} else {
+					detail = fmt.Sprintf("%s (%v)", detail, err)
+				}
+				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %s", unit, detail)}
+			}
+			return protocol.CommandResponse{
+				OK:     true,
+				Output: fmt.Sprintf("已触发 %s 重启，连接将在数秒内恢复", unit),
+			}
+		}
+		out, err := exec.CommandContext(ctx, "systemctl", op, unit).CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg == "" {
+				msg = err.Error()
+			}
+			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("执行 systemctl %s %s 失败: %s", op, unit, msg)}
+		}
+		showOut, _ := exec.CommandContext(
+			ctx,
+			"systemctl",
+			"show",
+			unit,
+			"--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,MemoryCurrent,CPUUsageNSec,NRestarts,ActiveEnterTimestamp",
+			"--no-pager",
+		).Output()
+		parsed := ParseSystemctlShow(string(showOut))
+		var updated *ServiceUnit
+		if len(parsed) > 0 {
+			updated = &parsed[0]
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("%s：已%s", unit, serviceOpLabel(op)),
+			Data:   map[string]any{"service": updated},
+		}
+
+	case "service_unit_read":
+		rawUnit, _ := req.Params["unit"].(string)
+		unit, err := normalizeAndValidateUnitName(rawUnit)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		info, err := readServiceUnitFile(ctx, unit)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: fmt.Sprintf("已读取 %s (%s)", unit, info.TargetPath),
+			Data:   map[string]any{"unit_file": info},
+		}
+
+	case "service_unit_verify":
+		rawUnit, _ := req.Params["unit"].(string)
+		unit, err := normalizeAndValidateUnitName(rawUnit)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		content, _ := req.Params["content"].(string)
+		diags, _, err := verifyServiceUnitDraft(ctx, unit, content)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		hasErr := false
+		for _, d := range diags {
+			if d.Severity == "error" {
+				hasErr = true
+				break
+			}
+		}
+		msg := fmt.Sprintf("校验完成：发现 %d 条提示", len(diags))
+		if len(diags) == 0 {
+			msg = "systemd-analyze verify 校验通过，无错误"
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: msg,
+			Data:   map[string]any{"valid": !hasErr, "diagnostics": diags},
+		}
+
+	case "service_unit_save":
+		rawUnit, _ := req.Params["unit"].(string)
+		unit, err := normalizeAndValidateUnitName(rawUnit)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error()}
+		}
+		content, _ := req.Params["content"].(string)
+		restart, _ := req.Params["restart"].(bool)
+		res, err := saveServiceUnitFile(ctx, unit, content, restart)
+		if err != nil {
+			return protocol.CommandResponse{OK: false, Error: err.Error(), Data: res}
+		}
+		msg := fmt.Sprintf("已保存 %s 并执行 daemon-reload", unit)
+		if restart {
+			msg = fmt.Sprintf("已保存 %s，并重新加载与重启服务", unit)
+		}
+		return protocol.CommandResponse{
+			OK:     true,
+			Output: msg,
+			Data:   res,
+		}
+
 	default:
-		return protocol.CommandResponse{OK: false, Error: "unknown action: " + req.Action}
+		return protocol.CommandResponse{OK: false, Error: "未知的指令动作: " + req.Action}
+	}
+}
+
+func serviceOpLabel(op string) string {
+	switch op {
+	case "start":
+		return "启动"
+	case "stop":
+		return "停止"
+	case "restart":
+		return "重启"
+	case "reload":
+		return "重载配置"
+	case "enable":
+		return "设为开机自启"
+	case "disable":
+		return "取消开机自启"
+	default:
+		return op
 	}
 }
 
 // DmesgEntry represents one parsed line from `dmesg -T -x`.
-type DmesgEntry struct {
-	Facility string `json:"facility,omitempty"`
-	Level    string `json:"level"`
-	Time     string `json:"time,omitempty"`
-	Message  string `json:"message"`
-}
+type DmesgEntry = protocol.DmesgEntry
 
 var knownDmesgLevels = map[string]bool{
 	"emerg": true, "alert": true, "crit": true, "err": true,

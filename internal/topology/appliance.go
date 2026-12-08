@@ -67,7 +67,7 @@ type SNMPTelemetry struct {
 // and falls back to HTTP Basic Auth, cleaning up created Redfish sessions on return.
 func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*RedfishTelemetry, error) {
 	if strings.TrimSpace(targetIP) == "" {
-		return nil, errors.New("target_ip is required")
+		return nil, errors.New("请提供目标 IP 地址")
 	}
 	client := &http.Client{
 		Timeout: 30 * time.Second,
@@ -130,10 +130,10 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 
 	rootDoc, code, err := getJSON("/redfish/v1")
 	if err != nil {
-		return nil, fmt.Errorf("redfish connect failed: %w", err)
+		return nil, fmt.Errorf("Redfish 连接失败: %w", err)
 	}
 	if code >= 400 {
-		return nil, fmt.Errorf("redfish /redfish/v1 returned HTTP %d", code)
+		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code)
 	}
 
 	// Attempt Redfish Session Login when credentials are provided (required by Inspur/Huawei/Enginetech when BasicAuth is disabled)
@@ -325,7 +325,7 @@ func firstMemberODataID(col map[string]any) string {
 // ProbeSNMPv2c performs pure-Go read-only SNMPv2c queries (MIB-II system + ifTable) against a switch/router.
 func ProbeSNMPv2c(ctx context.Context, targetIP, community string) (*SNMPTelemetry, error) {
 	if strings.TrimSpace(targetIP) == "" {
-		return nil, errors.New("target_ip is required")
+		return nil, errors.New("请提供目标 IP 地址")
 	}
 	if community == "" {
 		community = "public"
@@ -333,7 +333,7 @@ func ProbeSNMPv2c(ctx context.Context, targetIP, community string) (*SNMPTelemet
 
 	conn, err := net.DialTimeout("udp", net.JoinHostPort(targetIP, "161"), 2*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("snmp udp dial: %w", err)
+		return nil, fmt.Errorf("SNMP UDP 连接失败: %w", err)
 	}
 	defer conn.Close()
 
@@ -346,7 +346,7 @@ func ProbeSNMPv2c(ctx context.Context, targetIP, community string) (*SNMPTelemet
 	if v, err := snmpGetSingle(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 1, 1, 0}); err == nil {
 		res.SysDescr = v.strVal
 	} else {
-		return nil, fmt.Errorf("snmp timeout or rejected (check community %q): %w", community, err)
+		return nil, fmt.Errorf("SNMP 探测超时或被拒绝（请检查 Community %q）: %w", community, err)
 	}
 	if v, err := snmpGetSingle(conn, ctx, community, []int{1, 3, 6, 1, 2, 1, 1, 3, 0}); err == nil {
 		res.UptimeSec = v.intVal / 100

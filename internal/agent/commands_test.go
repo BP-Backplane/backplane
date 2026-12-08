@@ -26,4 +26,9 @@ daemon:notice: [Mon Dec  7 22:00:04 2026] systemd-udevd[123]: renamed eth0`
 	if len(limited) != 2 || limited[0].Level != "err" {
 		t.Fatalf("expected last 2 entries, got %+v", limited)
 	}
+
+	unlimited := ParseDmesgOutput(raw, true, 0)
+	if len(unlimited) != 4 {
+		t.Fatalf("expected all 4 entries when limit=0, got %d", len(unlimited))
+	}
 }
