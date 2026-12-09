@@ -39,40 +39,10 @@ import {
   netErrorKindTone,
   type SourceKind,
 } from "../utils/network";
+import { isAbortError, postNodeCommand } from "../utils/api";
 
-// 控制通道 fetch 的防卡死超时（毫秒）：节点侧命令可能慢，但 UI 绝不能无限等待。
-const COMMAND_FETCH_TIMEOUT_MS = 25_000;
-
-/** 带超时保护的节点命令通道 POST，返回解析后的 json.data。 */
-async function postNodeCommand<T>(
-  nodeId: string,
-  action: string,
-  params?: unknown
-): Promise<T | null> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), COMMAND_FETCH_TIMEOUT_MS);
-  try {
-    const resp = await fetch(`/api/v1/nodes/${nodeId}/command`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, params }),
-      signal: controller.signal,
-    });
-    const json = await resp.json().catch(() => null);
-    if (!resp.ok || !json?.ok) {
-      throw new Error(json?.error || `指令失败 (HTTP ${resp.status})`);
-    }
-    return (json.data as T) ?? null;
-  } finally {
-    window.clearTimeout(timer);
-  }
-}
-
-// 跨浏览器可靠的 abort 判定：依赖 DOMException.name 而非文案（Chrome 的
-// abort 文案为 "The user aborted a request."，不含 "aborted" 关键字）。
-function isAbortError(err: unknown): boolean {
-  return (err as { name?: string } | null)?.name === "AbortError";
-}
+// 控制通道请求与 abort 判定已抽取到 utils/api.ts（与 NodeRuntimeView 共享）。
+// 本视图行为不变：默认 25s 超时、不解包外层键。
 
 interface ProbeHistoryItem {
   id: string;
