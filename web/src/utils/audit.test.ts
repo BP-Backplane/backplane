@@ -23,10 +23,10 @@ import type { AuditCategory, AuditStatus } from "../types/backplane";
 // 与本地时区无关的确定性时间断言辅助
 const EXPECTED_TIME_RE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}$/;
 
-describe("分类标签与 tone（10 分类全覆盖）", () => {
-  it("AUDIT_CATEGORIES 冻结为 10 个分类（含第 3 轮 Wave 1 新增 runtime）", () => {
-    expect(AUDIT_CATEGORIES).toHaveLength(10);
-    expect(new Set(AUDIT_CATEGORIES).size).toBe(10);
+describe("分类标签与 tone", () => {
+  it("AUDIT_CATEGORIES 包含 11 个分类", () => {
+    expect(AUDIT_CATEGORIES).toHaveLength(11);
+    expect(new Set(AUDIT_CATEGORIES).size).toBe(AUDIT_CATEGORIES.length);
   });
 
   it("每个分类都有非空中文 label 与 tone 样式", () => {
@@ -56,9 +56,9 @@ describe("分类标签与 tone（10 分类全覆盖）", () => {
     expect(categoryTone("unknown_cat")).toContain("zinc");
   });
 
-  it("ALL_CATEGORY_FILTERS 首项为 all 且覆盖 10 分类", () => {
+  it("ALL_CATEGORY_FILTERS 首项为 all 且覆盖所有分类", () => {
     expect(ALL_CATEGORY_FILTERS[0].id).toBe("all");
-    expect(ALL_CATEGORY_FILTERS).toHaveLength(11);
+    expect(ALL_CATEGORY_FILTERS).toHaveLength(12);
     const ids = new Set(ALL_CATEGORY_FILTERS.map((f) => f.id));
     for (const c of AUDIT_CATEGORIES) expect(ids.has(c)).toBe(true);
   });
@@ -236,7 +236,7 @@ describe("detail 脱敏识别与有序展示", () => {
 });
 
 describe("类型完备性（冻结契约）", () => {
-  it("AuditCategory 10 值与 AuditStatus 2 值均被映射覆盖（编译期键完整性）", () => {
+  it("AuditCategory 与 AuditStatus 的标签映射覆盖每个取值", () => {
     const labels: Record<AuditCategory, string> = {
       service: categoryLabel("service"),
       sources: categoryLabel("sources"),
@@ -248,8 +248,9 @@ describe("类型完备性（冻结契约）", () => {
       tokens: categoryLabel("tokens"),
       net_probe: categoryLabel("net_probe"),
       runtime: categoryLabel("runtime"),
+      operations: categoryLabel("operations"),
     };
-    expect(Object.keys(labels)).toHaveLength(10);
+    expect(Object.keys(labels)).toHaveLength(11);
     const statusLabels: Record<AuditStatus, string> = {
       success: auditStatusLabel("success"),
       failed: auditStatusLabel("failed"),

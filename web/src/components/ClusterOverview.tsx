@@ -20,6 +20,7 @@ import { CustomSelect } from "./CustomSelect";
 import { NodeDeleteConfirmModal, NodeMetaEditModal } from "./overview/NodeModals";
 import { ResourceGauge } from "./overview/ResourceGauge";
 import { InventoryTable } from "./overview/InventoryTable";
+import { GroupInspectionModal } from "./overview/GroupInspectionModal";
 
 const UNGROUPED = "__ungrouped__";
 
@@ -40,6 +41,7 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
   // == 节点 meta 编辑 / 删除确认弹窗目标 ==
   const [metaEditNode, setMetaEditNode] = useState<NodeRecord | null>(null);
   const [deleteConfirmNode, setDeleteConfirmNode] = useState<NodeRecord | null>(null);
+  const [inspectionOpen, setInspectionOpen] = useState(false);
 
   const fetchSummary = useCallback(async () => {
     try {
@@ -265,6 +267,11 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
 
           {/* 分组 / 标签筛选栏 */}
           <div className="flex flex-wrap items-center gap-2">
+            {allGroups.length > 0 && (
+              <button type="button" onClick={() => setInspectionOpen(true)} className="bp-btn rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-sky-500">
+                分组巡检
+              </button>
+            )}
             <CustomSelect
               value={groupFilter}
               onChange={(v: string) => setGroupFilter(v)}
@@ -637,6 +644,8 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
           })}
         </div>
       </div>
+
+      {inspectionOpen && <GroupInspectionModal groups={allGroups} initialGroup={groupFilter} onClose={() => setInspectionOpen(false)} />}
 
       {/* 节点 meta 编辑弹窗 */}
       {metaEditNode && (

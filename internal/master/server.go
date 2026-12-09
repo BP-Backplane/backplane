@@ -193,6 +193,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/files/upload", s.handleNodeFileUpload)
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
+	s.mux.HandleFunc("POST /api/v1/inspections", s.handleGroupInspection)
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
 	// 写路径改指审计包装 handler（复刻校验+store+PollNode 逻辑并在成功后记审计）；
