@@ -22,9 +22,10 @@ import (
 
 // webservicesTargetStore 管理各节点的 Web 服务目标配置及其凭据（凭据只写不回显）。
 type webservicesTargetStore struct {
-	mu       sync.Mutex
-	filePath string // DataDir 为空时为空串（纯内存模式）
-	targets  map[string][]protocol.WebSvcTargetConfig
+	mu               sync.Mutex
+	filePath         string // DataDir 为空时为空串（纯内存模式）
+	targets          map[string][]protocol.WebSvcTargetConfig
+	persistTargetsFn func(map[string][]protocol.WebSvcTargetConfig) error
 }
 
 func newWebservicesTargetStore(dataDir string) *webservicesTargetStore {
@@ -208,6 +209,9 @@ func (st *webservicesTargetStore) persist() error {
 // persistLocked 是 persist 的无锁版本：调用方必须已持有 st.mu（序列化依赖锁内读取 targets）。
 // 序列化在锁内完成，写盘 IO 仍在锁内执行以保证「先落盘成功、内存变更才对外可见」的原子语义。
 func (st *webservicesTargetStore) persistLocked() error {
+	if st.persistTargetsFn != nil {
+		return st.persistTargetsFn(st.targets)
+	}
 	if st.filePath == "" {
 		return nil
 	}

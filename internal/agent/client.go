@@ -44,6 +44,15 @@ type Client struct {
 	rttMu         sync.Mutex
 	pendingHB     map[uint64]time.Time
 	lastLatencyMs float64
+
+	hbIntervalSec   atomic.Int64
+	topoIntervalSec atomic.Int64
+	hbReloadCh      chan time.Duration
+	topoReloadCh    chan time.Duration
+
+	restartMu        sync.Mutex
+	restartRequested bool
+	runCancel        context.CancelFunc
 }
 
 // NewClient constructs an Agent Client.
@@ -58,19 +67,29 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
-	return &Client{
-		cfg:        cfg,
-		store:      NewCredentialStore(cfg.StateDir),
-		httpClient: &http.Client{Timeout: 15 * time.Second},
-		logger:     cfg.Logger,
-		pendingHB:  make(map[uint64]time.Time),
-	}, nil
+	c := &Client{
+		cfg:          cfg,
+		store:        NewCredentialStore(cfg.StateDir),
+		httpClient:   &http.Client{Timeout: 15 * time.Second},
+		logger:       cfg.Logger,
+		pendingHB:    make(map[uint64]time.Time),
+		hbReloadCh:   make(chan time.Duration, 1),
+		topoReloadCh: make(chan time.Duration, 1),
+	}
+	c.topoIntervalSec.Store(30)
+	return c, nil
 }
 
 // Run ensures the agent is enrolled and maintains a persistent reverse tunnel until ctx is cancelled.
 func (c *Client) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.restartMu.Lock()
+	c.runCancel = cancel
+	c.restartMu.Unlock()
+
 	hostinfo.InitBMCDiscovery(c.cfg.StateDir, c.logger)
-	creds, err := c.ensureEnrolled(ctx)
+	creds, err := c.ensureEnrolled(runCtx)
 	if err != nil {
 		return err
 	}
@@ -83,33 +102,90 @@ func (c *Client) Run(ctx context.Context) error {
 			hbInterval = 5 * time.Second
 		}
 	}
+	c.hbIntervalSec.Store(int64(hbInterval.Seconds()))
+	if c.topoIntervalSec.Load() <= 0 {
+		c.topoIntervalSec.Store(30)
+	}
 
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
 
 	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if runCtx.Err() != nil {
+			if c.consumeRestartRequest() {
+				reexecSelf(c.logger)
+			}
+			return runCtx.Err()
 		}
 
 		startedAt := time.Now()
-		err := c.connectAndServe(ctx, creds, hbInterval)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		curHB := time.Duration(c.hbIntervalSec.Load()) * time.Second
+		if curHB < 2*time.Second {
+			curHB = hbInterval
+		}
+		err := c.connectAndServe(runCtx, creds, curHB)
+		if runCtx.Err() != nil {
+			if c.consumeRestartRequest() {
+				reexecSelf(c.logger)
+			}
+			return runCtx.Err()
 		}
 		if time.Since(startedAt) >= 30*time.Second {
 			backoff = time.Second
 		}
 
 		c.logger.Printf("tunnel disconnected (%v); reconnecting in %s", err, backoff)
-		if !sleepWithContext(ctx, backoff) {
-			return ctx.Err()
+		if !sleepWithContext(runCtx, backoff) {
+			if c.consumeRestartRequest() {
+				reexecSelf(c.logger)
+			}
+			return runCtx.Err()
 		}
 		backoff *= 2
 		if backoff > maxBackoff {
 			backoff = maxBackoff
 		}
 	}
+}
+
+// UpdateIntervals updates active heartbeat and topology intervals and notifies running tickers.
+func (c *Client) UpdateIntervals(hbSec, topoSec int) {
+	if hbSec >= 2 && hbSec <= 300 {
+		c.hbIntervalSec.Store(int64(hbSec))
+		d := time.Duration(hbSec) * time.Second
+		select {
+		case <-c.hbReloadCh:
+		default:
+		}
+		c.hbReloadCh <- d
+	}
+	if topoSec >= 5 && topoSec <= 600 {
+		c.topoIntervalSec.Store(int64(topoSec))
+		d := time.Duration(topoSec) * time.Second
+		select {
+		case <-c.topoReloadCh:
+		default:
+		}
+		c.topoReloadCh <- d
+	}
+}
+
+func (c *Client) requestSelfRestart(reexec bool) {
+	c.restartMu.Lock()
+	c.restartRequested = reexec
+	cancel := c.runCancel
+	c.restartMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *Client) consumeRestartRequest() bool {
+	c.restartMu.Lock()
+	defer c.restartMu.Unlock()
+	req := c.restartRequested
+	c.restartRequested = false
+	return req
 }
 
 func (c *Client) ensureEnrolled(ctx context.Context) (*Credentials, error) {
@@ -257,17 +333,25 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 		}
 	}()
 
-	// Dedicated background goroutine for periodic topology/sensor refreshes (every 30s)
-	// so heavy hardware probes never block the 5s heartbeat loop or hold sendMu.
+	// Dedicated background goroutine for periodic topology/sensor refreshes
+	// so heavy hardware probes never block the heartbeat loop or hold sendMu.
 	topoErrCh := make(chan error, 1)
 	go func() {
-		topoTicker := time.NewTicker(30 * time.Second)
+		topoInterval := time.Duration(c.topoIntervalSec.Load()) * time.Second
+		if topoInterval < 5*time.Second {
+			topoInterval = 30 * time.Second
+		}
+		topoTicker := time.NewTicker(topoInterval)
 		defer topoTicker.Stop()
 		lastBMCState := lastBMC
 		for {
 			select {
 			case <-connCtx.Done():
 				return
+			case nextDur := <-c.topoReloadCh:
+				if nextDur >= 5*time.Second {
+					topoTicker.Reset(nextDur)
+				}
 			case <-topoTicker.C:
 				snapSummary := hostinfo.CollectSummary()
 				report := topology.CollectNodeSnapshot(creds.NodeID, snapSummary)
@@ -302,8 +386,12 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-connCtx.Done():
+			return connCtx.Err()
+		case nextHB := <-c.hbReloadCh:
+			if nextHB >= 2*time.Second {
+				ticker.Reset(nextHB)
+			}
 		case err := <-readErrCh:
 			return fmt.Errorf("control stream closed: %w", err)
 		case err := <-topoErrCh:

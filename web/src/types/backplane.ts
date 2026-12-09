@@ -1435,3 +1435,148 @@ export interface WebOverviewResponse {
   nodes: WebOverviewNode[];
   services: WebOverviewService[];
 }
+
+
+export interface ProbeIntervalsConfig {
+  heartbeat_interval_sec: number;
+  heartbeat_timeout_sec: number;
+  topology_interval_sec: number;
+  ai_poll_interval_sec: number;
+  alert_eval_interval_sec: number;
+  web_overview_cache_ttl_sec: number;
+  perf_cache_ttl_sec: number;
+}
+
+export interface UpdateSettingsView {
+  channel: "latest" | "stable";
+  repo_base_url: string;
+  repo_owner: string;
+  repo_name: string;
+  has_release_token: boolean;
+}
+
+export interface DatabaseSettingsView {
+  driver: "local" | "postgres" | "mysql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  has_password: boolean;
+  ssl_mode: string;
+  table_prefix: string;
+  max_open_conns: number;
+  max_idle_conns: number;
+  conn_max_lifetime_sec: number;
+}
+
+export interface RetentionConfig {
+  metrics_hours: number;
+  sensor_hours: number;
+  kernel_lines: number;
+  audit_max_rows: number;
+  alert_max_rows: number;
+}
+
+export interface SystemSettingsView {
+  intervals: ProbeIntervalsConfig;
+  updates: UpdateSettingsView;
+  database: DatabaseSettingsView;
+  retention: RetentionConfig;
+  active_db_driver: "local" | "postgres" | "mysql";
+  restart_required: boolean;
+}
+
+export interface BroadcastNodeOutcome {
+  node_id: string;
+  hostname?: string;
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface ReleaseAssetView {
+  name: string;
+  size: number;
+  download_url: string;
+  sha256?: string;
+}
+
+export interface AgentVersionSummary {
+  node_id: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  status: string;
+  current_version: string;
+  needs_update: boolean;
+  hosted_ready: boolean;
+}
+
+export interface UpdateCheckResult {
+  channel: "latest" | "stable";
+  current_version: string;
+  current_commit?: string;
+  current_build_time?: string;
+  master_os: string;
+  master_arch: string;
+  latest_version: string;
+  release_name: string;
+  release_notes?: string;
+  published_at?: string;
+  prerelease: boolean;
+  has_update: boolean;
+  html_url?: string;
+  assets: ReleaseAssetView[];
+  agents: AgentVersionSummary[];
+}
+
+export interface HostedAgentBinaryInfo {
+  filename: string;
+  os: string;
+  arch: string;
+  size: number;
+  sha256: string;
+}
+
+export interface SystemInfo {
+  version: string;
+  commit?: string;
+  build_time?: string;
+  os: string;
+  arch: string;
+  go_version: string;
+  uptime_sec: number;
+  executable: string;
+  data_dir: string;
+  agent_bin_dir: string;
+  active_db_driver: "local" | "postgres" | "mysql";
+  restart_supported: boolean;
+  total_nodes: number;
+  online_nodes: number;
+  hosted_agents?: HostedAgentBinaryInfo[];
+}
+
+export interface SQLConnectionTestResult {
+  ok: boolean;
+  driver: string;
+  latency_ms: number;
+  server_version?: string;
+  schema_initialized: boolean;
+  existing_nodes: number;
+  message?: string;
+}
+
+export interface SQLMigrationSummary {
+  driver: string;
+  nodes: number;
+  tokens: number;
+  ai_endpoints: number;
+  metrics_samples: number;
+  sensor_samples: number;
+  kernel_logs: number;
+  alert_rules: number;
+  alert_events: number;
+  alert_webhooks: number;
+  audit_events: number;
+  webservices_targets: number;
+}

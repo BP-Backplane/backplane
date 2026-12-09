@@ -62,6 +62,11 @@ func (s *Server) webOverviewState() *webOverviewState {
 
 // SetWebOverviewCacheTTLForTest 仅供单测注入缩短缓存 TTL（仿 SetPerfCacheTTLForTest）。
 func (s *Server) SetWebOverviewCacheTTLForTest(d time.Duration) {
+	s.SetWebOverviewCacheTTL(d)
+}
+
+// SetWebOverviewCacheTTL updates the Web overview short-TTL cache duration dynamically.
+func (s *Server) SetWebOverviewCacheTTL(d time.Duration) {
 	st := s.webOverviewState()
 	st.mu.Lock()
 	st.ttl = d

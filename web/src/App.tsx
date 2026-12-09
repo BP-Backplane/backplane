@@ -10,6 +10,7 @@ import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
 import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
+import { SettingsView } from "./components/SettingsView";
 import { WebOverviewView } from "./components/WebOverviewView";
 import type { AlertEvent, MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
 
@@ -47,6 +48,7 @@ export function App() {
       return "topology";
     }
     if (p === "/web-overview") return "web_overview";
+    if (p === "/settings") return "settings";
     return "overview";
   });
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
@@ -82,6 +84,8 @@ export function App() {
       url.pathname = "/audit";
     } else if (view === "web_overview") {
       url.pathname = "/web-overview";
+    } else if (view === "settings") {
+      url.pathname = "/settings";
     } else {
       url.pathname = "/";
     }
@@ -122,6 +126,8 @@ export function App() {
         setRouteView("topology");
       } else if (p === "/web-overview") {
         setRouteView("web_overview");
+      } else if (p === "/settings") {
+        setRouteView("settings");
       } else {
         setRouteView("overview");
       }
@@ -463,6 +469,8 @@ export function App() {
                 <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
               ) : routeView === "web_overview" ? (
                 <WebOverviewView onOpenNodeWebServices={(id) => selectNode(id, "webservices")} />
+              ) : routeView === "settings" ? (
+                <SettingsView />
               ) : (
                 <ClusterOverview
                   nodes={nodes}

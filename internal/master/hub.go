@@ -19,11 +19,13 @@ import (
 
 // Hub tracks active Yamux agent sessions and processes control stream messages.
 type Hub struct {
-	store    Store
-	events   *EventBroadcaster
-	logger   *log.Logger
-	mu       sync.RWMutex
-	sessions map[string]*yamux.Session
+	store          Store
+	events         *EventBroadcaster
+	logger         *log.Logger
+	mu             sync.RWMutex
+	sessions       map[string]*yamux.Session
+	reaperReloadCh chan time.Duration
+	onConnected    func(nodeID string)
 }
 
 // NewHub creates a Hub backed by store and optional EventBroadcaster.
@@ -36,11 +38,44 @@ func NewHub(store Store, logger *log.Logger, events ...*EventBroadcaster) *Hub {
 		eb = events[0]
 	}
 	return &Hub{
-		store:    store,
-		events:   eb,
-		logger:   logger,
-		sessions: make(map[string]*yamux.Session),
+		store:          store,
+		events:         eb,
+		logger:         logger,
+		sessions:       make(map[string]*yamux.Session),
+		reaperReloadCh: make(chan time.Duration, 1),
 	}
+}
+
+// SetOnConnected registers an optional callback invoked asynchronously after an agent session registers.
+func (h *Hub) SetOnConnected(fn func(nodeID string)) {
+	h.mu.Lock()
+	h.onConnected = fn
+	h.mu.Unlock()
+}
+
+// OnlineNodeIDs returns node IDs that currently have an active non-closed Yamux session.
+func (h *Hub) OnlineNodeIDs() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]string, 0, len(h.sessions))
+	for id, s := range h.sessions {
+		if s != nil && !s.IsClosed() {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// SetReaperTimeout updates the live offline reaper timeout immediately.
+func (h *Hub) SetReaperTimeout(timeout time.Duration) {
+	if timeout <= 0 || h.reaperReloadCh == nil {
+		return
+	}
+	select {
+	case <-h.reaperReloadCh:
+	default:
+	}
+	h.reaperReloadCh <- timeout
 }
 
 // HasSession reports whether nodeID currently holds a live, non-closed Yamux session.
@@ -71,11 +106,15 @@ func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
 		_ = prev.Close()
 	}
 	h.sessions[nodeID] = session
+	cb := h.onConnected
 	h.mu.Unlock()
 
 	_ = h.store.SetNodeStatus(nodeID, graph.StatusOnline)
 	h.events.Publish("node_online", nodeID, nil)
 	h.logger.Printf("agent connected: node_id=%s", nodeID)
+	if cb != nil {
+		go cb(nodeID)
+	}
 
 	defer func() {
 		removed := false
@@ -256,19 +295,28 @@ func (h *Hub) StartReaper(ctx context.Context, timeout time.Duration) {
 	if timeout <= 0 {
 		return
 	}
-	interval := timeout / 3
-	if interval < 50*time.Millisecond {
-		interval = 50 * time.Millisecond
+	calcInterval := func(t time.Duration) time.Duration {
+		iv := t / 3
+		if iv < 50*time.Millisecond {
+			iv = 50 * time.Millisecond
+		}
+		return iv
 	}
-	ticker := time.NewTicker(interval)
+	curTimeout := timeout
+	ticker := time.NewTicker(calcInterval(curTimeout))
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case nextTimeout := <-h.reaperReloadCh:
+			if nextTimeout > 0 {
+				curTimeout = nextTimeout
+				ticker.Reset(calcInterval(curTimeout))
+			}
 		case <-ticker.C:
-			cutoff := time.Now().UTC().Add(-timeout)
+			cutoff := time.Now().UTC().Add(-curTimeout)
 			expired := h.store.MarkOfflineIfExpired(cutoff)
 			for _, id := range expired {
 				var stale *yamux.Session

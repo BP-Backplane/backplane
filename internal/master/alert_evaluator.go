@@ -69,6 +69,7 @@ type AlertEvaluator struct {
 	startOnce sync.Once
 	stopOnce  sync.Once
 	done      chan struct{}
+	reloadCh  chan time.Duration
 	wg        sync.WaitGroup
 }
 
@@ -80,9 +81,22 @@ func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatc
 		disp:   disp,
 		bc:     bc,
 		nowFn:  time.Now,
-		state:  make(map[string]map[string]*alertRuleState),
-		done:   make(chan struct{}),
+		state:      make(map[string]map[string]*alertRuleState),
+		done:       make(chan struct{}),
+		reloadCh:   make(chan time.Duration, 1),
 	}
+}
+
+// SetInterval dynamically updates the background alert evaluation cadence.
+func (ev *AlertEvaluator) SetInterval(d time.Duration) {
+	if d < 2*time.Second || ev.reloadCh == nil {
+		return
+	}
+	select {
+	case <-ev.reloadCh:
+	default:
+	}
+	ev.reloadCh <- d
 }
 
 // Start 启动后台评估循环，立即先跑一轮再按 interval 周期执行，直到 Stop()/Close()。
@@ -116,6 +130,10 @@ func (ev *AlertEvaluator) loop(interval time.Duration) {
 		select {
 		case <-ev.done:
 			return
+		case nextDur := <-ev.reloadCh:
+			if nextDur > 0 {
+				ticker.Reset(nextDur)
+			}
 		case <-ticker.C:
 			ev.runTick()
 		}

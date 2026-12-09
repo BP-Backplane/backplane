@@ -41,10 +41,17 @@ func TestNodeFilesStreamingUploadDownloadAndFSCommands(t *testing.T) {
 		HeartbeatTimeout:  10 * time.Second,
 	}, store, hub, log.New(io.Discard, "", 0), events)
 	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	agentDone := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		hub.CloseAll()
+		ts.Close()
+		<-agentDone
+		_ = srv.Close()
+		_ = store.Close()
+	})
 
 	c, err := agent.NewClient(agent.Config{
 		MasterURL:         ts.URL,
@@ -57,7 +64,10 @@ func TestNodeFilesStreamingUploadDownloadAndFSCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent.NewClient: %v", err)
 	}
-	go func() { _ = c.Run(ctx) }()
+	go func() {
+		defer close(agentDone)
+		_ = c.Run(ctx)
+	}()
 
 	nodeID := waitForNodeStatus(t, ts.URL, graph.StatusOnline, 8*time.Second)
 

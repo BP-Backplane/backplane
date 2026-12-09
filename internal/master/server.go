@@ -37,6 +37,13 @@ type Config struct {
 	InitialToken      string
 	ReusableToken     bool
 	WebFS             fs.FS
+	SettingsStore     *SettingsStore
+	ActiveDBDriver    string
+	RestartFn         func()
+	StartTimeUnix     int64
+	AlertStore        *AlertStore
+	AuditStore        *AuditStore
+	WebServicesStore  *webservicesTargetStore
 }
 
 // CommandExecutor 抽象 Master 通过在线节点 Agent 下发指令的能力，便于批量探测注入假实现做单测。
@@ -83,6 +90,9 @@ type Server struct {
 	// perfCacheTTL 诊断缓存最短有效时长（默认 perfAnalysisRefreshTTL，便于单测注入）。
 	// 由 perfMu 保护读写。
 	perfCacheTTL time.Duration
+
+	settingsMu    sync.RWMutex
+	settingsStore *SettingsStore
 }
 
 // BmcCredential stores Redfish/BMC access credentials on Master.
@@ -110,6 +120,13 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	if len(events) > 0 && events[0] != nil {
 		eb = events[0]
 	}
+	if cfg.StartTimeUnix <= 0 {
+		cfg.StartTimeUnix = time.Now().Unix()
+	}
+	settingsStore := cfg.SettingsStore
+	if settingsStore == nil {
+		settingsStore, _ = LoadOrInitSettings(cfg.DataDir, cfg.HeartbeatInterval, cfg.HeartbeatTimeout)
+	}
 	s := &Server{
 		cfg:      cfg,
 		store:    store,
@@ -127,11 +144,16 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 			LastError:    make(map[string]string),
 			LastProbedAt: make(map[string]int64),
 		},
-		perfCache:    make(map[string]*protocol.PerfAnalysisReport),
-		perfFlight:   make(map[string]*perfAnalysisTask),
-		perfCacheTTL: perfAnalysisRefreshTTL,
+		perfCache:     make(map[string]*protocol.PerfAnalysisReport),
+		perfFlight:    make(map[string]*perfAnalysisTask),
+		perfCacheTTL:  perfAnalysisRefreshTTL,
+		settingsStore: settingsStore,
 	}
-	s.wsTargets = newWebservicesTargetStore(cfg.DataDir)
+	if cfg.WebServicesStore != nil {
+		s.wsTargets = cfg.WebServicesStore
+	} else {
+		s.wsTargets = newWebservicesTargetStore(cfg.DataDir)
+	}
 	s.webOverview = &webOverviewState{ttl: webOverviewCacheTTL}
 	if s.executor == nil {
 		s.executor = s.hub
@@ -140,6 +162,16 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)
 	s.loadBMCState()
+	if s.settingsStore != nil {
+		s.applySettingsToRuntime(s.settingsStore.Get())
+	}
+	if s.hub != nil && s.settingsStore != nil {
+		s.hub.SetOnConnected(func(nodeID string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_ = s.pushIntervalsToNode(ctx, nodeID, s.currentAgentIntervals())
+		})
+	}
 	s.registerRoutes()
 	return s
 }
@@ -147,10 +179,14 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 // initAlertSubsystem 初始化告警中心（AlertStore → WebhookDispatcher → AlertEvaluator）。
 // AlertStore 初始化失败不阻断 Master 启动：alertStore 保持 nil，相关 handler 降级 500。
 func (s *Server) initAlertSubsystem(logger *log.Logger) {
-	alerts, err := newAlertStore(s.cfg.DataDir)
-	if err != nil {
-		logger.Printf("warning: alert store 初始化失败，告警中心 API 将不可用: %v", err)
-		return
+	alerts := s.cfg.AlertStore
+	if alerts == nil {
+		var err error
+		alerts, err = newAlertStore(s.cfg.DataDir)
+		if err != nil {
+			logger.Printf("warning: alert store 初始化失败，告警中心 API 将不可用: %v", err)
+			return
+		}
 	}
 	s.alertStore = alerts
 	s.webhookDisp = newWebhookDispatcher(alerts)
@@ -160,10 +196,14 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 // initAuditStore 初始化审计存储。初始化失败不阻断 Master 启动：auditStore 保持 nil，
 // GET /api/v1/audit 降级 503，写路径埋点静默跳过（审计是附加观测数据，丢盘不丢业务）。
 func (s *Server) initAuditStore(logger *log.Logger) {
-	st, err := newAuditStore(s.cfg.DataDir)
-	if err != nil {
-		logger.Printf("warning: 审计存储初始化失败，审计查询接口将不可用（不影响业务）: %v", err)
-		return
+	st := s.cfg.AuditStore
+	if st == nil {
+		var err error
+		st, err = newAuditStore(s.cfg.DataDir)
+		if err != nil {
+			logger.Printf("warning: 审计存储初始化失败，审计查询接口将不可用（不影响业务）: %v", err)
+			return
+		}
 	}
 	st.SetLogger(logger)
 	s.auditStore = st
@@ -227,6 +267,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /downloads/{filename}", s.handleDownloadAgentBinary)
 
 	s.registerAlertsRoutes(s.mux)
+
+	s.mux.HandleFunc("GET /api/v1/system/info", s.handleGetSystemInfo)
+	s.mux.HandleFunc("GET /api/v1/system/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /api/v1/system/settings", s.handlePutSettings)
+	s.mux.HandleFunc("POST /api/v1/system/intervals/broadcast", s.handleBroadcastIntervals)
+	s.mux.HandleFunc("POST /api/v1/system/restart", s.handleRestartMaster)
+	s.mux.HandleFunc("GET /api/v1/system/update/check", s.handleCheckUpdates)
+	s.mux.HandleFunc("POST /api/v1/system/update/master", s.handleUpdateMaster)
+	s.mux.HandleFunc("POST /api/v1/system/update/agents", s.handleBatchUpdateAgents)
+	s.mux.HandleFunc("POST /api/v1/system/db/test", s.handleTestDBConnection)
+	s.mux.HandleFunc("POST /api/v1/system/db/migrate", s.handleMigrateDB)
 
 	if s.cfg.WebFS != nil {
 		s.mux.Handle("/", s.handleSPA(s.cfg.WebFS))
@@ -496,11 +547,17 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.settingsMu.RLock()
+	hbSec := int(s.cfg.HeartbeatInterval.Seconds())
+	s.settingsMu.RUnlock()
+	if hbSec <= 0 {
+		hbSec = 5
+	}
 	s.logger.Printf("enrolled new node: id=%s hostname=%s os=%s", rec.ID, rec.Host.Hostname, rec.Host.OSPretty)
 	writeJSON(w, http.StatusCreated, protocol.EnrollResponse{
 		NodeID:               rec.ID,
 		NodeSecret:           rec.Secret,
-		HeartbeatIntervalSec: int(s.cfg.HeartbeatInterval.Seconds()),
+		HeartbeatIntervalSec: hbSec,
 	})
 }
 
@@ -508,6 +565,7 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.Header.Get(protocol.HeaderNodeID)
 	nodeSecret := r.Header.Get(protocol.HeaderNodeSecret)
 	if !s.store.VerifyNodeSecret(nodeID, nodeSecret) {
+		s.logger.Printf("agent authentication failed: node_id=%s remote=%s", nodeID, r.RemoteAddr)
 		writeJSONError(w, http.StatusUnauthorized, "invalid node credentials")
 		return
 	}
