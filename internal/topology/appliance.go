@@ -17,20 +17,21 @@ import (
 
 // RedfishTelemetry captures read-only BMC hardware inventory, power, and thermal metrics.
 type RedfishTelemetry struct {
-	TargetIP     string            `json:"target_ip"`
-	Manufacturer string            `json:"manufacturer,omitempty"`
-	Model        string            `json:"model,omitempty"`
-	SerialNumber string            `json:"serial_number,omitempty"`
-	BiosVersion  string            `json:"bios_version,omitempty"`
-	PowerState   string            `json:"power_state,omitempty"`
-	Health       string            `json:"health,omitempty"`
-	CPUCount     int               `json:"cpu_count,omitempty"`
-	MemoryGiB    float64           `json:"memory_gib,omitempty"`
-	PowerWatts   float64           `json:"power_watts,omitempty"`
-	Temperatures []SensorMetric    `json:"temperatures,omitempty"`
-	Fans         []SensorMetric    `json:"fans,omitempty"`
-	RawSummary   map[string]string `json:"raw_summary,omitempty"`
-	CollectedAt  int64             `json:"collected_at_unix"`
+	TargetIP           string            `json:"target_ip"`
+	Manufacturer       string            `json:"manufacturer,omitempty"`
+	Model              string            `json:"model,omitempty"`
+	SerialNumber       string            `json:"serial_number,omitempty"`
+	BiosVersion        string            `json:"bios_version,omitempty"`
+	BMCFirmwareVersion string            `json:"bmc_firmware_version,omitempty"`
+	PowerState         string            `json:"power_state,omitempty"`
+	Health             string            `json:"health,omitempty"`
+	CPUCount           int               `json:"cpu_count,omitempty"`
+	MemoryGiB          float64           `json:"memory_gib,omitempty"`
+	PowerWatts         float64           `json:"power_watts,omitempty"`
+	Temperatures       []SensorMetric    `json:"temperatures,omitempty"`
+	Fans               []SensorMetric    `json:"fans,omitempty"`
+	RawSummary         map[string]string `json:"raw_summary,omitempty"`
+	CollectedAt        int64             `json:"collected_at_unix"`
 }
 
 // SensorMetric represents a temperature (°C) or fan (RPM) metric from Redfish Thermal.
@@ -158,6 +159,27 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 			if ms, ok := sysDoc["MemorySummary"].(map[string]any); ok {
 				if gib, ok := ms["TotalSystemMemoryGiB"].(float64); ok {
 					res.MemoryGiB += gib
+				}
+			}
+		}
+	}
+
+	managersPath := odataLink(rootDoc, "Managers")
+	if managersPath == "" {
+		managersPath = "/redfish/v1/Managers"
+	}
+	if collection, code, err := getJSONWithTimeout(managersPath, 5*time.Second); err == nil && code == 200 {
+		links := allMemberODataIDs(collection, 8)
+		for _, link := range links {
+			manager, status, err := getJSONWithTimeout(link, 4*time.Second)
+			if err != nil || status != 200 {
+				continue
+			}
+			managerType, _ := manager["ManagerType"].(string)
+			if managerType == "BMC" || len(links) == 1 && managerType == "" {
+				res.BMCFirmwareVersion, _ = manager["FirmwareVersion"].(string)
+				if res.BMCFirmwareVersion != "" {
+					break
 				}
 			}
 		}
@@ -304,7 +326,7 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 		}
 	}
 
-	if res.Model == "" && res.SerialNumber == "" && res.PowerState == "" && res.BiosVersion == "" {
+	if res.Model == "" && res.SerialNumber == "" && res.PowerState == "" && res.BiosVersion == "" && res.BMCFirmwareVersion == "" {
 		if sessionAuthCode != 0 {
 			return nil, fmt.Errorf("Redfish 会话认证失败 (HTTP %d)：请检查 BMC 用户名/密码", cli.sessionAuthCode)
 		}

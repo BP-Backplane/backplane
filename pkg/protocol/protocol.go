@@ -42,6 +42,7 @@ type DMIInfo struct {
 	SysVendor   string `json:"sys_vendor,omitempty"`
 	ProductName string `json:"product_name,omitempty"`
 	BoardName   string `json:"board_name,omitempty"`
+	BIOSVersion string `json:"bios_version,omitempty"`
 }
 
 // VirtPlatformInfo describes whether the host runs a hypervisor platform (e.g. pve).
@@ -52,10 +53,11 @@ type VirtPlatformInfo struct {
 
 // BMCInfo records the local physical BMC interface reported by the host's own IPMI device.
 type BMCInfo struct {
-	IP      string `json:"ip,omitempty"`
-	MAC     string `json:"mac,omitempty"`
-	Channel int    `json:"channel,omitempty"`
-	Source  string `json:"source,omitempty"`
+	IP              string `json:"ip,omitempty"`
+	MAC             string `json:"mac,omitempty"`
+	Channel         int    `json:"channel,omitempty"`
+	Source          string `json:"source,omitempty"`
+	FirmwareVersion string `json:"firmware_version,omitempty"`
 }
 
 // StoragePartition captures usage for one deduplicated local filesystem mount.
@@ -146,6 +148,7 @@ type GPUDynamicMetric struct {
 	BDF            string          `json:"bdf"`
 	Name           string          `json:"name"`
 	VBIOS          string          `json:"vbios,omitempty"`
+	DriverVersion  string          `json:"driver_version,omitempty"`
 	UtilGPU        float64         `json:"util_gpu_pct"`
 	UtilMem        float64         `json:"util_mem_pct"`
 	MemUsedMB      uint64          `json:"mem_used_mb"`

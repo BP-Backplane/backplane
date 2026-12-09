@@ -48,7 +48,7 @@ func InitBMCDiscovery(stateDir string, logger *log.Logger) {
 	bmcMu.Unlock()
 
 	if stateDir != "" {
-		if st, ok := loadIPMIState(stateDir); ok && st.HasBMC && st.BMC.IP != "" {
+		if st, ok := loadIPMIState(stateDir); ok && st.HasBMC {
 			bmcMu.Lock()
 			cachedBMC = st.BMC
 			bmcMu.Unlock()
@@ -132,6 +132,16 @@ func probeLocalIPMI() (protocol.BMCInfo, bool) {
 	defer cancelMC()
 	mcOut, err := exec.CommandContext(ctxMC, "ipmitool", "mc", "info").CombinedOutput()
 	mcOK := err == nil && strings.Contains(string(mcOut), "Device ID")
+	var version string
+	if mcOK {
+		for _, line := range strings.Split(string(mcOut), "\n") {
+			key, value, _ := strings.Cut(line, ":")
+			if strings.TrimSpace(key) == "Firmware Revision" {
+				version = strings.TrimSpace(value)
+				break
+			}
+		}
+	}
 
 	// Try default channel, plus common dedicated/shared channels (1, 8, 2, 3).
 	for _, ch := range []int{0, 1, 8, 2, 3} {
@@ -148,16 +158,17 @@ func probeLocalIPMI() (protocol.BMCInfo, bool) {
 		ip, mac := ParseIPMILanPrint(string(out))
 		if ip != "" || mac != "" {
 			return protocol.BMCInfo{
-				IP:      ip,
-				MAC:     mac,
-				Channel: ch,
-				Source:  "ipmitool",
+				IP:              ip,
+				MAC:             mac,
+				Channel:         ch,
+				Source:          "ipmitool",
+				FirmwareVersion: version,
 			}, true
 		}
 	}
 
 	if mcOK {
-		return protocol.BMCInfo{Source: "ipmitool"}, true
+		return protocol.BMCInfo{Source: "ipmitool", FirmwareVersion: version}, true
 	}
 	return protocol.BMCInfo{}, false
 }

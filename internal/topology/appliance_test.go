@@ -56,6 +56,10 @@ func TestProbeRedfishMockBMC(t *testing.T) {
 			_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`))
 		case "/redfish/v1/Systems/1":
 			_, _ = w.Write([]byte(`{"Manufacturer":"Inspur","Model":"NF5280M5","SerialNumber":"SN123","BiosVersion":"4.1.2","PowerState":"On","Status":{"Health":"OK"},"ProcessorSummary":{"Count":2},"MemorySummary":{"TotalSystemMemoryGiB":256}}`))
+		case "/redfish/v1/Managers":
+			_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Managers/1"}]}`))
+		case "/redfish/v1/Managers/1":
+			_, _ = w.Write([]byte(`{"ManagerType":"BMC","FirmwareVersion":"3.20"}`))
 		case "/redfish/v1/Chassis":
 			_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Chassis/1"}]}`))
 		case "/redfish/v1/Chassis/1":
@@ -75,7 +79,7 @@ func TestProbeRedfishMockBMC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeRedfish error: %v", err)
 	}
-	if tel.Manufacturer != "Inspur" || tel.Model != "NF5280M5" || tel.PowerWatts != 320 || len(tel.Temperatures) != 1 || len(tel.Fans) != 1 {
+	if tel.Manufacturer != "Inspur" || tel.Model != "NF5280M5" || tel.BMCFirmwareVersion != "3.20" || tel.PowerWatts != 320 || len(tel.Temperatures) != 1 || len(tel.Fans) != 1 {
 		t.Fatalf("unexpected RedfishTelemetry: %+v", tel)
 	}
 }
