@@ -299,4 +299,40 @@ func TestAIMonitorOverviewAndNodeDetailAggregation(t *testing.T) {
 	if len(detail.Trends) != 2 {
 		t.Fatalf("expected 2 node trend points, got %d", len(detail.Trends))
 	}
+
+	// Topology response should report AI presence for node-ascend and false for a node without AI services.
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "node-plain-cpu",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "cpu-only"},
+	}); err != nil {
+		t.Fatalf("SaveNode plain: %v", err)
+	}
+	for _, tc := range []struct {
+		nodeID    string
+		wantHas   bool
+		wantCount int
+		wantReady bool
+	}{
+		{nodeID: "node-ascend", wantHas: true, wantCount: 1, wantReady: true},
+		{nodeID: "node-plain-cpu", wantHas: false, wantCount: 0, wantReady: false},
+	} {
+		tReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+tc.nodeID+"/topology", nil)
+		tRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(tRec, tReq)
+		if tRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/nodes/%s/topology status=%d", tc.nodeID, tRec.Code)
+		}
+		var topoBody struct {
+			HasAIServices   bool `json:"has_ai_services"`
+			AIServiceCount  int  `json:"ai_service_count"`
+			AISnapshotReady bool `json:"ai_snapshot_ready"`
+		}
+		if err := json.Unmarshal(tRec.Body.Bytes(), &topoBody); err != nil {
+			t.Fatalf("decode topology %s: %v", tc.nodeID, err)
+		}
+		if topoBody.HasAIServices != tc.wantHas || topoBody.AIServiceCount != tc.wantCount || topoBody.AISnapshotReady != tc.wantReady {
+			t.Fatalf("topology %s AI presence = %+v, want has=%v count=%d ready=%v", tc.nodeID, topoBody, tc.wantHas, tc.wantCount, tc.wantReady)
+		}
+	}
 }

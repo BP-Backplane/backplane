@@ -2,6 +2,8 @@ package topology
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -33,11 +35,19 @@ func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink,
 		out, err := runCmdWithTimeout(
 			8*time.Second,
 			"nvidia-smi",
-			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total",
+			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
 			"--format=csv,noheader,nounits",
 		)
+		var nvMetrics []protocol.GPUDynamicMetric
 		if err == nil {
-			metrics = append(metrics, tagVendor(ParseNvidiaSMIQuery(string(out)), "nvidia")...)
+			nvMetrics = tagVendor(ParseNvidiaSMIQuery(string(out)), "nvidia")
+		}
+
+		if len(nvMetrics) > 0 {
+			nvStatusOut, _ := runCmdWithTimeout(8*time.Second, "nvidia-smi", "nvlink", "-s")
+			nvErrOut, _ := runCmdWithTimeout(8*time.Second, "nvidia-smi", "nvlink", "-e")
+			MergeNvidiaNVLinkMetrics(nvMetrics, string(nvStatusOut), string(nvErrOut))
+			metrics = append(metrics, nvMetrics...)
 		}
 
 		topoOut, err := runCmdWithTimeout(8*time.Second, "nvidia-smi", "topo", "-m")
@@ -181,7 +191,7 @@ func ParseNvidiaSMIQuery(output string) []protocol.GPUDynamicMetric {
 		if err != nil {
 			continue
 		}
-		out = append(out, protocol.GPUDynamicMetric{
+		m := protocol.GPUDynamicMetric{
 			Index:          idx,
 			BDF:            graph.NormalizeBDF(cols[1]),
 			Name:           cols[2],
@@ -195,9 +205,188 @@ func ParseNvidiaSMIQuery(output string) []protocol.GPUDynamicMetric {
 			PowerLimitW:    parseFloatSafe(cols[10]),
 			ECCCorrected:   parseUintSafe(cols[11]),
 			ECCUncorrected: parseUintSafe(cols[12]),
-		})
+		}
+		if len(cols) >= 17 {
+			curGen := int(parseUintSafe(cols[13]))
+			maxGen := int(parseUintSafe(cols[14]))
+			curWidth := int(parseUintSafe(cols[15]))
+			maxWidth := int(parseUintSafe(cols[16]))
+			if curGen > 0 && curWidth > 0 {
+				uniGBs := pcieEffectiveGBsPerLane(curGen) * float64(curWidth)
+				health := "OK"
+				if (maxGen > 0 && curGen < maxGen) || (maxWidth > 0 && curWidth < maxWidth) || m.ECCUncorrected > 0 {
+					health = "Degraded"
+				}
+				m.Interconnect = &protocol.GPUInterconnectStatus{
+					Protocol:         "PCIe",
+					HealthStatus:     health,
+					ActiveLinks:      curWidth,
+					TotalLinks:       maxInt(maxWidth, curWidth),
+					LinkDetail:       fmt.Sprintf("Gen%d x%d", curGen, curWidth),
+					SpeedGbps:        int(math.Round(uniGBs * 8)),
+					BandwidthUniGBs:  math.Round(uniGBs*10) / 10,
+					BandwidthBidiGBs: math.Round(uniGBs*20) / 10,
+					TotalRetries:     m.ECCCorrected,
+					TotalErrors:      m.ECCUncorrected,
+				}
+			}
+		}
+		out = append(out, m)
 	}
 	return out
+}
+
+func pcieEffectiveGBsPerLane(gen int) float64 {
+	switch gen {
+	case 1:
+		return 0.25
+	case 2:
+		return 0.5
+	case 3:
+		return 0.9846
+	case 4:
+		return 1.9692
+	case 5:
+		return 3.9385
+	case 6:
+		return 7.56
+	default:
+		return 0.9846
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// MergeNvidiaNVLinkMetrics parses `nvidia-smi nvlink -s` and `nvidia-smi nvlink -e` and attaches
+// per-card NVLink status, aggregate bandwidth, and replay/recovery/CRC error counters.
+func MergeNvidiaNVLinkMetrics(metrics []protocol.GPUDynamicMetric, statusOut, errOut string) {
+	byIdx := make(map[int]*protocol.GPUDynamicMetric, len(metrics))
+	for i := range metrics {
+		byIdx[metrics[i].Index] = &metrics[i]
+	}
+
+	type nvAgg struct {
+		totalLinks   int
+		activeLinks  int
+		uniGBs       float64
+		perLinkGBs   float64
+		replayErrs   uint64
+		recoveryErrs uint64
+		crcErrs      uint64
+	}
+	aggs := make(map[int]*nvAgg)
+	getAgg := func(idx int) *nvAgg {
+		if a, ok := aggs[idx]; ok {
+			return a
+		}
+		a := &nvAgg{}
+		aggs[idx] = a
+		return a
+	}
+
+	curGPU := -1
+	for _, rawLine := range strings.Split(statusOut, "\n") {
+		line := strings.TrimSpace(ansiEscapePattern.ReplaceAllString(rawLine, ""))
+		if strings.HasPrefix(line, "GPU ") {
+			rest := strings.TrimPrefix(line, "GPU ")
+			if colon := strings.IndexByte(rest, ':'); colon > 0 {
+				if idx, err := strconv.Atoi(strings.TrimSpace(rest[:colon])); err == nil {
+					curGPU = idx
+				}
+			}
+			continue
+		}
+		if curGPU < 0 || !strings.HasPrefix(line, "Link ") {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		val := strings.TrimSpace(line[colon+1:])
+		a := getAgg(curGPU)
+		a.totalLinks++
+		low := strings.ToLower(val)
+		if strings.Contains(low, "inactive") || strings.Contains(low, "n/a") {
+			continue
+		}
+		fields := strings.Fields(val)
+		if len(fields) > 0 {
+			if sp := parseFloatSafe(fields[0]); sp > 0 {
+				a.activeLinks++
+				a.uniGBs += sp
+				if a.perLinkGBs == 0 {
+					a.perLinkGBs = sp
+				}
+			}
+		}
+	}
+
+	curGPU = -1
+	for _, rawLine := range strings.Split(errOut, "\n") {
+		line := strings.TrimSpace(ansiEscapePattern.ReplaceAllString(rawLine, ""))
+		if strings.HasPrefix(line, "GPU ") {
+			rest := strings.TrimPrefix(line, "GPU ")
+			if colon := strings.IndexByte(rest, ':'); colon > 0 {
+				if idx, err := strconv.Atoi(strings.TrimSpace(rest[:colon])); err == nil {
+					curGPU = idx
+				}
+			}
+			continue
+		}
+		if curGPU < 0 || !strings.HasPrefix(line, "Link ") {
+			continue
+		}
+		a := getAgg(curGPU)
+		lastColon := strings.LastIndexByte(line, ':')
+		if lastColon < 0 {
+			continue
+		}
+		cnt := parseUintSafe(strings.TrimSpace(line[lastColon+1:]))
+		low := strings.ToLower(line)
+		switch {
+		case strings.Contains(low, "replay"):
+			a.replayErrs += cnt
+		case strings.Contains(low, "recovery"):
+			a.recoveryErrs += cnt
+		case strings.Contains(low, "crc"):
+			a.crcErrs += cnt
+		}
+	}
+
+	for idx, a := range aggs {
+		m, ok := byIdx[idx]
+		if !ok || a.totalLinks == 0 {
+			continue
+		}
+		health := "OK"
+		if a.activeLinks == 0 {
+			health = "Down"
+		} else if a.activeLinks < a.totalLinks || a.recoveryErrs+a.crcErrs > 0 {
+			health = "Degraded"
+		}
+		detail := ""
+		if a.perLinkGBs > 0 {
+			detail = fmt.Sprintf("%.1f GB/s/L", a.perLinkGBs)
+		}
+		m.Interconnect = &protocol.GPUInterconnectStatus{
+			Protocol:         "NVLink",
+			HealthStatus:     health,
+			ActiveLinks:      a.activeLinks,
+			TotalLinks:       a.totalLinks,
+			LinkDetail:       detail,
+			SpeedGbps:        int(math.Round(a.uniGBs * 8)),
+			BandwidthUniGBs:  math.Round(a.uniGBs*10) / 10,
+			BandwidthBidiGBs: math.Round(a.uniGBs*20) / 10,
+			TotalRetries:     a.replayErrs,
+			TotalErrors:      a.recoveryErrs + a.crcErrs,
+		}
+	}
 }
 
 // ParseNvidiaTopoMatrix extracts peer GPU links (NV* and PCIe PIX/PXB) from `nvidia-smi topo -m`.

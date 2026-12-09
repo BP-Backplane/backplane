@@ -721,6 +721,26 @@ func (m *AIMonitor) NodeDetail(node NodeRecord) AINodeDetailResponse {
 	return resp
 }
 
+// NodeAIPresence reports whether any AI services, manual AI endpoints, or active GPU compute
+// processes are currently known for the given node, alongside the service count and whether
+// at least one AI monitor snapshot has been recorded.
+func (m *AIMonitor) NodeAIPresence(nodeID string) (hasAI bool, serviceCount int, snapshotReady bool) {
+	manuals := m.store.ListManualAIEndpoints(nodeID)
+
+	m.mu.RLock()
+	snap := m.snapshots[nodeID]
+	var hasGPUProcs bool
+	if snap != nil {
+		snapshotReady = true
+		serviceCount = len(snap.Snapshot.Services)
+		hasGPUProcs = len(snap.Snapshot.GPUProcesses) > 0
+	}
+	m.mu.RUnlock()
+
+	hasAI = serviceCount > 0 || len(manuals) > 0 || hasGPUProcs
+	return hasAI, serviceCount, snapshotReady
+}
+
 func maskManualEndpoints(in []protocol.ManualAIEndpoint) []protocol.ManualAIEndpoint {
 	out := make([]protocol.ManualAIEndpoint, 0, len(in))
 	for _, ep := range in {

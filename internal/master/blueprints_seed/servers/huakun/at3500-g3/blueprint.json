@@ -1,0 +1,156 @@
+{
+  "schema_version": "1.1",
+  "id": "servers/huakun/at3500-g3",
+  "category": "servers",
+  "brand": "HUAKUN",
+  "model": "HuaKun AT3500 G3",
+  "display_name": "HuaKun AT3500 G3",
+  "subtitle": "4U 四路鲲鹏 920 + 8× 昇腾 910B4 AI 服务器 · IT21SK4E 主板 / 32 DIMM / 8× 风扇 / 4× 3000W PSU / 8× 100GE RoCE",
+  "form_factor": "4U",
+  "match": {
+    "vendors": ["HUAKUN", "HuaKun", "Huawei"],
+    "products": ["HuaKun AT3500 G3", "AT3500 G3", "Atlas 800 (Model 9000)"],
+    "boards": ["IT21SK4E"]
+  },
+  "chassis": {
+    "width_mm": 447.0,
+    "height_mm": 176.5,
+    "depth_mm": 840.0,
+    "u_height": 4,
+    "accent_color": "#f59e0b",
+    "handle_color": "#f59e0b",
+    "bezel_style": "huakun-mesh",
+    "ear_label": "HUAKUN AT3500 G3 · ASCEND 910B4",
+    "front_ear_left": { "has_uid": true, "has_idrac_usb": true, "label": "AT3500 G3" },
+    "front_ear_right": { "has_power_btn": true, "usb_count": 2, "label": "HUAKUN 昇腾" }
+  },
+  "front_bays": {
+    "form_factor": "2.5",
+    "cols": 8,
+    "rows": 1,
+    "start_x_mm": -168,
+    "start_y_mm": -62,
+    "bay_w_mm": 42,
+    "bay_h_mm": 20,
+    "bay_d_mm": 106,
+    "gap_x_mm": 6,
+    "gap_y_mm": 4,
+    "z_mm": 364,
+    "latch_style": "huakun-amber",
+    "bay_labels": ["Disk0", "Disk1", "Disk2", "Disk3", "Disk4", "Disk5", "Disk6", "Disk7"]
+  },
+  "fan_wall": {
+    "count": 4,
+    "diameter_mm": 78,
+    "depth_mm": 54,
+    "z_mm": 264,
+    "y_mm": 12,
+    "span_w_mm": 412,
+    "rows": 2,
+    "tab_color": "#f59e0b",
+    "labels": ["FAN1", "FAN2", "FAN3", "FAN4", "FAN5", "FAN6", "FAN7", "FAN8"]
+  },
+  "accelerators": {
+    "layout": "oam-baseboard",
+    "x_mm": 0,
+    "y_mm": 22,
+    "z_mm": 78,
+    "width_mm": 414,
+    "depth_mm": 286,
+    "interconnect": "hccs",
+    "baseboard_silkscreen": "ASCEND 910B4 NPU CARRIER BOARD · HCCS FULL-MESH (NPU0-NPU7)",
+    "slots": [
+      { "index": 0, "label": "NPU0 (910B4)", "x_mm": -146, "y_mm": 42, "z_mm": 140, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 1, "label": "NPU1 (910B4)", "x_mm": -49, "y_mm": 42, "z_mm": 140, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 2, "label": "NPU2 (910B4)", "x_mm": 49, "y_mm": 42, "z_mm": 140, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 3, "label": "NPU3 (910B4)", "x_mm": 146, "y_mm": 42, "z_mm": 140, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 4, "label": "NPU4 (910B4)", "x_mm": -146, "y_mm": 42, "z_mm": 14, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 5, "label": "NPU5 (910B4)", "x_mm": -49, "y_mm": 42, "z_mm": 14, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 6, "label": "NPU6 (910B4)", "x_mm": 49, "y_mm": 42, "z_mm": 14, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },
+      { "index": 7, "label": "NPU7 (910B4)", "x_mm": 146, "y_mm": 42, "z_mm": 14, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" }
+    ]
+  },
+  "motherboard": {
+    "width_mm": 418,
+    "depth_mm": 485,
+    "x_mm": 0,
+    "y_mm": -78,
+    "z_mm": -142,
+    "color": "#0d352a",
+    "board_silkscreen": "HUAKUN IT21SK4E · 4x KUNPENG 920 + 32x DDR4 DIMM SYSTEM BOARD",
+    "cpus": [
+      { "id": "CPU0", "label": "CPU0 (Kunpeng-920)", "x_mm": -95, "y_mm": -75, "z_mm": -78, "size_mm": 64, "heatsink_h_mm": 42, "heatpipes": 4 },
+      { "id": "CPU1", "label": "CPU1 (Kunpeng-920)", "x_mm": 95, "y_mm": -75, "z_mm": -78, "size_mm": 64, "heatsink_h_mm": 42, "heatpipes": 4 },
+      { "id": "CPU2", "label": "CPU2 (Kunpeng-920)", "x_mm": -95, "y_mm": -75, "z_mm": -222, "size_mm": 64, "heatsink_h_mm": 42, "heatpipes": 4 },
+      { "id": "CPU3", "label": "CPU3 (Kunpeng-920)", "x_mm": 95, "y_mm": -75, "z_mm": -222, "size_mm": 64, "heatsink_h_mm": 42, "heatpipes": 4 }
+    ],
+    "dimm_banks": [
+      {
+        "id": "C0_L", "cpu_index": 0, "x_mm": -168, "z_mm": -78, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM000", "DIMM010", "DIMM020", "DIMM030"],
+        "latch_colors": ["#f59e0b", "#18181b", "#f59e0b", "#18181b"]
+      },
+      {
+        "id": "C0_R", "cpu_index": 0, "x_mm": -22, "z_mm": -78, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM040", "DIMM050", "DIMM060", "DIMM070"],
+        "latch_colors": ["#18181b", "#f59e0b", "#18181b", "#f59e0b"]
+      },
+      {
+        "id": "C1_L", "cpu_index": 1, "x_mm": 22, "z_mm": -78, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM100", "DIMM110", "DIMM120", "DIMM130"],
+        "latch_colors": ["#f59e0b", "#18181b", "#f59e0b", "#18181b"]
+      },
+      {
+        "id": "C1_R", "cpu_index": 1, "x_mm": 168, "z_mm": -78, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM140", "DIMM150", "DIMM160", "DIMM170"],
+        "latch_colors": ["#18181b", "#f59e0b", "#18181b", "#f59e0b"]
+      },
+      {
+        "id": "C2_L", "cpu_index": 2, "x_mm": -168, "z_mm": -222, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM200", "DIMM210", "DIMM220", "DIMM230"],
+        "latch_colors": ["#f59e0b", "#18181b", "#f59e0b", "#18181b"]
+      },
+      {
+        "id": "C2_R", "cpu_index": 2, "x_mm": -22, "z_mm": -222, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM240", "DIMM250", "DIMM260", "DIMM270"],
+        "latch_colors": ["#18181b", "#f59e0b", "#18181b", "#f59e0b"]
+      },
+      {
+        "id": "C3_L", "cpu_index": 3, "x_mm": 22, "z_mm": -222, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM300", "DIMM310", "DIMM320", "DIMM330"],
+        "latch_colors": ["#f59e0b", "#18181b", "#f59e0b", "#18181b"]
+      },
+      {
+        "id": "C3_R", "cpu_index": 3, "x_mm": 168, "z_mm": -222, "slots": 4, "pitch_mm": 9, "length_mm": 112, "orientation": "z",
+        "slot_labels": ["DIMM340", "DIMM350", "DIMM360", "DIMM370"],
+        "latch_colors": ["#18181b", "#f59e0b", "#18181b", "#f59e0b"]
+      }
+    ],
+    "pcie_switches": [],
+    "board_features": [
+      { "kind": "perc", "label": "MegaRAID MR9560-8i SAS39xx", "silkscreen": "SAS39xx RAID", "x_mm": 0, "z_mm": -325, "width_mm": 84, "depth_mm": 44, "height_mm": 16 },
+      { "kind": "cmos", "label": "CR2032 Battery", "silkscreen": "BAT1", "x_mm": 0, "z_mm": -150, "width_mm": 22, "depth_mm": 22, "height_mm": 6 }
+    ]
+  },
+  "pcie_risers": [
+    { "id": "riser_l", "label": "Rear PCIe 4.0 Bay Left (slot1 / 100GE)", "silkscreen": "SLOT1 (100GE RoCE)", "side": "left", "x_mm": -132, "y_mm": -26, "z_mm": -332, "slots": 2, "slot_labels": ["slot1 (x8)", "FlexIO 100GE-L"], "orientation": "horizontal", "width_mm": 118, "height_mm": 48, "depth_mm": 146 },
+    { "id": "riser_r", "label": "Rear PCIe 4.0 Bay Right (slot2 / 100GE)", "silkscreen": "SLOT2 (100GE RoCE)", "side": "right", "x_mm": 132, "y_mm": -26, "z_mm": -332, "slots": 2, "slot_labels": ["slot2 (x8)", "FlexIO 100GE-R"], "orientation": "horizontal", "width_mm": 118, "height_mm": 48, "depth_mm": 146 }
+  ],
+  "rear_io": {
+    "psus": [
+      { "label": "PSU 1 (3000W 2+2)", "silkscreen": "PSU1", "x_mm": -162, "y_mm": 46, "width_mm": 82, "height_mm": 44, "wattage": 3000, "handle_color": "#f59e0b" },
+      { "label": "PSU 2 (3000W 2+2)", "silkscreen": "PSU2", "x_mm": -54, "y_mm": 46, "width_mm": 82, "height_mm": 44, "wattage": 3000, "handle_color": "#f59e0b" },
+      { "label": "PSU 3 (3000W 2+2)", "silkscreen": "PSU3", "x_mm": 54, "y_mm": 46, "width_mm": 82, "height_mm": 44, "wattage": 3000, "handle_color": "#f59e0b" },
+      { "label": "PSU 4 (3000W 2+2)", "silkscreen": "PSU4", "x_mm": 162, "y_mm": 46, "width_mm": 82, "height_mm": 44, "wattage": 3000, "handle_color": "#f59e0b" }
+    ],
+    "nic_ports": 8,
+    "nic_x_mm": 0,
+    "nic_y_mm": -62,
+    "nic_label": "8x 100GE QSFP28 RoCE",
+    "ocp_bay": { "x_mm": 0, "y_mm": -62, "width_mm": 144, "height_mm": 22, "label": "FlexIO 100GE" },
+    "idrac_or_bmc": { "x_mm": 148, "y_mm": -62, "label": "iBMC" },
+    "vga": { "x_mm": 182, "y_mm": -62 },
+    "usb_count": 2,
+    "serial": { "x_mm": -146, "y_mm": -62 }
+  }
+}

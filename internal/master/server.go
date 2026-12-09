@@ -90,6 +90,8 @@ type Server struct {
 
 	settingsMu    sync.RWMutex
 	settingsStore *SettingsStore
+	blueprintOnce sync.Once
+	blueprintMgr  *blueprintManager
 }
 
 // BmcCredential stores Redfish/BMC access credentials on Master.
@@ -232,6 +234,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/blueprint", s.handleGetNodeBlueprint)
+	s.mux.HandleFunc("GET /api/v1/blueprints/catalog", s.handleGetBlueprintCatalog)
+	s.mux.HandleFunc("GET /api/v1/blueprints/item/{path...}", s.handleGetBlueprintItem)
+	s.mux.HandleFunc("POST /api/v1/blueprints/sync", s.handleSyncBlueprints)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/ai", s.handleNodeAI)
@@ -622,14 +628,26 @@ func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("history") == "24h" {
 		sensorHist = s.store.GetSensorHistory24h(id)
 	}
+	var hasAIServices bool
+	var aiServiceCount int
+	var aiSnapshotReady bool
+	if s.aiMonitor != nil {
+		hasAIServices, aiServiceCount, aiSnapshotReady = s.aiMonitor.NodeAIPresence(id)
+	}
 	writeJSON(w, http.StatusOK, struct {
 		*protocol.NodeTopologyReport
-		Layout        map[string]NodeLayoutOverride `json:"layout,omitempty"`
-		SensorHistory []SensorSnapshot              `json:"sensor_history,omitempty"`
+		Layout          map[string]NodeLayoutOverride `json:"layout,omitempty"`
+		SensorHistory   []SensorSnapshot              `json:"sensor_history,omitempty"`
+		HasAIServices   bool                          `json:"has_ai_services"`
+		AIServiceCount  int                           `json:"ai_service_count,omitempty"`
+		AISnapshotReady bool                          `json:"ai_snapshot_ready,omitempty"`
 	}{
 		NodeTopologyReport: rep,
 		Layout:             s.store.GetNodeLayout(id),
 		SensorHistory:      sensorHist,
+		HasAIServices:      hasAIServices,
+		AIServiceCount:     aiServiceCount,
+		AISnapshotReady:    aiSnapshotReady,
 	})
 }
 

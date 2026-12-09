@@ -1,0 +1,133 @@
+{
+  "schema_version": "1.1",
+  "id": "servers/inspur/nf5288m5",
+  "category": "servers",
+  "brand": "Inspur",
+  "model": "NF5288M5",
+  "display_name": "Inspur NF5288M5",
+  "subtitle": "2U 高密 8× SXM2 GPU 服务器 · 依据官方手册：前置 8×2.5\" + 8× V100-SXM2 NVLink 基座 / 2× PEX9781 / 后置 4× HHHL IB",
+  "form_factor": "2U",
+  "match": {
+    "vendors": ["Inspur"],
+    "products": ["NF5288M5"]
+  },
+  "chassis": {
+    "width_mm": 447.0,
+    "height_mm": 87.6,
+    "depth_mm": 840.0,
+    "u_height": 2,
+    "accent_color": "#0ea5e9",
+    "handle_color": "#0ea5e9",
+    "bezel_style": "ai-mesh",
+    "ear_label": "inspur NF5288M5 8xSXM2",
+    "front_ear_left": { "has_vga": true, "has_uid": true, "label": "NF5288M5" },
+    "front_ear_right": { "has_power_btn": true, "usb_count": 2, "label": "inspur AI" }
+  },
+  "front_bays": {
+    "form_factor": "2.5",
+    "cols": 8,
+    "rows": 1,
+    "start_x_mm": -168,
+    "start_y_mm": -24,
+    "bay_w_mm": 42,
+    "bay_h_mm": 16,
+    "bay_d_mm": 102,
+    "gap_x_mm": 6,
+    "gap_y_mm": 4,
+    "z_mm": 366,
+    "latch_style": "inspur-cyan",
+    "bay_labels": ["0", "1", "2", "3", "4", "5", "6", "7"]
+  },
+  "fan_wall": {
+    "count": 8,
+    "diameter_mm": 50,
+    "depth_mm": 44,
+    "z_mm": 274,
+    "y_mm": -2,
+    "span_w_mm": 414,
+    "rows": 1,
+    "tab_color": "#0ea5e9",
+    "labels": ["FAN0", "FAN1", "FAN2", "FAN3", "FAN4", "FAN5", "FAN6", "FAN7"]
+  },
+  "accelerators": {
+    "layout": "sxm-baseboard",
+    "x_mm": 0,
+    "y_mm": -26,
+    "z_mm": 106,
+    "width_mm": 412,
+    "depth_mm": 270,
+    "interconnect": "nvlink",
+    "baseboard_silkscreen": "HGX-1 / 8x SXM2 NVLINK BASEBOARD · GPU0-GPU7",
+    "slots": [
+      { "index": 0, "label": "GPU0 (SXM2)", "x_mm": -146, "y_mm": -6, "z_mm": 168, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 1, "label": "GPU1 (SXM2)", "x_mm": -49, "y_mm": -6, "z_mm": 168, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 2, "label": "GPU2 (SXM2)", "x_mm": 49, "y_mm": -6, "z_mm": 168, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 3, "label": "GPU3 (SXM2)", "x_mm": 146, "y_mm": -6, "z_mm": 168, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 4, "label": "GPU4 (SXM2)", "x_mm": -146, "y_mm": -6, "z_mm": 44, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 5, "label": "GPU5 (SXM2)", "x_mm": -49, "y_mm": -6, "z_mm": 44, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 6, "label": "GPU6 (SXM2)", "x_mm": 49, "y_mm": -6, "z_mm": 44, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },
+      { "index": 7, "label": "GPU7 (SXM2)", "x_mm": 146, "y_mm": -6, "z_mm": 44, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" }
+    ]
+  },
+  "motherboard": {
+    "width_mm": 414,
+    "depth_mm": 356,
+    "x_mm": 0,
+    "y_mm": -36,
+    "z_mm": -226,
+    "color": "#0b3b2e",
+    "board_silkscreen": "INSPUR NF5288M5 COMPUTE BOARD · 2x PEX9781 + DUAL XEON",
+    "cpus": [
+      { "id": "CPU0", "label": "CPU0", "x_mm": -90, "y_mm": -33, "z_mm": -168, "size_mm": 74, "heatsink_h_mm": 44, "heatpipes": 4 },
+      { "id": "CPU1", "label": "CPU1", "x_mm": 90, "y_mm": -33, "z_mm": -168, "size_mm": 74, "heatsink_h_mm": 44, "heatpipes": 4 }
+    ],
+    "dimm_banks": [
+      {
+        "id": "CPU0_L", "cpu_index": 0, "x_mm": -164, "z_mm": -168, "slots": 4, "pitch_mm": 10.5, "length_mm": 124, "orientation": "z",
+        "slot_labels": ["CPU0_C0D0", "CPU0_C1D0", "CPU0_C2D0", "CPU0_C3D0"],
+        "latch_colors": ["#0ea5e9", "#18181b", "#0ea5e9", "#18181b"]
+      },
+      {
+        "id": "CPU0_R", "cpu_index": 0, "x_mm": -20, "z_mm": -168, "slots": 4, "pitch_mm": 10.5, "length_mm": 124, "orientation": "z",
+        "slot_labels": ["CPU0_C4D0", "CPU0_C5D0", "CPU0_C6D0", "CPU0_C7D0"],
+        "latch_colors": ["#18181b", "#0ea5e9", "#18181b", "#0ea5e9"]
+      },
+      {
+        "id": "CPU1_L", "cpu_index": 1, "x_mm": 20, "z_mm": -168, "slots": 4, "pitch_mm": 10.5, "length_mm": 124, "orientation": "z",
+        "slot_labels": ["CPU1_C0D0", "CPU1_C1D0", "CPU1_C2D0", "CPU1_C3D0"],
+        "latch_colors": ["#0ea5e9", "#18181b", "#0ea5e9", "#18181b"]
+      },
+      {
+        "id": "CPU1_R", "cpu_index": 1, "x_mm": 164, "z_mm": -168, "slots": 4, "pitch_mm": 10.5, "length_mm": 124, "orientation": "z",
+        "slot_labels": ["CPU1_C4D0", "CPU1_C5D0", "CPU1_C6D0", "CPU1_C7D0"],
+        "latch_colors": ["#18181b", "#0ea5e9", "#18181b", "#0ea5e9"]
+      }
+    ],
+    "pcie_switches": [
+      { "id": "SW0", "label": "PLX PEX9781 (SW0)", "x_mm": -92, "z_mm": -66, "width_mm": 56, "depth_mm": 50 },
+      { "id": "SW1", "label": "PLX PEX9781 (SW1)", "x_mm": 92, "z_mm": -66, "width_mm": 56, "depth_mm": 50 }
+    ],
+    "board_features": [
+      { "kind": "pch", "label": "Intel C620 PCH", "silkscreen": "C620 PCH", "x_mm": 0, "z_mm": -66, "width_mm": 40, "depth_mm": 40, "height_mm": 14 },
+      { "kind": "perc", "label": "MegaRAID SAS-3 3108", "silkscreen": "RAID 3108", "x_mm": 0, "z_mm": -250, "width_mm": 74, "depth_mm": 42, "height_mm": 14 },
+      { "kind": "cmos", "label": "CR2032 Battery", "silkscreen": "BAT1", "x_mm": 172, "z_mm": -255, "width_mm": 22, "depth_mm": 22, "height_mm": 6 }
+    ]
+  },
+  "pcie_risers": [
+    { "id": "hhhl_l", "label": "HHHL PCIe 3.0 x16 (Slots 1-2)", "silkscreen": "PCIE_SW0 (IB/NIC)", "side": "left", "x_mm": -125, "y_mm": 10, "z_mm": -340, "slots": 2, "slot_labels": ["PCIE10_SW1 (x16)", "PCIE11_SW0 (x16)"], "orientation": "horizontal", "width_mm": 108, "height_mm": 44, "depth_mm": 135 },
+    { "id": "hhhl_r", "label": "HHHL PCIe 3.0 x16 (Slots 3-4)", "silkscreen": "PCIE_SW1 (IB/NIC)", "side": "right", "x_mm": 125, "y_mm": 10, "z_mm": -340, "slots": 2, "slot_labels": ["PCIE12_SW0 (x16)", "PCIE13_SW1 (x16)"], "orientation": "horizontal", "width_mm": 108, "height_mm": 44, "depth_mm": 135 }
+  ],
+  "rear_io": {
+    "psus": [
+      { "label": "PSU 0 (2200W 1+1)", "silkscreen": "PSU0", "x_mm": -172, "y_mm": -18, "width_mm": 74, "height_mm": 40, "wattage": 2200, "handle_color": "#0ea5e9" },
+      { "label": "PSU 1 (2200W 1+1)", "silkscreen": "PSU1", "x_mm": -92, "y_mm": -18, "width_mm": 74, "height_mm": 40, "wattage": 2200, "handle_color": "#0ea5e9" }
+    ],
+    "nic_ports": 2,
+    "nic_x_mm": 46,
+    "nic_y_mm": -24,
+    "nic_label": "Rear LAN / IB",
+    "idrac_or_bmc": { "x_mm": 144, "y_mm": -24, "label": "IPMI BMC" },
+    "vga": { "x_mm": 178, "y_mm": -24 },
+    "usb_count": 2
+  }
+}

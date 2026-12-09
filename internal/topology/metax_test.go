@@ -160,3 +160,47 @@ GPU2    SYS     XGMI2   X
 		t.Fatalf("unexpected ROCm parse: %+v", amd)
 	}
 }
+
+func TestNvidiaNVLinkAndMetaXPCIeInterconnectParsers(t *testing.T) {
+	nvStatus := `GPU 0: Tesla V100-SXM2-32GB (UUID: GPU-test)
+	 Link 0: 25.781 GB/s
+	 Link 1: 25.781 GB/s
+	 Link 2: 25.781 GB/s
+	 Link 3: 25.781 GB/s
+	 Link 4: 25.781 GB/s
+	 Link 5: 25.781 GB/s
+`
+	nvErr := `GPU 0: Tesla V100-SXM2-32GB (UUID: GPU-test)
+	 Link 0: Replay Errors: 2
+	 Link 0: Recovery Errors: 0
+	 Link 0: CRC Errors: 1
+`
+	nvMetrics := []protocol.GPUDynamicMetric{{Vendor: "nvidia", Index: 0, BDF: "0000:1a:00.0", Name: "Tesla V100-SXM2-32GB"}}
+	MergeNvidiaNVLinkMetrics(nvMetrics, nvStatus, nvErr)
+	ic := nvMetrics[0].Interconnect
+	if ic == nil || ic.Protocol != "NVLink" || ic.ActiveLinks != 6 || ic.TotalLinks != 6 || ic.TotalRetries != 2 || ic.TotalErrors != 1 || ic.HealthStatus != "Degraded" {
+		t.Fatalf("unexpected NVLink interconnect: %+v", ic)
+	}
+	if ic.BandwidthUniGBs < 154 || ic.BandwidthBidiGBs < 309 {
+		t.Fatalf("unexpected NVLink bandwidth: %+v", ic)
+	}
+
+	mxPCIe := `GPU#0  MXC500  0000:34:00.0
+    Pcie Info
+        Current Speed                             : 16 GT/s
+        Current Width                             : x16
+        Max Speed                                 : 16 GT/s
+        Max Width                                 : x16
+`
+	mxBW := `GPU#0  MXC500  0000:34:00.0
+    Pcie Bandwidth
+        RX                                        : 120 MBytes/s
+        TX                                        : 85 MBytes/s
+`
+	mxMetrics := []protocol.GPUDynamicMetric{{Vendor: "metax", Index: 0, BDF: "0000:34:00.0", Name: "MetaX C500"}}
+	MergeMXSMIPCIe(mxMetrics, mxPCIe, mxBW, nil)
+	mic := mxMetrics[0].Interconnect
+	if mic == nil || mic.Protocol != "PCIe" || mic.ActiveLinks != 16 || mic.TotalLinks != 16 || mic.LinkDetail != "Gen4 x16" || mic.HealthStatus != "OK" || mic.LiveRxMBs != 120 || mic.LiveTxMBs != 85 {
+		t.Fatalf("unexpected MetaX PCIe interconnect: %+v", mic)
+	}
+}

@@ -19,7 +19,8 @@ import {
   Thermometer,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
+import type { AINodeDetailResponse, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
+import { detailHasAIServices, resolveEffectiveNodeTab, resolveNodeAIPresence, type NodeAIPresence } from "../utils/aiPresence";
 import { formatBytes } from "../utils/thermal";
 import { AIServicesView } from "./AIServicesView";
 import { useConsoleRole } from "./ConsoleAuth";
@@ -91,10 +92,45 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
   const role = useConsoleRole();
   const [activeTab, setActiveTab] = useState<NodeTab>(() => readTabFromURL());
   const [runningAction, setRunningAction] = useState<string | null>(null);
+  const [aiOverride, setAiOverride] = useState<{ nodeId: string; presence: NodeAIPresence } | null>(null);
 
   useEffect(() => {
     setActiveTab(readTabFromURL());
   }, [node.id]);
+
+  useEffect(() => {
+    if (topo.ai_snapshot_ready) {
+      setAiOverride(null);
+    }
+  }, [node.id, topo.ai_snapshot_ready, topo.has_ai_services, topo.ai_service_count]);
+
+  // 当拓扑尚未携带 AI 快照（例如 Master 刚启动）或节点重新上线时，轻量探测一次节点 AI 状态。
+  useEffect(() => {
+    if (node.status !== "online" || topo.ai_snapshot_ready) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}/ai`);
+        if (!res.ok || cancelled) return;
+        const detail: AINodeDetailResponse = await res.json();
+        if (cancelled) return;
+        setAiOverride({
+          nodeId: node.id,
+          presence: {
+            hasAI: detailHasAIServices(detail),
+            serviceCount: detail.services?.length ?? 0,
+          },
+        });
+      } catch {
+        // ignore transient errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [node.id, node.status, topo.ai_snapshot_ready]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -142,7 +178,15 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
     (node.last_heartbeat?.storage_partitions ?? node.host.storage_partitions)?.length ?? 0;
   const systemdServiceCount = topo.systemd_service_count ?? 0;
   const kernelAlertCount = topo.kernel_alerts?.length ?? 0;
-  const effectiveTab = role !== "admin" && (activeTab === "terminal" || activeTab === "files") ? "topology" : activeTab;
+  const currentOverride = aiOverride?.nodeId === node.id ? aiOverride.presence : null;
+  const { hasAI: hasAIServices, serviceCount: aiServiceCount } = resolveNodeAIPresence(topo, currentOverride);
+  const aiKnown = Boolean(topo.ai_snapshot_ready) || currentOverride !== null || node.status !== "online";
+  const effectiveTab = resolveEffectiveNodeTab({
+    activeTab,
+    role,
+    hasAIServices,
+    aiKnown,
+  });
 
   return (
     <div className="space-y-4">
@@ -219,12 +263,15 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             label="硬件拓扑"
             onClick={() => switchTab("topology")}
           />
-          <TabButton
-            active={effectiveTab === "ai"}
-            icon={<Sparkles className="h-3.5 w-3.5" />}
-            label="AI 服务"
-            onClick={() => switchTab("ai")}
-          />
+          {hasAIServices && (
+            <TabButton
+              active={effectiveTab === "ai"}
+              icon={<Sparkles className="h-3.5 w-3.5" />}
+              label="AI 服务"
+              badge={aiServiceCount > 0 ? String(aiServiceCount) : undefined}
+              onClick={() => switchTab("ai")}
+            />
+          )}
           {role === "admin" && <>
           <TabButton
             active={effectiveTab === "terminal"}
@@ -309,7 +356,19 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
 
       {/* Active sub-view */}
       {effectiveTab === "ai" ? (
-        <AIServicesView nodes={[node]} nodeId={node.id} />
+        <AIServicesView
+          nodes={[node]}
+          nodeId={node.id}
+          onDetailChange={(detail) =>
+            setAiOverride({
+              nodeId: node.id,
+              presence: {
+                hasAI: detailHasAIServices(detail),
+                serviceCount: detail.services?.length ?? 0,
+              },
+            })
+          }
+        />
       ) : effectiveTab === "terminal" ? (
         <Suspense
           fallback={

@@ -1,0 +1,100 @@
+{
+  "version": "1.1",
+  "updated_at": "2026-12-09T15:45:00+08:00",
+  "entries": [
+    {
+      "id": "servers/dell/poweredge-r730",
+      "path": "servers/dell/poweredge-r730/blueprint.json",
+      "category": "servers",
+      "brand": "Dell",
+      "model": "PowerEdge R730",
+      "display_name": "Dell PowerEdge R730",
+      "form_factor": "2U",
+      "vendors": ["Dell Inc.", "Dell"],
+      "products": ["PowerEdge R730", "PowerEdge R730xd"],
+      "boards": ["0WCJNT", "0H21J3", "072T6D"]
+    },
+    {
+      "id": "servers/dell/poweredge-r740",
+      "path": "servers/dell/poweredge-r740/blueprint.json",
+      "category": "servers",
+      "brand": "Dell",
+      "model": "PowerEdge R740",
+      "display_name": "Dell PowerEdge R740",
+      "form_factor": "2U",
+      "vendors": ["Dell Inc.", "Dell"],
+      "products": ["PowerEdge R740", "PowerEdge R740xd"],
+      "boards": ["0DY2X0", "0JM3W2"]
+    },
+    {
+      "id": "servers/hpe/proliant-dl380-gen10",
+      "path": "servers/hpe/proliant-dl380-gen10/blueprint.json",
+      "category": "servers",
+      "brand": "HPE",
+      "model": "ProLiant DL380 Gen10",
+      "display_name": "HPE ProLiant DL380 Gen10",
+      "form_factor": "2U",
+      "vendors": ["HPE", "Hewlett Packard Enterprise"],
+      "products": ["ProLiant DL380 Gen10", "ProLiant DL380 Gen10 Plus"]
+    },
+    {
+      "id": "servers/enginetech/eg520-g30",
+      "path": "servers/enginetech/eg520-g30/blueprint.json",
+      "category": "servers",
+      "brand": "Enginetech",
+      "model": "EG520-G30",
+      "display_name": "Enginetech EG520-G30",
+      "form_factor": "2U",
+      "vendors": ["Enginetech"],
+      "products": ["EG520-G30"],
+      "boards": ["I3DEB-F2-N"]
+    },
+    {
+      "id": "servers/inspur/nf5280m5",
+      "path": "servers/inspur/nf5280m5/blueprint.json",
+      "category": "servers",
+      "brand": "Inspur",
+      "model": "NF5280M5",
+      "display_name": "Inspur NF5280M5",
+      "form_factor": "2U",
+      "vendors": ["Inspur"],
+      "products": ["NF5280M5"],
+      "boards": ["YZMB-01360-102"]
+    },
+    {
+      "id": "servers/inspur/nf5288m5",
+      "path": "servers/inspur/nf5288m5/blueprint.json",
+      "category": "servers",
+      "brand": "Inspur",
+      "model": "NF5288M5",
+      "display_name": "Inspur NF5288M5",
+      "form_factor": "2U",
+      "vendors": ["Inspur"],
+      "products": ["NF5288M5"]
+    },
+    {
+      "id": "servers/inspur/nf5468m6",
+      "path": "servers/inspur/nf5468m6/blueprint.json",
+      "category": "servers",
+      "brand": "Inspur",
+      "model": "NF5468M6",
+      "display_name": "Inspur NF5468M6",
+      "form_factor": "4U",
+      "vendors": ["Inspur"],
+      "products": ["NF5468M6"],
+      "boards": ["NF5468M6"]
+    },
+    {
+      "id": "servers/huakun/at3500-g3",
+      "path": "servers/huakun/at3500-g3/blueprint.json",
+      "category": "servers",
+      "brand": "HUAKUN",
+      "model": "HuaKun AT3500 G3",
+      "display_name": "HuaKun AT3500 G3",
+      "form_factor": "4U",
+      "vendors": ["HUAKUN", "HuaKun", "Huawei"],
+      "products": ["HuaKun AT3500 G3", "AT3500 G3", "Atlas 800 (Model 9000)"],
+      "boards": ["IT21SK4E"]
+    }
+  ]
+}

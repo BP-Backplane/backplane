@@ -53,6 +53,7 @@ func consoleRequiredRole(pattern string) consoleRole {
 		"GET /api/v1/nodes/{id}/ai", "GET /api/v1/ai/overview", "GET /api/v1/topology", "GET /api/v1/bmc",
 		"GET /api/v1/alerts/rules", "GET /api/v1/alerts/history", "GET /api/v1/webservices/overview",
 		"GET /api/v1/nodes/{id}/webservices-targets", "GET /api/v1/nodes/{id}/webservices-metrics", "GET /api/v1/nodes/{id}/perf-analysis",
+		"GET /api/v1/nodes/{id}/blueprint", "GET /api/v1/blueprints/catalog", "GET /api/v1/blueprints/item/{path...}",
 		"POST /api/v1/nodes/{id}/command":
 		return roleViewer
 	case "POST /api/v1/inspections", "PUT /api/v1/nodes/{id}/meta", "PUT /api/v1/nodes/{id}/topology/layout",

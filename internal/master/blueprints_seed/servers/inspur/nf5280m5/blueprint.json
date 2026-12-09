@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.1",
+  "id": "servers/inspur/nf5280m5",
+  "category": "servers",
+  "brand": "Inspur",
+  "model": "NF5280M5",
+  "display_name": "Inspur NF5280M5",
+  "subtitle": "2U 双路旗舰机架服务器 · YZMB-01360-102 主板（24 DIMM CPU0/1_C0D0.. / 12× 3.5\" 0-11 / 4×80mm 风扇 / OCP）",
+  "form_factor": "2U",
+  "match": {
+    "vendors": ["Inspur"],
+    "products": ["NF5280M5"],
+    "boards": ["YZMB-01360-102"]
+  },
+  "chassis": {
+    "width_mm": 447.0,
+    "height_mm": 87.0,
+    "depth_mm": 748.0,
+    "u_height": 2,
+    "accent_color": "#2563eb",
+    "handle_color": "#0ea5e9",
+    "bezel_style": "inspur-mesh",
+    "ear_label": "inspur NF5280M5",
+    "front_ear_left": { "has_vga": true, "label": "inspur NF5280M5" },
+    "front_ear_right": { "has_power_btn": true, "has_uid": true, "usb_count": 2, "label": "UID / PWR" }
+  },
+  "front_bays": {
+    "form_factor": "3.5",
+    "cols": 4,
+    "rows": 3,
+    "start_x_mm": -159,
+    "start_y_mm": -25,
+    "bay_w_mm": 100,
+    "bay_h_mm": 22,
+    "bay_d_mm": 146,
+    "gap_x_mm": 6,
+    "gap_y_mm": 4,
+    "z_mm": 298,
+    "latch_style": "inspur-cyan",
+    "bay_labels": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]
+  },
+  "fan_wall": {
+    "count": 4,
+    "diameter_mm": 78,
+    "depth_mm": 52,
+    "z_mm": 170,
+    "y_mm": -2,
+    "span_w_mm": 406,
+    "rows": 1,
+    "tab_color": "#0ea5e9",
+    "labels": ["FAN0", "FAN1", "FAN2", "FAN3"]
+  },
+  "motherboard": {
+    "width_mm": 416,
+    "depth_mm": 438,
+    "x_mm": 0,
+    "y_mm": -36,
+    "z_mm": -120,
+    "color": "#0b3b2e",
+    "board_silkscreen": "INSPUR YZMB-01360-102 · NF5280M5 DUAL XEON BOARD",
+    "cpus": [
+      { "id": "CPU0", "label": "CPU0 (Front-R)", "x_mm": 90, "y_mm": -33, "z_mm": 12, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 },
+      { "id": "CPU1", "label": "CPU1 (Rear-L)", "x_mm": -90, "y_mm": -33, "z_mm": 12, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 }
+    ],
+    "dimm_banks": [
+      {
+        "id": "CPU1_L", "cpu_index": 1, "x_mm": -166, "z_mm": 12, "slots": 6, "pitch_mm": 9.3, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU1_C5D1", "CPU1_C5D0", "CPU1_C4D1", "CPU1_C4D0", "CPU1_C3D1", "CPU1_C3D0"],
+        "latch_colors": ["#18181b", "#0ea5e9", "#18181b", "#0ea5e9", "#18181b", "#0ea5e9"]
+      },
+      {
+        "id": "CPU1_R", "cpu_index": 1, "x_mm": -16, "z_mm": 12, "slots": 6, "pitch_mm": 9.3, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU1_C2D0", "CPU1_C2D1", "CPU1_C1D0", "CPU1_C1D1", "CPU1_C0D0", "CPU1_C0D1"],
+        "latch_colors": ["#0ea5e9", "#18181b", "#0ea5e9", "#18181b", "#0ea5e9", "#18181b"]
+      },
+      {
+        "id": "CPU0_L", "cpu_index": 0, "x_mm": 16, "z_mm": 12, "slots": 6, "pitch_mm": 9.3, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU0_C5D1", "CPU0_C5D0", "CPU0_C4D1", "CPU0_C4D0", "CPU0_C3D1", "CPU0_C3D0"],
+        "latch_colors": ["#18181b", "#0ea5e9", "#18181b", "#0ea5e9", "#18181b", "#0ea5e9"]
+      },
+      {
+        "id": "CPU0_R", "cpu_index": 0, "x_mm": 166, "z_mm": 12, "slots": 6, "pitch_mm": 9.3, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU0_C2D0", "CPU0_C2D1", "CPU0_C1D0", "CPU0_C1D1", "CPU0_C0D0", "CPU0_C0D1"],
+        "latch_colors": ["#0ea5e9", "#18181b", "#0ea5e9", "#18181b", "#0ea5e9", "#18181b"]
+      }
+    ],
+    "pcie_switches": [],
+    "board_features": [
+      { "kind": "pch", "label": "Intel C620 PCH", "silkscreen": "C620 PCH", "x_mm": -125, "z_mm": 100, "width_mm": 42, "depth_mm": 42, "height_mm": 14 },
+      { "kind": "perc", "label": "Inspur NVMe / SAS Retimer", "silkscreen": "NVME0-3 CONNA", "x_mm": 45, "z_mm": 100, "width_mm": 88, "depth_mm": 38, "height_mm": 14 },
+      { "kind": "cmos", "label": "CR2032 CMOS Battery", "silkscreen": "BT1 3V", "x_mm": 172, "z_mm": -118, "width_mm": 22, "depth_mm": 22, "height_mm": 6 },
+      { "kind": "ocp", "label": "OCP Mezzanine (OCPC CONNA)", "silkscreen": "OCPC CONNA", "x_mm": 46, "z_mm": -294, "width_mm": 82, "depth_mm": 110, "height_mm": 16 }
+    ]
+  },
+  "pcie_risers": [
+    { "id": "riser1", "label": "Riser 1 (PCIE1_CPU0)", "silkscreen": "RISER 1", "side": "right", "x_mm": 132, "y_mm": 8, "z_mm": -266, "slots": 3, "slot_labels": ["PCIE1 (x16)", "PCIE2 (x8)", "PCIE3 (x8)"], "orientation": "horizontal", "width_mm": 118, "height_mm": 54, "depth_mm": 178 },
+    { "id": "riser2", "label": "Riser 2 (PCIE_CPU1)", "silkscreen": "RISER 2", "side": "center", "x_mm": 0, "y_mm": 8, "z_mm": -266, "slots": 3, "slot_labels": ["PCIE4 (x16)", "PCIE5 (x8)", "PCIE6 (x8)"], "orientation": "horizontal", "width_mm": 118, "height_mm": 54, "depth_mm": 178 },
+    { "id": "riser3", "label": "Riser 3 (Low-Profile)", "silkscreen": "RISER 3", "side": "left", "x_mm": -132, "y_mm": 14, "z_mm": -266, "slots": 2, "slot_labels": ["PCIE7 (x8)", "PCIE8 (x8)"], "orientation": "horizontal", "width_mm": 114, "height_mm": 38, "depth_mm": 168 }
+  ],
+  "rear_io": {
+    "psus": [
+      { "label": "PSU 0 (800W CRPS)", "silkscreen": "PSU0", "x_mm": -176, "y_mm": -16, "width_mm": 74, "height_mm": 40, "wattage": 800, "handle_color": "#0ea5e9" },
+      { "label": "PSU 1 (800W CRPS)", "silkscreen": "PSU1", "x_mm": -98, "y_mm": -16, "width_mm": 74, "height_mm": 40, "wattage": 800, "handle_color": "#0ea5e9" }
+    ],
+    "nic_ports": 4,
+    "nic_x_mm": 46,
+    "nic_y_mm": -24,
+    "nic_label": "OCPC 4x LAN",
+    "ocp_bay": { "x_mm": 46, "y_mm": -24, "width_mm": 82, "height_mm": 20, "label": "OCP" },
+    "idrac_or_bmc": { "x_mm": 146, "y_mm": -24, "label": "MLAN BMC" },
+    "vga": { "x_mm": 178, "y_mm": -24 },
+    "usb_count": 2
+  }
+}

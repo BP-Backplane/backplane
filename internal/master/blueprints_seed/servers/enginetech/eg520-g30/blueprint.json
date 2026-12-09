@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.1",
+  "id": "servers/enginetech/eg520-g30",
+  "category": "servers",
+  "brand": "Enginetech",
+  "model": "EG520-G30",
+  "display_name": "Enginetech EG520-G30",
+  "subtitle": "2U 双路 Xeon Ice Lake 服务器 · I3DEB-F2-N 主板（16 DIMM / 12× 3.5\" LFF / 2× M.2 / OCP 3.0）",
+  "form_factor": "2U",
+  "match": {
+    "vendors": ["Enginetech"],
+    "products": ["EG520-G30"],
+    "boards": ["I3DEB-F2-N"]
+  },
+  "chassis": {
+    "width_mm": 447.0,
+    "height_mm": 87.5,
+    "depth_mm": 760.0,
+    "u_height": 2,
+    "accent_color": "#10b981",
+    "handle_color": "#10b981",
+    "bezel_style": "slotted",
+    "ear_label": "ENGINETECH EG520-G30",
+    "front_ear_left": { "has_vga": true, "has_uid": true, "label": "EG520-G30" },
+    "front_ear_right": { "has_power_btn": true, "usb_count": 2, "label": "ENGINETECH" }
+  },
+  "front_bays": {
+    "form_factor": "3.5",
+    "cols": 4,
+    "rows": 3,
+    "start_x_mm": -159,
+    "start_y_mm": -25,
+    "bay_w_mm": 100,
+    "bay_h_mm": 22,
+    "bay_d_mm": 146,
+    "gap_x_mm": 6,
+    "gap_y_mm": 4,
+    "z_mm": 304,
+    "latch_style": "enginetech-emerald",
+    "bay_labels": ["HDD0", "HDD1", "HDD2", "HDD3", "HDD4", "HDD5", "HDD6", "HDD7", "HDD8", "HDD9", "HDD10", "HDD11"]
+  },
+  "fan_wall": {
+    "count": 4,
+    "diameter_mm": 76,
+    "depth_mm": 52,
+    "z_mm": 176,
+    "y_mm": -2,
+    "span_w_mm": 404,
+    "rows": 1,
+    "tab_color": "#10b981",
+    "labels": ["FAN1", "FAN2", "FAN3", "FAN4"]
+  },
+  "motherboard": {
+    "width_mm": 416,
+    "depth_mm": 445,
+    "x_mm": 0,
+    "y_mm": -36,
+    "z_mm": -125,
+    "color": "#0d352a",
+    "board_silkscreen": "ENGINETECH I3DEB-F2-N · DUAL LGA4189 SERVER BOARD",
+    "cpus": [
+      { "id": "CPU1", "label": "CPU1 (Socket 0)", "x_mm": -90, "y_mm": -33, "z_mm": 15, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 },
+      { "id": "CPU2", "label": "CPU2 (Socket 1)", "x_mm": 90, "y_mm": -33, "z_mm": 15, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 }
+    ],
+    "dimm_banks": [
+      {
+        "id": "CPU1_L", "cpu_index": 0, "x_mm": -164, "z_mm": 15, "slots": 4, "pitch_mm": 11, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU1_DIMM_A1", "CPU1_DIMM_B1", "CPU1_DIMM_C1", "CPU1_DIMM_D1"],
+        "latch_colors": ["#38bdf8", "#18181b", "#38bdf8", "#18181b"]
+      },
+      {
+        "id": "CPU1_R", "cpu_index": 0, "x_mm": -20, "z_mm": 15, "slots": 4, "pitch_mm": 11, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU1_DIMM_E1", "CPU1_DIMM_F1", "CPU1_DIMM_G1", "CPU1_DIMM_H1"],
+        "latch_colors": ["#18181b", "#38bdf8", "#18181b", "#38bdf8"]
+      },
+      {
+        "id": "CPU2_L", "cpu_index": 1, "x_mm": 20, "z_mm": 15, "slots": 4, "pitch_mm": 11, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU2_DIMM_A1", "CPU2_DIMM_B1", "CPU2_DIMM_C1", "CPU2_DIMM_D1"],
+        "latch_colors": ["#38bdf8", "#18181b", "#38bdf8", "#18181b"]
+      },
+      {
+        "id": "CPU2_R", "cpu_index": 1, "x_mm": 164, "z_mm": 15, "slots": 4, "pitch_mm": 11, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["CPU2_DIMM_E1", "CPU2_DIMM_F1", "CPU2_DIMM_G1", "CPU2_DIMM_H1"],
+        "latch_colors": ["#18181b", "#38bdf8", "#18181b", "#38bdf8"]
+      }
+    ],
+    "pcie_switches": [],
+    "board_features": [
+      { "kind": "pch", "label": "Intel C621A PCH", "silkscreen": "PCH C621A", "x_mm": 118, "z_mm": 98, "width_mm": 42, "depth_mm": 42, "height_mm": 14 },
+      { "kind": "m2", "label": "M.2 SLOT1 (2280 NVMe)", "silkscreen": "M.2_SLOT1", "x_mm": -145, "z_mm": -125, "width_mm": 24, "depth_mm": 82, "height_mm": 6 },
+      { "kind": "m2", "label": "M.2 SLOT2 (2280 NVMe)", "silkscreen": "M.2_SLOT2", "x_mm": -115, "z_mm": -125, "width_mm": 24, "depth_mm": 82, "height_mm": 6 },
+      { "kind": "cmos", "label": "CR2032 Battery", "silkscreen": "BAT1", "x_mm": 172, "z_mm": -110, "width_mm": 22, "depth_mm": 22, "height_mm": 6 },
+      { "kind": "ocp", "label": "OCP 3.0 NIC Bay", "silkscreen": "J_OCP3", "x_mm": 42, "z_mm": -302, "width_mm": 78, "depth_mm": 112, "height_mm": 16 }
+    ]
+  },
+  "pcie_risers": [
+    { "id": "riser1", "label": "CPU1 Riser (SLOT1-6)", "silkscreen": "RISER1 (CPU1)", "side": "right", "x_mm": 132, "y_mm": 8, "z_mm": -274, "slots": 3, "slot_labels": ["CPU1_SLOT1", "CPU1_SLOT2", "CPU1_SLOT4"], "orientation": "horizontal", "width_mm": 120, "height_mm": 54, "depth_mm": 182 },
+    { "id": "riser2", "label": "CPU2 Riser (SLOT1-5)", "silkscreen": "RISER2 (CPU2)", "side": "center", "x_mm": 0, "y_mm": 8, "z_mm": -274, "slots": 3, "slot_labels": ["CPU2_SLOT1", "CPU2_SLOT2", "CPU2_SLOT3"], "orientation": "horizontal", "width_mm": 120, "height_mm": 54, "depth_mm": 182 }
+  ],
+  "rear_io": {
+    "psus": [
+      { "label": "PSU 1 (800W CRPS)", "silkscreen": "PSU1", "x_mm": -176, "y_mm": -16, "width_mm": 74, "height_mm": 40, "wattage": 800, "handle_color": "#10b981" },
+      { "label": "PSU 2 (800W CRPS)", "silkscreen": "PSU2", "x_mm": -98, "y_mm": -16, "width_mm": 74, "height_mm": 40, "wattage": 800, "handle_color": "#10b981" }
+    ],
+    "nic_ports": 2,
+    "nic_x_mm": 44,
+    "nic_y_mm": -24,
+    "nic_label": "OCP 3.0 LAN",
+    "ocp_bay": { "x_mm": 44, "y_mm": -24, "width_mm": 78, "height_mm": 20, "label": "OCP 3.0" },
+    "idrac_or_bmc": { "x_mm": 144, "y_mm": -24, "label": "BMC" },
+    "vga": { "x_mm": 178, "y_mm": -24 },
+    "usb_count": 2
+  }
+}
