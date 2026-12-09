@@ -1,16 +1,45 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import { ArrowDown, ArrowUp, Cpu, HardDrive, Network, Server, Sparkles } from "lucide-react";
-import type { ClusterSummary, ModelInventoryItem, NodeRecord } from "../types/backplane";
+import {
+  ArrowDown,
+  ArrowUp,
+  Cpu,
+  HardDrive,
+  Network,
+  Pencil,
+  Server,
+  Sparkles,
+  StickyNote,
+  Tags,
+  Trash2,
+  X,
+} from "lucide-react";
+import type { ClusterSummary, NodeRecord } from "../types/backplane";
 import { computeNodeHeatScore, formatBytes, formatThroughput, formatUptime, heatToColor } from "../utils/thermal";
+import { CustomSelect } from "./CustomSelect";
+import { NodeDeleteConfirmModal, NodeMetaEditModal } from "./overview/NodeModals";
+import { ResourceGauge } from "./overview/ResourceGauge";
+import { InventoryTable } from "./overview/InventoryTable";
+
+const UNGROUPED = "__ungrouped__";
 
 interface ClusterOverviewProps {
   nodes: NodeRecord[];
   onSelectNode: (nodeId: string) => void;
+  /** 节点 meta 保存成功后回调（App 乐观更新本地列表 + 延迟重拉） */
+  onNodeMetaSaved?: (updated: NodeRecord) => void;
+  /** 节点删除成功后回调（App 从列表移除 + 重置 selectedNodeId） */
+  onNodeDeleted?: (nodeId: string) => void;
 }
 
-export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
+export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDeleted }: ClusterOverviewProps) {
   const [summary, setSummary] = useState<ClusterSummary | null>(null);
+  // == 分组 / 标签筛选状态（与现有状态筛选、搜索关键词 AND 协同）==
+  const [groupFilter, setGroupFilter] = useState<string>(""); // "" 全部；__ungrouped__ 未分组；其余为具体分组名
+  const [tagFilters, setTagFilters] = useState<Set<string>>(() => new Set());
+  // == 节点 meta 编辑 / 删除确认弹窗目标 ==
+  const [metaEditNode, setMetaEditNode] = useState<NodeRecord | null>(null);
+  const [deleteConfirmNode, setDeleteConfirmNode] = useState<NodeRecord | null>(null);
 
   const fetchSummary = useCallback(async () => {
     try {
@@ -95,6 +124,61 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
   const totalSockets = cpuModels.reduce((s, x) => s + x.count, 0);
   const totalGPUs = gpuModels.reduce((s, x) => s + x.count, 0);
 
+  // == 分组选项与全部标签（去重排序）==
+  const allGroups = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          nodes.map((n) => n.meta?.group).filter((g): g is string => Boolean(g && g.trim()))
+        )
+      ).sort((a, b) => a.localeCompare(b)),
+    [nodes]
+  );
+  const allTags = useMemo(
+    () =>
+      Array.from(new Set(nodes.flatMap((n) => n.meta?.tags ?? [])))
+        .filter((t) => t && t.trim())
+        .sort((a, b) => a.localeCompare(b),),
+    [nodes]
+  );
+
+  // == 筛选：分组 AND 标签（需全部命中） AND 现有搜索；无任何 meta 筛选条件时按原顺序 ==
+  const hasMetaFilters = Boolean(groupFilter) || tagFilters.size > 0;
+  const filteredNodes = useMemo(() => {
+    if (!hasMetaFilters) return nodes;
+    return nodes.filter((n) => {
+      if (groupFilter) {
+        const g = n.meta?.group?.trim() ?? "";
+        if (groupFilter === UNGROUPED) {
+          if (g) return false;
+        } else if (g !== groupFilter) {
+          return false;
+        }
+      }
+      if (tagFilters.size > 0) {
+        const tags = new Set(n.meta?.tags ?? []);
+        for (const t of tagFilters) {
+          if (!tags.has(t)) return false;
+        }
+      }
+      return true;
+    });
+  }, [nodes, groupFilter, tagFilters, hasMetaFilters]);
+
+  const clearMetaFilters = useCallback(() => {
+    setGroupFilter("");
+    setTagFilters(new Set());
+  }, []);
+
+  const toggleTagFilter = useCallback((tag: string) => {
+    setTagFilters((prev) => {
+      const next = new Set(prev);
+      if (next.has(tag)) next.delete(tag);
+      else next.add(tag);
+      return next;
+    });
+  }, []);
+
   return (
     <div className="space-y-6">
       {/* Resource Gauges + Network Throughput */}
@@ -174,12 +258,68 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
       {/* Node grid */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          <span>节点明细 ({nodes.length})</span>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            节点明细 ({filteredNodes.length}{hasMetaFilters ? ` / ${nodes.length}` : ""})
+          </span>
+
+          {/* 分组 / 标签筛选栏 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <CustomSelect
+              value={groupFilter}
+              onChange={(v: string) => setGroupFilter(v)}
+              ariaLabel="按分组筛选节点"
+              className="w-40"
+              options={[
+                { value: "", label: "全部分组" },
+                { value: UNGROUPED, label: "未分组" },
+                ...allGroups.map((g) => ({ value: g, label: `分组：${g}` })),
+              ]}
+            />
+            {allTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Tags className="h-3.5 w-3.5 text-zinc-500" />
+                {allTags.map((tag) => {
+                  const active = tagFilters.has(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => toggleTagFilter(tag)}
+                      className={clsx(
+                        "bp-btn rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                        active
+                          ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {hasMetaFilters && (
+              <button
+                type="button"
+                onClick={clearMetaFilters}
+                className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
+              >
+                <X className="h-3 w-3" />
+                <span>清筛选</span>
+              </button>
+            )}
+          </div>
         </div>
 
+        {filteredNodes.length === 0 && nodes.length > 0 && (
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-8 text-center text-xs text-zinc-500">
+            当前筛选条件下无匹配节点
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {nodes.map((node) => {
+          {filteredNodes.map((node) => {
             const isOnline = node.status === "online";
             const memTotal = node.host.mem_total_bytes || 1;
             const memUsed = node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes ?? 0;
@@ -201,14 +341,24 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
             const dmiName = [node.host.dmi?.sys_vendor, node.host.dmi?.product_name]
               .filter(Boolean)
               .join(" ");
+            const nodeMeta = node.meta;
+            const nodeTags = nodeTagsList(node);
+            const hasNotes = Boolean(nodeMeta?.notes?.trim());
 
             return (
-              <button
+              <div
                 key={node.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectNode(node.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectNode(node.id);
+                  }
+                }}
                 className={clsx(
-                  "bp-btn group relative flex flex-col justify-between rounded-xl border bg-zinc-900/70 p-4 text-left",
+                  "bp-btn group relative flex cursor-pointer flex-col justify-between rounded-xl border bg-zinc-900/70 p-4 text-left",
                   "border-zinc-800/90 hover:border-zinc-600/80 hover:bg-zinc-900"
                 )}
               >
@@ -222,7 +372,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                           style={{ backgroundColor: isOnline ? "#10b981" : "#ef4444" }}
                         />
                         <span className="truncate text-sm font-semibold text-zinc-100">
-                          {node.host.hostname || node.id}
+                          {nodeMeta?.alias?.trim() ? `${nodeMeta.alias.trim()} (${node.host.hostname || node.id})` : node.host.hostname || node.id}
                         </span>
                         <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
                           {node.host.arch}
@@ -232,7 +382,32 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                             PVE
                           </span>
                         )}
+                        {nodeMeta?.group?.trim() && (
+                          <span
+                            className="shrink-0 truncate rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                            title={`分组：${nodeMeta.group.trim()}`}
+                          >
+                            {nodeMeta.group.trim()}
+                          </span>
+                        )}
+                        {hasNotes && (
+                          <span className="shrink-0" title={`备注：${nodeMeta?.notes}`}>
+                            <StickyNote className="h-3 w-3 text-amber-400" />
+                          </span>
+                        )}
                       </div>
+                      {nodeTags.length > 0 && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {nodeTags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-full border border-zinc-700/80 bg-zinc-800/70 px-1.5 py-px text-[10px] text-zinc-300"
+                            >
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <p className="mt-1 truncate text-xs text-zinc-400">
                         {dmiName || node.host.os_pretty || node.host.os}
                       </p>
@@ -419,154 +594,79 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                   <span className="truncate text-zinc-500" title={node.host.cpu_model || undefined}>
                     {node.host.cpu_model || node.host.os_pretty || node.host.os}
                   </span>
-                  <span className="flex shrink-0 items-center gap-1 tabular-nums text-zinc-500 group-hover:text-zinc-300">
-                    <span
-                      className="inline-block h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: heatColor }}
-                    />
-                    运行 {formatUptime(node.last_heartbeat?.uptime_sec ?? node.host.uptime_sec)}
+                  <span className="flex shrink-0 items-center gap-2">
+                    {/* meta 编辑入口：阻止冒泡，不触发节点选中 */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMetaEditNode(node);
+                      }}
+                      title="编辑分组 / 标签 / 备注"
+                      className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      <span>编辑</span>
+                    </button>
+                    {/* 仅离线节点可删除；在线节点隐藏删除按钮 */}
+                    {!isOnline && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteConfirmNode(node);
+                        }}
+                        title="删除离线节点"
+                        className="bp-btn inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>删除</span>
+                      </button>
+                    )}
+                    <span className="flex items-center gap-1 tabular-nums text-zinc-500 group-hover:text-zinc-300">
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: heatColor }}
+                      />
+                      运行 {formatUptime(node.last_heartbeat?.uptime_sec ?? node.host.uptime_sec)}
+                    </span>
                   </span>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>
       </div>
-    </div>
-  );
-}
 
-function ResourceGauge({
-  title,
-  percent,
-  subtitle,
-}: {
-  title: string;
-  percent: number;
-  subtitle: string;
-}) {
-  const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
-  const r = 68;
-  const cx = 90;
-  const cy = 86;
-  const circumference = Math.PI * r;
-  const dashOffset = circumference * (1 - clamped / 100);
-  const strokeColor = clamped >= 90 ? "#ef4444" : clamped >= 75 ? "#f59e0b" : "#0284c7";
-
-  return (
-    <div className="flex flex-col items-center justify-center py-1">
-      <div className="mb-1 text-sm font-semibold text-zinc-200">{title}</div>
-      <div className="relative flex flex-col items-center">
-        <svg viewBox="0 0 180 100" className="h-28 w-48 overflow-visible" aria-label={`${title} ${clamped.toFixed(0)}%`}>
-          {/* Track */}
-          <path
-            d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
-            fill="none"
-            stroke="#27272a"
-            strokeWidth={13}
-            strokeLinecap="butt"
-          />
-          {/* Value arc */}
-          <path
-            d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
-            fill="none"
-            stroke={strokeColor}
-            strokeWidth={13}
-            strokeLinecap="butt"
-            strokeDasharray={circumference}
-            strokeDashoffset={dashOffset}
-            className="transition-[stroke-dashoffset,stroke] duration-500 ease-out"
-          />
-          <text
-            x={cx}
-            y={cy - 10}
-            textAnchor="middle"
-            className="fill-zinc-100 text-2xl font-semibold tabular-nums"
-          >
-            {clamped >= 10 || clamped === 0 ? `${Math.round(clamped)}%` : `${clamped.toFixed(1)}%`}
-          </text>
-        </svg>
-      </div>
-      <div className="mt-1 text-center text-xs text-zinc-400 tabular-nums">{subtitle}</div>
-    </div>
-  );
-}
-
-function InventoryTable({
-  title,
-  icon,
-  totalLabel,
-  items,
-  countLabel,
-  emptyText,
-  showVendor,
-  showCores,
-  accentClass,
-}: {
-  title: string;
-  icon: React.ReactNode;
-  totalLabel: string;
-  items: ModelInventoryItem[];
-  countLabel: string;
-  emptyText: string;
-  showVendor?: boolean;
-  showCores?: boolean;
-  accentClass: string;
-}) {
-  const maxCount = items.reduce((m, it) => Math.max(m, it.count), 1);
-
-  return (
-    <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
-      <div className="mb-3 flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2.5">
-        <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-          {icon}
-          <span>{title}</span>
-        </div>
-        <span className="text-xs font-medium tabular-nums text-zinc-400">{totalLabel}</span>
-      </div>
-
-      {items.length === 0 ? (
-        <div className="py-6 text-center text-xs text-zinc-500">{emptyText}</div>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-zinc-800/70 text-[11px] font-medium text-zinc-500">
-                <th className="pb-2 pr-3">型号</th>
-                {showVendor && <th className="pb-2 pr-3">厂商</th>}
-                <th className="pb-2 pr-3 text-right">节点</th>
-                {showCores && <th className="pb-2 pr-3 text-right">核心</th>}
-                <th className="pb-2 text-right">数量</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-800/50">
-              {items.map((item) => {
-                const barPct = Math.max(6, Math.round((item.count / maxCount) * 100));
-                return (
-                  <tr key={item.model} className="hover:bg-zinc-800/30">
-                    <td className="py-2 pr-3">
-                      <div className="font-medium text-zinc-200">{item.model}</div>
-                      <div className="mt-1 h-1 w-full max-w-[180px] overflow-hidden rounded-full bg-zinc-800">
-                        <div className={clsx("h-full rounded-full", accentClass)} style={{ width: `${barPct}%` }} />
-                      </div>
-                    </td>
-                    {showVendor && (
-                      <td className="py-2 pr-3 uppercase text-zinc-400">{item.vendor || "-"}</td>
-                    )}
-                    <td className="py-2 pr-3 text-right tabular-nums text-zinc-300">{item.nodes}</td>
-                    {showCores && (
-                      <td className="py-2 pr-3 text-right tabular-nums text-zinc-300">{item.cores ?? 0}</td>
-                    )}
-                    <td className="py-2 text-right font-semibold tabular-nums text-zinc-100">
-                      {item.count > 0 ? `${item.count} ${countLabel}` : "待上报"}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+      {/* 节点 meta 编辑弹窗 */}
+      {metaEditNode && (
+        <NodeMetaEditModal
+          node={metaEditNode}
+          knownGroups={allGroups}
+          onClose={() => setMetaEditNode(null)}
+          onSaved={(updated) => {
+            onNodeMetaSaved?.(updated);
+            setMetaEditNode(null);
+          }}
+        />
       )}
-    </section>
+
+      {/* 离线节点删除二次确认弹窗 */}
+      {deleteConfirmNode && (
+        <NodeDeleteConfirmModal
+          node={deleteConfirmNode}
+          onClose={() => setDeleteConfirmNode(null)}
+          onDeleted={(id) => {
+            onNodeDeleted?.(id);
+            setDeleteConfirmNode(null);
+          }}
+        />
+      )}
+    </div>
   );
+}
+
+
+function nodeTagsList(node: NodeRecord): string[] {
+  return node.meta?.tags ?? [];
 }

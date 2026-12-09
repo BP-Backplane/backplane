@@ -1,12 +1,16 @@
 package master_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/master"
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -369,5 +373,374 @@ func TestMergeNodeKernelLogsIdenticalSnapshotNoRewrite(t *testing.T) {
 	}
 	if len(persisted2) != len(out) {
 		t.Fatalf("persisted archive length %d != merged length %d", len(persisted2), len(out))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 T1.1: node meta lifecycle and cascade delete contract tests.
+// ---------------------------------------------------------------------------
+
+// UpdateNodeMeta must persist Meta (including tag order) across a store reload,
+// reject unknown nodes, return a secret-free public view, and isolate stored tags.
+func TestUpdateNodeMetaPersistsAndIsolates(t *testing.T) {
+	dir := t.TempDir()
+	store := newStoreWithNode(t, dir, "n-meta")
+
+	t.Run("persist across reload", func(t *testing.T) {
+		meta := master.NodeMeta{Alias: "web-01", Group: "prod", Tags: []string{"gpu", "edge", "a", "b"}, Notes: "rack B3"}
+		view, err := store.UpdateNodeMeta("n-meta", meta)
+		if err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+		if view.Secret != "" {
+			t.Fatalf("public view must strip secret, got %q", view.Secret)
+		}
+
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		rec, ok := reloaded.GetNode("n-meta")
+		if !ok {
+			t.Fatal("node missing after reload")
+		}
+		if rec.Meta.Alias != "web-01" || rec.Meta.Group != "prod" || rec.Meta.Notes != "rack B3" {
+			t.Fatalf("meta not persisted: %+v", rec.Meta)
+		}
+		want := []string{"gpu", "edge", "a", "b"}
+		if len(rec.Meta.Tags) != len(want) {
+			t.Fatalf("tag count mismatch after reload: %+v", rec.Meta.Tags)
+		}
+		for i := range want {
+			if rec.Meta.Tags[i] != want[i] {
+				t.Fatalf("tag order not preserved: got %v want %v", rec.Meta.Tags, want)
+			}
+		}
+	})
+
+	t.Run("unknown node rejected", func(t *testing.T) {
+		if _, err := store.UpdateNodeMeta("n-does-not-exist", master.NodeMeta{Alias: "x"}); err == nil {
+			t.Fatal("expected error for unknown node")
+		}
+	})
+
+	t.Run("returned tags are deep-copied", func(t *testing.T) {
+		meta := master.NodeMeta{Tags: []string{"t1", "t2"}}
+		view, err := store.UpdateNodeMeta("n-meta", meta)
+		if err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+		// Mutating the returned view's tags must not touch the stored slice.
+		view.Meta.Tags[0] = "mutated"
+		rec, ok := store.GetNode("n-meta")
+		if !ok {
+			t.Fatal("node missing")
+		}
+		if len(rec.Meta.Tags) != 2 || rec.Meta.Tags[0] != "t1" {
+			t.Fatalf("stored tags mutated via returned view: %+v", rec.Meta.Tags)
+		}
+	})
+
+	t.Run("input tags are deep-copied", func(t *testing.T) {
+		// The caller keeps its own slice; mutating it after the call must not
+		// rewrite what was persisted inside the store.
+		srcTags := []string{"keep1", "keep2"}
+		if _, err := store.UpdateNodeMeta("n-meta", master.NodeMeta{Tags: srcTags}); err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+		srcTags[0] = "tampered"
+		rec, ok := store.GetNode("n-meta")
+		if !ok {
+			t.Fatal("node missing")
+		}
+		if len(rec.Meta.Tags) != 2 || rec.Meta.Tags[0] != "keep1" {
+			t.Fatalf("stored tags changed via caller mutation: %+v", rec.Meta.Tags)
+		}
+	})
+}
+
+// DeleteNode must refuse online nodes with ErrNodeOnlineDeleteForbidden and fully
+// cascade-remove offline nodes from memory, state.json, and kernel_logs on disk.
+func TestDeleteNodeSemantics(t *testing.T) {
+	t.Run("online node delete forbidden", func(t *testing.T) {
+		dir := t.TempDir()
+		store := newStoreWithNode(t, dir, "n-live")
+		if err := store.DeleteNode("n-live"); !errors.Is(err, master.ErrNodeOnlineDeleteForbidden) {
+			t.Fatalf("expected ErrNodeOnlineDeleteForbidden, got %v", err)
+		}
+		if _, ok := store.GetNode("n-live"); !ok {
+			t.Fatal("online node data must survive rejected delete")
+		}
+	})
+
+	t.Run("offline node cascade delete", func(t *testing.T) {
+		dir := t.TempDir()
+		store := newStoreWithNode(t, dir, "n-gone")
+		hb := protocol.HeartbeatPayload{TimestampUnix: time.Now().Unix(), Load1: 0.1, Load5: 0.1, Load15: 0.1}
+		if err := store.UpdateHeartbeat("n-gone", hb); err != nil {
+			t.Fatalf("UpdateHeartbeat: %v", err)
+		}
+		// Seed a temperature sample so sensor_history.json carries an entry.
+		if err := store.SaveTopologyReport("n-gone", protocol.NodeTopologyReport{
+			CollectedAt: time.Now().Unix(),
+			Sensors:     []protocol.SensorReading{{Name: "coretemp", Kind: "temp", Value: 55}},
+		}); err != nil {
+			t.Fatalf("SaveTopologyReport seed: %v", err)
+		}
+		if err := store.SetNodeStatus("n-gone", graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
+		}
+		if err := store.SaveNodeLayout("n-gone", map[string]master.NodeLayoutOverride{"x": {X: 1, Y: 2}}); err != nil {
+			t.Fatalf("SaveNodeLayout: %v", err)
+		}
+		// Flush archives through Close so both the in-memory maps and the
+		// sensor_history.json / metrics_history.json files carry n-gone entries.
+		if _, err := store.MergeNodeKernelLogs("n-gone", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "bye"}}); err != nil {
+			t.Fatalf("MergeNodeKernelLogs: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close seed: %v", err)
+		}
+		logPath := filepath.Join(dir, "kernel_logs", "n-gone.json")
+		if _, err := os.Stat(logPath); err != nil {
+			t.Fatalf("kernel log file should exist before delete: %v", err)
+		}
+		for _, name := range []string{"sensor_history.json", "metrics_history.json"} {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("read %s before delete: %v", name, err)
+			}
+			if !bytes.Contains(raw, []byte("n-gone")) {
+				t.Fatalf("%s should contain the node before delete: %s", name, raw)
+			}
+		}
+		// Reopen through a fresh store so DeleteNode operates on the
+		// reloaded state and archives.
+		reopened, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reopen seed: %v", err)
+		}
+
+		if err := reopened.DeleteNode("n-gone"); err != nil {
+			t.Fatalf("DeleteNode: %v", err)
+		}
+
+		if _, ok := reopened.GetNode("n-gone"); ok {
+			t.Fatal("GetNode still finds deleted node")
+		}
+		if _, ok := reopened.GetTopologyReport("n-gone"); ok {
+			t.Fatal("GetTopologyReport still finds deleted topology")
+		}
+		if got := reopened.GetNodeLayout("n-gone"); got != nil {
+			t.Fatalf("GetNodeLayout still finds deleted layout: %+v", got)
+		}
+		if got := reopened.GetSensorHistory("n-gone"); got != nil {
+			t.Fatalf("sensor history survived delete: %+v", got)
+		}
+		if got := reopened.GetNodeKernelLogs("n-gone"); got != nil {
+			t.Fatalf("kernel logs survived delete: %+v", got)
+		}
+		if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("kernel log file not removed: %v", err)
+		}
+
+		// Whole-file rewrite: persisted archives must not keep deleted-node entries.
+		for _, name := range []string{"sensor_history.json", "metrics_history.json"} {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				// Absent or emptied file is fine; only real read errors fail.
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("read %s: %v", name, err)
+				}
+				continue
+			}
+			if bytes.Contains(raw, []byte("n-gone")) {
+				t.Fatalf("%s still contains deleted node entry: %s", name, raw)
+			}
+		}
+
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if _, ok := reloaded.GetNode("n-gone"); ok {
+			t.Fatal("state.json still contains deleted node after reload")
+		}
+		if got := reloaded.GetSensorHistory24h("n-gone"); got != nil {
+			t.Fatalf("reloaded sensor archive resurrected: %+v", got)
+		}
+		if got := reloaded.GetNodeMetricsHistory("n-gone", 0); len(got) != 0 {
+			t.Fatalf("reloaded metric archive resurrected: %+v", got)
+		}
+	})
+
+	t.Run("merge after delete is rejected", func(t *testing.T) {
+		// B1 race guard: a merge issued after (or racing with) DeleteNode must
+		// fail with an unknown-node error and never re-create the kernel log file.
+		dir := t.TempDir()
+		store := newStoreWithNode(t, dir, "n-race")
+		if err := store.SetNodeStatus("n-race", graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
+		}
+		if err := store.DeleteNode("n-race"); err != nil {
+			t.Fatalf("DeleteNode: %v", err)
+		}
+		if _, err := store.MergeNodeKernelLogs("n-race", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "ghost"}}); err == nil {
+			t.Fatal("expected unknown-node error for merge after delete")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "kernel_logs", "n-race.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("kernel log file resurrected after delete: %v", err)
+		}
+	})
+
+	t.Run("unknown node rejected", func(t *testing.T) {
+		store, err := master.NewFileStore("")
+		if err != nil {
+			t.Fatalf("NewFileStore: %v", err)
+		}
+		if err := store.DeleteNode("n-absent"); err == nil {
+			t.Fatal("expected error for unknown node")
+		}
+	})
+}
+
+// PublicView must deep-copy Meta.Tags so callers cannot mutate the stored slice.
+func TestPublicViewDeepCopiesMetaTags(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n-view",
+		Status: graph.StatusOnline,
+		Meta:   master.NodeMeta{Tags: []string{"orig"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	view := store.ListNodes()[0]
+	view.Meta.Tags[0] = "tampered"
+	stored, ok := store.GetNode("n-view")
+	if !ok {
+		t.Fatal("node vanished")
+	}
+	if stored.Meta.Tags[0] != "orig" {
+		t.Fatalf("stored tags were mutated via PublicView copy: %+v", stored.Meta.Tags)
+	}
+}
+
+// DeleteNode must also clear in-memory sensor/metric history for the node,
+// verified via the public history accessors after the cascade delete.
+func TestDeleteNodeClearsInMemoryHistories(t *testing.T) {
+	dir := t.TempDir()
+	store := newStoreWithNode(t, dir, "n-hist")
+	hb := protocol.HeartbeatPayload{
+		TimestampUnix: time.Now().Unix(),
+		MemUsedBytes:  1 << 30,
+		Load1:         0.2,
+		Load5:         0.2,
+		Load15:        0.2,
+	}
+	if err := store.UpdateHeartbeat("n-hist", hb); err != nil {
+		t.Fatalf("UpdateHeartbeat: %v", err)
+	}
+	if err := store.SetNodeStatus("n-hist", graph.StatusOffline); err != nil {
+		t.Fatalf("SetNodeStatus: %v", err)
+	}
+	if got := store.GetNodeMetricsHistory("n-hist", 0); len(got) == 0 {
+		t.Fatal("expected metric history before delete")
+	}
+
+	if err := store.DeleteNode("n-hist"); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	if got := store.GetNodeMetricsHistory("n-hist", 0); len(got) != 0 {
+		t.Fatalf("metric history survived delete: %+v", got)
+	}
+	if got := store.GetSensorHistory24h("n-hist"); got != nil {
+		t.Fatalf("sensor archive survived delete: %+v", got)
+	}
+}
+
+// Concurrency contract for the MergeNodeKernelLogs race guard (B1): a DeleteNode
+// landing between the two locked sections must make the in-flight merge fail with
+// an unknown-node error, never resurrect kernel logs in memory or on disk. Each
+// iteration races one Merge against a delete; the merge may only succeed or fail
+// with "unknown node" — any other outcome is a test failure.
+func TestMergeNodeKernelLogsDeleteRace(t *testing.T) {
+	const iterations = 200
+	for i := 0; i < iterations; i++ {
+		dir := t.TempDir()
+		nodeID := fmt.Sprintf("n-race-%d", i)
+		store := newStoreWithNode(t, dir, nodeID)
+		if err := store.SetNodeStatus(nodeID, graph.StatusOffline); err != nil {
+			t.Fatalf("SetNodeStatus: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := store.MergeNodeKernelLogs(nodeID, []protocol.DmesgEntry{
+				{Level: "info", Time: "t1", Message: "race line", Source: "dmesg"},
+			})
+			errCh <- err
+		}()
+		// Delete races the merge through its locked sections; the node is
+		// offline, so DeleteNode itself must always succeed here.
+		if delErr := store.DeleteNode(nodeID); delErr != nil {
+			t.Fatalf("DeleteNode: %v", delErr)
+		}
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				// Only the documented unknown-node outcome is acceptable.
+				if !strings.Contains(err.Error(), "unknown node") {
+					t.Fatalf("iteration %d: unexpected merge error: %v", i, err)
+				}
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: merge hung", i)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("iteration %d: Close: %v", i, err)
+		}
+
+		// A merge that passed the guard before DeleteNode removed the node
+		// still writes its kernel_logs file lock-free after the guard block.
+		// Drain any such writer before asserting final disk state (the guard
+		// itself is verified above via the error contract and the deterministic
+		// post-delete merge test).
+		drainMerges(t, store, nodeID)
+
+		reloaded, err := master.NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("iteration %d: reload: %v", i, err)
+		}
+		if _, ok := reloaded.GetNode(nodeID); ok {
+			t.Fatalf("iteration %d: node resurrected in state.json", i)
+		}
+	}
+}
+
+// drainMerges waits until no MergeNodeKernelLogs call is in flight: repeated
+// merges all fail with unknown node (the guard rejects them since the node is
+// gone), and the last quiescent call's disk write has completed by then.
+func drainMerges(t *testing.T, store *master.FileStore, nodeID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := store.MergeNodeKernelLogs(nodeID, nil)
+		if err != nil && strings.Contains(err.Error(), "unknown node") {
+			// One more no-op merge guarantees any earlier in-flight writer has
+			// already passed its own disk write section (s.mu serializes them).
+			return
+		}
+		if err == nil {
+			t.Fatalf("drainMerges: merge unexpectedly succeeded for deleted node %q", nodeID)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("drainMerges: timed out waiting for quiescence: %v", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

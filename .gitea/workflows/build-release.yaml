@@ -38,6 +38,11 @@ jobs:
 
       - name: Setup Go
         uses: actions/setup-go@v5
+        env:
+          http_proxy: http://100.68.147.94:10000
+          https_proxy: http://100.68.147.94:10000
+          HTTP_PROXY: http://100.68.147.94:10000
+          HTTPS_PROXY: http://100.68.147.94:10000
         with:
           go-version-file: go.mod
           cache: true
@@ -53,6 +58,11 @@ jobs:
           pnpm build
 
       - name: Run Go vet and unit tests
+        env:
+          http_proxy: http://100.68.147.94:10000
+          https_proxy: http://100.68.147.94:10000
+          HTTP_PROXY: http://100.68.147.94:10000
+          HTTPS_PROXY: http://100.68.147.94:10000
         run: |
           go vet ./...
           if command -v gcc >/dev/null 2>&1; then
@@ -62,6 +72,11 @@ jobs:
           fi
 
       - name: Build cross-platform release binaries
+        env:
+          http_proxy: http://100.68.147.94:10000
+          https_proxy: http://100.68.147.94:10000
+          HTTP_PROXY: http://100.68.147.94:10000
+          HTTPS_PROXY: http://100.68.147.94:10000
         run: |
           set -euo pipefail
           rm -rf dist

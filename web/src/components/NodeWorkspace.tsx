@@ -1,6 +1,23 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Disc3, FolderOpen, Lightbulb, Loader2, Package, RefreshCw, ScrollText, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
+import {
+  Activity,
+  ArrowLeft,
+  Boxes,
+  Cpu,
+  Disc3,
+  FolderOpen,
+  Lightbulb,
+  Loader2,
+  Network,
+  Package,
+  RefreshCw,
+  ScrollText,
+  ServerCog,
+  Sparkles,
+  Terminal,
+  Thermometer,
+} from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
@@ -10,14 +27,31 @@ import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
 import { NodeFilesView } from "./NodeFilesView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
+import { NodeNetworkView } from "./NodeNetworkView";
+import { NodePerfAnalysisView } from "./NodePerfAnalysisView";
+import { NodeRuntimeView } from "./NodeRuntimeView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
+import { NodeWebServicesView } from "./NodeWebServicesView";
 
 const LazyNodeTerminalView = lazy(() =>
   import("./NodeTerminalView").then((m) => ({ default: m.NodeTerminalView }))
 );
 
-export type NodeTab = "topology" | "ai" | "terminal" | "files" | "sensors" | "disks" | "services" | "kernel" | "pkg";
+export type NodeTab =
+  | "topology"
+  | "ai"
+  | "terminal"
+  | "files"
+  | "sensors"
+  | "disks"
+  | "services"
+  | "webservices"
+  | "perf"
+  | "kernel"
+  | "network"
+  | "runtime"
+  | "pkg";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -34,7 +68,19 @@ function readTabFromURL(): NodeTab {
   if (t === "pkg" || t === "apt") {
     return "pkg";
   }
-  if (t === "ai" || t === "terminal" || t === "files" || t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
+  if (
+    t === "ai" ||
+    t === "terminal" ||
+    t === "files" ||
+    t === "sensors" ||
+    t === "services" ||
+    t === "webservices" ||
+    t === "perf" ||
+    t === "kernel" ||
+    t === "network" ||
+    t === "runtime" ||
+    t === "topology"
+  ) {
     return t;
   }
   return "topology";
@@ -217,12 +263,36 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             onClick={() => switchTab("services")}
           />
           <TabButton
+            active={effectiveTab === "webservices"}
+            icon={<Activity className="h-3.5 w-3.5" />}
+            label="Web 服务"
+            onClick={() => switchTab("webservices")}
+          />
+          <TabButton
+            active={effectiveTab === "perf"}
+            icon={<Cpu className="h-3.5 w-3.5" />}
+            label="性能分析"
+            onClick={() => switchTab("perf")}
+          />
+          <TabButton
             active={effectiveTab === "kernel"}
             icon={<ScrollText className="h-3.5 w-3.5" />}
             label="内核日志"
             badge={kernelAlertCount > 0 ? String(kernelAlertCount) : undefined}
             badgeTone="amber"
             onClick={() => switchTab("kernel")}
+          />
+          <TabButton
+            active={effectiveTab === "network"}
+            icon={<Network className="h-3.5 w-3.5" />}
+            label="网络诊断"
+            onClick={() => switchTab("network")}
+          />
+          <TabButton
+            active={effectiveTab === "runtime"}
+            icon={<Boxes className="h-3.5 w-3.5" />}
+            label="容器与 VM"
+            onClick={() => switchTab("runtime")}
           />
           <TabButton
             active={effectiveTab === "pkg"}
@@ -254,9 +324,17 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       ) : effectiveTab === "disks" ? (
         <NodeDisksView node={node} topo={topo} />
       ) : effectiveTab === "services" ? (
-        <NodeServicesView node={node} topo={topo} />
+        <NodeServicesView node={node} topo={topo} onOpenPerf={() => switchTab("perf")} />
+      ) : effectiveTab === "webservices" ? (
+        <NodeWebServicesView node={node} topo={topo} />
+      ) : effectiveTab === "perf" ? (
+        <NodePerfAnalysisView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
+      ) : effectiveTab === "network" ? (
+        <NodeNetworkView node={node} topo={topo} />
+      ) : effectiveTab === "runtime" ? (
+        <NodeRuntimeView node={node} topo={topo} />
       ) : effectiveTab === "pkg" ? (
         <NodePkgSourcesView node={node} />
       ) : (

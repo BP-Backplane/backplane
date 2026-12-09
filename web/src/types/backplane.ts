@@ -147,6 +147,13 @@ export interface StatusBucket {
   up: boolean;
 }
 
+export interface NodeMeta {
+  alias?: string;
+  group?: string;
+  tags?: string[];
+  notes?: string;
+}
+
 export interface NodeRecord {
   id: string;
   status: NodeStatus;
@@ -156,6 +163,7 @@ export interface NodeRecord {
   status_history?: StatusBucket[];
   last_seen: string;
   created_at: string;
+  meta?: NodeMeta;
 }
 
 export interface SensorReading {
@@ -648,7 +656,14 @@ export interface PkgMirrorPlan {
 }
 
 export interface MasterEvent {
-  type: "node_online" | "node_offline" | "heartbeat" | "host_updated" | "topology_updated";
+  type:
+    | "node_online"
+    | "node_offline"
+    | "heartbeat"
+    | "host_updated"
+    | "topology_updated"
+    | "alert_triggered"
+    | "alert_resolved";
   node_id?: string;
   timestamp: number;
   payload?: unknown;
@@ -916,4 +931,507 @@ export interface FileReadResult {
   content: string;
   is_binary: boolean;
   truncated?: boolean;
+}
+
+// ============================================================================
+// Controller 冻结的跨轨道公共契约（P2 任务 1）
+// 与 pkg/protocol/perf.go、pkg/protocol/webservices.go 1:1 对齐，
+// snake_case 字段名与 Go json tag 完全一致；下游轨道只引用不修改。
+// ============================================================================
+
+export type WebSvcKind = "nginx" | "apache" | "php-fpm" | "mysql" | "tomcat";
+export type DiagCategory = "cpu" | "io" | "memory" | "network" | "web_service";
+export type DiagSeverity = "critical" | "warning" | "info";
+export type DiskSaturationLevel = "none" | "high" | "critical";
+export type WebSvcStatus = "healthy" | "degraded" | "down" | "partial";
+
+// anomalies 取值: "high_iowait" | "high_softirq" | "high_steal" | "single_core_saturated" | "high_user_or_sys"
+export interface CoreCPUStat {
+  core_id: string; // "cpu" 或 "cpu0".."cpuN"
+  user_pct: number;
+  nice_pct: number;
+  system_pct: number;
+  idle_pct: number;
+  iowait_pct: number;
+  irq_pct: number;
+  softirq_pct: number;
+  steal_pct: number;
+  busy_pct: number;
+  anomalies?: string[];
+}
+
+export interface SoftirqCoreStat {
+  core_id: string;
+  net_rx_per_sec: number;
+  net_tx_per_sec: number;
+  block_per_sec: number;
+  timer_per_sec: number;
+  tasklet_per_sec: number;
+  rcu_per_sec: number;
+  sched_per_sec: number;
+  total_per_sec: number;
+}
+
+export interface SoftirqDelta {
+  per_core: SoftirqCoreStat[];
+  collected_at_unix: number;
+}
+
+// 单位: avg10/avg60/avg300 为 %（stall 时间占比），total_us 为微秒
+export interface PSIMetric {
+  avg10: number;
+  avg60: number;
+  avg300: number;
+  total_us: number;
+}
+
+// PSI 不可用时 available=false 且各指标为 null（严禁捏造）
+export interface PSIStats {
+  cpu_some: PSIMetric | null;
+  cpu_full: PSIMetric | null;
+  io_some: PSIMetric | null;
+  io_full: PSIMetric | null;
+  mem_some: PSIMetric | null;
+  mem_full: PSIMetric | null;
+  available: boolean;
+}
+
+export interface ProcStatusCounters {
+  ctxt_per_sec: number;
+  intr_per_sec: number;
+  procs_running: number;
+  procs_blocked: number;
+}
+
+export interface MemPressureStats {
+  mem_total_bytes: number;
+  mem_available_bytes: number;
+  mem_used_pct: number;
+  swap_total_bytes: number;
+  swap_free_bytes: number;
+  pswpin_per_sec: number;
+  pswpout_per_sec: number;
+}
+
+export interface NetworkPerfCounters {
+  retrans_segs_per_sec: number;
+  out_segs_per_sec: number;
+  retrans_pct: number;
+  tcp_established: number;
+  tcp_time_wait: number;
+  tcp_close_wait: number;
+  rx_drop_per_sec: number;
+  tx_drop_per_sec: number;
+  rx_err_per_sec: number;
+  tx_err_per_sec: number;
+}
+
+export interface DiskPerfStat {
+  name: string; // 如 "sda"、"nvme0n1"、"vda1"
+  kind: string; // "disk" 或 "partition"
+  model?: string;
+  size_bytes: number;
+  read_bps: number;
+  write_bps: number;
+  read_iops: number;
+  write_iops: number;
+  in_flight: number;
+  util_pct: number;
+  await_ms: number;
+  saturation_level: DiskSaturationLevel;
+}
+
+export interface ProcessPerfItem {
+  pid: number;
+  ppid: number;
+  command: string;
+  state: string; // 如 "D"、"R"、"S"
+  unit?: string;
+  cpu_pct: number;
+  rss_bytes: number;
+  read_bps: number;
+  write_bps: number;
+  wchan?: string;
+}
+
+export interface PerfSnapshot {
+  platform_supported: boolean;
+  unavailable_reason?: string;
+  collected_at_unix: number;
+  aggregate_cpu: CoreCPUStat | null;
+  per_core_cpu: CoreCPUStat[];
+  softirqs: SoftirqDelta | null;
+  psi: PSIStats;
+  proc_counters: ProcStatusCounters | null;
+  memory_pressure: MemPressureStats | null;
+  network_perf: NetworkPerfCounters | null;
+  disks: DiskPerfStat[];
+  d_state_processes: ProcessPerfItem[];
+  top_cpu_processes: ProcessPerfItem[];
+  top_io_processes: ProcessPerfItem[];
+  warnings?: string[];
+}
+
+export interface WebSvcDiscovery {
+  id: string;
+  kind: WebSvcKind;
+  name: string;
+  unit_name?: string;
+  pids: number[];
+  listen_ports: number[];
+  endpoints: string[]; // 候选状态端点 URL
+  config_path?: string;
+  status?: string;
+  has_credentials: boolean;
+}
+
+export interface WebSvcTargetConfig {
+  id: string;
+  node_id: string;
+  kind: WebSvcKind;
+  name: string;
+  status_url?: string;
+  socket_path?: string;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string; // 仅写不回显
+  enabled: boolean;
+  api_key?: string; // MySQL 可选，对齐 ai endpoint 模式
+}
+
+// API 返回给前端的脱敏视图：无 password 字段，仅 has_password 标记
+export interface WebSvcTargetView {
+  id: string;
+  node_id: string;
+  kind: WebSvcKind;
+  name: string;
+  status_url?: string;
+  socket_path?: string;
+  host?: string;
+  port?: number;
+  username?: string;
+  has_password: boolean;
+  enabled: boolean;
+  api_key?: string;
+}
+
+export interface WebSvcMetric {
+  id: string;
+  kind: WebSvcKind;
+  name: string;
+  status: WebSvcStatus;
+  // status_source 如 "stub_status"、"mod_status"、"mysqladmin"、"process_probe"、"unavailable"
+  status_source: string;
+  unavailable_reason?: string;
+  collected_at_unix: number;
+  worker_count: number;
+  rss_bytes: number;
+  threads: number;
+  open_fds: number;
+  active_conns: number;
+  listen_queue: number;
+  max_children_reached: boolean;
+  requests_total: number;
+  requests_per_sec: number;
+  slow_queries: number;
+  threads_running: number;
+  max_connections: number;
+  connection_usage_pct: number;
+  buffer_pool_hit_pct: number;
+  busy_workers: number;
+  idle_workers: number;
+  reading: number;
+  writing: number;
+  waiting: number;
+  raw_details?: Record<string, string>;
+}
+
+export interface DiagFinding {
+  id: string;
+  category: DiagCategory;
+  severity: DiagSeverity;
+  title: string;
+  summary: string;
+  evidence: string[];
+  culprits: string[];
+  suggestions: string[];
+}
+
+export interface PerfAnalysisReport {
+  node_id: string;
+  analyzed_at_unix: number;
+  platform_supported: boolean;
+  snapshot: PerfSnapshot | null;
+  web_services: WebSvcMetric[];
+  findings: DiagFinding[];
+  // 取 findings 最高级（critical > warning > info）；无 finding 时为 "none"
+  overall_severity: DiagSeverity | "none";
+  warnings?: string[];
+}
+
+// ============================================================================
+// Controller 冻结的跨轨道公共契约（Wave 1 任务 T1.1：告警中心底座）
+// 与 internal/master/alerts_types.go 1:1 对齐，snake_case 字段名与 Go json tag
+// 完全一致；下游轨道只引用不修改。
+// ============================================================================
+
+export type AlertType = "node_offline" | "cpu_high" | "mem_high" | "temp_high" | "raid_degraded" | "kernel_alert" | "disk_io_saturation";
+export type AlertSeverity = "info" | "warning" | "critical";
+export type AlertStatus = "firing" | "resolved" | "acked";
+
+export interface AlertRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  type: AlertType;
+  severity: AlertSeverity;
+  threshold?: number;
+  duration_sec?: number;
+  cooldown_sec?: number;
+}
+
+export interface AlertEvent {
+  id: string;
+  rule_id: string;
+  rule_type: AlertType;
+  node_id: string;
+  hostname: string;
+  severity: AlertSeverity;
+  title: string;
+  detail: string;
+  status: AlertStatus;
+  triggered_at_unix: number;
+  resolved_at_unix?: number;
+  acked_at_unix?: number;
+}
+
+export type WebhookKind = "generic" | "feishu" | "dingtalk" | "slack";
+
+// 内部持久化形态（含 secret）：仅 Store/内部逻辑使用，HTTP 层严禁直接序列化
+export interface WebhookTarget {
+  id: string;
+  name: string;
+  kind: WebhookKind;
+  url: string;
+  enabled: boolean;
+  events?: string[];
+  secret?: string;
+  signing_secret?: string;
+}
+
+// API 返回给前端的脱敏视图：无 secret 字段，仅 has_secret / has_signing_secret 标记
+export interface WebhookTargetView {
+  id: string;
+  name: string;
+  kind: WebhookKind;
+  url: string;
+  enabled: boolean;
+  events?: string[];
+  has_secret: boolean;
+  has_signing_secret: boolean;
+}
+
+// ============================================================
+// 第2轮 Wave 1 契约：网络诊断与审计日志（与 Go 侧逐字段对齐）
+// Go 对应：pkg/protocol/netprobe.go（Net* / Firewall*）
+//         internal/master/audit_types.go（Audit*）
+// 红线：字段名与可选性与 Go json tag 一字不差；新增字段须同步两侧。
+// ============================================================
+
+// 网络探测模式（Go: NetProbeMode）
+export type NetProbeMode = "dns" | "tcp" | "http" | "https";
+
+// 探测失败分类（Go: NetErrorKind）
+export type NetErrorKind = "dns" | "timeout" | "refused" | "tls" | "http" | "invalid" | "other";
+
+// 一次网络探测请求（Go: NetProbeRequest）
+export interface NetProbeRequest {
+  host: string;
+  port?: number;
+  mode: NetProbeMode;
+  timeout_ms?: number;
+  path?: string;
+  method?: string;
+}
+
+// 一次网络探测的结构化结果（Go: NetProbeResult；已完成阶段字段照常回填）
+export interface NetProbeResult {
+  host: string;
+  mode: NetProbeMode;
+  resolved_ips?: string[];
+  dns_ms?: number;
+  tcp_connected?: boolean;
+  tcp_ms?: number;
+  http_status?: number;
+  tls_expiry_unix?: number;
+  tls_subject?: string;
+  error?: string;
+  error_kind?: NetErrorKind;
+}
+
+// 单个防火墙引擎采集结果（Go: FirewallEngine；enabled 为 undefined 表示无法判断，区别于已禁用）
+export interface FirewallEngine {
+  name: string;
+  available: boolean;
+  enabled?: boolean;
+  state_text?: string;
+  rules_text?: string;
+  note?: string;
+}
+
+// 防火墙与监听端口采集快照（Go: NetFirewallStatus；PortBinding 复用上方既有定义）
+export interface NetFirewallStatus {
+  os: string;
+  engines: FirewallEngine[];
+  listen_ports: PortBinding[];
+  default_route?: string;
+  collected_at_unix: number;
+}
+
+// 审计事件分类（Go: AuditCategory，冻结 10 值（含第 3 轮 Wave 1 新增 runtime）；net_firewall_status 只读不记审计）
+export type AuditCategory =
+  | "service"
+  | "sources"
+  | "ai_endpoints"
+  | "webservices"
+  | "alerts"
+  | "bmc_power"
+  | "node_meta"
+  | "tokens"
+  | "net_probe"
+  | "runtime";
+
+// 审计事件结果状态（Go: AuditStatus）
+export type AuditStatus = "success" | "failed";
+
+// 一条审计记录（Go: AuditEvent；detail 已脱敏，无明文凭据）
+export interface AuditEvent {
+  id: string;
+  timestamp_unix: number;
+  category: AuditCategory;
+  action: string;
+  node_id?: string;
+  hostname?: string;
+  target?: string;
+  status: AuditStatus;
+  summary: string;
+  detail?: Record<string, string>;
+  client_ip?: string;
+}
+
+// 审计查询响应（Go: AuditListResponse）
+export interface AuditListResponse {
+  events: AuditEvent[];
+  total: number;
+}
+
+// ---------------------------------------------------------------------------
+// 第 3 轮 Wave 1 冻结契约（Controller 冻结）
+//
+// 与后端 Go 类型 1:1 对齐：
+//   - Runtime* 接口 ←→ pkg/protocol/runtime.go（snake_case json tag 逐字段一致）；
+//   - WebOverview* 接口 ←→ internal/master/weboverview_types.go（同上一一对齐）。
+// CommandResponse.Data 外层键名约定：runtime_list->{"runtime_list": RuntimeListResult}、
+// runtime_logs->{"runtime_logs": RuntimeLogsResult}、runtime_control->{"runtime_control": RuntimeControlResult}。
+// 安全红线：WebOverviewService 字段脱敏自 WebSvcMetric，无凭据字段；node error 已后端脱敏。
+// ---------------------------------------------------------------------------
+
+// 运行时引擎（Go: RuntimeEngine* 常量，5 枚举白名单）
+export type RuntimeEngine = "docker" | "podman" | "virsh" | "qm" | "pct";
+
+// 运行时控制动作（Go: RuntimeOp* 常量，仅 3 枚举；rm/destroy/exec 等一律拒绝）
+export type RuntimeOp = "start" | "stop" | "restart";
+
+// 一个运行时引擎的可用性与版本信息（Go: RuntimeEngineInfo）
+export interface RuntimeEngineInfo {
+  engine: RuntimeEngine;
+  available: boolean;
+  version: string;
+}
+
+// 运行中的容器/VM 实例（Go: RuntimeInstance）
+export interface RuntimeInstance {
+  id: string;
+  name: string;
+  engine: RuntimeEngine;
+  status: string;
+  image?: string;
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_limit_mb: number;
+}
+
+// runtime_list 结果负载（Go: RuntimeListResult；外层键 "runtime_list"）
+export interface RuntimeListResult {
+  engines: RuntimeEngineInfo[];
+  instances: RuntimeInstance[];
+  collected_at_unix: number;
+}
+
+// runtime_logs 结果负载（Go: RuntimeLogsResult；外层键 "runtime_logs"）
+export interface RuntimeLogsResult {
+  engine: RuntimeEngine;
+  container: string;
+  tail: number;
+  logs: string;
+  truncated: boolean;
+}
+
+// runtime_control 结果负载（Go: RuntimeControlResult；外层键 "runtime_control"）
+export interface RuntimeControlResult {
+  engine: RuntimeEngine;
+  op: RuntimeOp;
+  instance: string;
+  ok: boolean;
+  message?: string;
+}
+
+// Web 总览全局汇总（Go: WebOverviewSummary）
+export interface WebOverviewSummary {
+  total_nodes: number;
+  online_nodes: number;
+  configured_targets: number;
+  total_services: number;
+  healthy_services: number;
+  unhealthy_services: number;
+  total_qps: number;
+  total_active_conns: number;
+}
+
+// Web 总览节点行（Go: WebOverviewNode；error 已后端脱敏）
+export interface WebOverviewNode {
+  node_id: string;
+  hostname?: string;
+  status: string;
+  error?: string;
+  collected_at_unix: number;
+  service_count: number;
+  healthy_count: number;
+}
+
+// Web 总览服务行（Go: WebOverviewService；kind 不收紧枚举，前端保留"其他"兜底）
+export interface WebOverviewService {
+  node_id: string;
+  hostname?: string;
+  node_status: string;
+  id: string;
+  kind: string;
+  name: string;
+  status: string;
+  status_source: string;
+  collected_at_unix: number;
+  requests_per_sec: number;
+  active_conns: number;
+  rss_bytes: number;
+  threads: number;
+  open_fds: number;
+}
+
+// Web 总览响应（Go: WebOverviewResponse）
+export interface WebOverviewResponse {
+  collected_at_unix: number;
+  summary: WebOverviewSummary;
+  nodes: WebOverviewNode[];
+  services: WebOverviewService[];
 }

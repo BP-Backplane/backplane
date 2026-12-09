@@ -1,0 +1,596 @@
+package master
+
+// 告警中心 HTTP API 路由与节点生命周期联动：
+//   - 规则 CRUD（PUT 为字段级合并语义，前端只发 {"enabled":false} 也能真正关闭）；
+//   - 事件历史查询与 ack；
+//   - Webhook 目标 CRUD 与同步连通性探测（响应经脱敏视图，绝不回显明文凭据）；
+//   - 节点 meta 更新（广播 host_updated）与节点删除（409 在线防线 + 全缓存级联清理）。
+//
+// 安全红线：
+//   - Webhook 读路径只序列化 WebhookTargetView（结构上无 Secret 字段）；
+//     仅 /test 探测在 Master 内部经 GetWebhookInternal 取完整配置投递，响应只回状态码；
+//   - 写 Webhook 前 URL 先经 webhookTargetAllowed 预校验（SSRF 拦截，生产默认拒绝回环/私网）。
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+)
+
+// registerAlertsRoutes 注册告警中心全部 HTTP 路由（由 registerRoutes 统一调用）。
+func (s *Server) registerAlertsRoutes(mux *http.ServeMux) {
+	// 规则。
+	mux.HandleFunc("GET /api/v1/alerts/rules", s.handleListAlertRules)
+	mux.HandleFunc("PUT /api/v1/alerts/rules", func(w http.ResponseWriter, r *http.Request) {
+		s.handleUpsertAlertRule(w, r, "")
+	})
+	mux.HandleFunc("PUT /api/v1/alerts/rules/{id}", s.handleUpsertAlertRuleAtPath) // 主路径
+	// 事件历史。
+	mux.HandleFunc("GET /api/v1/alerts/history", s.handleListAlertEvents)
+	mux.HandleFunc("POST /api/v1/alerts/history/{id}/ack", s.handleAckAlertEvent)
+	// Webhook 目标。
+	mux.HandleFunc("GET /api/v1/alerts/webhooks", s.handleListAlertWebhooks)
+	upsertHandler := func(w http.ResponseWriter, r *http.Request, pathID string) {
+		s.handleUpsertAlertWebhook(w, r, pathID)
+	}
+	mux.HandleFunc("PUT /api/v1/alerts/webhooks", func(w http.ResponseWriter, r *http.Request) {
+		upsertHandler(w, r, "")
+	}) // body 带 id 的兜底路径
+	mux.HandleFunc("POST /api/v1/alerts/webhooks", func(w http.ResponseWriter, r *http.Request) {
+		upsertHandler(w, r, "")
+	}) // 前端兼容 POST 语义
+	mux.HandleFunc("PUT /api/v1/alerts/webhooks/{id}", s.handleUpsertAlertWebhookAtPath)
+	mux.HandleFunc("DELETE /api/v1/alerts/webhooks/{id}", s.handleDeleteAlertWebhook)
+	mux.HandleFunc("POST /api/v1/alerts/webhooks/{id}/test", s.handleTestAlertWebhook)
+	// 节点生命周期联动。
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/meta", s.handleUpdateNodeMeta)
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
+}
+
+// ---------------- 降级防线 ----------------
+
+// requireAlertStore 返回告警中心就绪状态；未就绪（初始化失败或已 Close 置 nil）时
+// 已写 500 响应并返回 false。所有 alertStore 依赖的 handler 首行调用。
+func (s *Server) requireAlertStore(w http.ResponseWriter) (*AlertStore, bool) {
+	s.alertCloseMu.Lock()
+	st := s.alertStore
+	s.alertCloseMu.Unlock()
+	if st == nil {
+		writeJSONError(w, http.StatusInternalServerError, "告警存储未初始化或已关闭")
+		return nil, false
+	}
+	return st, true
+}
+
+// isAlertStoreClosedErr 区分「存储已关闭」与其他持久化失败，供 handler 选择 500/400。
+func isAlertStoreClosedErr(err error) bool {
+	return errors.Is(err, ErrAlertStoreClosed)
+}
+
+// ---------------- 规则 ----------------
+
+// handleListAlertRules GET /api/v1/alerts/rules → {"rules": []AlertRule}。
+func (s *Server) handleListAlertRules(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	rules := st.ListRules()
+	if rules == nil {
+		rules = []AlertRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+// handleUpsertAlertRuleAtPath PUT /api/v1/alerts/rules/{id}：path id 优先，body id 忽略。
+func (s *Server) handleUpsertAlertRuleAtPath(w http.ResponseWriter, r *http.Request) {
+	s.handleUpsertAlertRule(w, r, r.PathValue("id"))
+}
+
+// handleUpsertAlertRule PUT /api/v1/alerts/rules（body 读 id 兜底）。
+//
+// 合并语义：body 解析为 map[string]json.RawMessage 做字段级检测——只有显式出现的
+// 字段才覆盖既有值。这是为了让零值字段（enabled=false、threshold=0）能被真正提交：
+// 若解码进带默认值的 struct，JSON 未出现的字段落零值后与「显式传零值」不可区分，
+// 前端只发 {"enabled":false} 会把其余字段清零。
+func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, pathID string) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&fields); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "规则请求体格式无效")
+		return
+	}
+
+	id := strings.TrimSpace(pathID)
+	if id == "" {
+		// 兜底路径：从 body 读 id。
+		var idBody struct {
+			ID string `json:"id"`
+		}
+		if raw, present := fields["id"]; present {
+			_ = json.Unmarshal(raw, &idBody.ID)
+		}
+		id = strings.TrimSpace(idBody.ID)
+	}
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "缺少规则 ID（路径或请求体二选一）")
+		return
+	}
+
+	base, found := st.GetRule(id)
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("告警规则 %s 不存在", id))
+		return
+	}
+	merged := base
+	apply := func(key string, dst any) bool {
+		raw, present := fields[key]
+		if !present {
+			return false
+		}
+		return json.Unmarshal(raw, dst) == nil
+	}
+	var (
+		name        string
+		enabled     bool
+		typ         string
+		severity    string
+		threshold   float64
+		durationSec int
+		cooldownSec int
+	)
+	if apply("name", &name) {
+		merged.Name = strings.TrimSpace(name)
+	}
+	if apply("enabled", &enabled) {
+		merged.Enabled = enabled
+	}
+	if apply("type", &typ) {
+		merged.Type = typ
+	}
+	if apply("severity", &severity) {
+		merged.Severity = severity
+	}
+	if apply("threshold", &threshold) {
+		merged.Threshold = threshold
+	}
+	if apply("duration_sec", &durationSec) {
+		merged.DurationSec = durationSec
+	}
+	if apply("cooldown_sec", &cooldownSec) {
+		merged.CooldownSec = cooldownSec
+	}
+	// id 字段不允许改（保持与路径一致）。
+	merged.ID = id
+
+	rule, err := st.UpsertRule(merged)
+	if err != nil {
+		if isAlertStoreClosedErr(err) {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_rule_upsert", "", rule.ID, AuditStatusFailed,
+			"保存告警规则失败", map[string]string{"rule_id": id})
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// 审计埋点（alerts 分类）：仅记非敏感的规则配置字段。
+	s.auditRecord(r, AuditCategoryAlerts, "alert_rule_upsert", "", rule.ID, AuditStatusSuccess,
+		fmt.Sprintf("保存告警规则: %s (%s)", rule.Name, rule.Type), map[string]string{
+			"rule_id":  rule.ID,
+			"name":     rule.Name,
+			"type":     rule.Type,
+			"severity": rule.Severity,
+			"enabled":  strconv.FormatBool(rule.Enabled),
+		})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": rule})
+}
+
+// ---------------- 事件历史 ----------------
+
+// handleListAlertEvents GET /api/v1/alerts/history?status=...：
+// status 空/缺省 = 全部；非法值 400。响应含 firing_count（过滤结果中 firing 数）。
+func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	switch status {
+	case "":
+	case AlertStatusFiring, AlertStatusResolved, AlertStatusAcked:
+	default:
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("非法的状态过滤 %q（合法值: firing/resolved/acked，留空为全部）", status))
+		return
+	}
+	events, firingCount := st.ListEvents(status)
+	if events == nil {
+		events = []AlertEvent{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "firing_count": firingCount})
+}
+
+// handleAckAlertEvent POST /api/v1/alerts/history/{id}/ack：
+// 成功返回最新事件（前端直接消费 json.event）；不存在 404；非 firing 409；
+// 错误信息统一放 {"error": "..."} 供前端 toast。
+func (s *Server) handleAckAlertEvent(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "缺少事件 ID")
+		return
+	}
+	event, err := st.AckAndGetEvent(id)
+	if err != nil {
+		status := http.StatusConflict // 默认按「状态不允许」处理
+		switch {
+		case isAlertStoreClosedErr(err):
+			status = http.StatusInternalServerError
+		case strings.Contains(err.Error(), "不存在"):
+			status = http.StatusNotFound
+		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_event_ack", "", id, AuditStatusFailed,
+			"确认告警事件失败", map[string]string{
+				"event_id":   id,
+				"error_kind": auditAckErrKind(err),
+			})
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	// 审计埋点：仅记事件标识与状态级别信息。
+	s.auditRecord(r, AuditCategoryAlerts, "alert_event_ack", event.NodeID, id, AuditStatusSuccess,
+		fmt.Sprintf("确认告警事件: %s", event.Title), map[string]string{
+			"event_id": event.ID,
+			"rule_id":  event.RuleID,
+			"severity": event.Severity,
+			"node_id":  event.NodeID,
+		})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": event})
+}
+
+// auditAckErrKind 把 ack 失败原因归一化为非敏感错误分类（错误原文可能含内部 ID 上下文，
+// 审计仅存分类标签）。
+func auditAckErrKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case isAlertStoreClosedErr(err):
+		return "store_closed"
+	case strings.Contains(err.Error(), "不存在"):
+		return "not_found"
+	default:
+		return "invalid_state"
+	}
+}
+
+// ---------------- Webhook ----------------
+
+// handleListAlertWebhooks GET /api/v1/alerts/webhooks：只回脱敏视图（结构上无明文 secret 字段）。
+func (s *Server) handleListAlertWebhooks(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	views := st.ListWebhookViews()
+	if views == nil {
+		views = []WebhookTargetView{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"webhooks": views})
+}
+
+// handleUpsertAlertWebhookAtPath PUT /api/v1/alerts/webhooks/{id}：path id 优先。
+func (s *Server) handleUpsertAlertWebhookAtPath(w http.ResponseWriter, r *http.Request) {
+	s.handleUpsertAlertWebhook(w, r, r.PathValue("id"))
+}
+
+// handleUpsertAlertWebhook PUT/POST /api/v1/alerts/webhooks（body 读 id 兜底）。
+// URL 非空时先经 webhookTargetAllowed 预校验（SSRF 拦截，400）；
+// 更新已有目标时 Secret/SigningSecret 留空保留旧凭据（store 层语义）。
+func (s *Server) handleUpsertAlertWebhook(w http.ResponseWriter, r *http.Request, pathID string) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	var target WebhookTarget
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&target); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Webhook 请求体格式无效")
+		return
+	}
+	// 兜底路径：path id 优先，否则保留 body 解析出的 id（trim 归一化）。
+	if id := strings.TrimSpace(pathID); id != "" {
+		target.ID = id
+	} else {
+		target.ID = strings.TrimSpace(target.ID)
+	}
+	target.Name = strings.TrimSpace(target.Name)
+	target.URL = strings.TrimSpace(target.URL)
+	target.Kind = strings.TrimSpace(target.Kind)
+
+	if target.URL != "" && s.webhookDisp != nil {
+		if _, _, err := s.webhookDisp.webhookTargetAllowed(target.URL); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	hasSecret := "false"
+	if target.Secret != "" || target.SigningSecret != "" {
+		hasSecret = "true"
+	}
+	view, err := st.UpsertWebhook(target)
+	if err != nil {
+		if isAlertStoreClosedErr(err) {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_upsert", "", target.ID, AuditStatusFailed,
+			"保存告警 Webhook 失败", map[string]string{"webhook_id": target.ID})
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// 审计埋点：仅记 name/kind 与 has_secret 布尔标记，红线——绝不记 secret/signing_secret；
+	// URL 可能内嵌 user:pass@ 凭据（飞书/自定义机器人回调形态），须先过 auditSanitizeURL
+	// 剥离 userinfo 段，sanitize 为空（非 URL 形态）时不记 url 键（宁缺勿垃圾值）。
+	upsertDetail := map[string]string{
+		"webhook_id": view.ID,
+		"name":       view.Name,
+		"kind":       view.Kind,
+		"has_secret": hasSecret,
+	}
+	if u := auditSanitizeURL(view.URL); u != "" {
+		upsertDetail["url"] = u
+	}
+	s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_upsert", "", view.ID, AuditStatusSuccess,
+		fmt.Sprintf("保存告警 Webhook: %s (%s)", view.Name, view.Kind), upsertDetail)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": view})
+}
+
+// handleDeleteAlertWebhook DELETE /api/v1/alerts/webhooks/{id}：不存在 404。
+func (s *Server) handleDeleteAlertWebhook(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "缺少 Webhook ID")
+		return
+	}
+	// 删除前先取快照（仅用非敏感字段；GetWebhookInternal 含密文，此处只取 name/kind/url 进审计）。
+	snap, hasSnap := st.GetWebhookInternal(id)
+	if err := st.DeleteWebhook(id); err != nil {
+		if isAlertStoreClosedErr(err) {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_delete", "", id, AuditStatusFailed,
+			"删除告警 Webhook 失败", map[string]string{"webhook_id": id})
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	// 审计埋点：删除前快照的 name/kind/url，绝不记 secret/signing_secret；
+	// URL 同样须过 auditSanitizeURL 剥离 userinfo 凭据段，为空时不记 url 键。
+	delDetail := map[string]string{"webhook_id": id}
+	delSummary := "删除告警 Webhook"
+	if hasSnap {
+		delDetail["name"] = snap.Name
+		delDetail["kind"] = snap.Kind
+		if u := auditSanitizeURL(snap.URL); u != "" {
+			delDetail["url"] = u
+		}
+		delSummary = fmt.Sprintf("删除告警 Webhook: %s", snap.Name)
+	}
+	s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_delete", "", id, AuditStatusSuccess, delSummary, delDetail)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleTestAlertWebhook POST /api/v1/alerts/webhooks/{id}/test：
+// 同步探测一次。对端返回了状态码（含 4xx/5xx）→ HTTP 200 携带真实结果；
+// 未返回状态码（statusCode==0，SSRF 拦截/网络/超时）→ SSRF 类 400、网络类 502。
+// 内部经 GetWebhookInternal 取完整配置（含凭据）投递，响应绝不回显凭据。
+func (s *Server) handleTestAlertWebhook(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	if s.webhookDisp == nil {
+		writeJSONError(w, http.StatusInternalServerError, "Webhook 投递器未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	target, found := st.GetWebhookInternal(id)
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Webhook %s 不存在", id))
+		return
+	}
+	code, elapsedMs, err := s.webhookDisp.TestWebhook(r.Context(), target)
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	}
+	if code == 0 {
+		// 未到达对端：SSRF/scheme 拦截按客户端错误 400，其余（网络/超时）按上游故障 502。
+		status := http.StatusBadGateway
+		lower := strings.ToLower(errMsg)
+		if strings.Contains(lower, "ssrf") || strings.Contains(lower, "内网") ||
+			strings.Contains(lower, "保留地址") || strings.Contains(lower, "scheme") ||
+			strings.Contains(lower, "主机名") || strings.Contains(lower, "解析失败") || strings.Contains(lower, "无解析结果") ||
+			strings.Contains(lower, "url") {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]any{
+			"ok":          false,
+			"status_code": 0,
+			"elapsed_ms":  elapsedMs,
+			"error":       errMsg,
+		})
+		return
+	}
+	// 到达对端：HTTP 200，ok 反映 2xx，非 2xx 附错误信息供前端提示。
+	ok2xx := code >= 200 && code < 300
+	if errMsg == "" && !ok2xx {
+		errMsg = fmt.Sprintf("Webhook 目标返回非 2xx 状态码: %d", code)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          ok2xx,
+		"status_code": code,
+		"elapsed_ms":  elapsedMs,
+		"error":       errMsg,
+	})
+}
+
+// ---------------- 节点生命周期 ----------------
+
+// handleUpdateNodeMeta PUT /api/v1/nodes/{id}/meta：tags 去空/trim/去重后写入，
+// 成功广播 host_updated（前端 ClusterOverview 据此刷新分组/标签）。
+func (s *Server) handleUpdateNodeMeta(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var meta NodeMeta
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&meta); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "节点元信息请求体格式无效")
+		return
+	}
+	meta.Alias = strings.TrimSpace(meta.Alias)
+	meta.Group = strings.TrimSpace(meta.Group)
+	meta.Notes = strings.TrimSpace(meta.Notes)
+	meta.Tags = sanitizeNodeMetaTags(meta.Tags)
+
+	rec, err := s.store.UpdateNodeMeta(id, meta)
+	if err != nil {
+		if strings.Contains(err.Error(), "unknown node") {
+			writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("更新节点元信息失败: %v", err))
+		return
+	}
+	view := rec.PublicView()
+	s.events.Publish("host_updated", id, view)
+	// 审计埋点（node_meta 分类）：仅记非敏感的元信息标记与数量（标签/备注正文不入库）。
+	noteLen := strconv.Itoa(len(rec.Meta.Notes))
+	s.auditRecord(r, AuditCategoryNodeMeta, "node_meta_update", id, rec.Host.Hostname, AuditStatusSuccess,
+		fmt.Sprintf("更新节点元信息: %s", rec.Host.Hostname), map[string]string{
+			"node_id":    id,
+			"has_alias":  strconv.FormatBool(rec.Meta.Alias != ""),
+			"has_group":  strconv.FormatBool(rec.Meta.Group != ""),
+			"has_notes":  strconv.FormatBool(rec.Meta.Notes != ""),
+			"note_len":   noteLen,
+			"tags_count": strconv.Itoa(len(rec.Meta.Tags)),
+		})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": view})
+}
+
+// sanitizeNodeMetaTags 标签清洗：trim 每个标签、丢弃空串、按出现顺序去重。
+func sanitizeNodeMetaTags(tags []string) []string {
+	if tags == nil {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+// handleDeleteNode DELETE /api/v1/nodes/{id}：
+//   - 节点不存在 404；
+//   - 在线判定（Status==online 或 executor.HasSession）→ 409（双保险：FileStore.DeleteNode
+//     自身也持锁拒绝在线节点，此处前置拦截只为返回语义清晰的 409）；
+//   - 删除成功后级联清理该节点的全部内存态（wsTargets/告警事件/评估状态/性能缓存/
+//     appliance 缓存/BMC 错误状态；PerHostAuth 凭据保留——共享 BMC IP 语义见体内注释），
+//     各锁独立获取，绝不交叉嵌套持锁。
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.store.GetNode(id)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+		return
+	}
+	bmcIP := strings.TrimSpace(rec.Host.BMC.IP)
+	if rec.Status == graph.StatusOnline || (s.executor != nil && s.executor.HasSession(id)) {
+		writeJSONError(w, http.StatusConflict, ErrNodeOnlineDeleteForbidden.Error()+"：请先下线节点或删除其会话")
+		return
+	}
+	// 删节点前先取 hostname 快照：删后 GetNode 失败，auditRecord 无法再补 Hostname，
+	// 必须提前把 hostname 放入 detail 自带。
+	preHost := rec.Host.Hostname
+	if err := s.store.DeleteNode(id); err != nil {
+		if errors.Is(err, ErrNodeOnlineDeleteForbidden) {
+			writeJSONError(w, http.StatusConflict, err.Error()+"：请先下线节点")
+			return
+		}
+		if strings.Contains(err.Error(), "unknown node") {
+			writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("删除节点失败: %v", err))
+		return
+	}
+
+	// ---- 级联清理（各锁独立，无嵌套）----
+	if s.wsTargets != nil {
+		if _, err := s.wsTargets.deleteNode(id); err != nil {
+			s.logger.Printf("alert/node delete: 清理 Web 服务目标配置失败 node=%s: %v", id, err)
+		}
+	}
+	if s.alertStore != nil {
+		if n := s.alertStore.DeleteNodeEvents(id); n > 0 {
+			s.logger.Printf("alert/node delete: 级联删除告警事件 node=%s count=%d", id, n)
+		}
+	}
+	if s.alertEval != nil {
+		s.alertEval.RemoveNodeState(id)
+	}
+	s.perfMu.Lock()
+	delete(s.perfCache, id)
+	delete(s.perfFlight, id)
+	s.perfMu.Unlock()
+	if bmcIP != "" {
+		// applianceCache 与 bmcAuth（LastError/LastProbedAt）由 applianceMu 共锁（见 server_bmc.go 模式）。
+		s.applianceMu.Lock()
+		delete(s.applianceCache, bmcIP)
+		delete(s.bmcAuth.LastError, bmcIP)
+		delete(s.bmcAuth.LastProbedAt, bmcIP)
+		// PerHostAuth 语义（见 handleUpdateBMCCredentials）：用户显式配置的 per-host 凭据，
+		// 以目标 BMC IP 为键、全局共享而非节点独占——同一 IP 可能被多个节点（或人工探测）
+		// 复用。因此此处不删凭据：若另一存活节点仍在用同一 BMC IP，删凭据会直接
+		// 破坏其探测（正确性损失）；保留孤儿凭据仅有少量磁盘占用（远小于删错的代价）。
+		// 清理入口已由现有 PUT /api/v1/bmc/credentials {scope:host, clear:true} 提供。
+		// 与 applianceCache 不同：缓存丢失只是性能损失（下次探测重建），凭据丢失不可重建。
+		if err := s.saveBMCStateLocked(); err != nil {
+			// 内存态已清但落盘失败：记录不阻断删除（bmc_credentials.json 会在下次
+			// 凭据变更时整体重写，孤儿条目至多在文件中短暂残留）。
+			s.logger.Printf("node delete: 持久化 BMC 状态失败 node=%s ip=%s: %v", id, bmcIP, err)
+		}
+		s.applianceMu.Unlock()
+	}
+
+	// 审计埋点（node_meta 分类）：节点已删，GetNode 必失败——hostname 从删前快照 detail 自带。
+	s.auditRecord(r, AuditCategoryNodeMeta, "node_delete", "", preHost, AuditStatusSuccess,
+		fmt.Sprintf("删除节点: %s", preHost), map[string]string{
+			"node_id":  id,
+			"hostname": preHost,
+		})
+	s.logger.Printf("deleted node: id=%s hostname=%s", id, rec.Host.Hostname)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
