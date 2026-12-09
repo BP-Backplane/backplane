@@ -39,12 +39,24 @@ export const NET_PROBE_MODES: Array<{
   { id: "https", label: "HTTPS 探测", hint: "TCP + TLS + HTTP，默认 443", portRequired: false, defaultPort: 443 },
 ];
 
-// host 危险字符集：与 Go netProbeDangerChars 对齐的「任何出现即拒绝」子集，
-// 外加全部 ASCII 控制字符与空白。斜杠等字符由 host 的 RFC1123 校验自然拒绝。
+// host 危险字符集：与 Go netProbeDangerChars 对齐的「任何出现即拒绝」集合。
+// 差异说明：Go 侧 path 裁决实际只拒绝 `` ` $ ; | & `` 五个元字符（斜杠是路径分隔
+// 符天然放行），因此 path 不能共用本集合，见 validateProbePath。
 const HOST_DANGER_CHARS = new Set([
   ";", "|", "&", "$", "`", "'", "\"", "/", "\\", "<", ">", "(", ")", "{", "}",
   "[", "]", "*", "?", "!", "~", "#", "%", "^", " ", "\t", "\r", "\n",
 ]);
+
+/** path 危险字符集：与 Go netProbeValidatePath 内联裁决逐字符对齐（仅五个 shell 元字符）。 */
+export const PATH_DANGER_CHARS = new Set(["`", "$", ";", "|", "&"]);
+
+/** 危险字符检测：返回第一个命中字符；无命中返回 null。host/path 共用入口、集合各自传入。 */
+export function containsDangerChars(s: string, set: ReadonlySet<string>): string | null {
+  for (const c of s) {
+    if (set.has(c)) return c;
+  }
+  return null;
+}
 
 function hasControlOrSpace(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
@@ -109,16 +121,14 @@ export function validateProbeHost(raw: string): string | null {
     }
     h2 = h2.slice(1, -1);
     if (hasControlOrSpace(h2)) return "host 含空白或控制字符";
-    for (const c of h2) {
-      if (HOST_DANGER_CHARS.has(c)) return `host 含危险字符 "${c}"`;
-    }
+    const bracketHit = containsDangerChars(h2, HOST_DANGER_CHARS);
+    if (bracketHit) return `host 含危险字符 "${bracketHit}"`;
     if (!isIPv6(h2)) return "括号内不是合法 IPv6 地址";
     return null;
   }
   if (hasControlOrSpace(h2)) return "host 含空白或控制字符";
-  for (const c of h2) {
-    if (HOST_DANGER_CHARS.has(c)) return `host 含危险字符 "${c}"`;
-  }
+  const hostHit = containsDangerChars(h2, HOST_DANGER_CHARS);
+  if (hostHit) return `host 含危险字符 "${hostHit}"`;
   if (isIPv4(h2) || isIPv6(h2)) return null;
   // RFC1123 域名字符集：标签 [a-zA-Z0-9-]、不以 - 开头/结尾、至少两段、TLD 含字母
   const labels = h2.split(".");
@@ -132,19 +142,22 @@ export function validateProbeHost(raw: string): string | null {
   return null;
 }
 
-/** path 预检（仅 http/https）：默认 "/"、必须 "/" 开头、拒绝空白与危险字符及 ".." 段。 */
+/**
+ * path 预检（仅 http/https）：默认 "/"、必须 "/" 开头、拒绝空白与危险字符及 ".." 段。
+ * 危险字符集与 Go netProbeValidatePath 逐字符对齐：前导 "/" 放行，其余部分只拒
+ * `` ` $ ; | & ``（Go 未把 <>(){}[] 等纳入 path 集合，此处不得自行加严）。
+ */
 export function validateProbePath(raw: string | undefined): string | null {
   const p = (raw ?? "").trim();
   if (!p || p === "/") return null; // 空视为默认 "/"
   if (!p.startsWith("/")) return "path 必须以 / 开头";
-  if (p.includes("\\")) return "path 含反斜杠";
-  if (hasControlOrSpace(p)) return "path 含空白或控制字符";
-  for (const c of p) {
-    if (c === "`" || c === "$" || c === ";" || c === "|" || c === "&") {
-      return `path 含危险字符 "${c}"`;
-    }
-  }
-  if (p.slice(1).split("/").includes("..")) return "path 含非法目录穿越段 ..";
+  const rest = p.slice(1);
+  if (rest === "") return null;
+  if (rest.includes("\\")) return "path 含反斜杠";
+  if (hasControlOrSpace(rest)) return "path 含空白或控制字符";
+  const hit = containsDangerChars(rest, PATH_DANGER_CHARS);
+  if (hit) return `path 含危险字符 "${hit}"`;
+  if (rest.split("/").includes("..")) return "path 含非法目录穿越段 ..";
   return null;
 }
 
@@ -184,6 +197,13 @@ export function buildProbeParams(input: {
 
   const portRaw = input.portRaw;
   const portStr = portRaw === null || portRaw === undefined ? "" : String(portRaw).trim();
+  // timeoutRaw 非空但不可解析为有限数时直接报错（不静默回落默认值）；
+  // clampTimeoutMs 自身保持纯函数收敛语义（NaN→3000）不变。
+  const timeoutRawStr =
+    input.timeoutRaw === undefined || input.timeoutRaw === null ? "" : String(input.timeoutRaw).trim();
+  if (timeoutRawStr !== "" && !Number.isFinite(Number(timeoutRawStr))) {
+    return { ok: false, error: `超时必须是数字（ms，收到 "${timeoutRawStr}"）` };
+  }
   let port = 0;
   if (portStr !== "") {
     if (!/^\d+$/.test(portStr)) {
@@ -199,7 +219,7 @@ export function buildProbeParams(input: {
     host: input.hostRaw.trim().toLowerCase(),
     mode: input.mode,
     timeout_ms: clampTimeoutMs(
-      input.timeoutRaw === undefined || input.timeoutRaw === null ? undefined : Number(input.timeoutRaw)
+      timeoutRawStr === "" ? undefined : Number(timeoutRawStr)
     ),
   };
   // IPv6 "[addr]" 形式剥括号（host 规整化对齐 Go 侧）
@@ -361,12 +381,10 @@ export function firewallEngineSummary(status: NetFirewallStatus): {
   return summary;
 }
 
-/** TLS 证书到期剩余天数的友好文案（UTC 日差）；已过期返回红调提示。 */
+/** TLS 证书到期剩余天数的友好文案（对称 floor：剩余/已过不足 1 天分别归 0 天 / 1 天前）。 */
 export function formatTlsExpiry(expiryUnix?: number | null): string | null {
   if (!expiryUnix || expiryUnix <= 0) return null;
-  const days = Math.floor(expiryUnix - Date.now() / 1000) >= 0
-    ? Math.floor((expiryUnix * 1000 - Date.now()) / 86400000 + 1e-9)
-    : -Math.ceil((Date.now() - expiryUnix * 1000) / 86400000);
+  const days = Math.floor((expiryUnix * 1000 - Date.now()) / 86400000);
   const date = new Date(expiryUnix * 1000).toLocaleDateString([], { hour12: false });
   if (days < 0) return `证书已于 ${date} 过期（${-days} 天前）`;
   return `证书 ${date} 到期（剩 ${days} 天）`;

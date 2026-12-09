@@ -4,8 +4,10 @@ import {
   NET_PROBE_MODES,
   NET_PROBE_TIMEOUT_MAX,
   NET_PROBE_TIMEOUT_MIN,
+  PATH_DANGER_CHARS,
   buildProbeParams,
   clampTimeoutMs,
+  containsDangerChars,
   filterAndSortPorts,
   firewallEngineState,
   firewallEngineStateText,
@@ -110,6 +112,25 @@ describe("validateProbePath", () => {
     expect(validateProbePath("/a\\b")).toBeTruthy();
     expect(validateProbePath("/a b")).toBeTruthy();
   });
+  it("aligns danger-char set with Go netProbeValidatePath (only 5 metachars)", () => {
+    // Go 侧 path 裁决只拒 `` ` $ ; | & ``：<> 等虽在 netProbeDangerChars，但 path
+    // 实现未使用该集合，前端不得自行加严（否则前端拒绝而后端放行，体验倒挂）。
+    expect(PATH_DANGER_CHARS.size).toBe(5);
+    expect(validateProbePath("/a<b>c")).toBeNull();
+    expect(validateProbePath("/a(1)")).toBeNull();
+    // containsDangerChars 共用入口语义
+    expect(containsDangerChars("ab", PATH_DANGER_CHARS)).toBeNull();
+    expect(containsDangerChars("a;b", PATH_DANGER_CHARS)).toBe(";");
+  });
+  it("edge rulings: empty segments, dot segments and %2e%2e", () => {
+    // 对齐 Go 实际裁决固化期望：空段与 "." 段均放行（Go 只拒 ".." 段）；
+    // "%2e%2e" 是百分号编码字面量，Go 不解码，且 path 集合不含 %，放行。
+    expect(validateProbePath("/a//b")).toBeNull();
+    expect(validateProbePath("/a/./b")).toBeNull();
+    expect(validateProbePath("/%2e%2e/x")).toBeNull();
+    // 而真实穿越段仍拒绝
+    expect(validateProbePath("/a/../b")).toBeTruthy();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -201,6 +222,17 @@ describe("buildProbeParams", () => {
     const r2 = buildProbeParams({ mode: "dns", hostRaw: "example.com", timeoutRaw: "60000" });
     if (r2.ok) expect(r2.params.timeout_ms).toBe(NET_PROBE_TIMEOUT_MAX);
   });
+  it("rejects non-numeric timeout with chinese error (no silent fallback)", () => {
+    const r = buildProbeParams({ mode: "dns", hostRaw: "example.com", timeoutRaw: "abc" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("超时必须是数字");
+    const r2 = buildProbeParams({ mode: "dns", hostRaw: "example.com", timeoutRaw: "1e3ms" });
+    expect(r2.ok).toBe(false);
+    // 空串/缺省仍走默认 3000，不受影响
+    const r3 = buildProbeParams({ mode: "dns", hostRaw: "example.com", timeoutRaw: "" });
+    expect(r3.ok).toBe(true);
+    if (r3.ok) expect(r3.params.timeout_ms).toBe(3000);
+  });
   it("rejects unknown modes", () => {
     const r = buildProbeParams({ mode: "ping" as never, hostRaw: "example.com" });
     expect(r.ok).toBe(false);
@@ -212,14 +244,20 @@ describe("buildProbeParams", () => {
 // ---------------------------------------------------------------------------
 
 describe("netErrorKind helpers", () => {
-  it("every kind has a chinese label", () => {
+  it("every kind has an exact chinese label", () => {
+    const expected: Record<string, string> = {
+      dns: "DNS 解析失败",
+      timeout: "连接超时",
+      refused: "连接被拒绝",
+      tls: "TLS/证书失败",
+      http: "HTTP 响应异常",
+      invalid: "参数非法",
+      other: "未知错误",
+    };
+    expect(NET_ERROR_KINDS).toHaveLength(7);
     for (const k of NET_ERROR_KINDS) {
-      expect(netErrorKindText(k)).toBeTruthy();
-      expect(netErrorKindText(k)).not.toBe("未知错误".repeat(0) && netErrorKindText(k));
+      expect(netErrorKindText(k), `kind ${k}`).toBe(expected[k]);
     }
-    expect(netErrorKindText("dns")).toBe("DNS 解析失败");
-    expect(netErrorKindText("timeout")).toBe("连接超时");
-    expect(netErrorKindText("refused")).toBe("连接被拒绝");
   });
   it("unknown/missing kinds fall back to other", () => {
     expect(netErrorKindText(undefined)).toBe("未知错误");
@@ -256,6 +294,8 @@ describe("firewallEngineState", () => {
     expect(firewallEngineState(engine({}))).toBe("unknown"); // undefined !== false
   });
   it("unavailable engines are always unknown", () => {
+    // 三态最核心组合：不可用且 enabled 缺失（Go 侧 *bool 为 nil + available=false）
+    expect(firewallEngineState(engine({ available: false }))).toBe("unknown");
     expect(firewallEngineState(engine({ available: false, enabled: false }))).toBe("unknown");
     expect(firewallEngineState(engine({ available: false, enabled: true }))).toBe("unknown");
   });
@@ -325,6 +365,29 @@ describe("filterAndSortPorts", () => {
   it("whitespace-only keyword behaves like empty", () => {
     expect(filterAndSortPorts(ports, "  ")).toHaveLength(5);
   });
+  it("tolerates undefined process/address defensively", () => {
+    const sparse: PortBinding[] = [
+      port({ port: 80 }), // 无 process，address 默认 0.0.0.0
+      { proto: "tcp", address: "", port: 443, process: undefined },
+      { proto: "udp", address: undefined as unknown as string, port: 53 }, // 防御：address 缺失
+    ];
+    // 搜索不得因 undefined 字段抛异常
+    expect(filterAndSortPorts(sparse, "nginx")).toHaveLength(0);
+    expect(filterAndSortPorts(sparse, "53").map((p) => p.port)).toEqual([53]);
+    const sorted = filterAndSortPorts(sparse, "");
+    expect(sorted.map((p) => p.port)).toEqual([53, 80, 443]);
+  });
+  it("keeps sort stable for equal (port, address) pairs regardless of input order", () => {
+    // 双比较器全等时依赖 sort 稳定性（V8 TimSort 稳定），原顺序即输出顺序
+    const twin: PortBinding[] = [
+      port({ port: 80, address: "1.1.1.1", process: "proc-a" }),
+      port({ port: 80, address: "1.1.1.1", process: "proc-b" }),
+      port({ port: 22, address: "1.1.1.1", process: "sshd" }),
+      port({ port: 80, address: "1.1.1.1", process: "proc-c" }),
+    ];
+    const out = filterAndSortPorts(twin, "");
+    expect(out.map((p) => p.process)).toEqual(["sshd", "proc-a", "proc-b", "proc-c"]);
+  });
   it("returns empty list for non-matching keyword", () => {
     expect(filterAndSortPorts(ports, "nope-nothing")).toEqual([]);
   });
@@ -340,17 +403,37 @@ describe("formatTlsExpiry", () => {
     expect(formatTlsExpiry(0)).toBeNull();
   });
   it("formats future expiry with remaining days", () => {
-    const future = Math.floor(Date.now() / 1000) + 90 * 86400;
+    const future = Math.floor(Date.now() / 1000) + 90 * 86400 - 3600;
     const text = formatTlsExpiry(future);
     expect(text).toContain("到期");
     expect(text).toContain("剩");
-    expect(text).toMatch(/剩 8[89] 天|剩 90 天/);
+    expect(text).toMatch(/剩 89 天/);
   });
-  it("marks expired certificates", () => {
-    const past = Math.floor(Date.now() / 1000) - 30 * 86400;
+  it("marks expired certificates and fixes the exact-boundary sign branch", () => {
+    const past = Math.floor(Date.now() / 1000) - 30 * 86400 + 3600;
     const text = formatTlsExpiry(past);
     expect(text).toContain("过期");
-    expect(text).toMatch(/（3[01] 天前）/);
+    expect(text).toMatch(/（30 天前）/); // -3600s 偏移：已过 30 天减 1 小时，远离整 boundary
+    // 恰好过期边界：expiryUnix ≈ 当前整秒，剩余毫秒为微小正/负值 →
+    // 对称 floor 固定归未过期侧（days=0，剩 0 天）。
+    const now = Math.floor(Date.now() / 1000);
+    const boundary = formatTlsExpiry(now + 1000);
+    expect(boundary).toContain("到期");
+    expect(boundary).toContain("剩 0 天");
+    expect(boundary).not.toContain("过期");
+    // 0 侧符号边界：剩余恰 1 天再回拨 1s → floor(1s/86400000) = 0 → 未过期侧
+    // 「剩 0 天」（固化 days 计算在 0 处的符号归属：未过期侧需 days >= 0；
+    // 剩余毫秒为微小负值时 floor 为 -1 归过期侧 1 天前，由 -1 天负侧用例覆盖）。
+    const barely = formatTlsExpiry(now + 86400 - 1);
+    expect(barely).toContain("到期");
+    expect(barely).toContain("剩 0 天");
+    expect(barely).not.toContain("过期");
+    // 过去 10 天再回拨 1h：已过 10 天减 1 小时 → floor(-10) 过期侧 10 天前
+    //（固化负侧分支；-3600s 偏移远离整 boundary，断言无抖动）。
+    const tenDaysAgo = formatTlsExpiry(now - 10 * 86400 + 3600);
+    expect(tenDaysAgo).toContain("过期");
+    expect(tenDaysAgo).toContain("10 天前");
+    expect(tenDaysAgo).not.toContain("到期");
   });
 });
 
