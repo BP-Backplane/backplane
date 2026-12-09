@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Activity, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Activity, Cpu, Disc3, Lightbulb, Network, Package, RefreshCw, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
@@ -9,6 +9,7 @@ import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
+import { NodeNetworkView } from "./NodeNetworkView";
 import { NodePerfAnalysisView } from "./NodePerfAnalysisView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
@@ -23,6 +24,7 @@ export type NodeTab =
   | "webservices"
   | "perf"
   | "kernel"
+  | "network"
   | "pkg";
 
 interface NodeWorkspaceProps {
@@ -47,6 +49,7 @@ function readTabFromURL(): NodeTab {
     t === "webservices" ||
     t === "perf" ||
     t === "kernel" ||
+    t === "network" ||
     t === "topology"
   ) {
     return t;
@@ -239,6 +242,12 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             onClick={() => switchTab("kernel")}
           />
           <TabButton
+            active={effectiveTab === "network"}
+            icon={<Network className="h-3.5 w-3.5" />}
+            label="网络诊断"
+            onClick={() => switchTab("network")}
+          />
+          <TabButton
             active={effectiveTab === "pkg"}
             icon={<Package className="h-3.5 w-3.5" />}
             label="软件源"
@@ -262,6 +271,8 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         <NodePerfAnalysisView node={node} topo={topo} />
       ) : effectiveTab === "kernel" ? (
         <NodeKernelLogsView node={node} topo={topo} />
+      ) : effectiveTab === "network" ? (
+        <NodeNetworkView node={node} topo={topo} />
       ) : effectiveTab === "pkg" ? (
         <NodePkgSourcesView node={node} />
       ) : (
