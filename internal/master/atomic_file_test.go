@@ -10,22 +10,6 @@ import (
 	"testing"
 )
 
-// makeReadOnlyDir 造一个只读目录并在测试结束恢复可写后清理（否则 RemoveAll 失败）。
-// 注意：只读权限注入对 root 无效（root 可写只读目录），仅用于非 root 敏感的辅助场景；
-// 需要 uid 无关的确定性失败注入请用「目标路径是已存在目录」手法（见
-// TestWriteFileAtomicFailureKeepsOriginalAndNoResidue 与 webservices_store_internal_test）。
-func makeReadOnlyDir(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("Chmod 只读失败: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(dir, 0o700)
-	})
-	return dir
-}
-
 func TestWriteFileAtomicNormalWrite(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "target.json")
