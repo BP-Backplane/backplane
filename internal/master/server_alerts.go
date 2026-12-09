@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -176,9 +177,20 @@ func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, p
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_rule_upsert", "", rule.ID, AuditStatusFailed,
+			"保存告警规则失败", map[string]string{"rule_id": id})
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 审计埋点（alerts 分类）：仅记非敏感的规则配置字段。
+	s.auditRecord(r, AuditCategoryAlerts, "alert_rule_upsert", "", rule.ID, AuditStatusSuccess,
+		fmt.Sprintf("保存告警规则: %s (%s)", rule.Name, rule.Type), map[string]string{
+			"rule_id":  rule.ID,
+			"name":     rule.Name,
+			"type":     rule.Type,
+			"severity": rule.Severity,
+			"enabled":  strconv.FormatBool(rule.Enabled),
+		})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": rule})
 }
 
@@ -228,10 +240,38 @@ func (s *Server) handleAckAlertEvent(w http.ResponseWriter, r *http.Request) {
 		case strings.Contains(err.Error(), "不存在"):
 			status = http.StatusNotFound
 		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_event_ack", "", id, AuditStatusFailed,
+			"确认告警事件失败", map[string]string{
+				"event_id":   id,
+				"error_kind": auditAckErrKind(err),
+			})
 		writeJSONError(w, status, err.Error())
 		return
 	}
+	// 审计埋点：仅记事件标识与状态级别信息。
+	s.auditRecord(r, AuditCategoryAlerts, "alert_event_ack", event.NodeID, id, AuditStatusSuccess,
+		fmt.Sprintf("确认告警事件: %s", event.Title), map[string]string{
+			"event_id": event.ID,
+			"rule_id":  event.RuleID,
+			"severity": event.Severity,
+			"node_id":  event.NodeID,
+		})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": event})
+}
+
+// auditAckErrKind 把 ack 失败原因归一化为非敏感错误分类（错误原文可能含内部 ID 上下文，
+// 审计仅存分类标签）。
+func auditAckErrKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case isAlertStoreClosedErr(err):
+		return "store_closed"
+	case strings.Contains(err.Error(), "不存在"):
+		return "not_found"
+	default:
+		return "invalid_state"
+	}
 }
 
 // ---------------- Webhook ----------------
@@ -284,15 +324,30 @@ func (s *Server) handleUpsertAlertWebhook(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	hasSecret := "false"
+	if target.Secret != "" || target.SigningSecret != "" {
+		hasSecret = "true"
+	}
 	view, err := st.UpsertWebhook(target)
 	if err != nil {
 		if isAlertStoreClosedErr(err) {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_upsert", "", target.ID, AuditStatusFailed,
+			"保存告警 Webhook 失败", map[string]string{"webhook_id": target.ID})
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 审计埋点：仅记 url/name/kind 与 has_secret 布尔标记，红线——绝不记 secret/signing_secret。
+	s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_upsert", "", view.ID, AuditStatusSuccess,
+		fmt.Sprintf("保存告警 Webhook: %s (%s)", view.Name, view.Kind), map[string]string{
+			"webhook_id": view.ID,
+			"name":       view.Name,
+			"kind":       view.Kind,
+			"url":        view.URL,
+			"has_secret": hasSecret,
+		})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": view})
 }
 
@@ -307,14 +362,28 @@ func (s *Server) handleDeleteAlertWebhook(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "缺少 Webhook ID")
 		return
 	}
+	// 删除前先取快照（仅用非敏感字段；GetWebhookInternal 含密文，此处只取 name/kind/url 进审计）。
+	snap, hasSnap := st.GetWebhookInternal(id)
 	if err := st.DeleteWebhook(id); err != nil {
 		if isAlertStoreClosedErr(err) {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_delete", "", id, AuditStatusFailed,
+			"删除告警 Webhook 失败", map[string]string{"webhook_id": id})
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	// 审计埋点：删除前快照的 name/kind/url，绝不记 secret/signing_secret。
+	delDetail := map[string]string{"webhook_id": id}
+	delSummary := "删除告警 Webhook"
+	if hasSnap {
+		delDetail["name"] = snap.Name
+		delDetail["kind"] = snap.Kind
+		delDetail["url"] = snap.URL
+		delSummary = fmt.Sprintf("删除告警 Webhook: %s", snap.Name)
+	}
+	s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_delete", "", id, AuditStatusSuccess, delSummary, delDetail)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -400,6 +469,17 @@ func (s *Server) handleUpdateNodeMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	view := rec.PublicView()
 	s.events.Publish("host_updated", id, view)
+	// 审计埋点（node_meta 分类）：仅记非敏感的元信息标记与数量（标签/备注正文不入库）。
+	noteLen := strconv.Itoa(len(rec.Meta.Notes))
+	s.auditRecord(r, AuditCategoryNodeMeta, "node_meta_update", id, rec.Host.Hostname, AuditStatusSuccess,
+		fmt.Sprintf("更新节点元信息: %s", rec.Host.Hostname), map[string]string{
+			"node_id":    id,
+			"has_alias":  strconv.FormatBool(rec.Meta.Alias != ""),
+			"has_group":  strconv.FormatBool(rec.Meta.Group != ""),
+			"has_notes":  strconv.FormatBool(rec.Meta.Notes != ""),
+			"note_len":   noteLen,
+			"tags_count": strconv.Itoa(len(rec.Meta.Tags)),
+		})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": view})
 }
 
@@ -443,6 +523,9 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, ErrNodeOnlineDeleteForbidden.Error()+"：请先下线节点或删除其会话")
 		return
 	}
+	// 删节点前先取 hostname 快照：删后 GetNode 失败，auditRecord 无法再补 Hostname，
+	// 必须提前把 hostname 放入 detail 自带。
+	preHost := rec.Host.Hostname
 	if err := s.store.DeleteNode(id); err != nil {
 		if errors.Is(err, ErrNodeOnlineDeleteForbidden) {
 			writeJSONError(w, http.StatusConflict, err.Error()+"：请先下线节点")
@@ -494,6 +577,12 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		s.applianceMu.Unlock()
 	}
 
+	// 审计埋点（node_meta 分类）：节点已删，GetNode 必失败——hostname 从删前快照 detail 自带。
+	s.auditRecord(r, AuditCategoryNodeMeta, "node_delete", "", preHost, AuditStatusSuccess,
+		fmt.Sprintf("删除节点: %s", preHost), map[string]string{
+			"node_id":  id,
+			"hostname": preHost,
+		})
 	s.logger.Printf("deleted node: id=%s hostname=%s", id, rec.Host.Hostname)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
