@@ -34,6 +34,7 @@ export const AUDIT_CATEGORIES: AuditCategory[] = [
   "tokens",
   "net_probe",
   "runtime",
+  "operations",
 ];
 
 export const REDACTED_PLACEHOLDER = "<redacted>";
@@ -52,6 +53,7 @@ const CATEGORY_LABELS: Record<AuditCategory, string> = {
   tokens: "令牌",
   net_probe: "网络探测",
   runtime: "容器与 VM",
+  operations: "运维任务",
 };
 
 const CATEGORY_TONES: Record<AuditCategory, string> = {
@@ -64,6 +66,7 @@ const CATEGORY_TONES: Record<AuditCategory, string> = {
   node_meta: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
   tokens: "border-rose-500/40 bg-rose-500/10 text-rose-300",
   net_probe: "border-blue-500/35 bg-blue-500/10 text-blue-300",
+  operations: "border-sky-500/35 bg-sky-500/10 text-sky-300",
   runtime: "border-teal-500/35 bg-teal-500/10 text-teal-300",
 };
 

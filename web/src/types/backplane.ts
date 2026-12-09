@@ -1303,7 +1303,8 @@ export type AuditCategory =
   | "node_meta"
   | "tokens"
   | "net_probe"
-  | "runtime";
+  | "runtime"
+  | "operations";
 
 // 审计事件结果状态（Go: AuditStatus）
 export type AuditStatus = "success" | "failed";
