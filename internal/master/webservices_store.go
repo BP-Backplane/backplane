@@ -2,8 +2,8 @@ package master
 
 // Web 服务目标配置（protocol.WebSvcTargetConfig）的 Master 端持久化与脱敏视图。
 //
-// 持久化模式与 bmc_credentials.json / ai_endpoints 保持一致：
-//   - 落盘文件 webservices_targets.json（0600），os.CreateTemp 写临时文件后原子 rename；
+// 持久化模式与 bmc_credentials.json / ai_endpoints 保持一致（写盘统一走 atomic_file.go 的 writeFileAtomic）：
+//   - 落盘文件 webservices_targets.json（0600），临时文件写后原子 rename；
 //   - 全部读写由 webservicesMu 互斥保护；
 //   - DataDir 为空时纯内存运行（单测友好），不落盘。
 //
@@ -215,27 +215,12 @@ func (st *webservicesTargetStore) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("序列化 Web 服务目标配置失败: %w", err)
 	}
+	// 保留原 0750 MkdirAll 语义：目录已存在时不生效，首次创建时按 0750 而非
+	// writeFileAtomic 内兜底的 0700（运行中目录总是先于本函数存在，行为不变）。
 	if err := os.MkdirAll(filepath.Dir(st.filePath), 0o750); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(st.filePath), ".webservices_targets-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // rename 成功后 Remove 返回 ErrNotExist，安全忽略
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, st.filePath)
+	return writeFileAtomic(st.filePath, data)
 }
 
 // cloneTargetList 返回目标列表的深副本（用于持久化失败时的内存回滚快照）。

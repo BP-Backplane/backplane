@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -278,6 +279,109 @@ func TestHandleRuntimeLogsTruncation(t *testing.T) {
 		t.Errorf("超 64KB 应截断且 Truncated=true：len=%d truncated=%v", len(result.Logs), result.Truncated)
 	}
 	assertRuntimeCall(t, f.calls, []string{"podman", "logs", "--tail", "50", "ct-1"})
+}
+
+// 多字节 UTF-8 日志恰好跨越 64KB 边界：截断后必须回退到完整 rune 边界，
+// Logs 恒为 valid UTF-8 且 Truncated=true（旧实现按字节硬切会切出非法 UTF-8）。
+func TestHandleRuntimeLogsTruncationUTF8Boundary(t *testing.T) {
+	// "中" 占 3 字节：ASCII 前缀恰好凑满 64*1024 字节，其后紧跟一个
+	// 被截断点切进中间的 3 字节 CJK 字符。
+	var sb strings.Builder
+	sb.WriteString(strings.Repeat("a", runtimeMaxLogsBytes))
+	sb.WriteString("中")
+	sb.WriteString(strings.Repeat("x", 1024))
+	big := sb.String()
+	f := &fakeRunner{byTool: map[string][]string{"docker": {big}}}
+	stubRuntimeExec(t, f)
+
+	req := protocol.CommandRequest{
+		Action: protocol.ActionRuntimeLogs,
+		Params: map[string]any{"engine": "docker", "container": "web1", "tail": 100},
+	}
+	resp := handleRuntimeLogs(context.Background(), req, nil)
+	if !resp.OK {
+		t.Fatalf("期望 OK，实际 %+v", resp)
+	}
+	result := resp.Data["runtime_logs"].(protocol.RuntimeLogsResult)
+	if !result.Truncated {
+		t.Errorf("超 64KB 应置 Truncated=true")
+	}
+	if !utf8.ValidString(result.Logs) {
+		t.Errorf("截断后 Logs 非 valid UTF-8（len=%d）", len(result.Logs))
+	}
+	if len(result.Logs) > runtimeMaxLogsBytes {
+		t.Errorf("截断后长度 %d 超过上限 %d", len(result.Logs), runtimeMaxLogsBytes)
+	}
+	if len(result.Logs) != runtimeMaxLogsBytes {
+		t.Errorf("ASCII 前缀恰满 64KB、截断点恰在 rune 边界，不应回退: len=%d", len(result.Logs))
+	}
+}
+
+// 同样构造 handler 级用例，但把截断点切进 CJK 字符内部（回退 1 字节），
+// 验证 handleRuntimeLogs 全链路下 Logs 仍为 valid UTF-8 且 Truncated=true。
+func TestHandleRuntimeLogsTruncationUTF8MidRune(t *testing.T) {
+	// max-1 字节 ASCII + 3 字节 "中"：截断点（max 处）落在 "中" 的第 2 字节之后
+	//（cut = ASCII + "中" 首 2 字节，非法）→ 应回退 1 字节到 max-1。
+	var sb strings.Builder
+	sb.WriteString(strings.Repeat("a", runtimeMaxLogsBytes-1))
+	sb.WriteString("中")
+	sb.WriteString(strings.Repeat("x", 1024))
+	big := sb.String() // (max-1)+3+1024 > max，截断点 = 第 65536 字节 = "中" 的第 3 字节前，回退后 max-1
+	f := &fakeRunner{byTool: map[string][]string{"docker": {big}}}
+	stubRuntimeExec(t, f)
+
+	req := protocol.CommandRequest{
+		Action: protocol.ActionRuntimeLogs,
+		Params: map[string]any{"engine": "docker", "container": "web1", "tail": 100},
+	}
+	resp := handleRuntimeLogs(context.Background(), req, nil)
+	if !resp.OK {
+		t.Fatalf("期望 OK，实际 %+v", resp)
+	}
+	result := resp.Data["runtime_logs"].(protocol.RuntimeLogsResult)
+	if !result.Truncated {
+		t.Errorf("超 64KB 应置 Truncated=true")
+	}
+	if !utf8.ValidString(result.Logs) {
+		t.Errorf("截断切进 rune 内部后 Logs 非 valid UTF-8（len=%d）", len(result.Logs))
+	}
+	if len(result.Logs) != runtimeMaxLogsBytes-1 {
+		t.Errorf("应回退到 %d 字节完整 rune 边界，实际 len=%d", runtimeMaxLogsBytes-1, len(result.Logs))
+	}
+}
+
+// runtimeTruncateUTF8 直测：rune 边界回退、ASCII 边界不回退、未超限原样返回。
+func TestRuntimeTruncateUTF8(t *testing.T) {
+	// 未超限：原样返回且 Truncated 信号为 false。
+	if got, tr := runtimeTruncateUTF8("abc", 10); got != "abc" || tr {
+		t.Errorf("未超限应原样返回: %q %v", got, tr)
+	}
+	// ASCII 恰好切在边界：不回退。
+	if got, tr := runtimeTruncateUTF8(strings.Repeat("a", 100), 64); got != strings.Repeat("a", 64) || tr {
+		t.Errorf("ASCII 边界不应回退: len=%d tr=%v", len(got), tr)
+	}
+	// 3 字节 CJK：maxBytes=66 恰在 rune 边界（66=22×3）→ 不回退。
+	big := strings.Repeat("中", 30) + strings.Repeat("x", 100)
+	gotEdge, trEdge := runtimeTruncateUTF8(big, 66)
+	if gotEdge != big[:66] || trEdge || !utf8.ValidString(gotEdge) {
+		t.Errorf("rune 边界截断不应回退且 tr=false: len=%d tr=%v", len(gotEdge), trEdge)
+	}
+	// maxBytes=65 切进第 22 个 "中" 内部（65 = 21×3 + 2）→ 回退 2 字节到 63。
+	got, tr := runtimeTruncateUTF8(big, 65)
+	if !utf8.ValidString(got) || len(got) != 63 || !tr || got != big[:63] {
+		t.Errorf("应回退到 63 字节完整 rune 边界且 tr=true: len=%d valid=%v tr=%v", len(got), utf8.ValidString(got), tr)
+	}
+	// 4 字节 emoji：maxBytes=70 = 17×4 + 2 切进第 18 个 emoji 内部 → 回退 2 字节到 68。
+	big4 := strings.Repeat("\U0001F600", 20) // 每个 4 字节
+	got4, tr4 := runtimeTruncateUTF8(big4, 70)
+	if !utf8.ValidString(got4) || len(got4) != 68 || !tr4 || got4 != big4[:68] {
+		t.Errorf("4 字节 rune 应回退到 68 字节且 tr=true: len=%d valid=%v tr=%v", len(got4), utf8.ValidString(got4), tr4)
+	}
+	// 合法 UTF-8 边界截断：不回退且 tr=false。
+	gotOk, trOk := runtimeTruncateUTF8(big4, 68) // 恰在 rune 边界
+	if gotOk != big4[:68] || trOk {
+		t.Errorf("rune 边界截断不应回退且 tr=false: len=%d tr=%v", len(gotOk), trOk)
+	}
 }
 
 func TestHandleRuntimeLogsRejectsBadContainers(t *testing.T) {

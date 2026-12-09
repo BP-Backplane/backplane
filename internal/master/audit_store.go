@@ -1,7 +1,7 @@
 package master
 
 // 审计日志（Audit Log）Master 端持久化存储：1:1 复刻 AlertStore 的持久化范式
-// （RWMutex + closed 标记 + 临时文件原子 rename 落盘 0600 + dataDir 为空纯内存）。
+// （RWMutex + closed 标记 + 临时文件原子 rename 落盘 0600（atomic_file.go 的 writeFileAtomic）+ dataDir 为空纯内存）。
 //
 // 与 AlertStore 的关键语义差异——落盘失败「不回滚内存」：
 //   - AlertStore：告警是业务状态，红线「落盘失败绝不留存新数据」，写盘失败必须回滚内存快照；
@@ -104,31 +104,7 @@ func (st *AuditStore) persistEventsLocked() error {
 	if err != nil {
 		return fmt.Errorf("序列化审计事件失败: %w", err)
 	}
-	return auditWriteAtomic(st.eventsPath, data)
-}
-
-// auditWriteAtomic 将 data 原子写入 path（临时文件 + rename，0600）；复用 alerts_store 的写盘实现。
-// 独立命名以表明审计侧依赖关系；实现与 alertWriteAtomic 等价。
-func auditWriteAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // rename 成功后 Remove 返回 ErrNotExist，安全忽略
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return writeFileAtomic(st.eventsPath, data)
 }
 
 // Record 记录一条审计事件：
