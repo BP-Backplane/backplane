@@ -44,7 +44,7 @@ export function WebhooksSection({
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
       <div className="mb-3 flex items-center justify-between border-b border-zinc-800/80 pb-3">
         <p className="text-xs text-zinc-400">
-          凭据（secret / signing_secret）加密仅存 Master，界面只展示配置状态，绝不回显明文
+          通知可订阅告警触发与恢复。SMTP 中继在 Master 上配置。
         </p>
         <div className="flex items-center gap-2">
           <button
@@ -62,7 +62,7 @@ export function WebhooksSection({
             className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>新增 Webhook</span>
+            <span>新增通知渠道</span>
           </button>
         </div>
       </div>
@@ -70,11 +70,11 @@ export function WebhooksSection({
       {loading && webhooks.length === 0 ? (
         <div className="flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-10 text-xs text-zinc-500">
           <Loader2 className="h-4 w-4 animate-spin" />
-          <span>正在加载 Webhook...</span>
+          <span>正在加载通知渠道...</span>
         </div>
       ) : webhooks.length === 0 ? (
         <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-10 text-center text-xs text-zinc-500">
-          尚未配置 Webhook 通知渠道
+          尚未配置通知渠道
         </div>
       ) : (
         <div className="space-y-1.5">
@@ -97,8 +97,8 @@ export function WebhooksSection({
                 {webhookKindLabel(wh.kind)}
               </span>
               <span className="text-xs font-semibold text-zinc-100">{wh.name}</span>
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500" title={wh.url}>
-                {wh.url}
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500" title={wh.email || wh.url}>
+                {wh.email || wh.url}
               </span>
 
               <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
@@ -178,11 +178,12 @@ export function WebhookEditModal({
 }: {
   existing: WebhookTargetView | null;
   onClose: () => void;
-  onSave: (body: Record<string, unknown>, close: () => void) => void;
+  onSave: (body: Record<string, unknown>, close: () => void) => Promise<void>;
 }) {
   const [name, setName] = useState(existing?.name ?? "");
   const [kind, setKind] = useState<WebhookKind>(existing?.kind ?? "generic");
   const [url, setUrl] = useState(existing?.url ?? "");
+  const [email, setEmail] = useState(existing?.email ?? "");
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
   const [events, setEvents] = useState<string[]>(existing?.events ?? ["firing", "resolved"]);
   const [secret, setSecret] = useState("");
@@ -199,6 +200,7 @@ export function WebhookEditModal({
       name,
       kind,
       url,
+      email,
       enabled,
       events,
       secret,
@@ -211,10 +213,13 @@ export function WebhookEditModal({
       return;
     }
     setSaving(true);
-    onSave(res.body, () => {
+    try {
+      await onSave(res.body, onClose);
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
       setSaving(false);
-      onClose();
-    });
+    }
   };
 
   return (
@@ -225,7 +230,7 @@ export function WebhookEditModal({
       >
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-zinc-100">
-            {existing ? `编辑 Webhook：${existing.name}` : "新增 Webhook 通知渠道"}
+            {existing ? `编辑通知渠道：${existing.name}` : "新增通知渠道"}
           </h3>
           <button type="button" onClick={onClose} className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200">
             <X className="h-4 w-4" />
@@ -257,12 +262,15 @@ export function WebhookEditModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-zinc-400">Webhook URL（http/https）</label>
+            <label htmlFor="alert-destination" className="mb-1 block text-xs text-zinc-400">
+              {kind === "email" ? "收件邮箱" : "Webhook URL（http/https）"}
+            </label>
             <input
-              type="text"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+              id="alert-destination"
+              type={kind === "email" ? "email" : "url"}
+              value={kind === "email" ? email : url}
+              onChange={(e) => kind === "email" ? setEmail(e.target.value) : setUrl(e.target.value)}
+              placeholder={kind === "email" ? "ops@example.com" : "https://example.com/webhook"}
               className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
             />
           </div>
@@ -293,32 +301,36 @@ export function WebhookEditModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs text-zinc-400">
-              secret {existing?.has_secret ? "（已配置，留空不覆盖）" : "（可选）"}
-            </label>
-            <input
-              type="password"
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-              placeholder={existing?.has_secret ? "留空保持现有 secret 不变" : "留空表示无需 secret"}
-              autoComplete="new-password"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-zinc-400">
-              signing_secret {existing?.has_signing_secret ? "（已配置，留空不覆盖）" : "（可选，用于签名校验）"}
-            </label>
-            <input
-              type="password"
-              value={signingSecret}
-              onChange={(e) => setSigningSecret(e.target.value)}
-              placeholder={existing?.has_signing_secret ? "留空保持现有签名密钥不变" : "留空表示无签名"}
-              autoComplete="new-password"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
-            />
-          </div>
+          {kind !== "email" && (
+            <>
+              <div>
+                <label className="mb-1 block text-xs text-zinc-400">
+                  secret {existing?.has_secret ? "（已配置，留空不覆盖）" : "（可选）"}
+                </label>
+                <input
+                  type="password"
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder={existing?.has_secret ? "留空保持现有 secret 不变" : "留空表示无需 secret"}
+                  autoComplete="new-password"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-zinc-400">
+                  signing_secret {existing?.has_signing_secret ? "（已配置，留空不覆盖）" : "（可选，用于签名校验）"}
+                </label>
+                <input
+                  type="password"
+                  value={signingSecret}
+                  onChange={(e) => setSigningSecret(e.target.value)}
+                  placeholder={existing?.has_signing_secret ? "留空保持现有签名密钥不变" : "留空表示无签名"}
+                  autoComplete="new-password"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
+                />
+              </div>
+            </>
+          )}
         </div>
 
         <div className="mt-5 flex justify-end gap-2">

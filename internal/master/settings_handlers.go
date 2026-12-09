@@ -325,15 +325,9 @@ func (s *Server) handleMigrateDB(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// recordAuditBestEffort emits an audit entry only when auditStore is initialized.
+// recordAuditBestEffort emits an audit entry via Server.auditRecord (populating Actor, ClientIP, and lock-safe store access).
 func (s *Server) recordAuditBestEffort(r *http.Request, ev AuditEvent) {
-	if s.auditStore == nil {
-		return
-	}
-	if ev.ClientIP == "" && r != nil {
-		ev.ClientIP = extractClientIP(r)
-	}
-	_ = s.auditStore.Record(ev)
+	s.auditRecord(r, ev.Category, ev.Action, ev.NodeID, ev.Target, ev.Status, ev.Summary, ev.Detail)
 }
 
 // Keep filepath used in updater.go consistent if needed.

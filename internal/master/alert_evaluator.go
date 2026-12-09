@@ -1,6 +1,6 @@
 package master
 
-// 告警评估引擎：后台周期遍历节点 × 启用规则，按 7 种 AlertType 的实时数据
+// 告警评估引擎：后台周期遍历节点 × 启用规则，根据各规则的实时数据
 // 判定是否超阈，维护「持续超阈窗口 / 冷却 / 自动恢复」状态机，
 // 触发/恢复时写 AlertStore（事件持久化）、广播 EventBroadcaster 事件并异步 Webhook 投递。
 //
@@ -19,7 +19,6 @@ package master
 // 评估器只读 Store，不写节点状态；tick 核心逻辑抽成纯函数 evaluateNodeLocked 便于单测。
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -66,6 +65,9 @@ type AlertEvaluator struct {
 	mu    sync.Mutex
 	state map[string]map[string]*alertRuleState // nodeID -> ruleID -> state
 
+	hardwareExecutor func() CommandExecutor
+	hardware         map[string]hardwareAlertSample // guarded by mu
+
 	startOnce sync.Once
 	stopOnce  sync.Once
 	done      chan struct{}
@@ -106,23 +108,18 @@ func (ev *AlertEvaluator) Start(interval time.Duration) {
 		interval = defaultAlertEvalInterval
 	}
 	ev.startOnce.Do(func() {
-		ev.wg.Add(1)
+		if ev.hardwareExecutor == nil {
+			ev.wg.Add(1)
+		} else {
+			ev.wg.Add(2)
+			go ev.runHardwarePoller()
+		}
 		go ev.loop(interval)
 	})
 }
 
 func (ev *AlertEvaluator) loop(interval time.Duration) {
 	defer ev.wg.Done()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-ev.done:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-
 	ev.runTick()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -159,6 +156,7 @@ func (ev *AlertEvaluator) Close() error {
 func (ev *AlertEvaluator) RemoveNodeState(nodeID string) {
 	ev.mu.Lock()
 	delete(ev.state, nodeID)
+	delete(ev.hardware, nodeID)
 	ev.mu.Unlock()
 }
 
@@ -295,6 +293,11 @@ func (ev *AlertEvaluator) checkRule(rule AlertRule, node NodeRecord, nowTS int64
 		return ev.checkRAIDDegraded(rule, node, nowTS)
 	case AlertTypeKernelAlert:
 		return ev.checkKernelAlert(rule, node, nowTS)
+	case AlertTypeSMARTBadSector, AlertTypeDiskTempHigh, AlertTypeKernelMCE, AlertTypeKernelPCIEAER:
+		if node.Status != graph.StatusOnline {
+			return alertCheckResult{}
+		}
+		return checkHardwareAlert(rule, ev.hardware[node.ID], nowTS)
 	case AlertTypeDiskIOSaturation:
 		// 磁盘 IO 饱和判定采用 DiskIOPS（IOPS 是饱和的直接度量；bps 受条带/块大小影响，
 		// 无设备级基准阈值可参照）。

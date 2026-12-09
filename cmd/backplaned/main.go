@@ -46,6 +46,14 @@ func main() {
 		logger.Fatalf("init store (db=%s): %v", curSettings.Database.Driver, err)
 	}
 
+	consoleAuth, initialPasswordPath, err := master.NewConsoleAuth(*dataDir, os.Getenv("BACKPLANE_ADMIN_PASSWORD"))
+	if err != nil {
+		logger.Fatalf("init console authentication: %v", err)
+	}
+	if initialPasswordPath != "" {
+		logger.Printf("initial console administrator admin: password file %s", initialPasswordPath)
+	}
+
 	token, err := store.EnsureInitialToken(*initToken, *reusable)
 	if err != nil {
 		logger.Fatalf("init enrollment token: %v", err)
@@ -76,6 +84,13 @@ func main() {
 		AlertStore:        alertSt,
 		AuditStore:        auditSt,
 		WebServicesStore:  wsSt,
+		ConsoleAuth:       consoleAuth,
+		AlertSMTP: master.AlertSMTPConfig{
+			Relay:    os.Getenv("BACKPLANE_SMTP_RELAY"),
+			From:     os.Getenv("BACKPLANE_SMTP_FROM"),
+			Username: os.Getenv("BACKPLANE_SMTP_USERNAME"),
+			Password: os.Getenv("BACKPLANE_SMTP_PASSWORD"),
+		},
 	}, store, hub, logger, events)
 
 	go hub.StartReaper(ctx, time.Duration(curSettings.Intervals.HeartbeatTimeoutSec)*time.Second)

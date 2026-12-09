@@ -1,4 +1,4 @@
-// 审计日志（Audit Log）共享契约类型：第2轮冻结，本文件类型只引用不修改（红线）。
+// 审计日志（Audit Log）共享契约类型。
 // 与 pkg/protocol/netprobe.go 的关系：net_firewall_status 是只读诊断 action，
 // 约定不记审计日志；net_probe 会记审计（category=net_probe）。
 // TS 对应类型见 web/src/types/backplane.ts 的 Audit* / Net* 分节。
@@ -18,7 +18,8 @@ const (
 	AuditCategoryNodeMeta    AuditCategory = "node_meta"
 	AuditCategoryTokens      AuditCategory = "tokens"
 	AuditCategoryNetProbe    AuditCategory = "net_probe"
-	AuditCategoryRuntime     AuditCategory = "runtime" // 第 3 轮 Wave 1 冻结，共 10 值
+	AuditCategoryRuntime     AuditCategory = "runtime"
+	AuditCategoryOperations  AuditCategory = "operations"
 )
 
 // AuditStatus 审计事件结果状态。
@@ -43,6 +44,7 @@ type AuditEvent struct {
 	Summary       string            `json:"summary"`
 	Detail        map[string]string `json:"detail,omitempty"`
 	ClientIP      string            `json:"client_ip,omitempty"`
+	Actor         string            `json:"actor,omitempty"`
 }
 
 // AuditQueryFilter 审计查询过滤条件（非 wire 类型，仅 Store.Query 入参）。
@@ -62,13 +64,13 @@ type AuditListResponse struct {
 	Total  int          `json:"total"`
 }
 
-// auditValidCategory 校验分类是否为 10 个冻结常量之一（含第 3 轮 Wave 1 新增 runtime）。
+// auditValidCategory 校验分类是否受支持。
 func auditValidCategory(c AuditCategory) bool {
 	switch c {
 	case AuditCategoryService, AuditCategorySources, AuditCategoryAIEndpoints,
 		AuditCategoryWebservices, AuditCategoryAlerts, AuditCategoryBMCPower,
 		AuditCategoryNodeMeta, AuditCategoryTokens, AuditCategoryNetProbe,
-		AuditCategoryRuntime:
+		AuditCategoryRuntime, AuditCategoryOperations:
 		return true
 	}
 	return false

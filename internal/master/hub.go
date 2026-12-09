@@ -231,6 +231,9 @@ func (h *Hub) OpenStream(nodeID string) (*yamux.Stream, error) {
 
 // ExecuteCommand opens a dedicated Yamux stream to an online agent node and runs a control command.
 func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	h.mu.RLock()
 	session := h.sessions[nodeID]
 	h.mu.RUnlock()
@@ -249,6 +252,8 @@ func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.Co
 	} else {
 		_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
 	}
+	stop := context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Now()) })
+	defer stop()
 
 	reqFrame, err := protocol.NewFrame(protocol.FrameCommandReq, uint64(time.Now().UnixNano()), req)
 	if err != nil {
