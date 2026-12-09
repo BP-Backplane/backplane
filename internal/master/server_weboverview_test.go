@@ -7,11 +7,10 @@ package master_test
 // 穿透、并发 race 安全，以及空集群 Nodes/Services 非 null（绝不为 JSON null）。
 //
 // 本文件自建测试环境，不复用（也不修改）server_webservices_test.go。
-// 注：路由注册方法 RegisterWebOverviewRoutes 为导出方法（任务书原文写作
-// registerWebOverviewRoutes 但注明 R 大写导出，以实际导出名为准），外部
-// 测试包可直接调用。测试自建 httptest 服务：专用 mux 挂总览路由（验证新
-// 路由端到端），既有路由（PUT 目标配置等）复用 httptest 服务器实例转发到
-// 主 mux（srv.Handler()），两套路径共用同一端口。
+// 注：总览路由 GET /api/v1/webservices/overview 现已由 Server.registerRoutes
+// 默认挂载到主 mux（server.go），故本文件全部用例统一直接经 srv.Handler()
+// 验证默认注册端到端生效；RegisterWebOverviewRoutes 导出方法保留仅为兼容
+// 外部测试包自建专用 mux 的场景。
 
 import (
 	"bytes"
@@ -123,22 +122,6 @@ type wovEnv struct {
 	exec  *wovFakeExecutor
 }
 
-// wovMuxHandler 组合总览专用 mux 与主 mux：按「精确路径」分流——
-// 总览路径命中专用 mux（验证新路由端到端），其余路径（PUT/GET
-// webservices-targets 等）回落到 srv.Handler() 主 mux。
-type wovMuxHandler struct {
-	overview *http.ServeMux
-	main     http.Handler
-}
-
-func (h wovMuxHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/api/v1/webservices/overview" {
-		h.overview.ServeHTTP(w, r)
-		return
-	}
-	h.main.ServeHTTP(w, r)
-}
-
 // newWOVEnv 构造环境：n1/n2 在线（fake executor 有会话且指标采集成功）、
 // n3 离线、n4 在线有会话但指标动作注入错误。withSecretTarget 为 true
 // 时通过 PUT /api/v1/nodes/n1|n4/webservices-targets 配置含 Password/APIKey/Username
@@ -185,9 +168,9 @@ func newWOVEnv(t *testing.T, withSecretTarget bool) *wovEnv {
 		fake.mu.Unlock()
 	}
 	srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
-	overviewMux := http.NewServeMux()
-	srv.RegisterWebOverviewRoutes(overviewMux) // 导出方法：外部测试包直接调用
-	ts := httptest.NewServer(wovMuxHandler{overview: overviewMux, main: srv.Handler()})
+	// 不手动调用 RegisterWebOverviewRoutes、不建专用 mux：
+	// 直接挂主 mux（srv.Handler()），验证默认注册端到端生效。
+	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
 	env := &wovEnv{srv: srv, ts: ts, store: store, exec: fake}
@@ -560,9 +543,7 @@ func TestWebOverviewEmptyClusterNonNull(t *testing.T) {
 	hub := master.NewHub(store, log.New(io.Discard, "", 0))
 	t.Cleanup(hub.CloseAll)
 	srv := master.NewServerWithExecutor(master.Config{}, store, hub, newWOVExecutor(), log.New(io.Discard, "", 0))
-	overviewMux := http.NewServeMux()
-	srv.RegisterWebOverviewRoutes(overviewMux)
-	ts := httptest.NewServer(overviewMux)
+	ts := httptest.NewServer(srv.Handler()) // 默认注册：直接挂主 mux
 	t.Cleanup(ts.Close)
 
 	resp, err := http.Get(ts.URL + "/api/v1/webservices/overview")
@@ -580,6 +561,115 @@ func TestWebOverviewEmptyClusterNonNull(t *testing.T) {
 	}
 	if strings.Contains(rawStr, `"nodes":null`) || strings.Contains(rawStr, `"services":null`) {
 		t.Fatalf("nodes/services must never be null: %s", rawStr)
+	}
+}
+
+// TestWebOverviewDefaultRouteRegistered 回归护栏：仅经 srv.Handler()（主 mux
+// 默认注册）请求总览路由，不手动调用 RegisterWebOverviewRoutes、不建专用
+// overviewMux，断言默认注册生效返回 200 且响应为合法 WebOverviewResponse。
+func TestWebOverviewDefaultRouteRegistered(t *testing.T) {
+	env := newWOVEnv(t, false)
+	resp := env.overviewGet(t, "/api/v1/webservices/overview")
+
+	if resp.Nodes == nil || resp.Services == nil || resp.Summary.TotalNodes != 4 {
+		t.Fatalf("expected valid overview via default main mux route, got %+v", resp)
+	}
+	if n := env.exec.CallCount(protocol.ActionWebSvcMetrics); n != 3 {
+		t.Fatalf("expected 3 dispatches via default route, got %d", n)
+	}
+	// 再请求一次：默认注册下缓存命中不重采。
+	env.overviewGet(t, "/api/v1/webservices/overview")
+	if n := env.exec.CallCount(protocol.ActionWebSvcMetrics); n != 3 {
+		t.Fatalf("cached hit via default route must not re-dispatch, got %d", n)
+	}
+}
+
+// TestWebOverviewMultiServerIsolation 验证多 *Server 实例状态隔离：
+// 两个独立 Server（各自 t.TempDir() FileStore + 各自 fake executor +
+// 各自 httptest 服务器）分别注入不同 TTL 并各请求两次，断言：短 TTL 实例
+// 过期重采、长 TTL 实例命中缓存不重采；且任一实例的采集/派发绝不触及
+// 另一实例的节点（两实例节点 ID 不同），缓存与 TTL 互不串扰。
+func TestWebOverviewMultiServerIsolation(t *testing.T) {
+	build := func(nodeIDs []string, ttl time.Duration) (*master.Server, *wovFakeExecutor, *httptest.Server) {
+		store, err := master.NewFileStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewFileStore: %v", err)
+		}
+		for _, id := range nodeIDs {
+			if err := store.SaveNode(&master.NodeRecord{
+				ID:     id,
+				Status: graph.StatusOnline,
+				Host:   protocol.HostSummary{Hostname: "h-" + id},
+			}); err != nil {
+				t.Fatalf("SaveNode %s: %v", id, err)
+			}
+		}
+		hub := master.NewHub(store, log.New(io.Discard, "", 0))
+		t.Cleanup(hub.CloseAll)
+		fake := newWOVExecutor()
+		for _, id := range nodeIDs {
+			fake.mu.Lock()
+			fake.sess[wovKey(id, protocol.ActionWebSvcMetrics)] = true
+			fake.mu.Unlock()
+		}
+		srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+		srv.SetWebOverviewCacheTTLForTest(ttl)
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+		return srv, fake, ts
+	}
+
+	// srvA：短 TTL（1ms，过期）；srvB：长 TTL（1h 必命中）。
+	srvA, fakeA, tsA := build([]string{"a1"}, 1*time.Millisecond)
+	srvB, fakeB, tsB := build([]string{"b1"}, time.Hour)
+	_ = srvA
+	_ = srvB
+
+	get := func(ts *httptest.Server) *master.WebOverviewResponse {
+		resp, err := http.Get(ts.URL + "/api/v1/webservices/overview")
+		if err != nil {
+			t.Fatalf("GET overview: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d body=%s", resp.StatusCode, string(body))
+		}
+		var out master.WebOverviewResponse
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode: %v raw=%s", err, string(body))
+		}
+		return &out
+	}
+
+	// 各首次采集：A/B 只见到自己的节点（派发互不串扰）。
+	respA := get(tsA)
+	respB := get(tsB)
+	if respA.Summary.TotalNodes != 1 || respA.Nodes[0].NodeID != "a1" {
+		t.Fatalf("unexpected A first collect: %+v", respA)
+	}
+	if respB.Summary.TotalNodes != 1 || respB.Nodes[0].NodeID != "b1" {
+		t.Fatalf("unexpected B first collect: %+v", respB)
+	}
+
+	// A：1ms TTL 过期后重采（缓存不串到 B）。
+	time.Sleep(20 * time.Millisecond)
+	get(tsA)
+	if n := fakeA.CallCount(protocol.ActionWebSvcMetrics); n != 2 {
+		t.Fatalf("srvA (1ms TTL) expected re-dispatch after expiry, got %d dispatches", n)
+	}
+	// B：1h TTL 必命中，不重采。
+	get(tsB)
+	if n := fakeB.CallCount(protocol.ActionWebSvcMetrics); n != 1 {
+		t.Fatalf("srvB (1h TTL) cache must hold, got %d dispatches", n)
+	}
+
+	// 交叉验证：B 的缓存命中绝不能减少 A 的派发计数（反之亦然）。
+	if n := fakeA.CallCount(protocol.ActionWebSvcMetrics); n != 2 {
+		t.Fatalf("srvA dispatch count polluted by srvB cache: got %d", n)
+	}
+	if n := fakeB.CallCount(protocol.ActionWebSvcMetrics); n != 1 {
+		t.Fatalf("srvB dispatch count polluted by srvA re-collect: got %d", n)
 	}
 }
 

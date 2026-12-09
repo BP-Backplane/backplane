@@ -33,14 +33,9 @@ const (
 )
 
 // ─────────────────────────── Server 状态字段 ───────────────────────────
-// 任务铁律禁止修改 server.go，无法直接给 Server 结构体新增字段；故采用
-// 「包级注册表」模式：全局 map 按 *Server 索引内部状态，效果等价于实例
-// 字段且零侵入。注册表自身的并发安全由 webOverviewRegistryMu 保护。
-
-var (
-	webOverviewRegistryMu sync.Mutex
-	webOverviewRegistry   = map[*Server]*webOverviewState{}
-)
+// 总览聚合状态内聚于 Server 实例字段 webOverview（server.go），
+// 由 NewServer 初始化为 &webOverviewState{ttl: webOverviewCacheTTL}；
+// 多实例间天然隔离，无需全局注册表。
 
 // webOverviewState 单 Server 的总览聚合状态（缓存 + 单飞 + 可注入 TTL）。
 // mu 保护全部字段读写；inFlightCh 广播当前采集代际的完成信号。
@@ -53,29 +48,29 @@ type webOverviewState struct {
 	inFlightCh chan struct{} // 当前代际的完成信号（关闭即完成）；nil 表示无进行中采集
 }
 
-func (s *Server) webOverview() *webOverviewState {
-	webOverviewRegistryMu.Lock()
-	defer webOverviewRegistryMu.Unlock()
-	st, ok := webOverviewRegistry[s]
-	if !ok {
-		st = &webOverviewState{ttl: webOverviewCacheTTL}
-		webOverviewRegistry[s] = st
+// webOverviewState 访问器返回本 Server 的总览聚合状态（字段名 webOverview
+// 与类型名同名，Go 不允许字段与方法重名，故访问器命名为 webOverviewState）。
+// 正常路径（NewServer 构造）下字段已在构造期一次性初始化，此后只读不写、
+// 天然并发安全；nil 兜底仅在零值构造 *Server 的异常/单测路径生效：每次新建
+// 独立实例（该路径本就无初始化机会，缓存命中语义退化为不缓存，不影响正常路径行为）。
+func (s *Server) webOverviewState() *webOverviewState {
+	if s.webOverview == nil {
+		return &webOverviewState{ttl: webOverviewCacheTTL}
 	}
-	return st
+	return s.webOverview
 }
 
 // SetWebOverviewCacheTTLForTest 仅供单测注入缩短缓存 TTL（仿 SetPerfCacheTTLForTest）。
 func (s *Server) SetWebOverviewCacheTTLForTest(d time.Duration) {
-	st := s.webOverview()
+	st := s.webOverviewState()
 	st.mu.Lock()
 	st.ttl = d
 	st.mu.Unlock()
 }
 
-// RegisterWebOverviewRoutes 注册全集群 Web 服务总览路由（导出方法，
-// 外部测试包可直接调用）。注：任务书原文的方法名为 registerWebOverviewRoutes
-// （声称大写 R 导出，实为小写），此处统一采用导出名，使 master_test
-// 外部测试包可直接调用本方法注册专用 mux 做端到端测试。
+// RegisterWebOverviewRoutes 注册全集群 Web 服务总览路由（导出方法）。
+// 默认已由 Server.registerRoutes（server.go）挂载到主 mux，Master 正常
+// 启动无需再手动调用；导出保留仅为外部测试包可另建专用 mux 做端到端测试。
 func (s *Server) RegisterWebOverviewRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/webservices/overview", s.handleWebServicesOverview)
 }
@@ -86,7 +81,7 @@ func (s *Server) RegisterWebOverviewRoutes(mux *http.ServeMux) {
 // Nodes/Services 始终初始化非 nil（绝不 JSON null）。
 func (s *Server) handleWebServicesOverview(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
-	st := s.webOverview()
+	st := s.webOverviewState()
 
 	// ── 锁内判定：缓存命中 / 复用进行中采集 / 启动新采集 ──
 	st.mu.Lock()

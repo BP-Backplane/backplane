@@ -62,6 +62,10 @@ type Server struct {
 	bmcAuth        bmcPersistedState
 	// wsTargets 持久化各节点 Web 服务目标配置（含只写凭据，凭据永不回显）。
 	wsTargets *webservicesTargetStore
+	// webOverview 全集群 Web 服务总览的聚合状态（短 TTL 缓存 + 单飞）。
+	// 正常路径由 NewServer 初始化；webOverview() 对 nil 做兜底，
+	// 保证零值构造 *Server 的单测也能工作（状态内聚于 Server 实例）。
+	webOverview *webOverviewState
 	// auditStore 为 nil 表示初始化降级（GET /api/v1/audit 一律 503，写路径埋点静默跳过）；
 	// 由 alertCloseMu/alertClosed 守卫与告警子系统同一路径内对称关闭（只关一次）。
 	auditStore *AuditStore
@@ -128,6 +132,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		perfCacheTTL: perfAnalysisRefreshTTL,
 	}
 	s.wsTargets = newWebservicesTargetStore(cfg.DataDir)
+	s.webOverview = &webOverviewState{ttl: webOverviewCacheTTL}
 	if s.executor == nil {
 		s.executor = s.hub
 	}
@@ -213,6 +218,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
 	s.registerWebservicesRoutes(s.mux)
+	s.RegisterWebOverviewRoutes(s.mux)
 	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
 	s.mux.HandleFunc("GET /install-agent.ps1", s.handleInstallAgentPS1)
 	s.mux.HandleFunc("GET /downloads/{filename}", s.handleDownloadAgentBinary)
