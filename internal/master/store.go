@@ -401,6 +401,9 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	now := time.Now().UTC()
 	rec.Status = graph.StatusOnline
 	rec.LastHeartbeat = hb
+	if hb.AgentVersion != "" {
+		rec.AgentVersion = hb.AgentVersion
+	}
 	rec.LastSeen = now
 	rec.Host.UptimeSec = hb.UptimeSec
 	rec.Host.MemUsedBytes = hb.MemUsedBytes

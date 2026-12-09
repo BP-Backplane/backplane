@@ -25,6 +25,13 @@ func TestVersionInventoryAndPersistentModelBaseline(t *testing.T) {
 	if err := store.SaveNode(record); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.UpdateHeartbeat("node", protocol.HeartbeatPayload{AgentVersion: "v2.4.1"}); err != nil {
+		t.Fatal(err)
+	}
+	updated, ok := store.GetNode("node")
+	if !ok || updated.AgentVersion != "v2.4.1" {
+		t.Fatalf("heartbeat agent version not persisted: %+v", updated)
+	}
 	if err := store.SaveTopologyReport("node", protocol.NodeTopologyReport{NodeID: "node", Graph: graph.TopologyGraph{
 		Nodes: []graph.Node{{ID: "gpu", Kind: graph.KindGPU, Name: "Accelerator", Metadata: map[string]any{
 			"vendor_id": "0x10de", "device_id": "0x2330", "bdf": "0000:01:00.0", "driver": "nvidia", "driver_version": "550.90",
