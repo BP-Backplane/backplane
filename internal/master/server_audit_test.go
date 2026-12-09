@@ -19,6 +19,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,6 +175,16 @@ func auditDo(t *testing.T, ts *httptest.Server, method, path string, body any, h
 }
 
 // auditListEvents 拉取全部审计事件（limit=500 上限，测试数据量远小于此）。
+// hookHost 提取 httptest 服务 URL 的 host:port（供内嵌 userinfo 的 webhook URL 拼用，
+// 保留回环地址语义以命中 allowPrivateForTest 放行）。
+func hookHost(tsURL string) string {
+	u, err := neturl.Parse(tsURL)
+	if err != nil {
+		panic("invalid httptest URL: " + err.Error())
+	}
+	return u.Host
+}
+
 func auditListEvents(t *testing.T, ts *httptest.Server, query string) AuditListResponse {
 	t.Helper()
 	resp, raw := auditDo(t, ts, "GET", "/api/v1/audit?"+query, nil, nil)
@@ -359,7 +370,9 @@ func TestExtractClientIP(t *testing.T) {
 
 // ---------------- 端到端集成 + 脱敏红线 ----------------
 
-// auditIntegrationExec 可编程假执行器：覆盖 net_probe（成功/失败）与 net_firewall_status。
+// TestAuditIntegrationAllCategoriesAndRedaction 端到端集成：真实 NewServer + httptest
+// 执行全部 9 个审计分类的典型写操作（含失败分支），随后拉取全量审计 JSON 做
+// 分类覆盖、只读零审计与敏感明文零泄露（安全红线）断言。
 func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	srv, ts, _, fake := auditSetup(t)
 
@@ -423,12 +436,15 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	if err := json.Unmarshal(raw, &ruleOut); err != nil || !ruleOut.OK {
 		t.Fatalf("alert rule upsert: %s", string(raw))
 	}
-	// webhook：httptest 回环地址 + 同包放行私网（真实 URL 校验链路）。
+	// webhook：httptest 回环地址 + 同包放行私网（真实 URL 校验链路）；
+	// URL 刻意内嵌 user:pass@ userinfo 凭据段：红线—— userinfo 凭据绝不随 URL 进审计。
+	const hookURLSecret = "Sup3r-Hook-Secret"
 	srv.webhookDisp.allowPrivateForTest = true
 	_, raw = auditDo(t, ts, "POST", "/api/v1/alerts/webhooks", map[string]any{
 		"id": "wh1", "name": "主 Webhook", "kind": "generic",
-		"url": ts.URL + "/hook", "enabled": true,
-		"secret": whSecret, "signing_secret": whSignSecret,
+		"url":     "http://audit-hook:" + hookURLSecret + "@" + hookHost(ts.URL) + "/notify",
+		"enabled": true,
+		"secret":  whSecret, "signing_secret": whSignSecret,
 	}, nil)
 	var whOut struct {
 		OK bool
@@ -436,7 +452,9 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	if err := json.Unmarshal(raw, &whOut); err != nil || !whOut.OK {
 		t.Fatalf("alert webhook upsert: %s", string(raw))
 	}
-	// webhook 删除（验证 alert_webhook_delete 埋点；删除前快照入审计）。
+	secrets = append(secrets, hookURLSecret)
+	// webhook 删除（验证 alert_webhook_delete 埋点；删除前快照入审计，
+	// 快照 URL 同样含 userinfo，删除场景一并覆盖凭据剥离）。
 	_, raw = auditDo(t, ts, "DELETE", "/api/v1/alerts/webhooks/wh1", nil, nil)
 	var whDel struct{ OK bool }
 	if err := json.Unmarshal(raw, &whDel); err != nil || !whDel.OK {
@@ -555,9 +573,10 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	if !strings.Contains(string(raw), `"ok":true`) {
 		t.Fatalf("net_probe probe-ok response: %s", string(raw))
 	}
-	// 注：执行层传输失败（ExecuteCommand 返回 error）时 handleNodeCommand 在既有契约下
-	// 提前 return 502，埋点分派在其后无法触达（handler 不改此路径），故不在此制造 exec-error。
-	// 埋点的 exec_err 分支由 auditStatusFromResp 单测覆盖（见 TestAuditStatusFromResp）。
+	// 注：执行层传输失败（ExecuteCommand 返回 error）的 exec_error 埋点已由本测试
+	// 前段的「补测 a（先行）」端到端覆盖（502 提前 return 前已记 failed 审计，
+	// 且断言 error_kind=exec_error 与原始错误文案零泄露）；auditStatusFromResp
+	// 的四分支另由 TestAuditStatusFromResp 单测覆盖。
 
 	// 6b. ai_endpoints（handleNodeCommand 分支）：ai_service_control + ai_ollama_action。
 	_, raw = auditDo(t, ts, "POST", "/api/v1/nodes/"+nodeA+"/command", map[string]any{
@@ -735,6 +754,32 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		}
 	}
 
+	// webhook 埋点 URL 断言：upsert 与 delete 两处 detail.url 均已剥离 userinfo，
+	// 仅保留 scheme://host/path（完整 userinfo 段与凭据本身由 secrets 红线循环反向断言）。
+	whUpsertURLSeen := false
+	whDeleteURLSeen := false
+	for _, ev := range full.Events {
+		switch ev.Action {
+		case "alert_webhook_upsert":
+			got := ev.Detail["url"]
+			if got == "" || strings.Contains(got, "@") {
+				t.Errorf("alert_webhook_upsert audit url must strip userinfo, got %q", got)
+			}
+			if !strings.HasSuffix(got, "/notify") {
+				t.Errorf("alert_webhook_upsert audit url path lost: %q", got)
+			}
+			whUpsertURLSeen = true
+		case "alert_webhook_delete":
+			if got := ev.Detail["url"]; got == "" || strings.Contains(got, "@") {
+				t.Errorf("alert_webhook_delete audit url must strip userinfo, got %q", got)
+			}
+			whDeleteURLSeen = true
+		}
+	}
+	if !whUpsertURLSeen || !whDeleteURLSeen {
+		t.Errorf("webhook audit events missing: upsert=%v delete=%v", whUpsertURLSeen, whDeleteURLSeen)
+	}
+
 	// node_delete 断言：hostname 来自删前快照（删后 GetNode 必失败）。
 	found := false
 	for _, ev := range full.Events {
@@ -786,6 +831,11 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		if strings.Contains(blobStr, s) {
 			t.Errorf("SENSITIVE plaintext %q leaked into audit JSON", s)
 		}
+	}
+	// webhook URL 内嵌 userinfo 形态专项反向断言：完整 userinfo 段与凭据均零出现
+	//（凭据本体 hookURLSecret 已由上方 secrets 循环覆盖，此处补完整段形态）。
+	if strings.Contains(blobStr, "audit-hook:"+hookURLSecret+"@") || strings.Contains(blobStr, "audit-hook:") {
+		t.Error("webhook URL userinfo segment leaked into audit JSON")
 	}
 
 	// 补测 d：alerts 失败分支埋点——ack 不存在事件 → 404 + failed 审计（error_kind=not_found）。
