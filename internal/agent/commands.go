@@ -37,14 +37,40 @@ func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWr
 	defer stream.Close()
 
 	if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
-		_ = dl.SetDeadline(time.Now().Add(130 * time.Second))
+		_ = dl.SetDeadline(time.Now().Add(15 * time.Second))
 	}
 
 	frame, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return
 	}
-	if frame.Type != protocol.FrameCommandReq {
+
+	// Long-lived streaming channels (interactive PTY terminal & unlimited file upload/download)
+	// clear the initial handshake deadline and run on dedicated handlers.
+	switch frame.Type {
+	case protocol.FrameTerminalOpen:
+		if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
+			_ = dl.SetDeadline(time.Time{})
+		}
+		c.handleTerminalStream(ctx, stream, frame)
+		return
+	case protocol.FrameFileDownload:
+		if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
+			_ = dl.SetDeadline(time.Time{})
+		}
+		c.handleFileDownloadStream(ctx, stream, frame)
+		return
+	case protocol.FrameFileUpload:
+		if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
+			_ = dl.SetDeadline(time.Time{})
+		}
+		c.handleFileUploadStream(ctx, stream, frame)
+		return
+	case protocol.FrameCommandReq:
+		if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
+			_ = dl.SetDeadline(time.Now().Add(130 * time.Second))
+		}
+	default:
 		respFrame, _ := protocol.NewFrame(protocol.FrameCommandResp, frame.Seq, protocol.CommandResponse{
 			OK:    false,
 			Error: "不支持的指令帧类型",

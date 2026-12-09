@@ -203,6 +203,14 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 	}
 	defer session.Close()
 
+	// Ensure cancellation unblocks Yamux/WebSocket reads & Accept calls immediately
+	// rather than waiting on TCP/heartbeat timeouts (important for Windows SCM stop).
+	go func() {
+		<-connCtx.Done()
+		_ = session.Close()
+		_ = ws.Close()
+	}()
+
 	stream, err := session.OpenStream()
 	if err != nil {
 		return fmt.Errorf("open control stream: %w", err)

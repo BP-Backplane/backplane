@@ -185,6 +185,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/ai", s.handleNodeAI)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.handleNodeTerminalWS)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/files/download", s.handleNodeFileDownload)
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/files/upload", s.handleNodeFileUpload)
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
@@ -1183,7 +1186,7 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	switch req.Action {
 	case "apt_update", "apt_mirror_apply", "apt_sources_save",
 		"pkg_update", "pkg_mirror_apply", "pkg_sources_save",
-		"ai_ollama_action":
+		"ai_ollama_action", "fs_set_perms":
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 125*time.Second)
 		defer cancel()
@@ -1205,8 +1208,8 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
-	case protocol.ActionRuntimeControl:
-		// 运行时控制略大于 Agent 侧 60s 执行上限（引擎 CLI 可能慢），取 65s。
+	case "fs_delete", protocol.ActionRuntimeControl:
+		// 运行时控制与递归删除略大于 Agent 侧 60s 执行上限，取 65s。
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 65*time.Second)
 		defer cancel()

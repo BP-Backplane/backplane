@@ -508,6 +508,26 @@ $tmpSha = Join-Path $env:TEMP "$binName.sha256"
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
+# ---- 若已有旧服务正在运行，先停止并卸载以释放 bp-agent.exe 文件锁 ----
+$existingSvc = Get-Service -Name bp-agent -ErrorAction SilentlyContinue
+if ($existingSvc) {
+  if ($existingSvc.Status -ne "Stopped") {
+    Write-Host "[bp-agent] 正在停止已有服务以更新可执行文件..."
+    Stop-Service -Name bp-agent -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-Path $binPath) {
+    & $binPath -uninstall-service 2>$null | Out-Null
+  } else {
+    & sc.exe delete bp-agent 2>$null | Out-Null
+  }
+}
+$lingeringProcs = Get-Process -Name bp-agent -ErrorAction SilentlyContinue
+if ($lingeringProcs) {
+  Write-Host "[bp-agent] 等待旧进程退出以释放文件锁..."
+  $lingeringProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 2
+}
+
 # ---- 下载二进制与 SHA-256 校验文件 ----
 try {
   Write-Host "[bp-agent] 正在从 $binUrl 下载 ($arch)..."
