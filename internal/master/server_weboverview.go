@@ -159,26 +159,24 @@ func (e *webOverviewAgentError) Error() string { return e.msg }
 func (s *Server) collectWebOverview(ctx context.Context) *WebOverviewResponse {
 	nodes := s.store.ListNodes()
 
-	nodeResults := make([]webOverviewNodeResult, 0, len(nodes))
+	nodeResults := make([]webOverviewNodeResult, len(nodes))
 	// 信号量通道：容量即并发上限，获取令牌后才能派发该节点。
 	sem := make(chan struct{}, webOverviewFanoutLimit)
 	var wg sync.WaitGroup
 
-	for _, node := range nodes {
-		nr := webOverviewNodeResult{
+	for i, node := range nodes {
+		nodeResults[i] = webOverviewNodeResult{
 			nodeID:   node.ID,
 			hostname: node.Host.Hostname,
 			status:   string(node.Status),
 		}
-		nodeResults = append(nodeResults, nr)
-		idx := len(nodeResults) - 1
 
 		// 仅「在线且有会话」的节点下发采集；离线/无会话节点跳过（Error 留空）。
 		if node.Status != graph.StatusOnline || !s.executor.HasSession(node.ID) {
 			continue
 		}
 		wg.Add(1)
-		go func(nodeID string) {
+		go func(idx int, nodeID string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -201,7 +199,7 @@ func (s *Server) collectWebOverview(ctx context.Context) *WebOverviewResponse {
 			default:
 				nodeResults[idx].metrics = decodeAgentSlice[protocol.WebSvcMetric](resp.Data, "metrics")
 			}
-		}(node.ID)
+		}(i, node.ID)
 	}
 	wg.Wait()
 
