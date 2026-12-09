@@ -1213,6 +1213,10 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.executor.ExecuteCommand(cmdCtx, nodeID, req)
 	if err != nil {
+		// 传输层失败（超时/断流/无会话）：在 502 提前 return 前补记 failed 审计，
+		// 否则其后的 recordAuditForNodeCommand 永不可达，exec_error 分支死代码。
+		// 同一分派逻辑、同一白名单挑字段（绝不记原始错误文案与 params 敏感值）。
+		s.recordAuditForNodeCommand(r, nodeID, &req, nil, err)
 		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
 		return
 	}
@@ -1948,11 +1952,16 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "生成注册口令失败")
 		return
 	}
-	// 审计埋点（tokens 分类）：红线——绝不记录 token 明文，仅记录可复用标记与 TTL。
+	// 审计埋点（tokens 分类）：红线——绝不记录 token 明文；记生效 TTL 秒数
+	// （ttl<=0 为永不过期，记 -1 与生效语义一致，而非请求原值 0）。
+	effectiveTTL := -1
+	if ttl > 0 {
+		effectiveTTL = int(ttl.Seconds())
+	}
 	s.auditRecord(r, AuditCategoryTokens, "token_create", "", "", AuditStatusSuccess,
 		"创建注册口令", map[string]string{
 			"reusable":    strconv.FormatBool(body.Reusable),
-			"ttl_seconds": strconv.Itoa(body.TTLSeconds),
+			"ttl_seconds": strconv.Itoa(effectiveTTL),
 		})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":    tok,

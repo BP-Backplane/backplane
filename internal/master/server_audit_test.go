@@ -48,6 +48,10 @@ func (b *auditLogBuf) Write(p []byte) (int, error) {
 type auditFakeExec struct {
 	netProbeErr  error
 	netProbeResp *protocol.CommandResponse
+	// anyErr 非空时任意 action 的 ExecuteCommand 均返回该传输错误（补测 a 用）。
+	anyErr error
+	// agentFail 非空时非 net_probe action 返回 OK=false 携带该错误文案（补测 b：agent 侧失败）。
+	agentFail string
 	// online 为 true 时视为持活跃会话（bmc_power 需要在线代理节点）。
 	online     bool
 	execCalls  int
@@ -57,8 +61,14 @@ type auditFakeExec struct {
 func (f *auditFakeExec) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
 	f.execCalls++
 	f.lastAction = req.Action
+	if f.anyErr != nil {
+		return nil, f.anyErr
+	}
 	if req.Action == protocol.ActionNetProbe && f.netProbeErr != nil {
 		return nil, f.netProbeErr
+	}
+	if f.agentFail != "" && req.Action != protocol.ActionNetProbe {
+		return &protocol.CommandResponse{OK: false, Error: f.agentFail}, nil
 	}
 	if req.Action == protocol.ActionNetProbe && f.netProbeResp != nil {
 		return f.netProbeResp, nil
@@ -334,6 +344,9 @@ func TestExtractClientIP(t *testing.T) {
 		{"XFF 合法 IPv6", newReq("10.0.0.1:1234", map[string]string{"X-Forwarded-For": "2001:db8::42, 203.0.113.9"}), "2001:db8::42"},
 		{"全缺失返回空串", newReq("", nil), ""},
 		{"全非法返回空串", newReq("garbage!!", map[string]string{"X-Forwarded-For": "%%%", "X-Real-IP": "###"}), ""},
+		// SplitHostPort 成功但 host 非法（主机名+端口不是 IP）：绝不写入 ClientIP。
+		{"RemoteAddr 主机名+端口非法返回空串", newReq("example.com:1234", nil), ""},
+		{"RemoteAddr 垃圾含端口非法返回空串", newReq("not an ip addr:77", nil), ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -373,7 +386,10 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		aptContent   = "deb http://mirror.internal/apt SECRET-APT-SOURCE full main\n"
 		netProbeHost = "probe-target.internal"
 	)
-	secrets := []string{bmcPassword, whSecret, whSignSecret, wsPassword, wsAPIKey, aiAPIKey, unitContent, aptContent}
+	// wsURLUserinfo 模拟 StatusURL 内嵌 user:pass@ 凭据：红线—— userinfo 段绝不随 URL 进审计。
+	const wsURLUserinfo = "http://metrics:Sup3r-S3cr3t-URL@status.internal/metrics"
+	const wsURLSecret = "Sup3r-S3cr3t-URL"
+	secrets := []string{bmcPassword, whSecret, whSignSecret, wsPassword, wsAPIKey, aiAPIKey, unitContent, aptContent, wsURLSecret}
 
 	// 1. tokens：创建可复用口令（响应含明文 token，绝不能进审计）。
 	tokResp, tokRaw := auditDo(t, ts, "POST", "/api/v1/tokens", map[string]any{"reusable": true, "ttl_seconds": 3600}, nil)
@@ -387,6 +403,15 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		t.Fatalf("decode token response: %v", string(tokRaw))
 	}
 	secrets = append(secrets, tokOut.Token)
+	// 另建一个无 TTL 口令：审计须记生效 TTL=-1（永不过期）而非请求原值 0。
+	_, noTTLRaw := auditDo(t, ts, "POST", "/api/v1/tokens", map[string]any{"reusable": false}, nil)
+	var noTTLOut struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(noTTLRaw, &noTTLOut); err != nil || noTTLOut.Token == "" {
+		t.Fatalf("decode no-ttl token response: %v", string(noTTLRaw))
+	}
+	secrets = append(secrets, noTTLOut.Token)
 
 	// 2. alerts：规则 upsert / webhook upsert（含 secret+signing_secret）/ event ack。
 	rule := AlertRule{ID: "rule_cpu", Name: "CPU 高", Enabled: true, Type: AlertTypeCPUHigh, Severity: SeverityWarning}
@@ -469,7 +494,8 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	// 4. webservices：upsert（含 password/api_key 明文）+ delete。
 	_, raw = auditDo(t, ts, "PUT", "/api/v1/nodes/"+nodeA+"/webservices-targets", map[string]any{
 		"kind": "mysql", "name": "主库监控", "host": "127.0.0.1", "port": 3306,
-		"username": "monitor", "password": wsPassword, "api_key": wsAPIKey, "enabled": true,
+		"status_url": wsURLUserinfo,
+		"username":   "monitor", "password": wsPassword, "api_key": wsAPIKey, "enabled": true,
 	}, nil)
 	var wsOut struct {
 		OK     bool
@@ -609,6 +635,18 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		t.Fatalf("node delete: %s", string(raw))
 	}
 
+	// 补测 a（先行）：传输失败（ExecuteCommand 返回 error）在 502 提前 return 前已记
+	// failed 审计（error_kind=exec_error）；必须在拉取审计快照前触发。
+	fake.anyErr = fmt.Errorf("dial tcp 10.9.9.9: CONNECT-SECRET-TOKEN boom")
+	resp502, raw502 := auditDo(t, ts, "POST", "/api/v1/nodes/"+nodeA+"/command", map[string]any{
+		"action": protocol.ActionNetProbe,
+		"params": map[string]any{"host": netProbeHost, "port": 443, "mode": "tcp"},
+	}, nil)
+	if resp502.StatusCode != http.StatusBadGateway || !strings.Contains(string(raw502), `"ok":false`) {
+		t.Fatalf("net_probe transport failure response: %d %s", resp502.StatusCode, string(raw502))
+	}
+	fake.anyErr = nil
+
 	// ---- 拉取全部审计并做覆盖 + 红线断言 ----
 	full := auditListEvents(t, ts, "limit=500")
 	if full.Total == 0 {
@@ -661,14 +699,28 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		t.Error("read-only diagnostic action leaked into audit JSON")
 	}
 
-	// net_probe 断言：2 条（agent 探测失败 + 成功），detail 只含白名单字段。
-	if seenActions["net_probe"] != 2 {
+	// net_probe 断言：3 条（agent 探测失败 + 传输失败 exec_error + 成功），detail 只含白名单字段。
+	if seenActions["net_probe"] != 3 {
 		t.Errorf("expect 3 net_probe audit events, got %d", seenActions["net_probe"])
 	}
 	for _, ev := range full.Events {
 		if ev.Action == "net_probe" && ev.Status == AuditStatusFailed && ev.Detail["error_kind"] != string(protocol.NetErrorKindRefused) && ev.Detail["error_kind"] != "exec_error" {
 			t.Errorf("net_probe failed event error_kind mismatch: %+v", ev.Detail)
 		}
+	}
+	// exec_error 分支真实可达断言：存在一条 error_kind=exec_error 的 net_probe failed 事件，
+	// 且传输错误原始文案（含敏感词 CONNECT-SECRET-TOKEN）未泄露进任何审计字段。
+	execErrSeen := false
+	for _, ev := range full.Events {
+		if ev.Action == "net_probe" && ev.Status == AuditStatusFailed && ev.Detail["error_kind"] == "exec_error" {
+			execErrSeen = true
+		}
+		if ev.Status == AuditStatusFailed && strings.Contains(fmt.Sprint(ev.Detail, ev.Summary, ev.Target), "CONNECT-SECRET-TOKEN") {
+			t.Errorf("transport error raw text leaked into audit event: %+v", ev)
+		}
+	}
+	if !execErrSeen {
+		t.Error("no net_probe exec_error audit event: transport-failure path audit unreachable")
 	}
 
 	// node_delete 断言：hostname 来自删前快照（删后 GetNode 必失败）。
@@ -685,11 +737,68 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		t.Error("node_delete event not found")
 	}
 
+	// webservices 埋点断言：StatusURL 的 userinfo 凭据段已剥离，仅保留 scheme://host/path。
+	wsURLSeen := false
+	for _, ev := range full.Events {
+		if ev.Action == "webservices_target_create" {
+			if got := ev.Detail["url"]; got != "http://status.internal/metrics" {
+				t.Errorf("webservices audit url must strip userinfo, got %q", got)
+			}
+			wsURLSeen = true
+		}
+	}
+	if !wsURLSeen {
+		t.Error("webservices_target_create audit event not found")
+	}
+
+	// tokens 审计断言：ttl_seconds 记生效时长——3600 原样、无 TTL 记 -1（而非请求原值 0）。
+	ttlOK := false
+	noTTLOk := false
+	for _, ev := range full.Events {
+		if ev.Action != "token_create" {
+			continue
+		}
+		switch ev.Detail["ttl_seconds"] {
+		case "3600":
+			ttlOK = true
+		case "-1":
+			noTTLOk = true
+		}
+	}
+	if !ttlOK || !noTTLOk {
+		t.Errorf("token ttl_seconds assertions: with-ttl=%v no-ttl=%v", ttlOK, noTTLOk)
+	}
+
 	// 红线断言：所有测试明文密钥/密码/token/单元全文/源文件全文绝不出现。
 	for _, s := range secrets {
 		if strings.Contains(blobStr, s) {
 			t.Errorf("SENSITIVE plaintext %q leaked into audit JSON", s)
 		}
+	}
+
+	// 补测 d：alerts 失败分支埋点——ack 不存在事件 → 404 + failed 审计（error_kind=not_found）。
+	_, raw = auditDo(t, ts, "POST", "/api/v1/alerts/history/ae_no_such/ack", nil, nil)
+	var ackErrOut map[string]string
+	if err := json.Unmarshal(raw, &ackErrOut); err != nil || ackErrOut["error"] == "" {
+		t.Fatalf("ack not-found response: %s", string(raw))
+	}
+	// 补测 d：webhook 非法参数（非 http scheme 被 SSRF 预校验拦截）→ 400（无审计记录属预期，
+	// 拦截发生在 store 写入前）。
+	_, raw = auditDo(t, ts, "POST", "/api/v1/alerts/webhooks", map[string]any{
+		"id": "wh_bad", "name": "非法", "kind": "generic", "url": "ftp://example.invalid/hook",
+	}, nil)
+	if err := json.Unmarshal(raw, &ackErrOut); err != nil || ackErrOut["error"] == "" {
+		t.Fatalf("webhook bad-url response: %s", string(raw))
+	}
+	alertsFailed := auditListEvents(t, ts, "category=alerts&status=failed")
+	ackFailSeen := false
+	for _, ev := range alertsFailed.Events {
+		if ev.Action == "alert_event_ack" && ev.Detail["error_kind"] == "not_found" && ev.Detail["event_id"] == "ae_no_such" {
+			ackFailSeen = true
+		}
+	}
+	if !ackFailSeen {
+		t.Errorf("alert ack not-found failed audit missing: %+v", alertsFailed.Events)
 	}
 	// 单元全文的任意片段同样禁止（防止部分拼接泄露）。
 	for _, frag := range []string{"audit-UNIT-CONTENT-SECRET", "SECRET-APT-SOURCE", "Description=audit-secret-unit"} {
@@ -718,7 +827,7 @@ func TestAuditStatusFromResp(t *testing.T) {
 // ai_service_control / ai_ollama_action / service_unit_create / 源 mirror 类动作：
 // 走 handleNodeCommand 的埋点分派断言（补集成测试未覆盖的分支）。
 func TestAuditNodeCommandBranchCoverage(t *testing.T) {
-	_, ts, _, _ := auditSetup(t)
+	srv, ts, _, fake := auditSetup(t)
 	node := auditSeedNode(t, ts, "bp_audit_seed", "audit-branch-node")
 
 	branches := []struct {
@@ -736,15 +845,46 @@ func TestAuditNodeCommandBranchCoverage(t *testing.T) {
 		{"service_unit_create", map[string]any{"unit": "new-demo.service", "content": "[Unit]\nDescription=create-full\n"}, "service_unit_create", AuditCategoryService},
 	}
 	for _, b := range branches {
-		_, raw := auditDo(t, ts, "POST", "/api/v1/nodes/"+node+"/command", map[string]any{
+		resp, raw := auditDo(t, ts, "POST", "/api/v1/nodes/"+node+"/command", map[string]any{
 			"action": b.action, "params": b.params,
 		}, nil)
-		if !strings.Contains(string(raw), `"ok":true`) {
-			t.Fatalf("%s response: %s", b.action, string(raw))
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"ok":true`) {
+			t.Fatalf("%s response: %d %s", b.action, resp.StatusCode, string(raw))
 		}
 	}
-	// 执行失败也须记（agent 侧失败）：service_control 失败分支由 mock 天然无法表达失败，
-	// 这里用 exec 层错误验证 net_probe 之外的通用失败路径已在集成测试覆盖；分支覆盖只断言 action 存在。
+	// 补测 b：agent 侧失败（resp.OK=false）→ status=failed 端到端断言（service_control + bmc_power）。
+	fake.agentFail = "policy blocked: protected unit"
+	_, raw := auditDo(t, ts, "POST", "/api/v1/nodes/"+node+"/command", map[string]any{
+		"action": "service_control", "params": map[string]any{"unit": "nginx.service", "operation": "stop"},
+	}, nil)
+	if !strings.Contains(string(raw), `"ok":false`) {
+		t.Fatalf("service_control agent-fail response: %s", string(raw))
+	}
+	// bmc_power 代理失败（resp.OK=false）：预置在线代理节点 + fake 持会话，经 handleBMCPowerPower 链路。
+	fake.online = true
+	if rec, ok := srv.store.GetNode("audit-proxy-node"); ok {
+		rec.Status = graph.StatusOnline
+		if err := srv.store.SaveNode(rec); err != nil {
+			t.Fatalf("mark proxy node online: %v", err)
+		}
+	} else {
+		t.Fatal("proxy candidate node missing")
+	}
+	_, raw = auditDo(t, ts, "POST", "/api/v1/bmc/power", map[string]any{
+		"target_ip": "192.0.2.66", "operation": "cycle", "confirm": true,
+	}, nil)
+	// handleBMCPowerPower 失败路径回 502 + {"error":...}（无 ok 字段，既有契约语义）。
+	if !strings.Contains(string(raw), "policy blocked") {
+		t.Fatalf("bmc_power agent-fail response: %s", string(raw))
+	}
+	fake.online = false
+	if rec, ok := srv.store.GetNode("audit-proxy-node"); ok {
+		rec.Status = graph.StatusOffline
+		if err := srv.store.SaveNode(rec); err != nil {
+			t.Fatalf("mark proxy node offline: %v", err)
+		}
+	}
+
 	list := auditListEvents(t, ts, "limit=500&node_id="+node)
 	seen := map[string]AuditCategory{}
 	for _, ev := range list.Events {
@@ -757,6 +897,29 @@ func TestAuditNodeCommandBranchCoverage(t *testing.T) {
 			t.Errorf("action %s category = %s, want %s", b.wantAct, cat, b.wantCat)
 		}
 	}
+	// 补测 b 断言：agent 失败的 service_control 为 failed 且 error_kind=agent_error。
+	svcFail := auditListEvents(t, ts, "category=service&status=failed&q=nginx.service")
+	agentFailSeen := false
+	for _, ev := range svcFail.Events {
+		if ev.Action == "service_control" && ev.Detail["error_kind"] == "agent_error" && ev.Detail["unit"] == "nginx.service" {
+			agentFailSeen = true
+		}
+	}
+	if !agentFailSeen {
+		t.Errorf("agent-side service_control failure audit missing: %+v", svcFail.Events)
+	}
+	// bmc_power agent 失败同样记 failed（error_kind=agent_error，target_ip 命中）。
+	pwFail := auditListEvents(t, ts, "category=bmc_power&status=failed")
+	pwFailSeen := false
+	for _, ev := range pwFail.Events {
+		if ev.Action == "bmc_power" && ev.Target == "192.0.2.66" && ev.Detail["error_kind"] == "agent_error" {
+			pwFailSeen = true
+		}
+	}
+	if !pwFailSeen {
+		t.Errorf("bmc_power agent-fail audit missing: %+v", pwFail.Events)
+	}
+	fake.agentFail = ""
 	// pkg_sources_save 的全文红线。
 	blob, _ := json.Marshal(list)
 	if strings.Contains(string(blob), "FULL-REPO-CONTENT") {

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"time"
 
@@ -113,7 +114,8 @@ func (s *Server) handleUpsertWebSvcTarget(w http.ResponseWriter, r *http.Request
 		action = "webservices_target_create"
 	}
 	view := webSvcTargetToView(saved)
-	urlSummary := strings.TrimSpace(saved.StatusURL)
+	// 红线：StatusURL 可能内嵌 user:pass@ 凭据，记审计前必须剥离 userinfo 段。
+	urlSummary := auditSanitizeURL(saved.StatusURL)
 	if urlSummary == "" && saved.Host != "" {
 		urlSummary = saved.Host
 		if saved.Port > 0 {
@@ -170,8 +172,8 @@ func (s *Server) handleDeleteWebSvcTarget(w http.ResponseWriter, r *http.Request
 	if hasSnap {
 		delDetail["kind"] = snap.Kind
 		delDetail["name"] = snap.Name
-		if snap.StatusURL != "" {
-			delDetail["url"] = snap.StatusURL
+		if u := auditSanitizeURL(snap.StatusURL); u != "" {
+			delDetail["url"] = u
 		} else if snap.Host != "" {
 			delDetail["url"] = snap.Host
 		}
@@ -179,6 +181,27 @@ func (s *Server) handleDeleteWebSvcTarget(w http.ResponseWriter, r *http.Request
 	}
 	s.auditRecord(r, AuditCategoryWebservices, "webservices_target_delete", id, "", AuditStatusSuccess, delSummary, delDetail)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// auditSanitizeURL 剥离 URL 中可能内嵌的 userinfo（user:pass@）凭据段：
+// 解析失败或无 scheme/host 时退回原值去空格（Host/socket 路径类字段不含凭据语义）；
+// 解析成功时仅保留 scheme://host/path，userinfo/query/fragment 一律丢弃。
+// 供 webservices 审计埋点使用（红线：凭据绝不随 URL 进审计）。
+func auditSanitizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := neturl.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		// 非 URL 形态（如 socket 路径）：不含凭据段语义，原样保留。
+		return raw
+	}
+	out := u.Scheme + "://" + u.Host
+	if u.Path != "" && u.Path != "/" {
+		out += u.Path
+	}
+	return out
 }
 
 // webSvcMetricsPayload 是 GET /webservices-metrics 的响应结构（与前端 NodeWebServicesView 对齐）。
