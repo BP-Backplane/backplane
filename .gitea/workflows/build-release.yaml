@@ -91,10 +91,12 @@ jobs:
           echo "BUILD_VERSION=${BUILD_VERSION}" >> "$GITHUB_ENV"
 
           # Master binaries (web/dist embedded via go:embed)
+          BUILD_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LD_FLAGS="-s -w -X main.version=${BUILD_VERSION} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.Version=${BUILD_VERSION} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.Commit=${SHORT_SHA} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.BuildTime=${BUILD_TS}"
           for arch in amd64 arm64; do
             echo "Building backplaned-linux-${arch}"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
-              go build -trimpath -ldflags "-s -w" -o "dist/backplaned-linux-${arch}" ./cmd/backplaned
+              go build -trimpath -ldflags "${LD_FLAGS}" -o "dist/backplaned-linux-${arch}" ./cmd/backplaned
           done
 
           # Agent binaries across all supported OS/Arch targets
@@ -109,7 +111,7 @@ jobs:
             out="dist/bp-agent-${goos}-${goarch}${suffix}"
             echo "Building ${out} (version=${BUILD_VERSION})"
             CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
-              go build -trimpath -ldflags "-s -w -X main.version=${BUILD_VERSION}" -o "${out}" ./cmd/bp-agent
+              go build -trimpath -ldflags "${LD_FLAGS}" -o "${out}" ./cmd/bp-agent
           done
 
           # Generate per-file .sha256 and consolidated SHA256SUMS.txt

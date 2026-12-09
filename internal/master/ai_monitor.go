@@ -100,6 +100,7 @@ type AIMonitor struct {
 	executor       CommandExecutor
 	logger         *log.Logger
 	pollInterval   time.Duration
+	pollReloadCh   chan time.Duration
 	maxTrendPoints int
 
 	pollMu     sync.Mutex
@@ -121,9 +122,28 @@ func NewAIMonitor(store Store, executor CommandExecutor, logger *log.Logger) *AI
 		executor:       executor,
 		logger:         logger,
 		pollInterval:   defaultAIPollInterval,
+		pollReloadCh:   make(chan time.Duration, 1),
 		maxTrendPoints: maxAITrendPoints,
 		snapshots:      make(map[string]*nodeAISnapshot),
 		nodeTrends:     make(map[string][]protocol.AITrendPoint),
+	}
+}
+
+// SetPollInterval updates AI service polling cadence dynamically.
+func (m *AIMonitor) SetPollInterval(d time.Duration) {
+	if d < 2*time.Second {
+		d = 2 * time.Second
+	}
+	m.mu.Lock()
+	m.pollInterval = d
+	ch := m.pollReloadCh
+	m.mu.Unlock()
+	if ch != nil {
+		select {
+		case <-ch:
+		default:
+		}
+		ch <- d
 	}
 }
 
@@ -145,12 +165,19 @@ func (m *AIMonitor) Start(ctx context.Context) {
 
 	m.PollAll(ctx)
 
-	ticker := time.NewTicker(m.pollInterval)
+	m.mu.RLock()
+	initInterval := m.pollInterval
+	m.mu.RUnlock()
+	ticker := time.NewTicker(initInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case nextDur := <-m.pollReloadCh:
+			if nextDur > 0 {
+				ticker.Reset(nextDur)
+			}
 		case <-ticker.C:
 			m.PollAll(ctx)
 		}

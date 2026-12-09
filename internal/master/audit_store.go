@@ -42,8 +42,9 @@ type AuditStore struct {
 
 	closed bool // Close() 后置 true；之后所有写操作拒绝并返回 ErrAuditStoreClosed
 
-	eventsPath string       // dataDir 为空时为空串（纯内存模式）
-	events     []AuditEvent // 按追加序存储；查询时按时间倒序
+	eventsPath      string       // dataDir 为空时为空串（纯内存模式）
+	events          []AuditEvent // 按追加序存储；查询时按时间倒序
+	persistEventsFn func([]AuditEvent) error
 
 	logger *log.Logger // 写盘失败等 best-effort 错误的日志输出；nil 时用包级默认
 }
@@ -97,6 +98,9 @@ func (st *AuditStore) loadEvents() {
 // persistEventsLocked 序列化当前事件并原子落盘（临时文件 + rename，0600）。
 // 调用方必须已持有 st.mu 写锁。
 func (st *AuditStore) persistEventsLocked() error {
+	if st.persistEventsFn != nil {
+		return st.persistEventsFn(st.events)
+	}
 	if st.eventsPath == "" {
 		return nil
 	}

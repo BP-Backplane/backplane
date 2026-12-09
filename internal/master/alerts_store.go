@@ -44,6 +44,10 @@ type AlertStore struct {
 	rules    []AlertRule
 	events   []AlertEvent // 按触发时间先后追加；读取时按需排序
 	webhooks []WebhookTarget
+
+	persistRulesFn    func([]AlertRule) error
+	persistEventsFn   func([]AlertEvent) error
+	persistWebhooksFn func([]WebhookTarget) error
 }
 
 // newAlertStore 构造 AlertStore；dataDir 非空时确保目录存在（0700）并加载三个持久化文件，
@@ -134,6 +138,9 @@ func (st *AlertStore) loadWebhooks() {
 
 // persistRulesLocked 序列化当前规则并落盘。调用方必须已持有 st.mu 写锁。
 func (st *AlertStore) persistRulesLocked() error {
+	if st.persistRulesFn != nil {
+		return st.persistRulesFn(st.rules)
+	}
 	if st.rulesPath == "" {
 		return nil
 	}
@@ -146,6 +153,9 @@ func (st *AlertStore) persistRulesLocked() error {
 
 // persistEventsLocked 序列化当前事件历史并落盘。调用方必须已持有 st.mu 写锁。
 func (st *AlertStore) persistEventsLocked() error {
+	if st.persistEventsFn != nil {
+		return st.persistEventsFn(st.events)
+	}
 	if st.historyPath == "" {
 		return nil
 	}
@@ -158,6 +168,9 @@ func (st *AlertStore) persistEventsLocked() error {
 
 // persistWebhooksLocked 序列化当前 Webhook 配置并落盘。调用方必须已持有 st.mu 写锁。
 func (st *AlertStore) persistWebhooksLocked() error {
+	if st.persistWebhooksFn != nil {
+		return st.persistWebhooksFn(st.webhooks)
+	}
 	if st.webhooksPath == "" {
 		return nil
 	}

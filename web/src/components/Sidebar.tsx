@@ -1,10 +1,10 @@
 import { useEffect, useMemo } from "react";
 import clsx from "clsx";
-import { BellRing, Cpu, Globe, Network, PanelLeftClose, PanelLeftOpen, ScrollText, Server, X } from "lucide-react";
+import { BellRing, Cpu, Globe, Network, PanelLeftClose, PanelLeftOpen, ScrollText, Server, Settings, X } from "lucide-react";
 import type { NodeRecord } from "../types/backplane";
 import { BackplaneLockup } from "./BackplaneLogo";
 
-export type RouteView = "overview" | "topology" | "bmc" | "alerts" | "audit" | "web_overview";
+export type RouteView = "overview" | "topology" | "bmc" | "alerts" | "audit" | "web_overview" | "settings";
 
 interface NavItem {
   id: RouteView;
@@ -19,6 +19,7 @@ export const VIEW_TITLES: Record<RouteView, string> = {
   alerts: "告警中心",
   audit: "操作审计",
   web_overview: "Web 服务总览",
+  settings: "系统设置",
 };
 
 const NAV_ITEMS: NavItem[] = [
@@ -28,6 +29,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "alerts", label: "告警中心", icon: BellRing },
   { id: "audit", label: "操作审计", icon: ScrollText },
   { id: "web_overview", label: "Web 服务总览", icon: Globe },
+  { id: "settings", label: "系统设置", icon: Settings },
 ];
 
 interface SidebarProps {

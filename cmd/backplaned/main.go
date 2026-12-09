@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/master"
+	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
 	"git.itouc.cn/Backplane/backplane/web"
 )
 
@@ -23,19 +25,39 @@ func main() {
 	hbTimeout := flag.Duration("heartbeat-timeout", 15*time.Second, "Timeout before marking silent nodes offline")
 	initToken := flag.String("token", "", "Optional fixed initial enrollment token")
 	reusable := flag.Bool("reusable-token", true, "Whether the initial bootstrap token can be reused across multiple nodes")
-	agentBinDir := flag.String("agent-bin-dir", "", "Directory containing prebuilt bp-agent-linux-{amd64,arm64} binaries for /downloads and /install-agent.sh")
+	agentBinDir := flag.String("agent-bin-dir", "", "Directory containing prebuilt bp-agent-{os}-{arch} binaries for /downloads and installers")
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "[backplaned] ", log.LstdFlags)
 
-	store, err := master.NewFileStore(*dataDir)
+	settingsStore, err := master.LoadOrInitSettings(*dataDir, *hbInterval, *hbTimeout)
 	if err != nil {
-		logger.Fatalf("init store: %v", err)
+		logger.Fatalf("init settings store: %v", err)
+	}
+	curSettings := settingsStore.Get()
+
+	store, alertSt, auditSt, wsSt, activeDBDriver, err := master.OpenConfiguredStores(
+		*dataDir,
+		curSettings.Database,
+		curSettings.Retention,
+		logger,
+	)
+	if err != nil {
+		logger.Fatalf("init store (db=%s): %v", curSettings.Database.Driver, err)
 	}
 
 	token, err := store.EnsureInitialToken(*initToken, *reusable)
 	if err != nil {
 		logger.Fatalf("init enrollment token: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var restartRequested atomic.Bool
+	triggerRestart := func() {
+		restartRequested.Store(true)
+		stop()
 	}
 
 	events := master.NewEventBroadcaster()
@@ -44,17 +66,21 @@ func main() {
 		ListenAddr:        *listenAddr,
 		DataDir:           *dataDir,
 		AgentBinDir:       *agentBinDir,
-		HeartbeatInterval: *hbInterval,
-		HeartbeatTimeout:  *hbTimeout,
+		HeartbeatInterval: time.Duration(curSettings.Intervals.HeartbeatIntervalSec) * time.Second,
+		HeartbeatTimeout:  time.Duration(curSettings.Intervals.HeartbeatTimeoutSec) * time.Second,
 		WebFS:             web.DistFS(),
+		SettingsStore:     settingsStore,
+		ActiveDBDriver:    activeDBDriver,
+		RestartFn:         triggerRestart,
+		StartTimeUnix:     time.Now().Unix(),
+		AlertStore:        alertSt,
+		AuditStore:        auditSt,
+		WebServicesStore:  wsSt,
 	}, store, hub, logger, events)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	go hub.StartReaper(ctx, *hbTimeout)
+	go hub.StartReaper(ctx, time.Duration(curSettings.Intervals.HeartbeatTimeoutSec)*time.Second)
 	go srv.AIMonitor().Start(ctx)
-	srv.StartAlertEvaluator(0) // 告警评估默认间隔（内部自启 goroutine，幂等）
+	srv.StartAlertEvaluator(time.Duration(curSettings.Intervals.AlertEvalIntervalSec) * time.Second)
 
 	httpSrv := &http.Server{
 		Addr:              *listenAddr,
@@ -71,7 +97,7 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	logger.Printf("listening on %s (data_dir=%s)", *listenAddr, *dataDir)
+	logger.Printf("listening on %s (version=%s data_dir=%s db=%s)", *listenAddr, buildinfo.Version, *dataDir, activeDBDriver)
 	logger.Printf("enrollment token (reusable=%v): %s", *reusable, token)
 
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -85,5 +111,8 @@ func main() {
 	}
 	if err := store.Close(); err != nil {
 		logger.Printf("flush store on shutdown error: %v", err)
+	}
+	if restartRequested.Load() {
+		execUpdatedSelf(logger)
 	}
 }

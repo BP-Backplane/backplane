@@ -9,9 +9,20 @@ import (
 	"os"
 
 	"git.itouc.cn/Backplane/backplane/internal/agent"
+	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
 )
 
-var version = "0.1.0-dev"
+var version = buildinfo.Version
+
+func effectiveVersion() string {
+	if version != "" && version != "0.1.0-dev" {
+		return version
+	}
+	if buildinfo.Version != "" {
+		return buildinfo.Version
+	}
+	return "0.1.0-dev"
+}
 
 func main() {
 	masterURL := flag.String("master", "http://127.0.0.1:8080", "Master control plane URL")
@@ -52,7 +63,7 @@ func main() {
 		MasterURL:         *masterURL,
 		EnrollToken:       *token,
 		StateDir:          stateDir,
-		AgentVersion:      version,
+		AgentVersion:      effectiveVersion(),
 		HeartbeatInterval: *hbInterval,
 		Logger:            logger,
 	})
