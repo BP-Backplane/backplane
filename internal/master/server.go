@@ -1210,6 +1210,16 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 40*time.Second)
 		defer cancel()
+	case protocol.ActionRuntimeList, protocol.ActionRuntimeLogs:
+		// 运行时只读枚举/日志拉取收敛为 20s（与 net_probe 同款短超时，防挂死占用会话）。
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+	case protocol.ActionRuntimeControl:
+		// 运行时控制略大于 Agent 侧 60s 执行上限（引擎 CLI 可能慢），取 65s。
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 65*time.Second)
+		defer cancel()
 	}
 	resp, err := s.executor.ExecuteCommand(cmdCtx, nodeID, req)
 	if err != nil {
