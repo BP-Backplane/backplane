@@ -339,15 +339,20 @@ func (s *Server) handleUpsertAlertWebhook(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// 审计埋点：仅记 url/name/kind 与 has_secret 布尔标记，红线——绝不记 secret/signing_secret。
+	// 审计埋点：仅记 name/kind 与 has_secret 布尔标记，红线——绝不记 secret/signing_secret；
+	// URL 可能内嵌 user:pass@ 凭据（飞书/自定义机器人回调形态），须先过 auditSanitizeURL
+	// 剥离 userinfo 段，sanitize 为空（非 URL 形态）时不记 url 键（宁缺勿垃圾值）。
+	upsertDetail := map[string]string{
+		"webhook_id": view.ID,
+		"name":       view.Name,
+		"kind":       view.Kind,
+		"has_secret": hasSecret,
+	}
+	if u := auditSanitizeURL(view.URL); u != "" {
+		upsertDetail["url"] = u
+	}
 	s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_upsert", "", view.ID, AuditStatusSuccess,
-		fmt.Sprintf("保存告警 Webhook: %s (%s)", view.Name, view.Kind), map[string]string{
-			"webhook_id": view.ID,
-			"name":       view.Name,
-			"kind":       view.Kind,
-			"url":        view.URL,
-			"has_secret": hasSecret,
-		})
+		fmt.Sprintf("保存告警 Webhook: %s (%s)", view.Name, view.Kind), upsertDetail)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": view})
 }
 
@@ -374,13 +379,16 @@ func (s *Server) handleDeleteAlertWebhook(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	// 审计埋点：删除前快照的 name/kind/url，绝不记 secret/signing_secret。
+	// 审计埋点：删除前快照的 name/kind/url，绝不记 secret/signing_secret；
+	// URL 同样须过 auditSanitizeURL 剥离 userinfo 凭据段，为空时不记 url 键。
 	delDetail := map[string]string{"webhook_id": id}
 	delSummary := "删除告警 Webhook"
 	if hasSnap {
 		delDetail["name"] = snap.Name
 		delDetail["kind"] = snap.Kind
-		delDetail["url"] = snap.URL
+		if u := auditSanitizeURL(snap.URL); u != "" {
+			delDetail["url"] = u
+		}
 		delSummary = fmt.Sprintf("删除告警 Webhook: %s", snap.Name)
 	}
 	s.auditRecord(r, AuditCategoryAlerts, "alert_webhook_delete", "", id, AuditStatusSuccess, delSummary, delDetail)
