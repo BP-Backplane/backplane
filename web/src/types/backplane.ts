@@ -1205,7 +1205,7 @@ export interface NetFirewallStatus {
   collected_at_unix: number;
 }
 
-// 审计事件分类（Go: AuditCategory，冻结 9 值；net_firewall_status 只读不记审计）
+// 审计事件分类（Go: AuditCategory，冻结 10 值（含第 3 轮 Wave 1 新增 runtime）；net_firewall_status 只读不记审计）
 export type AuditCategory =
   | "service"
   | "sources"
@@ -1215,7 +1215,8 @@ export type AuditCategory =
   | "bmc_power"
   | "node_meta"
   | "tokens"
-  | "net_probe";
+  | "net_probe"
+  | "runtime";
 
 // 审计事件结果状态（Go: AuditStatus）
 export type AuditStatus = "success" | "failed";
@@ -1239,4 +1240,114 @@ export interface AuditEvent {
 export interface AuditListResponse {
   events: AuditEvent[];
   total: number;
+}
+
+// ---------------------------------------------------------------------------
+// 第 3 轮 Wave 1 冻结契约（Controller 冻结）
+//
+// 与后端 Go 类型 1:1 对齐：
+//   - Runtime* 接口 ←→ pkg/protocol/runtime.go（snake_case json tag 逐字段一致）；
+//   - WebOverview* 接口 ←→ internal/master/weboverview_types.go（同上一一对齐）。
+// CommandResponse.Data 外层键名约定：runtime_list->{"runtime_list": RuntimeListResult}、
+// runtime_logs->{"runtime_logs": RuntimeLogsResult}、runtime_control->{"runtime_control": RuntimeControlResult}。
+// 安全红线：WebOverviewService 字段脱敏自 WebSvcMetric，无凭据字段；node error 已后端脱敏。
+// ---------------------------------------------------------------------------
+
+// 运行时引擎（Go: RuntimeEngine* 常量，5 枚举白名单）
+export type RuntimeEngine = "docker" | "podman" | "virsh" | "qm" | "pct";
+
+// 运行时控制动作（Go: RuntimeOp* 常量，仅 3 枚举；rm/destroy/exec 等一律拒绝）
+export type RuntimeOp = "start" | "stop" | "restart";
+
+// 一个运行时引擎的可用性与版本信息（Go: RuntimeEngineInfo）
+export interface RuntimeEngineInfo {
+  engine: RuntimeEngine;
+  available: boolean;
+  version: string;
+}
+
+// 运行中的容器/VM 实例（Go: RuntimeInstance）
+export interface RuntimeInstance {
+  id: string;
+  name: string;
+  engine: RuntimeEngine;
+  status: string;
+  image?: string;
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_limit_mb: number;
+}
+
+// runtime_list 结果负载（Go: RuntimeListResult；外层键 "runtime_list"）
+export interface RuntimeListResult {
+  engines: RuntimeEngineInfo[];
+  instances: RuntimeInstance[];
+  collected_at_unix: number;
+}
+
+// runtime_logs 结果负载（Go: RuntimeLogsResult；外层键 "runtime_logs"）
+export interface RuntimeLogsResult {
+  engine: RuntimeEngine;
+  container: string;
+  tail: number;
+  logs: string;
+  truncated: boolean;
+}
+
+// runtime_control 结果负载（Go: RuntimeControlResult；外层键 "runtime_control"）
+export interface RuntimeControlResult {
+  engine: RuntimeEngine;
+  op: RuntimeOp;
+  instance: string;
+  ok: boolean;
+  message?: string;
+}
+
+// Web 总览全局汇总（Go: WebOverviewSummary）
+export interface WebOverviewSummary {
+  total_nodes: number;
+  online_nodes: number;
+  configured_targets: number;
+  total_services: number;
+  healthy_services: number;
+  unhealthy_services: number;
+  total_qps: number;
+  total_active_conns: number;
+}
+
+// Web 总览节点行（Go: WebOverviewNode；error 已后端脱敏）
+export interface WebOverviewNode {
+  node_id: string;
+  hostname?: string;
+  status: string;
+  error?: string;
+  collected_at_unix: number;
+  service_count: number;
+  healthy_count: number;
+}
+
+// Web 总览服务行（Go: WebOverviewService；kind 不收紧枚举，前端保留"其他"兜底）
+export interface WebOverviewService {
+  node_id: string;
+  hostname?: string;
+  node_status: string;
+  id: string;
+  kind: string;
+  name: string;
+  status: string;
+  status_source: string;
+  collected_at_unix: number;
+  requests_per_sec: number;
+  active_conns: number;
+  rss_bytes: number;
+  threads: number;
+  open_fds: number;
+}
+
+// Web 总览响应（Go: WebOverviewResponse）
+export interface WebOverviewResponse {
+  collected_at_unix: number;
+  summary: WebOverviewSummary;
+  nodes: WebOverviewNode[];
+  services: WebOverviewService[];
 }

@@ -22,7 +22,7 @@ export const STATUS_FILTERS: Array<{ id: StatusFilterId; label: string }> = [
   { id: "failed", label: "失败" },
 ];
 
-// 冻结 9 个 AuditCategory（顺序与 Go: AuditCategory 一致）
+// 冻结 10 个 AuditCategory（顺序与 Go: AuditCategory 一致，含第 3 轮 Wave 1 新增 runtime）
 export const AUDIT_CATEGORIES: AuditCategory[] = [
   "service",
   "sources",
@@ -33,6 +33,7 @@ export const AUDIT_CATEGORIES: AuditCategory[] = [
   "node_meta",
   "tokens",
   "net_probe",
+  "runtime",
 ];
 
 export const REDACTED_PLACEHOLDER = "<redacted>";
@@ -50,6 +51,7 @@ const CATEGORY_LABELS: Record<AuditCategory, string> = {
   node_meta: "节点元数据",
   tokens: "令牌",
   net_probe: "网络探测",
+  runtime: "容器与 VM",
 };
 
 const CATEGORY_TONES: Record<AuditCategory, string> = {
@@ -62,6 +64,7 @@ const CATEGORY_TONES: Record<AuditCategory, string> = {
   node_meta: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
   tokens: "border-rose-500/40 bg-rose-500/10 text-rose-300",
   net_probe: "border-blue-500/35 bg-blue-500/10 text-blue-300",
+  runtime: "border-teal-500/35 bg-teal-500/10 text-teal-300",
 };
 
 const STATUS_LABELS: Record<AuditStatus, string> = {
@@ -75,7 +78,7 @@ const STATUS_TONES: Record<AuditStatus, string> = {
 };
 
 /** category 中文标签；非法值原样返回以便排查。 */
-/** 分类下拉选项（all + 冻结 9 分类；须在标签映射初始化之后求值）。 */
+/** 分类下拉选项（all + 冻结 10 分类；须在标签映射初始化之后求值）。 */
 export const ALL_CATEGORY_FILTERS: Array<{ id: CategoryFilterId; label: string }> = [
   { id: "all", label: "全部分类" },
   ...AUDIT_CATEGORIES.map((c) => ({ id: c as CategoryFilterId, label: CATEGORY_LABELS[c] })),
