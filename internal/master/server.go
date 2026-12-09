@@ -62,6 +62,9 @@ type Server struct {
 	bmcAuth        bmcPersistedState
 	// wsTargets 持久化各节点 Web 服务目标配置（含只写凭据，凭据永不回显）。
 	wsTargets *webservicesTargetStore
+	// auditStore 为 nil 表示初始化降级（GET /api/v1/audit 一律 503，写路径埋点静默跳过）；
+	// 由 alertCloseMu/alertClosed 守卫与告警子系统同一路径内对称关闭（只关一次）。
+	auditStore *AuditStore
 	// 告警中心三件套：alertStore 为 nil 表示初始化降级（相关告警 handler 一律 500）；
 	// webhookDisp/alertEval 仅在 alertStore 非 nil 时创建，节点删除级联清理依赖二者非 nil。
 	alertStore   *AlertStore
@@ -130,6 +133,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	}
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
 	s.initAlertSubsystem(logger)
+	s.initAuditStore(logger)
 	s.loadBMCState()
 	s.registerRoutes()
 	return s
@@ -146,6 +150,18 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 	s.alertStore = alerts
 	s.webhookDisp = newWebhookDispatcher(alerts)
 	s.alertEval = newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events)
+}
+
+// initAuditStore 初始化审计存储。初始化失败不阻断 Master 启动：auditStore 保持 nil，
+// GET /api/v1/audit 降级 503，写路径埋点静默跳过（审计是附加观测数据，丢盘不丢业务）。
+func (s *Server) initAuditStore(logger *log.Logger) {
+	st, err := newAuditStore(s.cfg.DataDir)
+	if err != nil {
+		logger.Printf("warning: 审计存储初始化失败，审计查询接口将不可用（不影响业务）: %v", err)
+		return
+	}
+	st.SetLogger(logger)
+	s.auditStore = st
 }
 
 // NewServerWithExecutor 与 NewServer 一致，但允许注入自定义指令执行器（如批量探测单测中的假 Hub 实现）。
@@ -184,8 +200,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
-	s.mux.HandleFunc("POST /api/v1/ai/endpoints", s.handleUpsertManualAIEndpoint)
-	s.mux.HandleFunc("DELETE /api/v1/ai/endpoints/{id}", s.handleDeleteManualAIEndpoint)
+	// 写路径改指审计包装 handler（复刻校验+store+PollNode 逻辑并在成功后记审计）；
+	// ai_monitor.go 为禁改文件，原 handler 保留未动。
+	s.mux.HandleFunc("POST /api/v1/ai/endpoints", s.handleUpsertManualAIEndpointAudit)
+	s.mux.HandleFunc("DELETE /api/v1/ai/endpoints/{id}", s.handleDeleteManualAIEndpointAudit)
+	s.mux.HandleFunc("GET /api/v1/audit", s.handleListAuditEvents)
 	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
 	s.mux.HandleFunc("POST /api/v1/bmc/probe-batch", s.handleBatchProbeBMC)
 	s.mux.HandleFunc("POST /api/v1/bmc/power", s.handleBMCPowerPower)
@@ -219,9 +238,10 @@ func (s *Server) AlertEvaluator() *AlertEvaluator {
 	return s.alertEval
 }
 
-// Close 优雅关闭告警子系统：先停评估循环（内部含 AlertStore 落盘 Close），
-// 再把 alertStore 置 nil 使并发中的告警 handler 走 500 降级路径而非触碰已关闭的 store。
-// 幂等安全：重复调用直接返回。
+// Close 优雅关闭告警与审计子系统：先停评估循环（内部含 AlertStore 落盘 Close），
+// 再把 alertStore 置 nil 使并发中的告警 handler 走 500 降级路径而非触碰已关闭的 store；
+// 同一路径内对称关闭 auditStore（置 nil 与 handleListAuditEvents 的加锁读对称，
+// 落盘 Close 在锁外执行，只关一次）。幂等安全：重复调用直接返回。
 func (s *Server) Close() error {
 	s.alertCloseMu.Lock()
 	if s.alertClosed {
@@ -231,17 +251,26 @@ func (s *Server) Close() error {
 	s.alertClosed = true
 	ev := s.alertEval
 	s.alertEval = nil
-	// alertStore 置 nil 与 requireAlertStore 的加锁读对称（必须在锁内）；
-	// ev.Close()（停循环 + 落盘）仍在锁外执行，保持 store 生命周期晚于 eval 停止的语义。
+	// alertStore/auditStore 置 nil 与 requireAlertStore/handleListAuditEvents 的加锁读对称（必须在锁内）；
+	// 各自的落盘 Close() 仍在锁外执行，保持 store 生命周期晚于业务停止的语义。
 	s.alertStore = nil
+	auditStore := s.auditStore
+	s.auditStore = nil
 	s.alertCloseMu.Unlock()
+	var firstErr error
 	if ev != nil {
 		// ev.Close 内部会执行 alerts.Close()（Stop 之后）。
 		if err := ev.Close(); err != nil {
-			return err
+			firstErr = err
 		}
 	}
-	return nil
+	if auditStore != nil {
+		// 审计落盘失败仅记日志，绝不覆盖/中断告警侧的关闭结果（best-effort）。
+		if err := auditStore.Close(); err != nil && firstErr == nil {
+			s.logger.Printf("warning: 审计存储关闭落盘失败: %v", err)
+		}
+	}
+	return firstErr
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -1172,6 +1201,11 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 50*time.Second)
 		defer cancel()
+	case protocol.ActionNetProbe, protocol.ActionNetFirewallStatus:
+		// 网络诊断类指令收敛为 20s（原先落默认 130s 等待过长）。
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
 	case "ai_service_control":
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 40*time.Second)
@@ -1179,6 +1213,10 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.executor.ExecuteCommand(cmdCtx, nodeID, req)
 	if err != nil {
+		// 传输层失败（超时/断流/无会话）：在 502 提前 return 前补记 failed 审计，
+		// 否则其后的 recordAuditForNodeCommand 永不可达，exec_error 分支死代码。
+		// 同一分派逻辑、同一白名单挑字段（绝不记原始错误文案与 params 敏感值）。
+		s.recordAuditForNodeCommand(r, nodeID, &req, nil, err)
 		writeJSON(w, http.StatusBadGateway, protocol.CommandResponse{OK: false, Error: err.Error()})
 		return
 	}
@@ -1213,6 +1251,8 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// 写操作审计埋点（best-effort，绝不失败/阻塞业务响应）；net_firewall_status 只读不记。
+	s.recordAuditForNodeCommand(r, nodeID, &req, resp, err)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1698,6 +1738,29 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// 审计埋点（bmc_power 分类）：红线——绝不记录明文密码，仅记录是否携带/清除密码。
+	auditTarget := targetIP
+	if scope == "default" {
+		auditTarget = "default"
+	}
+	clearFlag := "false"
+	if body.Clear {
+		clearFlag = "true"
+	}
+	hasPassword := "false"
+	if !body.Clear && body.Password != "" {
+		hasPassword = "true"
+	}
+	s.auditRecord(r, AuditCategoryBMCPower, "bmc_credentials_update", "", auditTarget,
+		AuditStatusSuccess, fmt.Sprintf("更新 BMC 凭证（scope=%s）", scope),
+		map[string]string{
+			"scope":        scope,
+			"target_ip":    auditTarget,
+			"username":     strings.TrimSpace(body.Username),
+			"has_password": hasPassword,
+			"clear":        clearFlag,
+		})
+
 	resp := map[string]any{
 		"ok": true,
 		"default_auth": map[string]any{
@@ -1883,9 +1946,23 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.store.CreateToken(body.Reusable, ttl)
 	if err != nil {
+		// 审计：生成失败也记一条（不含任何口令信息）。
+		s.auditRecord(r, AuditCategoryTokens, "token_create", "", "", AuditStatusFailed,
+			"生成注册口令失败", map[string]string{"error_kind": "create_failed"})
 		writeJSONError(w, http.StatusInternalServerError, "生成注册口令失败")
 		return
 	}
+	// 审计埋点（tokens 分类）：红线——绝不记录 token 明文；记生效 TTL 秒数
+	// （ttl<=0 为永不过期，记 -1 与生效语义一致，而非请求原值 0）。
+	effectiveTTL := -1
+	if ttl > 0 {
+		effectiveTTL = int(ttl.Seconds())
+	}
+	s.auditRecord(r, AuditCategoryTokens, "token_create", "", "", AuditStatusSuccess,
+		"创建注册口令", map[string]string{
+			"reusable":    strconv.FormatBool(body.Reusable),
+			"ttl_seconds": strconv.Itoa(effectiveTTL),
+		})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":    tok,
 		"reusable": body.Reusable,

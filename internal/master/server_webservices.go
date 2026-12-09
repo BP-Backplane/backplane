@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"time"
 
@@ -92,14 +93,51 @@ func (s *Server) handleUpsertWebSvcTarget(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// 审计前置快照：仅取非敏感字段（红线——password/api_key 绝不入审计）。
+	_, hadOld := s.wsTargets.findTarget(id, cfg.ID)
 	saved, err := s.wsTargets.upsert(id, cfg)
 	if err != nil {
+		s.auditRecord(r, AuditCategoryWebservices, "webservices_target_upsert", id, cfg.Name, AuditStatusFailed,
+			"保存 Web 服务目标失败", map[string]string{
+				"node_id":         id,
+				"kind":            cfg.Kind,
+				"name":            cfg.Name,
+				"has_credentials": "unknown",
+			})
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存目标配置失败: %v", err))
 		return
 	}
+	// 审计埋点（webservices 分类）：仅记 kind/name/url(host:port)/has_credentials 布尔标记，
+	// 红线——password/api_key 原文绝不进入 detail。
+	action := "webservices_target_upsert"
+	if !hadOld {
+		action = "webservices_target_create"
+	}
+	view := webSvcTargetToView(saved)
+	// 红线：StatusURL 可能内嵌 user:pass@ 凭据，记审计前必须剥离 userinfo 段。
+	urlSummary := auditSanitizeURL(saved.StatusURL)
+	if urlSummary == "" && saved.Host != "" {
+		urlSummary = saved.Host
+		if saved.Port > 0 {
+			urlSummary = fmt.Sprintf("%s:%d", saved.Host, saved.Port)
+		}
+	}
+	hasCreds := "false"
+	if saved.Password != "" || saved.APIKey != "" || saved.Username != "" {
+		hasCreds = "true"
+	}
+	s.auditRecord(r, AuditCategoryWebservices, action, id, saved.Name, AuditStatusSuccess,
+		fmt.Sprintf("保存 Web 服务目标: %s (%s)", saved.Name, saved.Kind), map[string]string{
+			"node_id":         id,
+			"kind":            saved.Kind,
+			"name":            saved.Name,
+			"url":             urlSummary,
+			"has_credentials": hasCreds,
+			"target_id":       saved.ID,
+		})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
-		"target": webSvcTargetToView(saved),
+		"target": view,
 	})
 }
 
@@ -115,8 +153,12 @@ func (s *Server) handleDeleteWebSvcTarget(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "缺少目标 ID")
 		return
 	}
+	// 删除前取快照仅用非敏感字段（kind/name/url 摘要）。
+	snap, hasSnap := s.wsTargets.findTarget(id, targetID)
 	removed, err := s.wsTargets.deleteTarget(id, targetID)
 	if err != nil {
+		s.auditRecord(r, AuditCategoryWebservices, "webservices_target_delete", id, "", AuditStatusFailed,
+			"删除 Web 服务目标失败", map[string]string{"node_id": id, "target_id": targetID})
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("删除目标配置失败: %v", err))
 		return
 	}
@@ -124,7 +166,42 @@ func (s *Server) handleDeleteWebSvcTarget(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusNotFound, "未找到指定的 Web 服务目标")
 		return
 	}
+	// 审计埋点：仅记快照的 kind/name/url 摘要，绝不记凭据。
+	delDetail := map[string]string{"node_id": id, "target_id": targetID}
+	delSummary := "删除 Web 服务目标"
+	if hasSnap {
+		delDetail["kind"] = snap.Kind
+		delDetail["name"] = snap.Name
+		if u := auditSanitizeURL(snap.StatusURL); u != "" {
+			delDetail["url"] = u
+		} else if snap.Host != "" {
+			delDetail["url"] = snap.Host
+		}
+		delSummary = fmt.Sprintf("删除 Web 服务目标: %s", snap.Name)
+	}
+	s.auditRecord(r, AuditCategoryWebservices, "webservices_target_delete", id, "", AuditStatusSuccess, delSummary, delDetail)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// auditSanitizeURL 剥离 URL 中可能内嵌的 userinfo（user:pass@）凭据段：
+// 解析失败或无 scheme/host 时退回原值去空格（Host/socket 路径类字段不含凭据语义）；
+// 解析成功时仅保留 scheme://host/path，userinfo/query/fragment 一律丢弃。
+// 供 webservices 审计埋点使用（红线：凭据绝不随 URL 进审计）。
+func auditSanitizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := neturl.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		// 非 URL 形态（如 socket 路径）：不含凭据段语义，原样保留。
+		return raw
+	}
+	out := u.Scheme + "://" + u.Host
+	if u.Path != "" && u.Path != "/" {
+		out += u.Path
+	}
+	return out
 }
 
 // webSvcMetricsPayload 是 GET /webservices-metrics 的响应结构（与前端 NodeWebServicesView 对齐）。
