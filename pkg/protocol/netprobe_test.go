@@ -191,9 +191,12 @@ func TestNetProbeTimeoutAndMethod(t *testing.T) {
 		{name: "0 视为缺省 3000", in: 0, want: 3000},
 		{name: "小于下限收敛到 500", in: 1, want: 500},
 		{name: "负值收敛到 500", in: -100, want: 500},
-		{name: "下限内保留", in: 500, want: 500},
-		{name: "区间内保留", in: 4000, want: 4000},
-		{name: "上限内保留", in: 8000, want: 8000},
+		// clamp 四点边界（Reviewer Major-2）：499/500/8000/8001。
+		{name: "499 收敛到 500", in: 499, want: 500},
+		{name: "500 保留", in: 500, want: 500},
+		{name: "下限内保留", in: 4000, want: 4000},
+		{name: "8000 保留", in: 8000, want: 8000},
+		{name: "8001 收敛到 8000", in: 8001, want: 8000},
 		{name: "超上限收敛到 8000", in: 999999, want: 8000},
 	}
 	for _, tt := range tests {

@@ -140,12 +140,7 @@ func TestTrimKeepsNewest(t *testing.T) {
 	if resp.Events[0].TimestampUnix != int64(3499) {
 		t.Fatalf("最新事件丢失: %d", resp.Events[0].TimestampUnix)
 	}
-	q := st.Query(AuditQueryFilter{Q: "3", Limit: 500})
-	_ = q
-	// 精确验证：查询全部并按时间戳过滤。
-	all := st.Query(AuditQueryFilter{Limit: 500, Offset: 0})
-	_ = all
-	// 直接断言最小保留时间戳 = 1000 + 500 = 1500。
+	// 分页扫描全部事件，断言最小保留时间戳 = 1000 + 500 = 1500。
 	minTs := int64(0)
 	for offset := 0; ; offset += 500 {
 		r := st.Query(AuditQueryFilter{Limit: 500, Offset: offset})
@@ -160,6 +155,71 @@ func TestTrimKeepsNewest(t *testing.T) {
 	}
 	if minTs != 1500 {
 		t.Fatalf("最小保留时间戳 = %d, 期望 1500（最旧 500 条应被裁掉）", minTs)
+	}
+}
+
+// TestTrimExactBoundary 2000 精确边界：恰好 2000 条不裁剪（全量保留），
+// 第 2001 条触发裁最旧一条（最旧时间戳消失、最新保留）。
+func TestTrimExactBoundary(t *testing.T) {
+	st, err := newAuditStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 恰好写入 auditEventsMax 条：不得触发任何裁剪。
+	for i := 0; i < auditEventsMax; i++ {
+		if err := st.Record(newTestAuditEvent(int64(2000+i), AuditCategoryService, AuditStatusSuccess)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := st.Query(AuditQueryFilter{Limit: 500})
+	if r.Total != auditEventsMax {
+		t.Fatalf("恰好 %d 条时 total = %d，应全量保留", auditEventsMax, r.Total)
+	}
+	// 最旧一条（时间戳 2000）必须仍在（扫全部分页找最小）。
+	minTs := int64(0)
+	for offset := 0; ; offset += 500 {
+		r := st.Query(AuditQueryFilter{Limit: 500, Offset: offset})
+		if len(r.Events) == 0 {
+			break
+		}
+		for _, e := range r.Events {
+			if minTs == 0 || e.TimestampUnix < minTs {
+				minTs = e.TimestampUnix
+			}
+		}
+	}
+	if minTs != 2000 {
+		t.Fatalf("恰好上限时最旧事件丢失: minTs = %d, 期望 2000", minTs)
+	}
+
+	// 第 2001 条：触发裁最旧（时间戳 2000 那条应被删）。
+	if err := st.Record(newTestAuditEvent(3999, AuditCategoryService, AuditStatusSuccess)); err != nil {
+		t.Fatal(err)
+	}
+	r = st.Query(AuditQueryFilter{Limit: 500})
+	if r.Total != auditEventsMax {
+		t.Fatalf("第 %d 条后 total = %d，应仍为上限", auditEventsMax+1, r.Total)
+	}
+	if r.Events[0].TimestampUnix != 3999 {
+		t.Fatalf("最新事件丢失: %d", r.Events[0].TimestampUnix)
+	}
+	minTs = 0
+	for offset := 0; ; offset += 500 {
+		r := st.Query(AuditQueryFilter{Limit: 500, Offset: offset})
+		if len(r.Events) == 0 {
+			break
+		}
+		for _, e := range r.Events {
+			if minTs == 0 || e.TimestampUnix < minTs {
+				minTs = e.TimestampUnix
+			}
+		}
+	}
+	if minTs != 2001 {
+		t.Fatalf("第 %d 条后最旧事件未被裁: minTs = %d, 期望 2001", auditEventsMax+1, minTs)
+	}
+	if r.Total != auditEventsMax {
+		t.Fatalf("最终 total = %d, 期望 %d", r.Total, auditEventsMax)
 	}
 }
 
@@ -234,13 +294,12 @@ func TestQueryOrderDescending(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// 同刻两条：后追加者在前（稳定保持追加序 → 倒序输出时同刻按追加序的逆序？
-	// 裁决：SortSliceStable 倒序比较只比较 >，同刻保持原数组顺序，即追加序）。
+	// 同刻稳定序真实断言：两条相同 TimestampUnix 事件，裁决为「同刻保持追加序」
+	// （SortSliceStable 倒序比较只看 >，同刻不交换 → 输出顺序 = 追加顺序）。
 	st2, _ := newAuditStore("")
-	for _, ts := range []int64{500, 500} {
-		ev := newTestAuditEvent(ts, AuditCategoryService, AuditStatusSuccess)
-		ev.Action = "first_action"
-		_ = ts
+	for _, action := range []string{"first_action", "second_action"} {
+		ev := newTestAuditEvent(500, AuditCategoryService, AuditStatusSuccess)
+		ev.Action = action
 		if err := st2.Record(ev); err != nil {
 			t.Fatal(err)
 		}
@@ -248,6 +307,28 @@ func TestQueryOrderDescending(t *testing.T) {
 	r := st.Query(AuditQueryFilter{})
 	if r.Events[0].TimestampUnix != 300 || r.Events[1].TimestampUnix != 200 || r.Events[2].TimestampUnix != 100 {
 		t.Fatalf("倒序失败: %d %d %d", r.Events[0].TimestampUnix, r.Events[1].TimestampUnix, r.Events[2].TimestampUnix)
+	}
+	r2 := st2.Query(AuditQueryFilter{})
+	if len(r2.Events) != 2 || r2.Events[0].Action != "first_action" || r2.Events[1].Action != "second_action" {
+		t.Fatalf("同刻稳定序失败（应追加序）: %+v", r2.Events)
+	}
+}
+
+// Offset 负值 clamp 到 0：与 Offset=0 等价。
+func TestQueryNegativeOffsetClamps(t *testing.T) {
+	st, _ := newAuditStore("")
+	for i := 0; i < 3; i++ {
+		if err := st.Record(newTestAuditEvent(int64(100+i), AuditCategoryService, AuditStatusSuccess)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	neg := st.Query(AuditQueryFilter{Offset: -1, Limit: 2})
+	zero := st.Query(AuditQueryFilter{Offset: 0, Limit: 2})
+	if neg.Total != zero.Total || len(neg.Events) != len(zero.Events) || len(neg.Events) != 2 {
+		t.Fatalf("Offset:-1 应 clamp 到 0: neg=%+v zero=%+v", neg, zero)
+	}
+	if neg.Events[0].TimestampUnix != zero.Events[0].TimestampUnix {
+		t.Fatal("Offset:-1 与 Offset:0 结果不一致")
 	}
 }
 
@@ -376,27 +457,22 @@ func TestAuditConcurrentRecordAndQuery(t *testing.T) {
 // ---------- 6. best-effort 容错 ----------
 
 func TestAuditBestEffortOnPersistFailure(t *testing.T) {
-	// 注入非法路径（含空目录分量的不存在路径无法 MkdirAll 成功——改用已存在文件占位目录）：
-	// dataDir 指向一个普通文件，MkdirAll 会失败 → newAuditStore 直接报错。
-	// 因此改用「构造成功后把 eventsPath 指向只读目录」的方式注入落盘失败。
+	// 确定性注入落盘失败：构造后持锁把 eventsPath 指向「缺失且无法创建的父目录」——
+	// os.CreateTemp 对缺失父目录必失败，且与运行 uid 无关（chmod 只读目录对 root 无效，
+	// 绝不能用权限方式注入）。
 	dir := t.TempDir()
 	st, err := newAuditStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// 断言日志注入点：替换为标准 buffer logger。
+	// 断言日志注入点：替换为标准 buffer logger，t.Cleanup 恢复包级默认防跨测试泄漏。
 	var buf bytes.Buffer
 	st.SetLogger(log.New(&buf, "", 0))
+	t.Cleanup(func() { st.SetLogger(nil) })
 
-	// 把落盘路径换成只读目录下的文件 → rename/创建临时文件必失败。
-	roDir := t.TempDir()
-	if err := os.Chmod(roDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chmod(roDir, 0o700) }() // 恢复以便 TempDir 清理
 	st.mu.Lock()
-	st.eventsPath = filepath.Join(roDir, "audit_log.json")
+	st.eventsPath = filepath.Join(dir, "no-such-dir", "audit_log.json")
 	st.mu.Unlock()
 
 	// Record：落盘失败返回 error，但内存仍保留。
@@ -404,8 +480,6 @@ func TestAuditBestEffortOnPersistFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("落盘失败时 Record 应返回 error")
 	}
-	r := st.Query(AuditQueryFilter{Q: "777"})
-	_ = r
 	resp := st.Query(AuditQueryFilter{})
 	if resp.Total != 1 || resp.Events[0].TimestampUnix != 777 {
 		t.Fatalf("best-effort：内存应保留失败事件，得到 %+v", resp)
