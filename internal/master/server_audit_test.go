@@ -723,6 +723,18 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 		t.Error("no net_probe exec_error audit event: transport-failure path audit unreachable")
 	}
 
+	// 评审自查断言：service 分类的 target/summary 仅含单元文件名，绝不混入单元文件内容
+	// （全文仅经 content 参数传入且已有零泄露断言，此处正向断言 target 形态合法）。
+	for _, ev := range full.Events {
+		if ev.Category != AuditCategoryService {
+			continue
+		}
+		if strings.Contains(ev.Target, "\n") || strings.Contains(ev.Target, "[") ||
+			strings.Contains(ev.Summary, "\n") || strings.Contains(ev.Summary, "[") {
+			t.Errorf("service audit target/summary must carry unit name only, got target=%q summary=%q", ev.Target, ev.Summary)
+		}
+	}
+
 	// node_delete 断言：hostname 来自删前快照（删后 GetNode 必失败）。
 	found := false
 	for _, ev := range full.Events {
