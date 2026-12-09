@@ -1,0 +1,222 @@
+package master
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+type consoleUserKey struct{}
+
+func requestConsoleUser(r *http.Request) consoleUser {
+	user, _ := r.Context().Value(consoleUserKey{}).(consoleUser)
+	return user
+}
+
+func requestSessionToken(r *http.Request) string {
+	if cookie, err := r.Cookie(consoleCookie); err == nil {
+		return cookie.Value
+	}
+	return ""
+}
+
+func secureConsoleRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func consoleOriginAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		site := r.Header.Get("Sec-Fetch-Site")
+		return site != "cross-site" && site != "same-site"
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || !strings.EqualFold(parsed.Host, r.Host) {
+		return false
+	}
+	if secureConsoleRequest(r) {
+		return parsed.Scheme == "https"
+	}
+	return parsed.Scheme == "http"
+}
+
+func consoleRequiredRole(pattern string) consoleRole {
+	switch pattern {
+	case "GET /api/v1/auth/session", "POST /api/v1/auth/logout", "POST /api/v1/auth/password",
+		"GET /api/v1/cluster/summary", "GET /api/v1/ws/events", "GET /api/v1/nodes", "GET /api/v1/nodes/{id}",
+		"GET /api/v1/nodes/{id}/topology", "GET /api/v1/nodes/{id}/metrics/history", "GET /api/v1/nodes/{id}/kernel-logs",
+		"GET /api/v1/nodes/{id}/ai", "GET /api/v1/ai/overview", "GET /api/v1/topology", "GET /api/v1/bmc",
+		"GET /api/v1/alerts/rules", "GET /api/v1/alerts/history", "GET /api/v1/webservices/overview",
+		"GET /api/v1/nodes/{id}/webservices-targets", "GET /api/v1/nodes/{id}/webservices-metrics", "GET /api/v1/nodes/{id}/perf-analysis",
+		"POST /api/v1/nodes/{id}/command":
+		return roleViewer
+	case "POST /api/v1/inspections", "PUT /api/v1/nodes/{id}/meta", "PUT /api/v1/nodes/{id}/topology/layout",
+		"POST /api/v1/alerts/history/{id}/ack":
+		return roleOperator
+	default:
+		return roleAdmin
+	}
+}
+
+func roleAllows(actual, required consoleRole) bool {
+	return actual == roleAdmin || actual == required || (actual == roleOperator && required == roleViewer)
+}
+
+func consoleCommandRole(command protocol.CommandRequest) consoleRole {
+	switch command.Action {
+	case "services_snapshot", "service_logs", "disk_smart", "dmesg_logs", "dmesg_errors",
+		"pkg_sources_list", "apt_sources_list", "ai_services_list", "ai_service_logs",
+		protocol.ActionNetFirewallStatus, protocol.ActionPerfDeepSnapshot, protocol.ActionRuntimeList, protocol.ActionRuntimeLogs,
+		protocol.ActionWebSvcDiscover:
+		return roleViewer
+	case "self_refresh", "service_control", protocol.ActionRuntimeControl:
+		return roleOperator
+	default:
+		return roleAdmin
+	}
+}
+
+func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api" {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
+	_, pattern := s.mux.Handler(r)
+	switch pattern {
+	case "POST /api/v1/enroll", "GET /api/v1/agent/connect", "GET /api/v1/health":
+		s.mux.ServeHTTP(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) && !consoleOriginAllowed(r) {
+		writeJSONError(w, http.StatusForbidden, "请求来源与控制台地址不符")
+		return
+	}
+	if pattern == "POST /api/v1/auth/login" {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
+	session := s.cfg.ConsoleAuth.session(requestSessionToken(r))
+	if session == nil {
+		writeJSONError(w, http.StatusUnauthorized, "请登录 Backplane 控制台")
+		return
+	}
+	if !roleAllows(session.Role, consoleRequiredRole(pattern)) {
+		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此操作")
+		return
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), consoleUserKey{}, session.consoleUser))
+	defer cancel()
+	stop := context.AfterFunc(session.ctx, cancel)
+	defer stop()
+	s.mux.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func (s *Server) registerConsoleAuthRoutes() {
+	s.mux.HandleFunc("GET /api/v1/auth/session", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, requestConsoleUser(r))
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleConsoleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		s.cfg.ConsoleAuth.logout(requestSessionToken(r))
+		setConsoleCookie(w, r, "", -1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/password", s.handleConsolePassword)
+	s.mux.HandleFunc("GET /api/v1/auth/users", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"users": s.cfg.ConsoleAuth.listUsers()})
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/users", s.handleConsoleUserSave)
+	s.mux.HandleFunc("PUT /api/v1/auth/users/{username}", s.handleConsoleUserSave)
+	s.mux.HandleFunc("DELETE /api/v1/auth/users/{username}", s.handleConsoleUserDelete)
+}
+
+func setConsoleCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: consoleCookie, Value: token, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: secureConsoleRequest(r), MaxAge: maxAge})
+}
+
+func (s *Server) handleConsoleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Username, Password string }
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "账号请求格式无效")
+		return
+	}
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	token, session, limited := s.cfg.ConsoleAuth.authenticate(strings.TrimSpace(req.Username), req.Password, ip)
+	if limited {
+		w.Header().Set("Retry-After", "60")
+		writeJSONError(w, http.StatusTooManyRequests, "登录请求过多，请稍后重试")
+		return
+	}
+	if session == nil {
+		writeJSONError(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	s.cfg.ConsoleAuth.logout(requestSessionToken(r))
+	setConsoleCookie(w, r, token, int(consoleSessionTTL.Seconds()))
+	r = r.WithContext(context.WithValue(r.Context(), consoleUserKey{}, session.consoleUser))
+	s.auditRecord(r, AuditCategoryOperations, "console_login", "", session.Username, AuditStatusSuccess, "控制台登录", nil)
+	writeJSON(w, http.StatusOK, session.consoleUser)
+}
+
+func (s *Server) handleConsolePassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Current  string `json:"current_password"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "密码请求格式无效")
+		return
+	}
+	user := requestConsoleUser(r)
+	if err := s.cfg.ConsoleAuth.changeOwnPassword(user, req.Current, req.Password); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditRecord(r, AuditCategoryOperations, "console_password_change", "", user.Username, AuditStatusSuccess, "修改控制台密码", nil)
+	setConsoleCookie(w, r, "", -1)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleConsoleUserSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string      `json:"username"`
+		Role     consoleRole `json:"role"`
+		Password string      `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "账号请求格式无效")
+		return
+	}
+	username := r.PathValue("username")
+	create := r.Method == http.MethodPost
+	if create {
+		username = strings.TrimSpace(req.Username)
+	}
+	if err := s.cfg.ConsoleAuth.saveUser(username, req.Role, req.Password, create); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditRecord(r, AuditCategoryOperations, "console_user_save", "", username, AuditStatusSuccess, "保存控制台账号", map[string]string{"role": string(req.Role)})
+	writeJSON(w, http.StatusOK, consoleUser{Username: username, Role: req.Role})
+}
+
+func (s *Server) handleConsoleUserDelete(w http.ResponseWriter, r *http.Request) {
+	username := r.PathValue("username")
+	auth := s.cfg.ConsoleAuth
+	auth.mu.Lock()
+	err := auth.changeAccountLocked(username, nil, false)
+	auth.mu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditRecord(r, AuditCategoryOperations, "console_user_delete", "", username, AuditStatusSuccess, "删除控制台账号", nil)
+	w.WriteHeader(http.StatusNoContent)
+}

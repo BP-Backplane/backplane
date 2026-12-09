@@ -1322,6 +1322,7 @@ export interface AuditEvent {
   summary: string;
   detail?: Record<string, string>;
   client_ip?: string;
+  actor?: string;
 }
 
 // 审计查询响应（Go: AuditListResponse）

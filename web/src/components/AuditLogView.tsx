@@ -332,7 +332,7 @@ function AuditEventRow({
 }) {
   const detailEntries = useMemo(() => orderedDetailEntries(event.detail), [event.detail]);
   const failed = event.status === "failed";
-  const hasDetail = detailEntries.length > 0 || Boolean(event.client_ip);
+  const hasDetail = detailEntries.length > 0 || Boolean(event.client_ip || event.actor);
 
   return (
     <div
@@ -421,6 +421,7 @@ function AuditEventRow({
               ))}
             </dl>
           )}
+          {event.actor && <div className="text-xs text-zinc-400">操作者 <span className="font-mono text-zinc-200">{event.actor}</span></div>}
           {event.client_ip && (
             <p className="mt-1.5 text-[11px] text-zinc-500">
               来源 IP：<span className="font-mono text-zinc-300">{event.client_ip}</span>

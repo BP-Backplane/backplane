@@ -174,6 +174,7 @@ func (s *Server) auditRecord(r *http.Request, category AuditCategory, action, no
 		Summary:       summary,
 		Detail:        SanitizeAuditDetail(detail),
 		ClientIP:      extractClientIP(r),
+		Actor:         requestConsoleUser(r).Username,
 	}
 	if nodeID != "" {
 		if rec, ok := s.store.GetNode(nodeID); ok {

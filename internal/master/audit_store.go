@@ -213,7 +213,7 @@ func (st *AuditStore) Query(f AuditQueryFilter) AuditListResponse {
 
 // auditEventMatches 判断事件是否命中小写化的 q：Summary/Target/Action/Detail 键与值。
 func auditEventMatches(e AuditEvent, lowerQ string) bool {
-	if strings.Contains(strings.ToLower(e.Summary), lowerQ) ||
+	if strings.Contains(strings.ToLower(e.Actor), lowerQ) || strings.Contains(strings.ToLower(e.Summary), lowerQ) ||
 		strings.Contains(strings.ToLower(e.Target), lowerQ) ||
 		strings.Contains(strings.ToLower(e.Action), lowerQ) {
 		return true

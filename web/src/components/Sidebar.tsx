@@ -3,6 +3,7 @@ import clsx from "clsx";
 import { BellRing, Cpu, Globe, Network, PanelLeftClose, PanelLeftOpen, ScrollText, Server, X } from "lucide-react";
 import type { NodeRecord } from "../types/backplane";
 import { BackplaneLockup } from "./BackplaneLogo";
+import { useConsoleRole } from "./ConsoleAuth";
 
 export type RouteView = "overview" | "topology" | "bmc" | "alerts" | "audit" | "web_overview";
 
@@ -60,6 +61,7 @@ export function Sidebar({
   onSelectNode,
   onCloseMobile,
 }: SidebarProps) {
+  const role = useConsoleRole();
   useEffect(() => {
     if (!mobileOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -102,7 +104,7 @@ export function Sidebar({
             控制台
           </div>
         )}
-        {NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.filter((item) => item.id !== "audit" || role === "admin").map((item) => {
           const Icon = item.icon;
           const isActive = !hasSelectedNode && activeView === item.id;
           const badge = item.id === "alerts" && firingAlertCount > 0 ? firingAlertCount : 0;

@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
 import { AIServicesView } from "./AIServicesView";
+import { useConsoleRole } from "./ConsoleAuth";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
@@ -87,6 +88,7 @@ function readTabFromURL(): NodeTab {
 }
 
 export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspaceProps) {
+  const role = useConsoleRole();
   const [activeTab, setActiveTab] = useState<NodeTab>(() => readTabFromURL());
   const [runningAction, setRunningAction] = useState<string | null>(null);
 
@@ -140,7 +142,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
     (node.last_heartbeat?.storage_partitions ?? node.host.storage_partitions)?.length ?? 0;
   const systemdServiceCount = topo.systemd_service_count ?? 0;
   const kernelAlertCount = topo.kernel_alerts?.length ?? 0;
-  const effectiveTab: NodeTab = activeTab;
+  const effectiveTab = role !== "admin" && (activeTab === "terminal" || activeTab === "files") ? "topology" : activeTab;
 
   return (
     <div className="space-y-4">
@@ -185,7 +187,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
+            {role === "admin" && <button
               type="button"
               disabled={node.status !== "online" || runningAction !== null}
               onClick={() => runQuickCommand("chassis_identify", { seconds: 15 })}
@@ -194,9 +196,9 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             >
               <Lightbulb className="h-3.5 w-3.5 text-amber-400" />
               {runningAction === "chassis_identify" ? "点亮中..." : "点亮定位灯"}
-            </button>
+            </button>}
 
-            <button
+            {role !== "viewer" && <button
               type="button"
               disabled={node.status !== "online" || runningAction !== null}
               onClick={() => runQuickCommand("self_refresh")}
@@ -205,7 +207,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             >
               <RefreshCw className={clsx("h-3.5 w-3.5", runningAction === "self_refresh" && "animate-spin")} />
               立即采集
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -223,6 +225,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             label="AI 服务"
             onClick={() => switchTab("ai")}
           />
+          {role === "admin" && <>
           <TabButton
             active={effectiveTab === "terminal"}
             icon={<Terminal className="h-3.5 w-3.5" />}
@@ -235,6 +238,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             label="文件管理"
             onClick={() => switchTab("files")}
           />
+          </>}
           <TabButton
             active={effectiveTab === "sensors"}
             icon={<Thermometer className="h-3.5 w-3.5" />}

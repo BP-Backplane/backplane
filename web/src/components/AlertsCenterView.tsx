@@ -20,6 +20,7 @@ import {
 import { EventsSection } from "./alerts/EventsSection";
 import { RuleEditModal, RulesSection } from "./alerts/RulesSection";
 import { WebhookEditModal, WebhooksSection } from "./alerts/WebhooksSection";
+import { useConsoleRole } from "./ConsoleAuth";
 
 // ---------------------------------------------------------------------------
 // 告警中心（T2B.1）：实时与历史告警 / 告警规则 / Webhook 通知渠道 三分区。
@@ -51,6 +52,7 @@ export interface AlertsCenterViewProps {
 }
 
 export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: AlertsCenterViewProps) {
+  const role = useConsoleRole();
   const [tab, setTab] = useState<TabId>("events");
   const [events, setEvents] = useState<AlertEvent[]>([]);
   const [serverFiringCount, setServerFiringCount] = useState(0);
@@ -142,13 +144,13 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
       lastSignalRef.current = refreshSignal;
       void fetchEvents(true);
       void fetchRules();
-      void fetchWebhooks();
+      if (role === "admin") void fetchWebhooks();
       return;
     }
     void fetchEvents();
     void fetchRules();
-    void fetchWebhooks();
-  }, [refreshSignal, fetchEvents, fetchRules, fetchWebhooks]);
+    if (role === "admin") void fetchWebhooks();
+  }, [refreshSignal, fetchEvents, fetchRules, fetchWebhooks, role]);
 
   // 上报 firing 数量（服务端值，避免与本地 state 同名遮蔽）
   useEffect(() => {
@@ -359,7 +361,7 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
       {/* Tab 头 + 全局 firing 徽标 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 pb-3">
         <div className="flex flex-wrap items-center gap-1.5">
-          {TABS.map((t) => {
+          {TABS.filter((t) => t.id !== "webhooks" || role === "admin").map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
             return (
@@ -411,8 +413,8 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           errorMsg={eventsError}
           ackPendingIds={ackPendingIds}
           onRefresh={() => void fetchEvents(false)}
-          onAck={(e) => void handleAck(e)}
-          onAckAll={() => void handleAckAllFiring()}
+          onAck={role === "viewer" ? undefined : (e) => void handleAck(e)}
+          onAckAll={role === "viewer" ? undefined : () => void handleAckAllFiring()}
           firingTotal={counts.firing}
         />
       )}
@@ -422,8 +424,8 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           rules={rules}
           loading={rulesLoading}
           togglePendingId={ruleTogglePending}
-          onToggle={(r) => void handleRuleToggle(r)}
-          onEdit={(r) => setEditingRule(r)}
+          onToggle={role === "admin" ? (r) => void handleRuleToggle(r) : undefined}
+          onEdit={role === "admin" ? setEditingRule : undefined}
           onRefresh={() => void fetchRules()}
         />
       )}
