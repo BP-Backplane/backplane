@@ -86,6 +86,7 @@ type NodeRecord struct {
 	StatusHistory []StatusBucket            `json:"status_history,omitempty"`
 	LastSeen      time.Time                 `json:"last_seen"`
 	CreatedAt     time.Time                 `json:"created_at"`
+	Meta          NodeMeta                  `json:"meta,omitempty"`
 }
 
 // PublicView returns a copy of NodeRecord with sensitive credentials stripped.
@@ -94,6 +95,9 @@ func (n *NodeRecord) PublicView() NodeRecord {
 	copyRec.Secret = ""
 	if len(n.StatusHistory) > 0 {
 		copyRec.StatusHistory = append([]StatusBucket(nil), n.StatusHistory...)
+	}
+	if len(n.Meta.Tags) > 0 {
+		copyRec.Meta.Tags = append([]string(nil), n.Meta.Tags...)
 	}
 	return copyRec
 }
@@ -127,6 +131,10 @@ type Store interface {
 	UpdateHost(nodeID string, host protocol.HostSummary) error
 	SaveTopologyReport(nodeID string, report protocol.NodeTopologyReport) error
 	GetTopologyReport(nodeID string) (*protocol.NodeTopologyReport, bool)
+	// UpdateNodeMeta replaces user-managed display metadata for a node.
+	UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, error)
+	// DeleteNode removes a node and all associated state; online nodes are rejected.
+	DeleteNode(nodeID string) error
 	GetSensorHistory(nodeID string) []SensorSnapshot
 	GetSensorHistory24h(nodeID string) []SensorSnapshot
 	GetNodeMetricsHistory(nodeID string, sinceTS int64) []HostMetricSample
@@ -458,6 +466,91 @@ func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolo
 		_ = s.writeBytesAtomic(s.sensorPath, sensorData)
 	}
 	return nil
+}
+
+// UpdateNodeMeta replaces a node's display metadata, persists state.json atomically,
+// and returns a public view copy with secrets stripped. The input meta is deep-copied
+// into the store, so later caller mutations of meta.Tags cannot rewrite stored state.
+func (s *FileStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, error) {
+	s.mu.Lock()
+	rec, ok := s.state.Nodes[nodeID]
+	if !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("unknown node %q", nodeID)
+	}
+	rec.Meta = meta
+	if len(meta.Tags) > 0 {
+		rec.Meta.Tags = append([]string(nil), meta.Tags...)
+	}
+	view := rec.PublicView()
+	data, err := s.marshalStateLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.writeBytesAtomic(s.filePath, data); err != nil {
+		return nil, err
+	}
+	return &view, nil
+}
+
+// DeleteNode cascades removal of a node's persisted and in-memory state.
+// Online nodes are never deleted; kernel_logs/{id}.json is removed when present.
+// Persistence strategy: sensor_history.json and metrics_history.json are rewritten
+// whole (re-marshaled after the entry is dropped) whenever the node had an entry,
+// since both files are flat per-node maps; only os.ErrNotExist is tolerated on
+// the kernel-log removal, other removal errors propagate.
+func (s *FileStore) DeleteNode(nodeID string) error {
+	s.mu.Lock()
+	rec, ok := s.state.Nodes[nodeID]
+	if !ok {
+		s.mu.Unlock()
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	if rec.Status == graph.StatusOnline {
+		s.mu.Unlock()
+		return ErrNodeOnlineDeleteForbidden
+	}
+	_, hadSensor := s.sensorArchive[nodeID]
+	_, hadSensorRecent := s.sensorHistory[nodeID]
+	_, hadMetric := s.metricArchive[nodeID]
+	_, hadMetricRecent := s.metricHistory[nodeID]
+	delete(s.state.Nodes, nodeID)
+	delete(s.state.Topologies, nodeID)
+	delete(s.state.Layouts, nodeID)
+	delete(s.sensorHistory, nodeID)
+	delete(s.sensorArchive, nodeID)
+	delete(s.metricHistory, nodeID)
+	delete(s.metricArchive, nodeID)
+	delete(s.metricAcc, nodeID)
+	delete(s.kernelLogs, nodeID)
+	logPath := s.kernelLogFilePath(nodeID)
+	data, err := s.marshalStateLocked()
+	var sensorData, metricsData []byte
+	if hadSensor || hadSensorRecent {
+		sensorData, _ = json.Marshal(s.sensorArchive)
+	}
+	if hadMetric || hadMetricRecent {
+		metricsData, _ = json.Marshal(s.metricArchive)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if logPath != "" {
+		if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove kernel log file: %w", err)
+		}
+	}
+	if err := s.writeBytesAtomic(s.filePath, data); err != nil {
+		return err
+	}
+	// Whole-file rewrites keep the archives free of deleted-node entries;
+	// writeBytesAtomic tolerates empty payloads, so a now-empty archive clears the file.
+	if err := s.writeBytesAtomic(s.sensorPath, sensorData); err != nil {
+		return err
+	}
+	return s.writeBytesAtomic(s.metricsPath, metricsData)
 }
 
 func (s *FileStore) recordSensorSampleLocked(nodeID string, report protocol.NodeTopologyReport) {
@@ -885,6 +978,9 @@ func (s *FileStore) GetNodeKernelLogs(nodeID string) []protocol.DmesgEntry {
 
 // MergeNodeKernelLogs deduplicates overlapping suffix/prefix lines, appends new entries,
 // and persists the full kernel log archive for nodeID only when entries changed (outside s.mu).
+// Race guard: node existence is re-checked under the second lock, so a DeleteNode that
+// lands between the two locked sections makes this call fail with an unknown-node error
+// instead of writing merged entries back to memory or the kernel_logs file.
 func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.DmesgEntry) ([]protocol.DmesgEntry, error) {
 	s.mu.Lock()
 	if _, ok := s.state.Nodes[nodeID]; !ok {
@@ -914,6 +1010,12 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 	}
 
 	s.mu.Lock()
+	// Re-check under the lock: a concurrent DeleteNode must not be resurrected
+	// by an in-flight merge writing kernel logs (or the file) back to disk.
+	if _, ok := s.state.Nodes[nodeID]; !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("unknown node %q", nodeID)
+	}
 	if changed || s.kernelLogs[nodeID] == nil {
 		s.kernelLogs[nodeID] = merged
 	}
