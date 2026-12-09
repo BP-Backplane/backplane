@@ -48,7 +48,7 @@
 16. 🌍 **全集群 Web 服务总览**：`GET /api/v1/webservices/overview` 一次聚合全集群 Web/中间件服务健康度与 QPS/连接数汇总（短 TTL 缓存 + 单飞防重入，凭据永不出 Master）。
 17. 📦 **容器与 VM 运行时管控**：节点 Docker/Podman 容器与 QEMU/KVM 虚拟机的引擎状态、实例列表查看与启停/重启控制及日志抽屉。
 18. 💻 **浏览器终端**：通过 Yamux 反向隧道访问节点主机及支持的 LXC、Docker 和 Podman 容器，无需开放 SSH 端口。
-19. 📈 **节点指标历史**：支持回看最近 24 小时的 CPU、内存、网络与磁盘指标，按分钟聚合的数据可持久化。
+19. 📈 **节点指标历史**：支持回看最近 7 天的 CPU、内存、网络与磁盘指标。最近一天按分钟保存，更早的数据按 15 分钟聚合，在线视图还会显示近期心跳采样。
 
 ### 系统架构
 
@@ -275,12 +275,26 @@ go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state
 
 ---
 
+### Prometheus 采集
+
+在 Master 环境中设置 `BACKPLANE_METRICS_TOKEN` 启用 `/metrics`。Prometheus 通过 `authorization.credentials_file` 读取保存同一令牌的文件。节点以 `node_id` 标识，可用 `backplane_node_up` 查看 Agent 是否在线。
+
+```yaml
+scrape_configs:
+  - job_name: backplane
+    scheme: https
+    static_configs:
+      - targets: [backplane.example.com]
+    authorization:
+      credentials_file: /etc/prometheus/backplane.token
+```
+
 ## 路线图
 
 - [x] **补充硬件告警规则与通知渠道**：支持 S.M.A.R.T. 坏道、硬盘过温、MCE / PCIe AER 专项规则，以及企业微信与邮件通知。
 - [x] **分组批量运维**：在集群总览按组执行服务、磁盘和内核日志巡检，逐台查看结果。
 - [x] **多用户认证与 RBAC**：提供三种控制台角色及账号管理，操作审计记录操作者账号。
-- [ ] **长期指标保留与 Prometheus 集成**：将节点指标保留期扩展到 24 小时以上，并暴露标准 `/metrics` 接口供 Prometheus 采集、Grafana 展示。
+- [x] **长期指标保留与 Prometheus 集成**：默认保存 7 天的节点指标，提供 `/metrics` 实时采集，并支持在系统设置中调整 SQL 存储保留期。
 - [ ] **固件与驱动版本基线**：核查 BIOS、BMC 和 GPU 驱动版本的一致性。
 - [ ] **Agent 控制台一键热升级**：在 Web 端向单台或全集群下发新版 `bp-agent`，自动校验 SHA-256 并平滑重启。
 - [ ] **容器化部署**：提供支持多架构的 `Dockerfile` 和 `docker-compose.yml`。

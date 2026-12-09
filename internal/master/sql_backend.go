@@ -594,9 +594,9 @@ type SQLStore struct {
 	logger    *log.Logger
 	retention RetentionConfig
 
-	mu             sync.Mutex
-	lastMetricsTS  map[string]time.Time
-	lastSensorsTS  map[string]time.Time
+	mu            sync.Mutex
+	lastMetricsTS map[string]time.Time
+	lastSensorsTS map[string]time.Time
 }
 
 // NewSQLStore initializes schema in PostgreSQL/MySQL and hydrates an in-memory cache from SQL tables.
@@ -621,6 +621,9 @@ func NewSQLStore(repo *sqlRepo, retention RetentionConfig, logger *log.Logger) (
 		retention:     retention,
 		lastMetricsTS: make(map[string]time.Time),
 		lastSensorsTS: make(map[string]time.Time),
+	}
+	if retention.MetricsHours > 0 {
+		mem.metricRetention = int64(max(retention.MetricsHours, 24)) * 3600
 	}
 	if err := s.hydrateFromSQL(ctx); err != nil {
 		return nil, err
@@ -696,8 +699,9 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	}
 
 	// 4. Metrics & Sensors (bounded retention)
-	since := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.MetricsHours, 24)) * time.Hour).Unix()
-	mRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, sample_json FROM "+s.repo.qid(s.repo.tbl("metrics_samples"))+" WHERE ts >= ? ORDER BY ts ASC"), since)
+	now := time.Now().Unix()
+	since := now - s.mem.metricRetention
+	mRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, sample_json FROM "+s.repo.qid(s.repo.tbl("metrics_samples"))+" WHERE ts >= ? AND (tier = ? OR ts >= ?) ORDER BY ts ASC"), since, "archive", now-metricFineRetentionSec)
 	if err == nil {
 		defer mRows.Close()
 		for mRows.Next() {
@@ -713,6 +717,15 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 				}
 			}
 		}
+	}
+
+	for nodeID, samples := range s.mem.metricArchive {
+		s.mem.metricArchive[nodeID] = compactMetricsArchive(samples, now, s.mem.metricRetention)
+	}
+	for nodeID, samples := range s.mem.metricHistory {
+		start := sort.Search(len(samples), func(i int) bool { return samples[i].TS >= now-metricFineRetentionSec })
+		start = max(start, len(samples)-maxRecentMetricSamples)
+		s.mem.metricHistory[nodeID] = samples[start:]
 	}
 
 	sSince := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.SensorHours, 24)) * time.Hour).Unix()
@@ -836,7 +849,7 @@ func (s *SQLStore) GetNode(id string) (*NodeRecord, bool) { return s.mem.GetNode
 func (s *SQLStore) VerifyNodeSecret(id, secret string) bool {
 	return s.mem.VerifyNodeSecret(id, secret)
 }
-func (s *SQLStore) ListNodes() []NodeRecord     { return s.mem.ListNodes() }
+func (s *SQLStore) ListNodes() []NodeRecord         { return s.mem.ListNodes() }
 func (s *SQLStore) NodeCounts() (total, online int) { return s.mem.NodeCounts() }
 
 func (s *SQLStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) error {
@@ -868,6 +881,7 @@ func (s *SQLStore) flushNodeMetricsToSQL(nodeID string) {
 	if len(recent) > 10 {
 		recent = recent[len(recent)-10:]
 	}
+	archive = sqlMinuteMetrics(archive, time.Now().Unix())
 	if len(archive) > 5 {
 		archive = archive[len(archive)-5:]
 	}
@@ -877,8 +891,15 @@ func (s *SQLStore) flushNodeMetricsToSQL(nodeID string) {
 	_ = s.repo.upsertMetricsSamples(ctx, nodeID, "recent", recent)
 	_ = s.repo.upsertMetricsSamples(ctx, nodeID, "archive", archive)
 
-	cutoff := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.MetricsHours, 24)) * time.Hour).Unix()
-	_, _ = s.repo.db.ExecContext(ctx, s.repo.rebind("DELETE FROM "+s.repo.qid(s.repo.tbl("metrics_samples"))+" WHERE node_id = ? AND ts < ?"), nodeID, cutoff)
+	now := time.Now().Unix()
+	_, _ = s.repo.db.ExecContext(ctx, s.repo.rebind("DELETE FROM "+s.repo.qid(s.repo.tbl("metrics_samples"))+" WHERE node_id = ? AND (ts < ? OR (tier = ? AND ts < ?))"), nodeID, now-s.mem.metricRetention, "recent", now-metricFineRetentionSec)
+}
+
+// SQL keeps the original minute rows, which are compacted in memory on load.
+func sqlMinuteMetrics(archive []HostMetricSample, now int64) []HostMetricSample {
+	boundary := (now-metricFineRetentionSec)/metricRollupSec*metricRollupSec + metricRollupSec
+	start := sort.Search(len(archive), func(i int) bool { return archive[i].TS >= boundary })
+	return archive[start:]
 }
 
 func (s *SQLStore) UpdateHost(nodeID string, host protocol.HostSummary) error {
@@ -1059,7 +1080,7 @@ func (s *SQLStore) Close() error {
 
 		_ = s.repo.upsertNodeState(ctx, rec, topo, layout)
 		_ = s.repo.upsertMetricsSamples(ctx, n.ID, "recent", mRecent)
-		_ = s.repo.upsertMetricsSamples(ctx, n.ID, "archive", mArchive)
+		_ = s.repo.upsertMetricsSamples(ctx, n.ID, "archive", sqlMinuteMetrics(mArchive, time.Now().Unix()))
 		_ = s.repo.upsertSensorSamples(ctx, n.ID, "recent", sRecent)
 		_ = s.repo.upsertSensorSamples(ctx, n.ID, "archive", sArchive)
 	}
@@ -1386,7 +1407,6 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 
 	return summary, nil
 }
-
 
 // MigrateActiveStoresToLocal snapshots live SQL-backed stores back into local JSON files under dataDir
 // so switching from PostgreSQL/MySQL back to "local" preserves all cluster data automatically.
