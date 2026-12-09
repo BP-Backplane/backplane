@@ -48,57 +48,23 @@ import {
   runtimeMemUsagePct,
   type RuntimeEngineFilter,
 } from "../utils/runtime";
+import { isAbortError, postNodeCommand } from "../utils/api";
 import { formatCollectedAt } from "../utils/webservices";
 
 /** 实例状态筛选下拉选项（全部 + 归一三态）。 */
 type RuntimeInstanceStateFilter = "all" | "running" | "stopped" | "other";
 
-// 控制通道 fetch 的防卡死超时（毫秒，仿 NodeNetworkView postNodeCommand 范式）：
-// 各 action 节点侧耗时不同（控制动作可能重启/销毁流程较慢），分级设定。
+// 控制通道 fetch 的防卡死超时（毫秒，各 action 节点侧耗时不同，分级设定）：
 const COMMAND_TIMEOUT_LIST_MS = 25_000;
 const COMMAND_TIMEOUT_LOGS_MS = 20_000;
 const COMMAND_TIMEOUT_CONTROL_MS = 65_000;
 
-/**
- * 带超时保护的节点命令通道 POST；超时按 AbortError 抛出。
- *
- * 按冻结契约解包外层键：Go 侧 CommandResponse.Data 为 map，约定形如
- * {"runtime_list": RuntimeListResult} 等（见 backplane.ts 冻结注释与
- * pkg/protocol/runtime.go 文件头）；故优先读 json.data[action]，
- * 兼容未封装的旧后端直接返回负载本体（data[action] 缺失时回落整个 data）。
- */
-async function postNodeCommand<T>(
-  nodeId: string,
-  action: string,
-  params: unknown,
-  timeoutMs: number
-): Promise<T | null> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/command`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, params }),
-      signal: controller.signal,
-    });
-    const json = await resp.json().catch(() => null);
-    if (!resp.ok || !json?.ok) {
-      throw new Error(json?.error || `指令失败 (HTTP ${resp.status})`);
-    }
-    // 解包外层键（如 data.runtime_list），兼容未封装时回落整个 data
-    const data = json.data as Record<string, unknown> | T | null | undefined;
-    const payload = (data as Record<string, unknown> | null | undefined)?.[action] ?? data;
-    return (payload as T) ?? null;
-  } finally {
-    window.clearTimeout(timer);
-  }
-}
-
-// 跨浏览器可靠的 abort 判定：依赖 DOMException.name 而非文案（对齐 NodeNetworkView）。
-function isAbortError(err: unknown): boolean {
-  return (err as { name?: string } | null)?.name === "AbortError";
-}
+// postNodeCommand / isAbortError 已抽取到 utils/api.ts（与 NodeNetworkView 共享）。
+// 本视图行为不变：nodeId 转义、显式 dataKey 解包 + legacy fallback、分级超时。
+// 按冻结契约解包外层键：Go 侧 CommandResponse.Data 为 map，约定形如
+// {"runtime_list": RuntimeListResult} 等（见 backplane.ts 冻结注释与
+// pkg/protocol/runtime.go 文件头）；故显式传 dataKey，
+// 兼容未封装的旧后端直接返回负载本体（data[action] 缺失时回落整个 data）。
 
 /** RuntimeInstance → 日志抽屉目标（日志引擎白名单已在 openLogs 入口收窄）。 */
 function logTargetOf(instance: RuntimeInstance): LogTarget {
@@ -146,7 +112,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
           node.id,
           "runtime_list",
           undefined,
-          COMMAND_TIMEOUT_LIST_MS
+          { timeoutMs: COMMAND_TIMEOUT_LIST_MS, dataKey: "runtime_list" }
         );
         if (seq !== listSeqRef.current) return; // 已有更新的请求：丢弃陈旧响应
         if (data === null) {
@@ -234,7 +200,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
           node.id,
           "runtime_control",
           built.params,
-          COMMAND_TIMEOUT_CONTROL_MS
+          { timeoutMs: COMMAND_TIMEOUT_CONTROL_MS, dataKey: "runtime_control" }
         );
         if (data === null) {
           toast.error("节点未返回控制结果");
@@ -303,7 +269,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
           node.id,
           "runtime_logs",
           built.params,
-          COMMAND_TIMEOUT_LOGS_MS
+          { timeoutMs: COMMAND_TIMEOUT_LOGS_MS, dataKey: "runtime_logs" }
         );
         if (seq !== logSeqRef.current) return; // 已有更新的拉取：丢弃陈旧响应
         if (data === null) {
