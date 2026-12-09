@@ -18,6 +18,7 @@ const (
 	AuditCategoryNodeMeta    AuditCategory = "node_meta"
 	AuditCategoryTokens      AuditCategory = "tokens"
 	AuditCategoryNetProbe    AuditCategory = "net_probe"
+	AuditCategoryRuntime     AuditCategory = "runtime" // 第 3 轮 Wave 1 冻结，共 10 值
 )
 
 // AuditStatus 审计事件结果状态。
@@ -61,12 +62,13 @@ type AuditListResponse struct {
 	Total  int          `json:"total"`
 }
 
-// auditValidCategory 校验分类是否为 9 个冻结常量之一。
+// auditValidCategory 校验分类是否为 10 个冻结常量之一（含第 3 轮 Wave 1 新增 runtime）。
 func auditValidCategory(c AuditCategory) bool {
 	switch c {
 	case AuditCategoryService, AuditCategorySources, AuditCategoryAIEndpoints,
 		AuditCategoryWebservices, AuditCategoryAlerts, AuditCategoryBMCPower,
-		AuditCategoryNodeMeta, AuditCategoryTokens, AuditCategoryNetProbe:
+		AuditCategoryNodeMeta, AuditCategoryTokens, AuditCategoryNetProbe,
+		AuditCategoryRuntime:
 		return true
 	}
 	return false
