@@ -103,7 +103,10 @@ const (
 	netProbeTimeoutMax     = 8000
 )
 
-// netProbeDangerChars host/path 中任何出现即拒绝的字符（shell 注入与 CRLF 注入面）。
+// netProbeDangerChars host 域名校验（netProbeCheckDangerous）与 path 校验共用的
+// 危险字符全集（shell 注入与 CRLF 注入面）：; | & $ ` ' " / \ < > ( ) { } [ ] * ? ! ~ # % 及 CR LF TAB。
+// 注意实际拒绝范围因校验路径而异：host 域名分支命中全集；path（netProbeValidatePath）
+// 只单独拒绝 ` $ ; | & 与反斜杠（见其注释），全集中的其余字符（如 / ? # 空格）在 path 中另有裁决。
 const netProbeDangerChars = ";|&$`'\"/\\<>(){}[]*?!~#%\r\n\t"
 
 // ValidateNetProbeRequest 校验并规整化探测请求，返回规整化后的新副本（绝不原地修改入参）。
@@ -112,8 +115,10 @@ const netProbeDangerChars = ";|&$`'\"/\\<>(){}[]*?!~#%\r\n\t"
 //   - dns 模式允许 port==0（无需连接）；tcp 模式 port 必填 1..65535；
 //   - http/https 模式 port==0 时按 scheme 补默认 80/443，显式传值必须 1..65535；
 //   - host 为 RFC 1123 域名字符集或 IP；IPv6 允许 "[2001:db8::1]" 形式（剥括号后 ParseIP）；
-//     拒绝空白、CR/LF 与任何危险字符，长度上限 253；
-//   - path 仅 http/https 有意义：默认 "/"，必须 "/" 开头，禁止空白与 CR/LF；
+//     拒绝空白、CR/LF 与 netProbeDangerChars 全集危险字符，长度上限 253；
+//   - path 仅 http/https 有意义：默认 "/"，必须 "/" 开头；危险字符拒绝集比 host 窄
+//     （仅 ` $ ; | & 加反斜杠与 ".." 穿越段，详见 netProbeValidatePath），因此 /
+//     可作路径分隔、? 与 # 等 host 侧拒绝的查询片段字符在 path 中实际允许；
 //   - timeout_ms：0 视为缺省 3000，越界 clamp 到 500..8000 —— 收敛而非报错，
 //     病态超时只是体验问题而非注入风险，不值得让调用方处理失败分支；
 //   - method：仅允许 GET（大小写不敏感，空视为 GET）；其余一律收敛为 GET ——
@@ -246,7 +251,10 @@ func netProbeIsRFC1123Domain(h string) bool {
 	return hasLetter
 }
 
-// netProbeCheckDangerous 拒绝空白与危险字符（shell 元字符、路径分隔、CRLF、控制字符）。
+// netProbeCheckDangerous 逐 rune 拒绝空白与控制字符（c <= 0x20 或 0x7f，含空格/CR/LF/TAB）
+// 及 netProbeDangerChars 全集中的任一字符。实际仅被 host 域名分支调用（IPv6
+// 括号形式与裸 IP 在 netProbeValidateHost 内提前返回，不过本检查）；
+// path 不走本函数（netProbeValidatePath 有独立的更窄拒绝集）。
 func netProbeCheckDangerous(s string) error {
 	for _, c := range s {
 		if c <= 0x20 || c == 0x7f { // 空白与控制字符（含空格/CR/LF/TAB）
@@ -259,10 +267,14 @@ func netProbeCheckDangerous(s string) error {
 	return nil
 }
 
-// netProbeValidatePath 就地校验并规整化 out.Path：默认 "/"、必须 "/" 开头、禁止空白与危险字符。
-// "/" 本身允许（末尾斜杠即路径分隔）；除此之外 "/" 不在 host 危险字符放行范围内，
-// 因此对 path 单独检查：先放行前导 "/"，再对其余部分跑危险字符检查（"/" 除外——
-// path 内多级目录允许中间斜杠，但 ".." 段与反斜杠仍拒绝）。
+// netProbeValidatePath 就地校验并规整化 out.Path：默认 "/"、必须 "/" 开头。
+// 拒绝集与 host 不同（host 走 netProbeCheckDangerous 的 netProbeDangerChars 全集）：
+//   - "" → 规整为 "/"；"/" 本身直接放行；
+//   - 其余部分逐 rune 拒绝：空白与控制字符（c <= 0x20 或 0x7f）、反引号与反斜杠（
+//     反斜杠单独前置检查）、shell 元字符 ` $ ; | &；
+//   - 按 "/" 切段后拒绝 ".." 目录穿越段；
+//   - 因此全集中的 / ? # 空格 * ( ) 等字符在 path 中实际允许（?/# 片段、
+//     多级目录斜杠是合法的 URL 路径字符）——与 host 侧拒绝全集存在有意差异，
 func netProbeValidatePath(out *NetProbeRequest) error {
 	if out.Path == "" {
 		out.Path = "/"
