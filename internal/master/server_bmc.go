@@ -78,13 +78,36 @@ func (s *Server) handleBMCPowerPower(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if err != nil {
+		// 审计（bmc_power 分类）：失败也记；红线——绝不记录密码/username 凭据细节。
+		s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusFailed,
+			"BMC 电源指令下发失败", map[string]string{
+				"action":     "bmc_power",
+				"operation":  operation,
+				"target_ip":  targetIP,
+				"error_kind": "exec_error",
+			})
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("经节点 %s 下发电源指令失败: %v", viaID, err))
 		return
 	}
 	if !resp.OK {
+		s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusFailed,
+			"BMC 电源指令执行失败", map[string]string{
+				"action":     "bmc_power",
+				"operation":  operation,
+				"target_ip":  targetIP,
+				"error_kind": "agent_error",
+			})
 		writeJSONError(w, http.StatusBadGateway, bmcPowerDefaultErr(resp.Error))
 		return
 	}
+	// 审计埋点：仅记 action/operation/target_ip，绝不记任何凭据。
+	s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusSuccess,
+		fmt.Sprintf("BMC 电源操作: %s", operation), map[string]string{
+			"action":    "bmc_power",
+			"operation": operation,
+			"target_ip": targetIP,
+			"via_node":  viaID,
+		})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"via_node": viaID,
