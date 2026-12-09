@@ -252,7 +252,70 @@ func (s *Server) recordAuditForNodeCommand(r *http.Request, nodeID string, req *
 	// ---- net_probe：成功或执行失败均记；net_firewall_status 只读绝不记 ----
 	case protocol.ActionNetProbe:
 		s.auditNetProbe(r, nodeID, req.Params, resp, execErr)
+
+	// ---- runtime：仅 runtime_control（写操作）记审计。契约冻结：runtime_list 与
+	// runtime_logs 是只读枚举/日志拉取——绝不记审计（不进本 switch 即不记，
+	// 与 service_status/dmesg_logs/net_firewall_status 只读契约语义对称）。
+	case protocol.ActionRuntimeControl:
+		s.auditRuntimeControl(r, nodeID, req.Params, resp, execErr)
 	}
+}
+
+// runtimeControlParam 从 runtime_control 请求 Params 中取 engine/op/instance 字段。
+// 兼容两种外层形态：action 平铺键（与 service_control 等现有风格一致）与 T2 冻结的
+// "runtime_control" 嵌套键；均无时回空串。
+func runtimeControlParam(params map[string]any, key string) string {
+	if v := paramStr(params, key); v != "" {
+		return v
+	}
+	if nested, ok := params["runtime_control"].(map[string]any); ok {
+		return paramStr(nested, key)
+	}
+	return ""
+}
+
+// auditRuntimeControl 记 runtime_control：无论传输失败（execErr，502 路径）、
+// Agent 返回 OK=false 还是成功，均记 AuditCategoryRuntime（best-effort，
+// 复用 auditStatusFromResp 推导 status 与 error_kind，风格对齐 auditNetProbe）。
+//
+// 白名单清洗：Target 取清洗后的 "engine:instance"（如 docker:nginx-prod），
+// engine/op/instance 各过 ValidateRuntime* 校验；任一非法则绝不把原文放入
+// Target（回 "unknown"）；detail 仅允许白名单字段 engine/op/instance（经
+// auditRecord 内 SanitizeAuditDetail 统一脱敏），失败路径追加 error_kind
+// （exec_error/agent_error）。绝不透传未知 params 或原始错误文案。
+func (s *Server) auditRuntimeControl(r *http.Request, nodeID string, params map[string]any, resp *protocol.CommandResponse, execErr error) {
+	engine := runtimeControlParam(params, "engine")
+	op := runtimeControlParam(params, "op")
+	instance := runtimeControlParam(params, "instance")
+
+	// 白名单三字段全过校验才拼 Target（防危险字符污染审计字段）。
+	target := "unknown"
+	if protocol.ValidateRuntimeEngine(engine) == nil &&
+		protocol.ValidateRuntimeOp(op) == nil &&
+		protocol.ValidateRuntimeInstanceID(instance) == nil {
+		target = engine + ":" + instance
+	}
+
+	status, errKind := auditStatusFromResp(resp, execErr)
+	detail := map[string]string{}
+	if engine != "" {
+		detail["engine"] = engine
+	}
+	if op != "" {
+		detail["op"] = op
+	}
+	if instance != "" {
+		detail["instance"] = instance
+	}
+	if errKind != "" {
+		detail["error_kind"] = errKind
+	}
+
+	summary := "运行时实例控制"
+	if op != "" && target != "unknown" {
+		summary = fmt.Sprintf("运行时控制动作 %s: %s", target, op)
+	}
+	s.auditRecord(r, AuditCategoryRuntime, protocol.ActionRuntimeControl, nodeID, target, status, summary, detail)
 }
 
 // auditStatusFromResp 由执行结果推导审计状态：执行传输错误 / resp 为 nil / resp.OK=false 均为 failed。
