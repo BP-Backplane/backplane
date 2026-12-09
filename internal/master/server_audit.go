@@ -118,11 +118,14 @@ func extractClientIP(r *http.Request) string {
 		}
 	}
 	if ra := r.RemoteAddr; ra != "" {
+		// SplitHostPort 成功：剥端口后的 host 仍须经 ParseAddr 校验——
+		// "example.com:1234" 这类主机名+端口不是 IP，绝不能写入 ClientIP（红线：
+		// ClientIP 字段只存合法 IP 字面量）。
 		if host, _, err := net.SplitHostPort(ra); err == nil {
 			if _, perr := netip.ParseAddr(host); perr == nil {
 				return host
 			}
-			return host
+			return ""
 		}
 		// SplitHostPort 失败（如裸 IPv6 无端口 "::1"）：原值本身就是合法地址则返回。
 		if _, err := netip.ParseAddr(ra); err == nil {
