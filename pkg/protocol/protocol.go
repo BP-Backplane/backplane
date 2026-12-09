@@ -139,23 +139,43 @@ type HCCSCardStatus struct {
 	Links          []HCCSLinkMetric `json:"links,omitempty"`
 }
 
+// GPUInterconnectStatus summarizes per-card interconnect link health and bandwidth across
+// NVIDIA NVLink, MetaX MetaXLink/PCIe, Huawei HCCS, and AMD xGMI.
+type GPUInterconnectStatus struct {
+	Protocol         string  `json:"protocol"`                     // e.g. "NVLink", "MetaXLink", "PCIe", "HCCS", "xGMI"
+	HealthStatus     string  `json:"health_status"`                // "OK" | "Degraded" | "Down"
+	ActiveLinks      int     `json:"active_links"`
+	TotalLinks       int     `json:"total_links"`
+	LinkDetail       string  `json:"link_detail,omitempty"`        // e.g. "25.8 GB/s/L", "Gen4 x16"
+	SpeedGbps        int     `json:"speed_gbps,omitempty"`         // unidirectional aggregate Gbps
+	BandwidthUniGBs  float64 `json:"bandwidth_uni_gbs,omitempty"`  // unidirectional aggregate GB/s
+	BandwidthBidiGBs float64 `json:"bandwidth_bidi_gbs,omitempty"` // bidirectional aggregate GB/s
+	LiveTxMBs        float64 `json:"live_tx_mbs,omitempty"`        // real-time TX MB/s
+	LiveRxMBs        float64 `json:"live_rx_mbs,omitempty"`        // real-time RX MB/s
+	TotalTxBytes     uint64  `json:"total_tx_bytes,omitempty"`     // cumulative TX bytes
+	TotalRxBytes     uint64  `json:"total_rx_bytes,omitempty"`     // cumulative RX bytes
+	TotalRetries     uint64  `json:"total_retries,omitempty"`      // replay / retry counters
+	TotalErrors      uint64  `json:"total_errors,omitempty"`       // recovery / CRC / uncorrectable errors
+}
+
 // GPUDynamicMetric captures live utilization, thermal, power, and ECC counters for a GPU.
 type GPUDynamicMetric struct {
-	Vendor         string          `json:"vendor,omitempty"` // "nvidia", "huawei", "metax"
-	Index          int             `json:"index"`
-	BDF            string          `json:"bdf"`
-	Name           string          `json:"name"`
-	VBIOS          string          `json:"vbios,omitempty"`
-	UtilGPU        float64         `json:"util_gpu_pct"`
-	UtilMem        float64         `json:"util_mem_pct"`
-	MemUsedMB      uint64          `json:"mem_used_mb"`
-	MemTotalMB     uint64          `json:"mem_total_mb"`
-	TempC          float64         `json:"temp_c"`
-	PowerW         float64         `json:"power_w"`
-	PowerLimitW    float64         `json:"power_limit_w"`
-	ECCCorrected   uint64          `json:"ecc_corrected"`
-	ECCUncorrected uint64          `json:"ecc_uncorrected"`
-	HCCS           *HCCSCardStatus `json:"hccs,omitempty"`
+	Vendor         string                 `json:"vendor,omitempty"` // "nvidia", "huawei", "metax"
+	Index          int                    `json:"index"`
+	BDF            string                 `json:"bdf"`
+	Name           string                 `json:"name"`
+	VBIOS          string                 `json:"vbios,omitempty"`
+	UtilGPU        float64                `json:"util_gpu_pct"`
+	UtilMem        float64                `json:"util_mem_pct"`
+	MemUsedMB      uint64                 `json:"mem_used_mb"`
+	MemTotalMB     uint64                 `json:"mem_total_mb"`
+	TempC          float64                `json:"temp_c"`
+	PowerW         float64                `json:"power_w"`
+	PowerLimitW    float64                `json:"power_limit_w"`
+	ECCCorrected   uint64                 `json:"ecc_corrected"`
+	ECCUncorrected uint64                 `json:"ecc_uncorrected"`
+	HCCS           *HCCSCardStatus        `json:"hccs,omitempty"`
+	Interconnect   *GPUInterconnectStatus `json:"interconnect,omitempty"`
 }
 
 // RAIDMember describes a single physical disk or partition inside a RAID array.

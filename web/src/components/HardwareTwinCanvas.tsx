@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   AlertTriangle,
   ArrowLeft,
+  Box,
   Boxes,
   Copy,
   Cpu,
   FileCode2,
   Flame,
   HardDrive,
+  LayoutGrid,
   Lightbulb,
+  Loader2,
   Network,
   Pencil,
   RefreshCw,
@@ -30,6 +33,10 @@ import type {
 import { computeHardwareTwinLayout, type PCBZone, type PositionedNode, type SemanticLinkKind } from "../utils/layout";
 import { copyTextToClipboard, formatBytes, generateBlueprintIssueMarkdown, heatToColor } from "../utils/thermal";
 import { useDragScroll } from "../utils/useDragScroll";
+
+const LazyHardwareTwin3D = lazy(() =>
+  import("./HardwareTwin3D").then((m) => ({ default: m.HardwareTwin3D }))
+);
 
 interface HardwareTwinCanvasProps {
   node: NodeRecord;
@@ -54,6 +61,22 @@ export function HardwareTwinCanvas({
   const [diagLog, setDiagLog] = useState<string | null>(null);
   const [runningAction, setRunningAction] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [uidActive, setUidActive] = useState(false);
+  const [topoMode, setTopoMode] = useState<"2d" | "3d">(() =>
+    new URLSearchParams(window.location.search).get("view") === "3d" ? "3d" : "2d"
+  );
+
+  const switchTopoMode = (mode: "2d" | "3d") => {
+    setTopoMode(mode);
+    const url = new URL(window.location.href);
+    if (mode === "3d") {
+      url.searchParams.set("view", "3d");
+      setEditMode(false);
+    } else {
+      url.searchParams.delete("view");
+    }
+    window.history.replaceState(null, "", url.toString());
+  };
 
   const [draftOverrides, setDraftOverrides] = useState<Record<string, NodeLayoutOverride>>(
     () => topo.layout ?? {}
@@ -319,6 +342,10 @@ export function HardwareTwinCanvas({
         setDiagLog(data.output || "未发现级别 >= err 的内核错误日志");
       } else {
         toast.success(data.output || "指令执行成功");
+        if (action === "chassis_identify") {
+          setUidActive(true);
+          window.setTimeout(() => setUidActive(false), 15000);
+        }
       }
     } catch (err) {
       toast.error(`远程执行异常: ${String(err)}`);
@@ -370,37 +397,72 @@ export function HardwareTwinCanvas({
             </div>
           </div>
         ) : (
-          <div className="text-xs text-zinc-400">硬件空间拓扑视图</div>
+          <div className="flex items-center gap-2 text-xs text-zinc-400">
+            <span>{topoMode === "3d" ? "服务器 3D 硬件蓝图视图" : "硬件空间平面拓扑视图"}</span>
+          </div>
         )}
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowHeatmap((v) => !v)}
-            className={clsx(
-              "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
-              showHeatmap
-                ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                : "border-zinc-800 bg-zinc-950 text-zinc-400"
-            )}
-          >
-            <Flame className="h-3.5 w-3.5" />
-            总线热力
-          </button>
+          <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => switchTopoMode("2d")}
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors",
+                topoMode === "2d"
+                  ? "bg-sky-500/20 text-sky-300"
+                  : "text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              平面拓扑
+            </button>
+            <button
+              type="button"
+              onClick={() => switchTopoMode("3d")}
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors",
+                topoMode === "3d"
+                  ? "bg-sky-500/20 text-sky-300"
+                  : "text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              <Box className="h-3.5 w-3.5" />
+              3D 拓扑图
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onClick={() => setShowPeerLinks((v) => !v)}
-            className={clsx(
-              "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
-              showPeerLinks
-                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                : "border-zinc-800 bg-zinc-950 text-zinc-400"
-            )}
-          >
-            <Network className="h-3.5 w-3.5" />
-            卡间互联
-          </button>
+          {topoMode === "2d" && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowHeatmap((v) => !v)}
+                className={clsx(
+                  "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
+                  showHeatmap
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                )}
+              >
+                <Flame className="h-3.5 w-3.5" />
+                总线热力
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowPeerLinks((v) => !v)}
+                className={clsx(
+                  "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs",
+                  showPeerLinks
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                )}
+              >
+                <Network className="h-3.5 w-3.5" />
+                卡间互联
+              </button>
+            </>
+          )}
 
           {!embedded && (
             <>
@@ -448,7 +510,7 @@ export function HardwareTwinCanvas({
             生成蓝图 Issue
           </button>
 
-          {editMode ? (
+          {topoMode === "2d" && (editMode ? (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -492,10 +554,32 @@ export function HardwareTwinCanvas({
               <Pencil className="h-3.5 w-3.5" />
               编辑拓扑
             </button>
-          )}
+          ))}
         </div>
       </div>
 
+      {topoMode === "3d" ? (
+        <Suspense
+          fallback={
+            <div className="flex h-[580px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-950 text-xs text-zinc-400">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
+              正在加载 3D 硬件蓝图引擎...
+            </div>
+          }
+        >
+          <LazyHardwareTwin3D
+            node={node}
+            topo={effectiveTopo}
+            showHeatmap={showHeatmap}
+            showPeerLinks={showPeerLinks}
+            uidActive={uidActive}
+            onToggleHeatmap={() => setShowHeatmap((v) => !v)}
+            onTogglePeerLinks={() => setShowPeerLinks((v) => !v)}
+            onOpenIssueModal={() => setShowIssueModal(true)}
+          />
+        </Suspense>
+      ) : (
+        <>
       {/* Legend strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
         <div className="flex flex-wrap items-center gap-4">
@@ -779,7 +863,7 @@ export function HardwareTwinCanvas({
                 </div>
               )}
 
-              {selectedItem.gpuMetric?.hccs && (
+              {selectedItem.gpuMetric?.hccs ? (
                 <HCCSInspectorSection
                   hccs={selectedItem.gpuMetric.hccs}
                   peerLabels={layout.links
@@ -794,7 +878,44 @@ export function HardwareTwinCanvas({
                       return idx !== undefined ? `NPU#${String(idx)}` : peer.displayLabel;
                     })}
                 />
-              )}
+              ) : selectedItem.gpuMetric?.interconnect ? (
+                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs tabular-nums">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-emerald-300">
+                      {selectedItem.gpuMetric.interconnect.protocol} 链路状态
+                    </span>
+                    <span className="font-mono text-[11px] text-zinc-300">
+                      {selectedItem.gpuMetric.interconnect.health_status || "OK"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-zinc-400">活跃链路 / 规格</span>
+                    <span className="text-zinc-100">
+                      {selectedItem.gpuMetric.interconnect.active_links}/
+                      {selectedItem.gpuMetric.interconnect.total_links}
+                      {selectedItem.gpuMetric.interconnect.link_detail
+                        ? ` (${selectedItem.gpuMetric.interconnect.link_detail})`
+                        : ""}
+                    </span>
+                  </div>
+                  {(selectedItem.gpuMetric.interconnect.bandwidth_uni_gbs ?? 0) > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-zinc-400">理论带宽 (单/双)</span>
+                      <span className="text-zinc-100">
+                        {selectedItem.gpuMetric.interconnect.bandwidth_uni_gbs} /{" "}
+                        {selectedItem.gpuMetric.interconnect.bandwidth_bidi_gbs} GB/s
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-zinc-400">重试 / 错误</span>
+                    <span className="text-emerald-400">
+                      {selectedItem.gpuMetric.interconnect.total_retries ?? 0} /{" "}
+                      {selectedItem.gpuMetric.interconnect.total_errors ?? 0}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
 
               {selectedItem.attachedChildren.length > 0 && (
                 <div className="space-y-1">
@@ -829,9 +950,11 @@ export function HardwareTwinCanvas({
           </aside>
         )}
       </div>
+        </>
+      )}
 
-      {/* HCCS Interconnect Matrix & Link Health Panel (only shown when Ascend HCCS data exists) */}
-      <HCCSOverviewPanel
+      {/* Universal GPU/NPU Interconnect Matrix & Link Health Panel (HCCS / NVLink / MetaXLink / xGMI / PCIe P2P) */}
+      <GPUInterconnectPanel
         topo={topo}
         layoutItems={layout.items}
         selectedId={selectedId}
@@ -1463,7 +1586,7 @@ function HCCSInspectorSection({
   );
 }
 
-function HCCSOverviewPanel({
+function GPUInterconnectPanel({
   topo,
   layoutItems,
   selectedId,
@@ -1474,13 +1597,9 @@ function HCCSOverviewPanel({
   selectedId: string | null;
   onSelectNode: (id: string) => void;
 }) {
-  const hccsNodes = useMemo(() => {
+  const gpuNodes = useMemo(() => {
     return layoutItems
-      .filter(
-        (it) =>
-          it.node.kind === "GPU" &&
-          (it.gpuMetric?.hccs || String(it.node.metadata?.vendor ?? "").toLowerCase() === "huawei")
-      )
+      .filter((it) => it.node.kind === "GPU")
       .sort(
         (a, b) =>
           Number(a.gpuMetric?.index ?? a.node.metadata?.gpu_index ?? 999) -
@@ -1500,44 +1619,87 @@ function HCCSOverviewPanel({
     return map;
   }, [topo.graph.edges]);
 
-  const hasHCCSLink = useMemo(() => {
-    for (const v of linkMap.values()) {
-      if (v.type.startsWith("HCCS")) return true;
-    }
-    return hccsNodes.some((n) => Boolean(n.gpuMetric?.hccs));
-  }, [linkMap, hccsNodes]);
+  const hasTelemetry = useMemo(
+    () => gpuNodes.some((n) => Boolean(n.gpuMetric?.hccs || n.gpuMetric?.interconnect)),
+    [gpuNodes]
+  );
 
-  if (!hasHCCSLink || hccsNodes.length === 0) return null;
+  // Render whenever a host has >=2 GPUs/NPUs or any card reporting fabric/interconnect telemetry
+  if (gpuNodes.length === 0 || (gpuNodes.length < 2 && !hasTelemetry && linkMap.size === 0)) {
+    return null;
+  }
 
-  const totalLinks = Array.from(
-    new Set(
+  const allVendors = new Set(
+    gpuNodes.map((n) => String(n.gpuMetric?.vendor ?? n.node.metadata?.vendor ?? "").toLowerCase())
+  );
+  const isHuawei = allVendors.has("huawei") || gpuNodes.some((n) => Boolean(n.gpuMetric?.hccs));
+  const isNvidia = allVendors.has("nvidia");
+  const isMetaX = allVendors.has("metax");
+
+  const peerEdges = Array.from(
+    new Map(
       (topo.graph.edges ?? [])
-        .filter((e) => e.relation === "PEER_LINK" && String(e.metadata?.link_type ?? "").toUpperCase().startsWith("HCCS"))
-        .map((e) => e.id)
-    )
-  ).length;
+        .filter((e) => e.relation === "PEER_LINK")
+        .map((e) => [e.id, e])
+    ).values()
+  );
+
+  const linkTypes = new Set(peerEdges.map((e) => String(e.metadata?.link_type ?? "").toUpperCase()));
+  const hasHCCS = Array.from(linkTypes).some((t) => t.startsWith("HCCS")) || gpuNodes.some((n) => Boolean(n.gpuMetric?.hccs));
+  const hasNVLink = Array.from(linkTypes).some((t) => t.startsWith("NV")) || gpuNodes.some((n) => n.gpuMetric?.interconnect?.protocol === "NVLink");
+  const hasMetaXLink = Array.from(linkTypes).some((t) => t.startsWith("MX")) || gpuNodes.some((n) => n.gpuMetric?.interconnect?.protocol === "MetaXLink");
+  const hasXGMI = Array.from(linkTypes).some((t) => t.startsWith("XGMI"));
+
+  const fabricTitle = hasHCCS
+    ? "HCCS 卡间互联矩阵与链路健康"
+    : hasNVLink
+      ? "NVLink 卡间互联矩阵与链路健康"
+      : hasMetaXLink
+        ? "MetaXLink 卡间互联矩阵与链路健康"
+        : isMetaX
+          ? "MetaX PCIe / 卡间互联矩阵与链路健康"
+          : hasXGMI
+            ? "xGMI 卡间互联矩阵与链路健康"
+            : isNvidia
+              ? "NVIDIA 卡间互联矩阵与链路健康"
+              : "加速卡互联矩阵与链路健康";
+
+  const unitLabel = isHuawei ? "NPU" : "GPU";
+  const linkUnitName = hasHCCS
+    ? "HCCS"
+    : hasNVLink
+      ? "NVLink"
+      : hasMetaXLink
+        ? "MetaXLink"
+        : hasXGMI
+          ? "xGMI"
+          : "P2P/PIX";
+  const showCumulativeTraffic = gpuNodes.some((n) => Boolean(n.gpuMetric?.hccs));
+  const showLiveTraffic = !showCumulativeTraffic && gpuNodes.some((n) => n.gpuMetric?.interconnect && (n.gpuMetric.interconnect.live_tx_mbs !== undefined || n.gpuMetric.interconnect.live_rx_mbs !== undefined) && isMetaX);
 
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2.5">
         <div className="flex items-center gap-2">
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
-          <h3 className="text-sm font-semibold text-zinc-100">HCCS 卡间互联矩阵与链路健康</h3>
+          <h3 className="text-sm font-semibold text-zinc-100">{fabricTitle}</h3>
           <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-            {hccsNodes.length} NPU · {totalLinks} 条 HCCS 链路
+            {gpuNodes.length} {unitLabel} · {peerEdges.length} 条 {linkUnitName} 链路
           </span>
         </div>
-        <span className="text-[11px] text-zinc-500">点击任意 NPU 行可高亮画布中该卡的全部 HCCS 直连通路</span>
+        <span className="text-[11px] text-zinc-500">
+          点击任意 {unitLabel} 行可高亮画布中该卡的全部互联通路
+        </span>
       </div>
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* N×N HCCS Matrix */}
+        {/* N×N Interconnect Matrix */}
         <div className="overflow-x-auto xl:col-span-5">
           <table className="w-full border-collapse text-center font-mono text-[11px]">
             <thead>
               <tr>
-                <th className="p-1 text-left text-zinc-500">NPU</th>
-                {hccsNodes.map((col) => {
+                <th className="p-1 text-left text-zinc-500">{unitLabel}</th>
+                {gpuNodes.map((col) => {
                   const idx = col.gpuMetric?.index ?? col.node.metadata?.gpu_index ?? "?";
                   return (
                     <th key={col.node.id} className="p-1 font-medium text-zinc-400">
@@ -1548,7 +1710,7 @@ function HCCSOverviewPanel({
               </tr>
             </thead>
             <tbody>
-              {hccsNodes.map((row) => {
+              {gpuNodes.map((row) => {
                 const rIdx = row.gpuMetric?.index ?? row.node.metadata?.gpu_index ?? "?";
                 const isSelected = selectedId === row.node.id;
                 return (
@@ -1566,9 +1728,9 @@ function HCCSOverviewPanel({
                         isSelected ? "text-sky-300" : "text-zinc-300"
                       )}
                     >
-                      NPU#{String(rIdx)}
+                      {unitLabel}#{String(rIdx)}
                     </td>
-                    {hccsNodes.map((col) => {
+                    {gpuNodes.map((col) => {
                       if (row.node.id === col.node.id) {
                         return (
                           <td key={col.node.id} className="p-1 text-zinc-600">
@@ -1577,14 +1739,19 @@ function HCCSOverviewPanel({
                         );
                       }
                       const lk = linkMap.get(`${row.node.id}|${col.node.id}`);
-                      const isHCCS = lk?.type.startsWith("HCCS");
+                      const isDirectFabric =
+                        lk &&
+                        (lk.type.startsWith("HCCS") ||
+                          lk.type.startsWith("NV") ||
+                          lk.type.startsWith("MX") ||
+                          lk.type.startsWith("XGMI"));
                       return (
                         <td key={col.node.id} className="p-0.5">
                           {lk ? (
                             <span
                               className={clsx(
                                 "inline-block w-full rounded px-1 py-0.5 text-[10px]",
-                                isHCCS
+                                isDirectFabric
                                   ? "border border-emerald-500/25 bg-emerald-500/15 text-emerald-300"
                                   : "border border-purple-500/25 bg-purple-500/15 text-purple-300"
                               )}
@@ -1593,7 +1760,12 @@ function HCCSOverviewPanel({
                               {lk.type}
                             </span>
                           ) : (
-                            <span className="text-zinc-700">-</span>
+                            <span
+                              className="inline-block w-full rounded border border-zinc-800/80 bg-zinc-950/60 px-1 py-0.5 text-[10px] text-zinc-600"
+                              title="跨 NUMA / SYS PCIe 通路"
+                            >
+                              SYS
+                            </span>
                           )}
                         </td>
                       );
@@ -1605,30 +1777,41 @@ function HCCSOverviewPanel({
           </table>
         </div>
 
-        {/* Per-NPU HCCS Health & Bandwidth Table */}
+        {/* Per-Card Link Health & Bandwidth Table */}
         <div className="overflow-x-auto xl:col-span-7">
           <table className="w-full text-left text-xs tabular-nums">
             <thead className="border-b border-zinc-800 text-[11px] text-zinc-400">
               <tr>
-                <th className="py-1.5 pr-3 font-medium">NPU</th>
+                <th className="py-1.5 pr-3 font-medium">{unitLabel}</th>
                 <th className="py-1.5 pr-3 font-medium">健康状态</th>
                 <th className="py-1.5 pr-3 font-medium">活跃链路</th>
                 <th className="py-1.5 pr-3 font-medium">总带宽 (单/双)</th>
-                <th className="py-1.5 pr-3 font-medium">累计 TX / RX</th>
+                <th className="py-1.5 pr-3 font-medium">
+                  {showCumulativeTraffic ? "累计 TX / RX" : showLiveTraffic ? "实时 TX / RX" : "互联协议"}
+                </th>
                 <th className="py-1.5 text-right font-medium">重试 / 错误</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/60">
-              {hccsNodes.map((it) => {
+              {gpuNodes.map((it) => {
                 const idx = it.gpuMetric?.index ?? it.node.metadata?.gpu_index ?? "?";
                 const h = it.gpuMetric?.hccs;
+                const ic = it.gpuMetric?.interconnect;
+                const health = h?.health_status || ic?.health_status || "OK";
+                const activeLinks = h ? h.active_links : ic ? ic.active_links : 0;
+                const totalLinks = h ? h.total_links : ic ? ic.total_links : 0;
+                const retries = h ? (h.total_retries ?? 0) : (ic?.total_retries ?? it.gpuMetric?.ecc_corrected ?? 0);
+                const errs = h ? (h.total_errors ?? 0) : (ic?.total_errors ?? it.gpuMetric?.ecc_uncorrected ?? 0);
                 const ok =
-                  !h ||
-                  ((!h.health_status || h.health_status.toUpperCase() === "OK") &&
-                    (h.total_errors ?? 0) === 0 &&
-                    h.active_links >= h.total_links);
+                  health.toUpperCase() === "OK" &&
+                  errs === 0 &&
+                  (totalLinks === 0 || activeLinks >= totalLinks);
                 const isSelected = selectedId === it.node.id;
-                const uniGBs = h ? h.total_speed_gbps / 8 : 0;
+
+                const speedGbps = h ? h.total_speed_gbps : (ic?.speed_gbps ?? 0);
+                const uniGBs = h ? h.total_speed_gbps / 8 : (ic?.bandwidth_uni_gbs ?? 0);
+                const bidiGBs = h ? (h.total_speed_gbps / 8) * 2 : (ic?.bandwidth_bidi_gbs ?? uniGBs * 2);
+
                 return (
                   <tr
                     key={it.node.id}
@@ -1639,8 +1822,10 @@ function HCCSOverviewPanel({
                     )}
                   >
                     <td className="py-1.5 pr-3 font-mono font-medium text-zinc-100">
-                      NPU#{String(idx)}{" "}
-                      <span className="text-[10px] text-zinc-500">{String(it.node.metadata?.bdf ?? "")}</span>
+                      {unitLabel}#{String(idx)}{" "}
+                      <span className="text-[10px] text-zinc-500">
+                        {String(it.gpuMetric?.bdf || it.node.metadata?.bdf || "")}
+                      </span>
                     </td>
                     <td className="py-1.5 pr-3">
                       <span
@@ -1652,34 +1837,36 @@ function HCCSOverviewPanel({
                         )}
                       >
                         <span className={clsx("h-1.5 w-1.5 rounded-full", ok ? "bg-emerald-400" : "bg-amber-400")} />
-                        {h?.health_status || "OK"}
+                        {health}
                       </span>
                     </td>
                     <td className="py-1.5 pr-3 font-mono text-zinc-200">
-                      {h ? `${h.active_links}/${h.total_links}` : "-"}
-                      {h?.lane_mode ? <span className="ml-1 text-zinc-500">({h.lane_mode}L)</span> : null}
+                      {totalLinks > 0 ? `${activeLinks}/${totalLinks}` : "-"}
+                      {h?.lane_mode ? (
+                        <span className="ml-1 text-zinc-500">({h.lane_mode}L)</span>
+                      ) : ic?.link_detail ? (
+                        <span className="ml-1 text-zinc-500">({ic.link_detail})</span>
+                      ) : null}
                     </td>
                     <td className="py-1.5 pr-3 font-mono text-zinc-200">
-                      {h && h.total_speed_gbps > 0
-                        ? `${h.total_speed_gbps}G (${uniGBs.toFixed(0)}/${(uniGBs * 2).toFixed(0)} GB/s)`
+                      {uniGBs > 0
+                        ? `${speedGbps > 0 ? `${speedGbps}G ` : ""}(${Number.isInteger(uniGBs) ? uniGBs : uniGBs.toFixed(1)}/${Number.isInteger(bidiGBs) ? bidiGBs : bidiGBs.toFixed(1)} GB/s)`
                         : "-"}
                     </td>
                     <td className="py-1.5 pr-3 font-mono text-[11px] text-zinc-300">
                       {h
                         ? `${formatBytes(h.total_tx_bytes ?? 0)} / ${formatBytes(h.total_rx_bytes ?? 0)}`
-                        : "-"}
+                        : showLiveTraffic && ic
+                          ? `${(ic.live_tx_mbs ?? 0).toFixed(1)} / ${(ic.live_rx_mbs ?? 0).toFixed(1)} MB/s`
+                          : ic?.protocol || linkUnitName}
                     </td>
                     <td
                       className={clsx(
                         "py-1.5 text-right font-mono",
-                        (h?.total_errors ?? 0) > 0
-                          ? "text-rose-400"
-                          : (h?.total_retries ?? 0) > 0
-                            ? "text-amber-300"
-                            : "text-emerald-400"
+                        errs > 0 ? "text-rose-400" : retries > 0 ? "text-amber-300" : "text-emerald-400"
                       )}
                     >
-                      {h ? `${h.total_retries ?? 0} / ${h.total_errors ?? 0}` : "-"}
+                      {`${retries} / ${errs}`}
                     </td>
                   </tr>
                 );

@@ -55,6 +55,7 @@ interface AIServicesViewProps {
   nodes: NodeRecord[];
   nodeId?: string;
   onSelectNode?: (nodeId: string, tab?: string) => void;
+  onDetailChange?: (detail: AINodeDetailResponse) => void;
 }
 
 const ENGINE_META: Record<string, { label: string; badge: string }> = {
@@ -157,7 +158,7 @@ function statusPill(status: string): { label: string; dot: string; cls: string }
   }
 }
 
-export function AIServicesView({ nodes, nodeId, onSelectNode }: AIServicesViewProps) {
+export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: AIServicesViewProps) {
   const [overview, setOverview] = useState<AIOverviewResponse | null>(null);
   const [nodeDetail, setNodeDetail] = useState<AINodeDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -196,7 +197,9 @@ export function AIServicesView({ nodes, nodeId, onSelectNode }: AIServicesViewPr
         }
         const data = await res.json();
         if (nodeId) {
-          setNodeDetail(data as AINodeDetailResponse);
+          const detail = data as AINodeDetailResponse;
+          setNodeDetail(detail);
+          onDetailChange?.(detail);
         } else {
           setOverview(data as AIOverviewResponse);
         }
@@ -209,7 +212,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode }: AIServicesViewPr
         setRefreshing(false);
       }
     },
-    [nodeId]
+    [nodeId, onDetailChange]
   );
 
   useEffect(() => {

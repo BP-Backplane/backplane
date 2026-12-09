@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.1",
+  "id": "servers/hpe/proliant-dl380-gen10",
+  "category": "servers",
+  "brand": "HPE",
+  "model": "ProLiant DL380 Gen10",
+  "display_name": "HPE ProLiant DL380 Gen10",
+  "subtitle": "2U 双路标杆服务器 · 24 DIMM / 12× LFF 或 24× SFF / 6× 热插拔风扇 / FlexibleLOM / iLO 5",
+  "form_factor": "2U",
+  "match": {
+    "vendors": ["HPE", "Hewlett Packard Enterprise"],
+    "products": ["ProLiant DL380 Gen10", "ProLiant DL380 Gen10 Plus"]
+  },
+  "chassis": {
+    "width_mm": 445.5,
+    "height_mm": 87.3,
+    "depth_mm": 730.3,
+    "u_height": 2,
+    "accent_color": "#01a982",
+    "handle_color": "#01a982",
+    "bezel_style": "hpe-mesh",
+    "ear_label": "HPE ProLiant DL380 Gen10",
+    "front_ear_left": { "has_uid": true, "has_idrac_usb": true, "label": "DL380 Gen10" },
+    "front_ear_right": { "has_power_btn": true, "has_vga": true, "usb_count": 1, "label": "HPE iLO 5" }
+  },
+  "front_bays": {
+    "form_factor": "2.5",
+    "cols": 8,
+    "rows": 2,
+    "start_x_mm": -175,
+    "start_y_mm": -18,
+    "bay_w_mm": 44,
+    "bay_h_mm": 26,
+    "bay_d_mm": 118,
+    "gap_x_mm": 5,
+    "gap_y_mm": 8,
+    "z_mm": 304,
+    "latch_style": "hpe-teal",
+    "bay_labels": ["Bay 1", "Bay 2", "Bay 3", "Bay 4", "Bay 5", "Bay 6", "Bay 7", "Bay 8", "Bay 9", "Bay 10", "Bay 11", "Bay 12", "Bay 13", "Bay 14", "Bay 15", "Bay 16"]
+  },
+  "fan_wall": {
+    "count": 6,
+    "diameter_mm": 60,
+    "depth_mm": 40,
+    "z_mm": 182,
+    "y_mm": -3,
+    "span_w_mm": 408,
+    "rows": 1,
+    "tab_color": "#ef4444",
+    "labels": ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN 5", "FAN 6"]
+  },
+  "motherboard": {
+    "width_mm": 414,
+    "depth_mm": 440,
+    "x_mm": 0,
+    "y_mm": -36,
+    "z_mm": -120,
+    "color": "#0c342b",
+    "board_silkscreen": "HPE PROLIANT DL380 GEN10 SYSTEM BOARD · iLO 5",
+    "cpus": [
+      { "id": "CPU1", "label": "Proc 1", "x_mm": -90, "y_mm": -33, "z_mm": 10, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 },
+      { "id": "CPU2", "label": "Proc 2", "x_mm": 90, "y_mm": -33, "z_mm": 10, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 }
+    ],
+    "dimm_banks": [
+      {
+        "id": "P1_L", "cpu_index": 0, "x_mm": -166, "z_mm": 10, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["12", "11", "10", "9", "8", "7"],
+        "latch_colors": ["#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc"]
+      },
+      {
+        "id": "P1_R", "cpu_index": 0, "x_mm": -16, "z_mm": 10, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["6", "5", "4", "3", "2", "1"],
+        "latch_colors": ["#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b"]
+      },
+      {
+        "id": "P2_L", "cpu_index": 1, "x_mm": 16, "z_mm": 10, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["12", "11", "10", "9", "8", "7"],
+        "latch_colors": ["#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc"]
+      },
+      {
+        "id": "P2_R", "cpu_index": 1, "x_mm": 166, "z_mm": 10, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["6", "5", "4", "3", "2", "1"],
+        "latch_colors": ["#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b"]
+      }
+    ],
+    "pcie_switches": [],
+    "board_features": [
+      { "kind": "pch", "label": "Intel C621 PCH", "silkscreen": "C621 PCH", "x_mm": 110, "z_mm": 102, "width_mm": 42, "depth_mm": 42, "height_mm": 14 },
+      { "kind": "perc", "label": "Smart Array P408i-a", "silkscreen": "AROC SMART ARRAY", "x_mm": -46, "z_mm": 102, "width_mm": 86, "depth_mm": 44, "height_mm": 16 },
+      { "kind": "cmos", "label": "System Battery", "silkscreen": "BAT1", "x_mm": 172, "z_mm": -120, "width_mm": 22, "depth_mm": 22, "height_mm": 6 },
+      { "kind": "ndc", "label": "FlexibleLOM Adapter", "silkscreen": "FLEXIBLE LOM", "x_mm": 42, "z_mm": -284, "width_mm": 88, "depth_mm": 72, "height_mm": 15 }
+    ]
+  },
+  "pcie_risers": [
+    { "id": "riser1", "label": "Primary Riser (Slots 1-3)", "silkscreen": "PRIMARY RISER 1-3", "side": "right", "x_mm": 134, "y_mm": 8, "z_mm": -262, "slots": 3, "slot_labels": ["Slot 1 (x8)", "Slot 2 (x16)", "Slot 3 (x8)"], "orientation": "horizontal", "width_mm": 116, "height_mm": 54, "depth_mm": 178 },
+    { "id": "riser2", "label": "Secondary Riser (Slots 4-6)", "silkscreen": "SECONDARY RISER 4-6", "side": "center", "x_mm": 0, "y_mm": 8, "z_mm": -262, "slots": 3, "slot_labels": ["Slot 4 (x8)", "Slot 5 (x16)", "Slot 6 (x8)"], "orientation": "horizontal", "width_mm": 116, "height_mm": 54, "depth_mm": 178 }
+  ],
+  "rear_io": {
+    "psus": [
+      { "label": "Flex Slot PSU 1 (800W)", "silkscreen": "PS1", "x_mm": -176, "y_mm": -18, "width_mm": 68, "height_mm": 40, "wattage": 800, "handle_color": "#01a982" },
+      { "label": "Flex Slot PSU 2 (800W)", "silkscreen": "PS2", "x_mm": -104, "y_mm": -18, "width_mm": 68, "height_mm": 40, "wattage": 800, "handle_color": "#01a982" }
+    ],
+    "nic_ports": 4,
+    "nic_x_mm": 46,
+    "nic_y_mm": -25,
+    "nic_label": "4x 1GbE + FlexLOM",
+    "ocp_bay": { "x_mm": 46, "y_mm": -25, "width_mm": 84, "height_mm": 20, "label": "FlexLOM" },
+    "idrac_or_bmc": { "x_mm": 144, "y_mm": -25, "label": "iLO 5" },
+    "vga": { "x_mm": 176, "y_mm": -25 },
+    "usb_count": 2
+  }
+}

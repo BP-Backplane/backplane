@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.1",
+  "id": "servers/dell/poweredge-r740",
+  "category": "servers",
+  "brand": "Dell",
+  "model": "PowerEdge R740",
+  "display_name": "Dell PowerEdge R740",
+  "subtitle": "2U 双路 Xeon Scalable 服务器 · 24 DIMM (A1-A12/B1-B12) / 16× 2.5\" SFF / 3 Riser (Slots 1-8) / iDRAC9",
+  "form_factor": "2U",
+  "match": {
+    "vendors": ["Dell Inc.", "Dell"],
+    "products": ["PowerEdge R740", "PowerEdge R740xd"],
+    "boards": ["0DY2X0", "0JM3W2"]
+  },
+  "chassis": {
+    "width_mm": 434.0,
+    "height_mm": 86.8,
+    "depth_mm": 715.5,
+    "u_height": 2,
+    "accent_color": "#0284c7",
+    "handle_color": "#38bdf8",
+    "bezel_style": "dell-honeycomb",
+    "ear_label": "DELL EMC PowerEdge R740",
+    "front_lcd": true,
+    "front_ear_left": { "has_lcd": true, "has_idrac_usb": true, "has_uid": true, "label": "PowerEdge R740" },
+    "front_ear_right": { "has_power_btn": true, "has_vga": true, "usb_count": 2, "label": "DELL EMC" }
+  },
+  "front_bays": {
+    "form_factor": "2.5",
+    "cols": 8,
+    "rows": 2,
+    "start_x_mm": -175,
+    "start_y_mm": -18,
+    "bay_w_mm": 44,
+    "bay_h_mm": 26,
+    "bay_d_mm": 115,
+    "gap_x_mm": 5,
+    "gap_y_mm": 8,
+    "z_mm": 298,
+    "latch_style": "dell-silver",
+    "bay_labels": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"]
+  },
+  "fan_wall": {
+    "count": 6,
+    "diameter_mm": 60,
+    "depth_mm": 40,
+    "z_mm": 175,
+    "y_mm": -3,
+    "span_w_mm": 404,
+    "rows": 1,
+    "tab_color": "#0ea5e9",
+    "labels": ["FAN1", "FAN2", "FAN3", "FAN4", "FAN5", "FAN6"]
+  },
+  "motherboard": {
+    "width_mm": 412,
+    "depth_mm": 438,
+    "x_mm": 0,
+    "y_mm": -36,
+    "z_mm": -118,
+    "color": "#0a3629",
+    "board_silkscreen": "DELL EMC 0DY2X0 · POWEREDGE R740 SYSTEM BOARD",
+    "cpus": [
+      { "id": "CPU1", "label": "CPU1 (LGA3647)", "x_mm": -90, "y_mm": -33, "z_mm": 6, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 },
+      { "id": "CPU2", "label": "CPU2 (LGA3647)", "x_mm": 90, "y_mm": -33, "z_mm": 6, "size_mm": 78, "heatsink_h_mm": 48, "heatpipes": 4 }
+    ],
+    "dimm_banks": [
+      {
+        "id": "CPU1_L", "cpu_index": 0, "x_mm": -166, "z_mm": 6, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["A7", "A1", "A8", "A2", "A9", "A3"],
+        "latch_colors": ["#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc"]
+      },
+      {
+        "id": "CPU1_R", "cpu_index": 0, "x_mm": -16, "z_mm": 6, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["A4", "A10", "A5", "A11", "A6", "A12"],
+        "latch_colors": ["#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b"]
+      },
+      {
+        "id": "CPU2_L", "cpu_index": 1, "x_mm": 16, "z_mm": 6, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["B7", "B1", "B8", "B2", "B9", "B3"],
+        "latch_colors": ["#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc"]
+      },
+      {
+        "id": "CPU2_R", "cpu_index": 1, "x_mm": 166, "z_mm": 6, "slots": 6, "pitch_mm": 9.2, "length_mm": 134, "orientation": "z",
+        "slot_labels": ["B4", "B10", "B5", "B11", "B6", "B12"],
+        "latch_colors": ["#f8fafc", "#18181b", "#f8fafc", "#18181b", "#f8fafc", "#18181b"]
+      }
+    ],
+    "pcie_switches": [],
+    "board_features": [
+      { "kind": "pch", "label": "Intel C620 PCH", "silkscreen": "C620 PCH", "x_mm": 124, "z_mm": 96, "width_mm": 42, "depth_mm": 42, "height_mm": 14 },
+      { "kind": "perc", "label": "PERC H740P Mini", "silkscreen": "J_STORAGE PERC", "x_mm": -36, "z_mm": 96, "width_mm": 86, "depth_mm": 44, "height_mm": 16 },
+      { "kind": "cmos", "label": "CR2032 CMOS Battery", "silkscreen": "BAT1", "x_mm": 170, "z_mm": -125, "width_mm": 22, "depth_mm": 22, "height_mm": 6 },
+      { "kind": "ndc", "label": "rNDC Network Card", "silkscreen": "J_NDC", "x_mm": 48, "z_mm": -280, "width_mm": 92, "depth_mm": 74, "height_mm": 15 }
+    ]
+  },
+  "pcie_risers": [
+    { "id": "riser1", "label": "Riser 1 (Slots 1-3)", "silkscreen": "RISER 1 (1-3)", "side": "right", "x_mm": 134, "y_mm": 8, "z_mm": -254, "slots": 3, "slot_labels": ["Slot 1 (x8)", "Slot 2 (x8)", "Slot 3 (x8)"], "orientation": "horizontal", "width_mm": 116, "height_mm": 54, "depth_mm": 178 },
+    { "id": "riser2", "label": "Riser 2 (Slots 4-6)", "silkscreen": "RISER 2 (4-6)", "side": "center", "x_mm": 0, "y_mm": 8, "z_mm": -256, "slots": 3, "slot_labels": ["Slot 4 (x16)", "Slot 5 (x8)", "Slot 6 (x8)"], "orientation": "horizontal", "width_mm": 116, "height_mm": 54, "depth_mm": 172 },
+    { "id": "riser3", "label": "Riser 3 (Slots 7-8)", "silkscreen": "RISER 3 (7-8)", "side": "left", "x_mm": -134, "y_mm": 14, "z_mm": -256, "slots": 2, "slot_labels": ["Slot 7 (x16)", "Slot 8 (x8)"], "orientation": "horizontal", "width_mm": 116, "height_mm": 40, "depth_mm": 172 }
+  ],
+  "rear_io": {
+    "psus": [
+      { "label": "PSU 1 (1100W)", "silkscreen": "PSU1", "x_mm": -172, "y_mm": -18, "width_mm": 74, "height_mm": 40, "wattage": 1100, "handle_color": "#f97316" },
+      { "label": "PSU 2 (1100W)", "silkscreen": "PSU2", "x_mm": -94, "y_mm": -18, "width_mm": 74, "height_mm": 40, "wattage": 1100, "handle_color": "#f97316" }
+    ],
+    "nic_ports": 4,
+    "nic_x_mm": 50,
+    "nic_y_mm": -25,
+    "nic_label": "rNDC 1-4",
+    "ocp_bay": { "x_mm": 50, "y_mm": -25, "width_mm": 84, "height_mm": 20, "label": "rNDC" },
+    "idrac_or_bmc": { "x_mm": 140, "y_mm": -25, "label": "iDRAC9" },
+    "vga": { "x_mm": 174, "y_mm": -25 },
+    "usb_count": 2,
+    "serial": { "x_mm": 112, "y_mm": -25 }
+  }
+}

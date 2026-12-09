@@ -211,6 +211,23 @@ export interface HCCSCardStatus {
   links?: HCCSLinkMetric[];
 }
 
+export interface GPUInterconnectStatus {
+  protocol: string;
+  health_status: string;
+  active_links: number;
+  total_links: number;
+  link_detail?: string;
+  speed_gbps?: number;
+  bandwidth_uni_gbs?: number;
+  bandwidth_bidi_gbs?: number;
+  live_tx_mbs?: number;
+  live_rx_mbs?: number;
+  total_tx_bytes?: number;
+  total_rx_bytes?: number;
+  total_retries?: number;
+  total_errors?: number;
+}
+
 export interface GPUDynamicMetric {
   vendor?: string;
   index: number;
@@ -227,6 +244,7 @@ export interface GPUDynamicMetric {
   ecc_corrected: number;
   ecc_uncorrected: number;
   hccs?: HCCSCardStatus;
+  interconnect?: GPUInterconnectStatus;
 }
 
 export interface NodeLayoutOverride {
@@ -490,6 +508,9 @@ export interface NodeTopologyResponse {
   kernel_alerts?: string[];
   raid_arrays?: RAIDArray[];
   layout?: Record<string, NodeLayoutOverride>;
+  has_ai_services?: boolean;
+  ai_service_count?: number;
+  ai_snapshot_ready?: boolean;
 }
 
 export interface AptOSInfo {

@@ -2,6 +2,8 @@ package topology
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -39,6 +41,9 @@ func collectMetaX() ([]protocol.GPUDynamicMetric, []GPUTopoLink) {
 	if topoOut, err := runCmdWithTimeout(8*time.Second, "mx-smi", "topo", "-m"); err == nil {
 		links = tagLinkVendor(ParseNvidiaTopoMatrix(string(topoOut)), "metax")
 	}
+	pcieOut, _ := runCmdWithTimeout(8*time.Second, "mx-smi", "--show-pcie")
+	bwOut, _ := runCmdWithTimeout(8*time.Second, "mx-smi", "--show-pcie-bandwidth")
+	MergeMXSMIPCIe(metrics, string(pcieOut), string(bwOut), links)
 	return tagVendor(metrics, "metax"), links
 }
 
@@ -186,4 +191,183 @@ func parseSlashPairsFloat(cell string) [][2]float64 {
 		}
 	}
 	return pairs
+}
+
+func pcieGenFromGTS(gts float64) int {
+	switch {
+	case gts >= 60:
+		return 6
+	case gts >= 30:
+		return 5
+	case gts >= 15:
+		return 4
+	case gts >= 7.5:
+		return 3
+	case gts >= 4.5:
+		return 2
+	case gts > 0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// MergeMXSMIPCIe parses `mx-smi --show-pcie` and `mx-smi --show-pcie-bandwidth` and populates
+// GPUInterconnectStatus (MetaXLink if MX* links exist, otherwise PCIe Gen/Width + live TX/RX).
+func MergeMXSMIPCIe(metrics []protocol.GPUDynamicMetric, pcieOut, bwOut string, links []GPUTopoLink) {
+	byIdx := make(map[int]*protocol.GPUDynamicMetric, len(metrics))
+	for i := range metrics {
+		byIdx[metrics[i].Index] = &metrics[i]
+	}
+
+	mxLinkCount := make(map[int]int)
+	for _, lk := range links {
+		if strings.HasPrefix(strings.ToUpper(lk.LinkType), "MX") {
+			mxLinkCount[lk.FromIndex]++
+			mxLinkCount[lk.ToIndex]++
+		}
+	}
+
+	type mxPCIe struct {
+		curGTS   float64
+		maxGTS   float64
+		curWidth int
+		maxWidth int
+		rxMBs    float64
+		txMBs    float64
+	}
+	parsed := make(map[int]*mxPCIe)
+	getP := func(idx int) *mxPCIe {
+		if p, ok := parsed[idx]; ok {
+			return p
+		}
+		p := &mxPCIe{}
+		parsed[idx] = p
+		return p
+	}
+
+	parseGPUHeader := func(line string) (int, bool) {
+		if !strings.HasPrefix(line, "GPU#") {
+			return 0, false
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			return 0, false
+		}
+		idx, err := strconv.Atoi(strings.TrimPrefix(fields[0], "GPU#"))
+		if err != nil {
+			return 0, false
+		}
+		return idx, true
+	}
+
+	curIdx := -1
+	for _, rawLine := range strings.Split(pcieOut, "\n") {
+		line := strings.TrimSpace(ansiEscapePattern.ReplaceAllString(rawLine, ""))
+		if idx, ok := parseGPUHeader(line); ok {
+			curIdx = idx
+			continue
+		}
+		if curIdx < 0 {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		val := strings.TrimSpace(line[colon+1:])
+		p := getP(curIdx)
+		switch key {
+		case "Current Speed":
+			if f := strings.Fields(val); len(f) > 0 {
+				p.curGTS = parseFloatSafe(f[0])
+			}
+		case "Max Speed":
+			if f := strings.Fields(val); len(f) > 0 {
+				p.maxGTS = parseFloatSafe(f[0])
+			}
+		case "Current Width":
+			p.curWidth = int(parseUintSafe(strings.TrimPrefix(strings.ToLower(val), "x")))
+		case "Max Width":
+			p.maxWidth = int(parseUintSafe(strings.TrimPrefix(strings.ToLower(val), "x")))
+		}
+	}
+
+	curIdx = -1
+	for _, rawLine := range strings.Split(bwOut, "\n") {
+		line := strings.TrimSpace(ansiEscapePattern.ReplaceAllString(rawLine, ""))
+		if idx, ok := parseGPUHeader(line); ok {
+			curIdx = idx
+			continue
+		}
+		if curIdx < 0 {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		val := strings.TrimSpace(line[colon+1:])
+		p := getP(curIdx)
+		if f := strings.Fields(val); len(f) > 0 {
+			switch key {
+			case "RX":
+				p.rxMBs = parseFloatSafe(f[0])
+			case "TX":
+				p.txMBs = parseFloatSafe(f[0])
+			}
+		}
+	}
+
+	for idx, m := range byIdx {
+		p := parsed[idx]
+		curGen := 0
+		curW := 0
+		maxW := 0
+		if p != nil {
+			curGen = pcieGenFromGTS(p.curGTS)
+			curW = p.curWidth
+			maxW = maxInt(p.maxWidth, p.curWidth)
+		}
+		if curGen == 0 && mxLinkCount[idx] == 0 {
+			continue
+		}
+		proto := "PCIe"
+		if mxLinkCount[idx] > 0 {
+			proto = "MetaXLink"
+		}
+		uniGBs := pcieEffectiveGBsPerLane(curGen) * float64(curW)
+		health := "OK"
+		if p != nil && ((p.maxGTS > 0 && p.curGTS < p.maxGTS) || (p.maxWidth > 0 && p.curWidth < p.maxWidth)) {
+			health = "Degraded"
+		}
+		if m.ECCUncorrected > 0 {
+			health = "Degraded"
+		}
+		detail := ""
+		if curGen > 0 && curW > 0 {
+			detail = fmt.Sprintf("Gen%d x%d", curGen, curW)
+		}
+		var txMBs, rxMBs float64
+		if p != nil {
+			txMBs = p.txMBs
+			rxMBs = p.rxMBs
+		}
+		m.Interconnect = &protocol.GPUInterconnectStatus{
+			Protocol:         proto,
+			HealthStatus:     health,
+			ActiveLinks:      curW,
+			TotalLinks:       maxW,
+			LinkDetail:       detail,
+			SpeedGbps:        int(math.Round(uniGBs * 8)),
+			BandwidthUniGBs:  math.Round(uniGBs*10) / 10,
+			BandwidthBidiGBs: math.Round(uniGBs*20) / 10,
+			LiveTxMBs:        txMBs,
+			LiveRxMBs:        rxMBs,
+			TotalRetries:     m.ECCCorrected,
+			TotalErrors:      m.ECCUncorrected,
+		}
+	}
 }
