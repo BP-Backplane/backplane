@@ -31,8 +31,11 @@ func collectFirewallStatusWindows() (engines []protocol.FirewallEngine, listen [
 }
 
 // collectWindowsFirewallStatus 解析 `netsh advfirewall show allprofiles state`。
-// Enabled 裁决：全部 profile 均 ON → true；全部 OFF 或解析失败 → false；
-// 部分 ON 部分 OFF → true（有任何防护即视为开启，Note 说明）。
+// Enabled 裁决：仅在命令成功（err==nil）且解析成功时回填——全部 profile 均
+// ON → true；全部 OFF → false；部分 ON 部分 OFF → true（有任何防护即视为
+// 开启，Note 说明）。命令返回非 nil（权限错/截断输出）时即使 stdout 仍可
+// 解析也保持 Enabled=nil（只填 StateText/Note），与 Linux ufw 权限错路径
+// 的 nil 语义对齐。
 func collectWindowsFirewallStatus() protocol.FirewallEngine {
 	e := protocol.FirewallEngine{Name: "windefender"}
 	if _, err := exec.LookPath("netsh"); err != nil {
@@ -43,11 +46,16 @@ func collectWindowsFirewallStatus() protocol.FirewallEngine {
 	out, err := runFirewallOutput(firewallWindowsToolTimeout, "netsh", "advfirewall", "show", "allprofiles", "state")
 	e.StateText = firewallTruncate(out, firewallStateMaxBytes)
 	states, ok := parseNetshAllProfilesStateText(out)
+	if err != nil {
+		// 命令层面失败：无论 stdout 能否解析，启用状态不可信 → Enabled 保持 nil。
+		e.Note = "netsh 执行失败(可能权限不足): " + err.Error()
+		if !ok {
+			e.Note += "；且无法从输出判定各 profile 状态"
+		}
+		return e
+	}
 	if !ok {
 		e.Note = "无法从 netsh 输出判定各 profile 状态"
-		if err != nil && out == "" {
-			e.Note += ": " + err.Error()
-		}
 		return e
 	}
 	enabled := true

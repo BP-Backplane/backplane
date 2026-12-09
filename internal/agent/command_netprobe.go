@@ -6,6 +6,7 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -156,8 +158,11 @@ func runNetProbe(callerCtx context.Context, req protocol.NetProbeRequest) protoc
 	if protocol.NetProbeMode(req.Mode) == protocol.NetProbeModeHTTPS {
 		scheme = "https"
 	}
+	// 剩余预算：仅在 >0 时设置 client.Timeout（0/负值会让 Timeout 失效），
+	// 兜底超时统一由带 deadline 的 ctx 承载（NewRequestWithContext 绑定）。
+	remaining := time.Until(deadlineFrom(ctx))
 	client := &http.Client{
-		Timeout: total - time.Duration(result.TcpMs)*time.Millisecond, // 共享剩余预算
+		Timeout: remaining,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= netProbeHTTPRedirectLimit {
 				return fmt.Errorf("重定向次数超过上限 %d", netProbeHTTPRedirectLimit)
@@ -166,7 +171,9 @@ func runNetProbe(callerCtx context.Context, req protocol.NetProbeRequest) protoc
 		},
 	}
 	httpURL := fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(req.Host, strconv.Itoa(req.Port)), req.Path)
-	httpReq, err := http.NewRequest("GET", httpURL, nil)
+	// NewRequestWithContext 绑定带 deadline 的 ctx：即使 client.Timeout 未设/失效，
+	// 总预算耗尽也会经 ctx 取消，错误归类为 timeout 而非 other。
+	httpReq, err := http.NewRequestWithContext(ctx, "GET", httpURL, nil)
 	if err != nil {
 		result.ErrorKind = protocol.NetErrorKindInvalid
 		result.Error = fmt.Sprintf("构造 HTTP 请求失败: %v", err)
@@ -179,7 +186,9 @@ func runNetProbe(callerCtx context.Context, req protocol.NetProbeRequest) protoc
 	start = time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		result.ErrorKind = classifyNetProbeHTTPErr(err)
+		// 超时判定以 ctx 截止为权威：预算耗尽（无论表现为 DeadlineExceeded 还是
+		// 包装后的 "context deadline exceeded"）一律归 timeout。
+		result.ErrorKind = classifyNetProbeHTTPErr(err, ctx)
 		result.Error = fmt.Sprintf("%s 请求失败: %v", scheme, err)
 		if protocol.NetProbeMode(req.Mode) == protocol.NetProbeModeHTTPS {
 			// TLS 握手/证书校验失败归 tls，便于前端分段展示。
@@ -237,24 +246,32 @@ func isTimeoutError(err error) bool {
 	return errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// isTLSVerifyError 判定 x509/TLS 证书校验失败。
+// isTLSVerifyError 判定 x509/TLS 证书校验失败：仅做类型断言，不做子串兜底。
+// http.Client 会将 x509 错误经 url.Error 包装，errors.As 可穿透。
 func isTLSVerifyError(err error) bool {
-	var unknownAuth *x509.UnknownAuthorityError
-	var constraint *x509.ConstraintViolationError
-	var invalid *x509.CertificateInvalidError
-	if errors.As(err, &unknownAuth) || errors.As(err, &constraint) || errors.As(err, &invalid) {
+	var (
+		unknownAuth *x509.UnknownAuthorityError
+		constraint  *x509.ConstraintViolationError
+		invalid     *x509.CertificateInvalidError
+		hostMatch   *x509.HostnameError
+	)
+	if errors.As(err, &unknownAuth) || errors.As(err, &constraint) || errors.As(err, &invalid) || errors.As(err, &hostMatch) {
 		return true
 	}
-	var hostMatch *x509.HostnameError
-	if errors.As(err, &hostMatch) {
-		return true
-	}
-	return strings.Contains(err.Error(), "x509:") || strings.Contains(err.Error(), "certificate")
+	// tls.CertificateVerificationError 的 Error/Unwrap 定义在指针接收者上，
+	// errors.As 目标必须是 *tls.CertificateVerificationError。
+	var verifyErr *tls.CertificateVerificationError
+	return errors.As(err, &verifyErr)
 }
 
-// classifyNetProbeHTTPErr 归类 http.Client.Do 的失败：超时 → timeout；拒连 → refused；其余 other。
-func classifyNetProbeHTTPErr(err error) protocol.NetErrorKind {
-	if isTimeoutError(err) {
+// classifyNetProbeHTTPErr 归类 http.Client.Do 的失败：预算耗尽/超时 → timeout；
+// 拒连 → refused；其余 other。ctxDeadline 参数为发起请求的带预算 ctx，
+// 其已过期即视为预算耗尽（不依赖错误文本子串）。
+func classifyNetProbeHTTPErr(err error, ctxDeadline context.Context) protocol.NetErrorKind {
+	if ctxDeadline != nil && ctxDeadline.Err() == context.DeadlineExceeded {
+		return protocol.NetErrorKindTimeout
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err) {
 		return protocol.NetErrorKindTimeout
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {
@@ -263,16 +280,26 @@ func classifyNetProbeHTTPErr(err error) protocol.NetErrorKind {
 	return protocol.NetErrorKindOther
 }
 
-// x509SubjectString 拼接 CommonName+Organization（截断 <=120 字符）。
+// x509SubjectString 拼接 CommonName+Organization（rune 安全截断 <=120 字符）。
 func x509SubjectString(s pkix.Name) string {
-	parts := append([]string{}, s.CommonName)
-	parts = append(parts, s.Organization...)
-	out := strings.Join(parts, ", ")
-	if out == "" && len(s.Names) > 0 {
-		out = s.String()
+	out := x509SubjectText(s.CommonName, s.Organization, s.String, len(s.Names) > 0)
+	return out
+}
+
+// x509SubjectText 纯函数化的 subject 拼接：cn + orgs 逗号连接；均为空时回退
+// 到 raw 文本（仅当 hasNames）；最后按 rune 截断到 120。
+func x509SubjectText(cn string, orgs []string, rawFallback func() string, hasNames bool) string {
+	parts := []string{}
+	if cn != "" {
+		parts = append(parts, cn)
 	}
-	if len(out) > 120 {
-		out = out[:120]
+	parts = append(parts, orgs...)
+	out := strings.Join(parts, ", ")
+	if out == "" && hasNames && rawFallback != nil {
+		out = rawFallback()
+	}
+	if utf8.RuneCountInString(out) > 120 {
+		out = string([]rune(out)[:120])
 	}
 	return out
 }
