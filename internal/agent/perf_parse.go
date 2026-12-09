@@ -216,9 +216,9 @@ func buildCoreCPUStats(prev, cur perfRawStat, dtSec float64) (aggregate *protoco
 	return aggregate, perCore
 }
 
-// cpuCoreSortKey orders "cpu0".."cpu10" numerically instead of lexicographically.
+// cpuCoreSortKey orders "cpu0".."cpu10" (and "/proc/softirqs" "CPU0".."CPU10") numerically instead of lexicographically.
 func cpuCoreSortKey(id string) uint64 {
-	return parseUint64Safe(strings.TrimPrefix(id, "cpu"))
+	return parseUint64Safe(strings.TrimPrefix(strings.ToLower(id), "cpu"))
 }
 
 // coreCPUAnomalies applies the frozen anomaly thresholds to one CPU stat.
