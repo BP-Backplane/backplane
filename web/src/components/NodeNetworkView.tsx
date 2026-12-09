@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Clock,
@@ -68,6 +68,12 @@ async function postNodeCommand<T>(
   }
 }
 
+// 跨浏览器可靠的 abort 判定：依赖 DOMException.name 而非文案（Chrome 的
+// abort 文案为 "The user aborted a request."，不含 "aborted" 关键字）。
+function isAbortError(err: unknown): boolean {
+  return (err as { name?: string } | null)?.name === "AbortError";
+}
+
 interface ProbeHistoryItem {
   id: string;
   at_unix: number;
@@ -92,6 +98,9 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
   const [timeoutStr, setTimeoutStr] = useState("3000");
   const [probing, setProbing] = useState(false);
   const [history, setHistory] = useState<ProbeHistoryItem[]>([]);
+  // 探测请求序号（仿 NodeKernelLogsView requestSeqRef 范式）：并发/重复触发时
+  // 只有最新一次请求的响应允许写入历史，慢的旧响应直接丢弃。
+  const probeSeqRef = useRef(0);
 
   const offline = node.status !== "online";
   const modeMeta = NET_PROBE_MODES.find((m) => m.id === mode)!;
@@ -109,8 +118,10 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
       return;
     }
     setProbing(true);
+    const seq = ++probeSeqRef.current;
     try {
       const result = await postNodeCommand<NetProbeResult>(node.id, "net_probe", built.params);
+      if (seq !== probeSeqRef.current) return; // 已有更新的请求：丢弃陈旧响应
       if (result === null) {
         toast.error("节点未返回探测结果");
         return;
@@ -128,10 +139,14 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
         toast.success("探测完成（结果已记入历史）");
       }
     } catch (err) {
-      const msg = String(err);
-      toast.error(msg.includes("aborted") ? "探测请求超时（>25s），已放弃等待" : `探测请求异常: ${msg}`);
+      if (seq === probeSeqRef.current) {
+        toast.error(
+          isAbortError(err) ? "探测请求超时（>25s），已放弃等待" : `探测请求异常: ${String(err)}`
+        );
+      }
     } finally {
-      setProbing(false);
+      // 仅最新请求负责收起 loading，避免旧请求提前结束新请求的在途状态
+      if (seq === probeSeqRef.current) setProbing(false);
     }
   }, [mode, host, portStr, pathStr, timeoutStr, node.id, offline]);
 
@@ -139,6 +154,8 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
   const [fwStatus, setFwStatus] = useState<NetFirewallStatus | null>(null);
   const [fwLoading, setFwLoading] = useState(false);
   const [portKeyword, setPortKeyword] = useState("");
+  // 采集请求序号：与 probeSeqRef 同理，丢弃陈旧响应防错乱覆盖。
+  const fwSeqRef = useRef(0);
 
   const collectFirewall = useCallback(async () => {
     if (offline) {
@@ -146,8 +163,10 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
       return;
     }
     setFwLoading(true);
+    const seq = ++fwSeqRef.current;
     try {
       const data = await postNodeCommand<NetFirewallStatus>(node.id, "net_firewall_status");
+      if (seq !== fwSeqRef.current) return; // 已有更新的采集：丢弃陈旧响应
       if (data === null) {
         toast.error("节点未返回防火墙状态");
         return;
@@ -155,10 +174,13 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
       setFwStatus(data);
       toast.success("防火墙与端口态势已刷新（只读诊断）");
     } catch (err) {
-      const msg = String(err);
-      toast.error(msg.includes("aborted") ? "采集请求超时（>25s），已放弃等待" : `采集请求异常: ${msg}`);
+      if (seq === fwSeqRef.current) {
+        toast.error(
+          isAbortError(err) ? "采集请求超时（>25s），已放弃等待" : `采集请求异常: ${String(err)}`
+        );
+      }
     } finally {
-      setFwLoading(false);
+      if (seq === fwSeqRef.current) setFwLoading(false);
     }
   }, [node.id, offline]);
 
@@ -168,15 +190,19 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
     () => (fwStatus ? fwStatus.listen_ports ?? [] : []),
     [fwStatus]
   );
-  // 去重合并：同一 (proto,address,port,pid) 视为同一绑定，来源标记本次采集优先
+  // 去重合并：同一 (proto,address,port) 视为同一绑定（pid 可能因采集时序/权限
+  // 差异而缺失或不同，不入键），进程信息取非空一方，双来源同绑定时两徽标并存。
   const mergedPorts = useMemo<Array<PortBinding & { sources: Array<"collect" | "heartbeat"> }>>(() => {
     const seen = new Map<string, PortBinding & { sources: Array<"collect" | "heartbeat"> }>();
     const push = (list: PortBinding[], source: "collect" | "heartbeat") => {
       for (const p of list) {
-        const key = `${p.proto}|${p.address}|${p.port}|${p.pid ?? 0}`;
+        const key = `${p.proto}|${p.address}|${p.port}`;
         const prev = seen.get(key);
         if (prev) {
           if (!prev.sources.includes(source)) prev.sources.push(source);
+          // 进程信息取非空一方：先到者缺 process/pid 时被后到者补齐
+          if (!prev.process && p.process) prev.process = p.process;
+          if (prev.pid === undefined && p.pid !== undefined) prev.pid = p.pid;
         } else {
           seen.set(key, { ...p, sources: [source] });
         }
@@ -463,8 +489,8 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredPorts.map((p, i) => (
-                        <tr key={`${p.proto}-${p.address}-${p.port}-${p.pid ?? 0}-${i}`} className="border-b border-zinc-800/60 text-zinc-300 last:border-b-0 hover:bg-zinc-900/70">
+                      {filteredPorts.map((p) => (
+                        <tr key={`${p.proto}-${p.address}-${p.port}`} className="border-b border-zinc-800/60 text-zinc-300 last:border-b-0 hover:bg-zinc-900/70">
                           <td className="px-2.5 py-1 uppercase">{p.proto}</td>
                           <td className="px-2.5 py-1">{p.address}</td>
                           <td className="px-2.5 py-1 tabular-nums text-zinc-100">{p.port}</td>
