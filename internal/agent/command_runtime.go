@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"git.itouc.cn/Backplane/backplane/internal/topology"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -321,9 +322,9 @@ func handleRuntimeLogs(ctx context.Context, req protocol.CommandRequest, _ *Comm
 
 	out, runErr := runtimeExecRunner(ctx, reqBody.Engine, "logs", "--tail", strconv.Itoa(tail), reqBody.Container)
 	raw := string(out)
-	if len(raw) > runtimeMaxLogsBytes {
-		raw = raw[:runtimeMaxLogsBytes]
-		result.Truncated = true
+	result.Truncated = len(raw) > runtimeMaxLogsBytes
+	if result.Truncated {
+		raw, _ = runtimeTruncateUTF8(raw, runtimeMaxLogsBytes)
 	}
 	result.Logs = raw
 	if runErr != nil {
@@ -338,6 +339,31 @@ func handleRuntimeLogs(ctx context.Context, req protocol.CommandRequest, _ *Comm
 		Output: fmt.Sprintf("拉取 %s 容器 %s 日志 %d 字节", reqBody.Engine, reqBody.Container, len(result.Logs)),
 		Data:   map[string]any{"runtime_logs": result},
 	}
+}
+
+// runtimeTruncateUTF8 将 s 按字节上限 maxBytes 截断并保证返回值恒为 valid UTF-8：
+// 硬切点若落在多字节 rune 中间（截断点前是首字节、后是后续字节），从末字节
+// 向前逐字节剥离非法尾部（最多 3 字节）直到 cut 为合法 UTF-8。
+// 注意不可用 utf8.DecodeLastRuneInString 做回退：它对非法尾部只回退 1 字节，
+// 剥完后 cut 仍非法（实测），必须循环剥离。
+//
+// 第二返回值：是否因回退丢弃了截断点处的不完整尾部 rune。
+// len(s) <= maxBytes 时原样返回 (s, false)；cut 为合法 UTF-8 时返回 (cut, false)；
+// cut 落在多字节 rune 中间（非法 UTF-8）时回退到完整 rune 边界并返回 (回退串, true)。
+// Truncated 由调用方按 len(raw)>maxBytes 置位，与本返回值无关。
+func runtimeTruncateUTF8(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	cut := s[:maxBytes]
+	if utf8.ValidString(cut) {
+		return cut, false
+	}
+	// 截断点落在某多字节 rune 内部：逐字节剥离非法尾部直到合法 UTF-8。
+	for !utf8.ValidString(cut) && len(cut) > 0 {
+		cut = cut[:len(cut)-1]
+	}
+	return cut, true
 }
 
 // ---- handleRuntimeControl ----

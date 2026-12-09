@@ -2,9 +2,9 @@ package master
 
 // 告警中心（Alert Center）Master 端持久化存储：规则 / 事件历史 / Webhook 目标三块数据。
 //
-// 持久化模式与 webservicesTargetStore 保持一致：
+// 持久化模式与 webservicesTargetStore 保持一致（写盘统一走 atomic_file.go 的 writeFileAtomic）：
 //   - 落盘文件 alerts_rules.json / alerts_history.json / alerts_webhooks.json（均 0600），
-//     os.CreateTemp 写临时文件后原子 rename；
+//     临时文件写后原子 rename；
 //   - 全部读写由 AlertStore.mu（RWMutex）互斥保护；写路径持锁落盘、落盘失败回滚内存快照；
 //   - DataDir 为空时纯内存运行（单测友好），不落盘。
 //
@@ -132,30 +132,6 @@ func (st *AlertStore) loadWebhooks() {
 	st.webhooks = saved
 }
 
-// alertWriteAtomic 将 data 原子写入 path（临时文件 + rename，0600）。
-// 与 FileStore.writeBytesAtomic 的区别：data 为空也照常写入（调用方依赖「清空文件」语义时不能用后者）。
-func alertWriteAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // rename 成功后 Remove 返回 ErrNotExist，安全忽略
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
-
 // persistRulesLocked 序列化当前规则并落盘。调用方必须已持有 st.mu 写锁。
 func (st *AlertStore) persistRulesLocked() error {
 	if st.rulesPath == "" {
@@ -165,7 +141,7 @@ func (st *AlertStore) persistRulesLocked() error {
 	if err != nil {
 		return fmt.Errorf("序列化告警规则失败: %w", err)
 	}
-	return alertWriteAtomic(st.rulesPath, data)
+	return writeFileAtomic(st.rulesPath, data)
 }
 
 // persistEventsLocked 序列化当前事件历史并落盘。调用方必须已持有 st.mu 写锁。
@@ -177,7 +153,7 @@ func (st *AlertStore) persistEventsLocked() error {
 	if err != nil {
 		return fmt.Errorf("序列化告警事件历史失败: %w", err)
 	}
-	return alertWriteAtomic(st.historyPath, data)
+	return writeFileAtomic(st.historyPath, data)
 }
 
 // persistWebhooksLocked 序列化当前 Webhook 配置并落盘。调用方必须已持有 st.mu 写锁。
@@ -189,7 +165,7 @@ func (st *AlertStore) persistWebhooksLocked() error {
 	if err != nil {
 		return fmt.Errorf("序列化 Webhook 配置失败: %w", err)
 	}
-	return alertWriteAtomic(st.webhooksPath, data)
+	return writeFileAtomic(st.webhooksPath, data)
 }
 
 // ---------------- 规则 ----------------

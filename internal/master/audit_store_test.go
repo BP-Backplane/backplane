@@ -457,10 +457,15 @@ func TestAuditConcurrentRecordAndQuery(t *testing.T) {
 // ---------- 6. best-effort 容错 ----------
 
 func TestAuditBestEffortOnPersistFailure(t *testing.T) {
-	// 确定性注入落盘失败：构造后持锁把 eventsPath 指向「缺失且无法创建的父目录」——
-	// os.CreateTemp 对缺失父目录必失败，且与运行 uid 无关（chmod 只读目录对 root 无效，
-	// 绝不能用权限方式注入）。
+	// uid 无关的确定性失败注入：把 eventsPath 指向一个已存在的空目录。
+	// 链路：MkdirAll=已存在不报错 → CreateTemp 成功 → rename(文件→已有目录) 必败
+	//（ENOTDIR/EISDIR，与 uid 无关）。注意不可用「缺失父目录」注入：
+	// writeFileAtomic 内 MkdirAll 会把父目录建出来，注入恒成功（旧注释的错误前提）。
 	dir := t.TempDir()
+	blocker := filepath.Join(dir, "audit_log.json")
+	if err := os.MkdirAll(blocker, 0o700); err != nil {
+		t.Fatalf("预置同名目录失败: %v", err)
+	}
 	st, err := newAuditStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -472,7 +477,7 @@ func TestAuditBestEffortOnPersistFailure(t *testing.T) {
 	t.Cleanup(func() { st.SetLogger(nil) })
 
 	st.mu.Lock()
-	st.eventsPath = filepath.Join(dir, "no-such-dir", "audit_log.json")
+	st.eventsPath = blocker
 	st.mu.Unlock()
 
 	// Record：落盘失败返回 error，但内存仍保留。
