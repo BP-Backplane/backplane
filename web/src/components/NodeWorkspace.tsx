@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowLeft, Cpu, Disc3, Lightbulb, Package, RefreshCw, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
+import { ArrowLeft, Cpu, Disc3, FolderOpen, Lightbulb, Loader2, Package, RefreshCw, ScrollText, ServerCog, Sparkles, Terminal, Thermometer } from "lucide-react";
 import { toast } from "sonner";
 import type { NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
@@ -8,11 +8,16 @@ import { AIServicesView } from "./AIServicesView";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
+import { NodeFilesView } from "./NodeFilesView";
 import { NodeKernelLogsView } from "./NodeKernelLogsView";
 import { NodeSensorsView } from "./NodeSensorsView";
 import { NodeServicesView } from "./NodeServicesView";
 
-export type NodeTab = "topology" | "ai" | "sensors" | "disks" | "services" | "kernel" | "pkg";
+const LazyNodeTerminalView = lazy(() =>
+  import("./NodeTerminalView").then((m) => ({ default: m.NodeTerminalView }))
+);
+
+export type NodeTab = "topology" | "ai" | "terminal" | "files" | "sensors" | "disks" | "services" | "kernel" | "pkg";
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -29,7 +34,7 @@ function readTabFromURL(): NodeTab {
   if (t === "pkg" || t === "apt") {
     return "pkg";
   }
-  if (t === "ai" || t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
+  if (t === "ai" || t === "terminal" || t === "files" || t === "sensors" || t === "services" || t === "kernel" || t === "topology") {
     return t;
   }
   return "topology";
@@ -173,6 +178,18 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             onClick={() => switchTab("ai")}
           />
           <TabButton
+            active={effectiveTab === "terminal"}
+            icon={<Terminal className="h-3.5 w-3.5" />}
+            label="运维终端"
+            onClick={() => switchTab("terminal")}
+          />
+          <TabButton
+            active={effectiveTab === "files"}
+            icon={<FolderOpen className="h-3.5 w-3.5" />}
+            label="文件管理"
+            onClick={() => switchTab("files")}
+          />
+          <TabButton
             active={effectiveTab === "sensors"}
             icon={<Thermometer className="h-3.5 w-3.5" />}
             label="传感器"
@@ -201,7 +218,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
           />
           <TabButton
             active={effectiveTab === "kernel"}
-            icon={<Terminal className="h-3.5 w-3.5" />}
+            icon={<ScrollText className="h-3.5 w-3.5" />}
             label="内核日志"
             badge={kernelAlertCount > 0 ? String(kernelAlertCount) : undefined}
             badgeTone="amber"
@@ -219,6 +236,19 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       {/* Active sub-view */}
       {effectiveTab === "ai" ? (
         <AIServicesView nodes={[node]} nodeId={node.id} />
+      ) : effectiveTab === "terminal" ? (
+        <Suspense
+          fallback={
+            <div className="flex h-[560px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-900/60 text-xs text-zinc-400">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
+              正在加载运维终端...
+            </div>
+          }
+        >
+          <LazyNodeTerminalView node={node} />
+        </Suspense>
+      ) : effectiveTab === "files" ? (
+        <NodeFilesView node={node} />
       ) : effectiveTab === "sensors" ? (
         <NodeSensorsView topo={topo} />
       ) : effectiveTab === "disks" ? (

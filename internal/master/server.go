@@ -146,6 +146,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/ai", s.handleNodeAI)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.handleNodeTerminalWS)
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/files/download", s.handleNodeFileDownload)
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/files/upload", s.handleNodeFileUpload)
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
@@ -1088,7 +1091,7 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	switch req.Action {
 	case "apt_update", "apt_mirror_apply", "apt_sources_save",
 		"pkg_update", "pkg_mirror_apply", "pkg_sources_save",
-		"ai_ollama_action":
+		"ai_ollama_action", "fs_set_perms":
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 125*time.Second)
 		defer cancel()
@@ -1099,6 +1102,10 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	case "ai_service_control":
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 40*time.Second)
+		defer cancel()
+	case "fs_delete":
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 65*time.Second)
 		defer cancel()
 	}
 	resp, err := s.executor.ExecuteCommand(cmdCtx, nodeID, req)
@@ -2306,6 +2313,26 @@ $tmpSha = Join-Path $env:TEMP "$binName.sha256"
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+
+# ---- 若已有旧服务正在运行，先停止并卸载以释放 bp-agent.exe 文件锁 ----
+$existingSvc = Get-Service -Name bp-agent -ErrorAction SilentlyContinue
+if ($existingSvc) {
+  if ($existingSvc.Status -ne "Stopped") {
+    Write-Host "[bp-agent] 正在停止已有服务以更新可执行文件..."
+    Stop-Service -Name bp-agent -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-Path $binPath) {
+    & $binPath -uninstall-service 2>$null | Out-Null
+  } else {
+    & sc.exe delete bp-agent 2>$null | Out-Null
+  }
+}
+$lingeringProcs = Get-Process -Name bp-agent -ErrorAction SilentlyContinue
+if ($lingeringProcs) {
+  Write-Host "[bp-agent] 等待旧进程退出以释放文件锁..."
+  $lingeringProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 2
+}
 
 # ---- 下载二进制与 SHA-256 校验文件 ----
 try {

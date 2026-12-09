@@ -175,6 +175,21 @@ func (h *Hub) sendAck(w io.Writer, seq uint64) {
 	}
 }
 
+// OpenStream opens a raw bidirectional Yamux stream to an online agent session.
+func (h *Hub) OpenStream(nodeID string) (*yamux.Stream, error) {
+	h.mu.RLock()
+	session := h.sessions[nodeID]
+	h.mu.RUnlock()
+	if session == nil || session.IsClosed() {
+		return nil, errors.New("节点 Agent 离线或连接已断开")
+	}
+	stream, err := session.OpenStream()
+	if err != nil {
+		return nil, fmt.Errorf("打开与节点 Agent 的数据流失败: %w", err)
+	}
+	return stream, nil
+}
+
 // ExecuteCommand opens a dedicated Yamux stream to an online agent node and runs a control command.
 func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
 	h.mu.RLock()
