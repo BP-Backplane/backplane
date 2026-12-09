@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -77,6 +78,9 @@ func (s *Server) handleNodeTerminalWS(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	defer closeAll()
+	stop := context.AfterFunc(r.Context(), closeAll)
+	defer stop()
+	s.auditRecord(r, AuditCategoryOperations, "terminal_open", nodeID, targetID, AuditStatusSuccess, "打开节点终端", nil)
 
 	var wsWriteMu sync.Mutex
 	writeWS := func(msgType int, data []byte) error {

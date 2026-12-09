@@ -6,6 +6,7 @@ import { AlertsCenterView } from "./components/AlertsCenterView";
 import { AuditLogView } from "./components/AuditLogView";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
+import { ConsoleAccountMenu, ConsoleGate, useConsoleRole } from "./components/ConsoleAuth";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
 import { NodeWorkspace } from "./components/NodeWorkspace";
@@ -16,6 +17,11 @@ import type { AlertEvent, MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopol
 const SIDEBAR_STORAGE_KEY = "backplane.sidebar.collapsed";
 
 export function App() {
+  return <ConsoleGate><ConsoleApp /></ConsoleGate>;
+}
+
+function ConsoleApp() {
+  const role = useConsoleRole();
   const [nodes, setNodes] = useState<NodeRecord[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("node")
@@ -417,7 +423,8 @@ export function App() {
               </div>
 
               <div className="flex shrink-0 items-center gap-3 text-xs text-zinc-400 sm:text-sm">
-                <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />
+                {role === "admin" && <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />}
+                <ConsoleAccountMenu />
                 <div className="flex items-center gap-2">
                   <span
                     className={
@@ -458,7 +465,7 @@ export function App() {
                   onFiringCountChange={setFiringAlertCount}
                 />
               ) : routeView === "audit" ? (
-                <AuditLogView nodes={nodes} />
+                role === "admin" ? <AuditLogView nodes={nodes} /> : <p className="text-sm text-zinc-400">操作审计仅管理员可访问。</p>
               ) : routeView === "topology" ? (
                 <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
               ) : routeView === "web_overview" ? (
@@ -475,7 +482,7 @@ export function App() {
           </main>
         </div>
       </div>
-      <EnrollAgentModal open={enrollModalOpen} onClose={() => setEnrollModalOpen(false)} />
+      {role === "admin" && <EnrollAgentModal open={enrollModalOpen} onClose={() => setEnrollModalOpen(false)} />}
     </div>
   );
 }

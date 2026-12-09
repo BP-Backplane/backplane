@@ -33,6 +33,7 @@ type Config struct {
 	ReusableToken     bool
 	WebFS             fs.FS
 	AlertSMTP         AlertSMTPConfig
+	ConsoleAuth       *ConsoleAuth
 }
 
 // CommandExecutor 抽象 Master 通过在线节点 Agent 下发指令的能力，便于批量探测注入假实现做单测。
@@ -173,10 +174,16 @@ func (s *Server) AIMonitor() *AIMonitor {
 
 // Handler returns the root http.Handler.
 func (s *Server) Handler() http.Handler {
+	if s.cfg.ConsoleAuth != nil {
+		return http.HandlerFunc(s.withConsoleAuth)
+	}
 	return s.mux
 }
 
 func (s *Server) registerRoutes() {
+	if s.cfg.ConsoleAuth != nil {
+		s.registerConsoleAuthRoutes()
+	}
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/cluster/summary", s.handleClusterSummary)
 	s.mux.HandleFunc("POST /api/v1/enroll", s.handleEnroll)
@@ -1155,6 +1162,10 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Action == "" {
 		writeJSONError(w, http.StatusBadRequest, "缺少指令动作参数 (action)")
+		return
+	}
+	if s.cfg.ConsoleAuth != nil && !roleAllows(requestConsoleUser(r).Role, consoleCommandRole(req)) {
+		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
 		return
 	}
 	var dmesgSinceIdx int

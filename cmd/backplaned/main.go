@@ -33,6 +33,14 @@ func main() {
 		logger.Fatalf("init store: %v", err)
 	}
 
+	consoleAuth, initialPasswordPath, err := master.NewConsoleAuth(*dataDir, os.Getenv("BACKPLANE_ADMIN_PASSWORD"))
+	if err != nil {
+		logger.Fatalf("init console authentication: %v", err)
+	}
+	if initialPasswordPath != "" {
+		logger.Printf("initial console administrator admin: password file %s", initialPasswordPath)
+	}
+
 	token, err := store.EnsureInitialToken(*initToken, *reusable)
 	if err != nil {
 		logger.Fatalf("init enrollment token: %v", err)
@@ -47,6 +55,7 @@ func main() {
 		HeartbeatInterval: *hbInterval,
 		HeartbeatTimeout:  *hbTimeout,
 		WebFS:             web.DistFS(),
+		ConsoleAuth:       consoleAuth,
 		AlertSMTP: master.AlertSMTPConfig{
 			Relay:    os.Getenv("BACKPLANE_SMTP_RELAY"),
 			From:     os.Getenv("BACKPLANE_SMTP_FROM"),

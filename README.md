@@ -164,7 +164,7 @@ sudo systemctl enable --now backplaned
 sudo journalctl -u backplaned -n 20 --no-pager
 ```
 
-浏览器访问 `http://<MASTER_IP>:18080` 即可进入 Web 控制台。
+浏览器访问 `http://<MASTER_IP>:18080` 登录 Web 控制台。首次启动会创建 `admin` 账号。默认初始密码位于 `<data-dir>/console-initial-password`，由 Master 以 `0600` 权限写入并在日志中打印文件路径。也可在首次启动前设置 `BACKPLANE_ADMIN_PASSWORD`（至少 12 字节）指定初始密码。首次登录后可从右上角账号菜单修改密码。
 
 <details>
 <summary>查看 <code>backplaned</code> 全部启动参数</summary>
@@ -259,6 +259,16 @@ cd web && pnpm install && pnpm dev
 go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
 ```
 
+### 控制台角色
+
+| 角色 | 权限 |
+| --- | --- |
+| 只读 | 查看拓扑、指标、服务状态与告警。 |
+| 运维 | 另可执行分组巡检、启停服务和运行时实例、编辑节点元数据及确认告警。 |
+| 管理员 | 管理账号、接入令牌、凭据和通知配置，可访问审计、终端及节点文件。 |
+
+支持通过 HTTPS 反向代理访问控制台。代理应保留外部 `Host` 并设置 `X-Forwarded-Proto: https`。已有 Agent 继续使用节点凭证连接。
+
 ### 邮件告警配置
 
 在 Master 进程环境中设置 `BACKPLANE_SMTP_RELAY`（例如 `smtp://smtp.example.com:587` 或 `smtps://smtp.example.com:465`）与 `BACKPLANE_SMTP_FROM`。中继需要认证时设置 `BACKPLANE_SMTP_USERNAME` 和 `BACKPLANE_SMTP_PASSWORD`。重启 Master 后在告警中心添加邮件渠道、填写收件地址并发送测试消息。
@@ -269,7 +279,7 @@ go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state
 
 - [x] **补充硬件告警规则与通知渠道**：支持 S.M.A.R.T. 坏道、硬盘过温、MCE / PCIe AER 专项规则，以及企业微信与邮件通知。
 - [x] **分组批量运维**：在集群总览按组执行服务、磁盘和内核日志巡检，逐台查看结果。
-- [ ] **多用户认证与 RBAC**：增加控制台登录鉴权，隔离只读、运维和管理员权限，并在操作审计中记录操作者账号。
+- [x] **多用户认证与 RBAC**：提供三种控制台角色及账号管理，操作审计记录操作者账号。
 - [ ] **长期指标保留与 Prometheus 集成**：将节点指标保留期扩展到 24 小时以上，并暴露标准 `/metrics` 接口供 Prometheus 采集、Grafana 展示。
 - [ ] **固件与驱动版本基线**：核查 BIOS、BMC 和 GPU 驱动版本的一致性。
 - [ ] **Agent 控制台一键热升级**：在 Web 端向单台或全集群下发新版 `bp-agent`，自动校验 SHA-256 并平滑重启。

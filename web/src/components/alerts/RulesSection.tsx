@@ -27,8 +27,8 @@ export function RulesSection({
   rules: AlertRule[];
   loading: boolean;
   togglePendingId: string | null;
-  onToggle: (r: AlertRule) => void;
-  onEdit: (r: AlertRule) => void;
+  onToggle?: (r: AlertRule) => void;
+  onEdit?: (r: AlertRule) => void;
   onRefresh: () => void;
 }) {
   return (
@@ -72,9 +72,9 @@ export function RulesSection({
               {/* 启停开关 */}
               <button
                 type="button"
-                disabled={togglePendingId === rule.id}
-                onClick={() => onToggle(rule)}
-                title={rule.enabled ? "点击禁用" : "点击启用"}
+                disabled={!onToggle || togglePendingId === rule.id}
+                onClick={() => onToggle?.(rule)}
+                title={rule.enabled ? "已启用" : "已禁用"}
                 className={clsx(
                   "relative h-5 w-9 shrink-0 rounded-full border transition-colors disabled:opacity-50",
                   rule.enabled
@@ -111,7 +111,8 @@ export function RulesSection({
 
               <button
                 type="button"
-                onClick={() => onEdit(rule)}
+                disabled={!onEdit}
+                onClick={() => onEdit?.(rule)}
                 className="bp-btn ml-auto inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
               >
                 <Pencil className="h-3 w-3" />

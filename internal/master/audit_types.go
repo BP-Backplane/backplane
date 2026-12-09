@@ -44,6 +44,7 @@ type AuditEvent struct {
 	Summary       string            `json:"summary"`
 	Detail        map[string]string `json:"detail,omitempty"`
 	ClientIP      string            `json:"client_ip,omitempty"`
+	Actor         string            `json:"actor,omitempty"`
 }
 
 // AuditQueryFilter 审计查询过滤条件（非 wire 类型，仅 Store.Query 入参）。
