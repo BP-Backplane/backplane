@@ -1176,7 +1176,8 @@ export interface PerfAnalysisReport {
 // 完全一致；下游轨道只引用不修改。
 // ============================================================================
 
-export type AlertType = "node_offline" | "cpu_high" | "mem_high" | "temp_high" | "raid_degraded" | "kernel_alert" | "disk_io_saturation";
+export type AlertType = "node_offline" | "cpu_high" | "mem_high" | "temp_high" | "raid_degraded" | "kernel_alert" | "disk_io_saturation"
+  | "smart_bad_sector" | "disk_temp_high" | "kernel_mce" | "kernel_pcie_aer";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type AlertStatus = "firing" | "resolved" | "acked";
 
@@ -1206,7 +1207,7 @@ export interface AlertEvent {
   acked_at_unix?: number;
 }
 
-export type WebhookKind = "generic" | "feishu" | "dingtalk" | "slack";
+export type WebhookKind = "generic" | "feishu" | "dingtalk" | "slack" | "wecom" | "email";
 
 // 内部持久化形态（含 secret）：仅 Store/内部逻辑使用，HTTP 层严禁直接序列化
 export interface WebhookTarget {
@@ -1214,6 +1215,7 @@ export interface WebhookTarget {
   name: string;
   kind: WebhookKind;
   url: string;
+  email?: string;
   enabled: boolean;
   events?: string[];
   secret?: string;
@@ -1226,6 +1228,7 @@ export interface WebhookTargetView {
   name: string;
   kind: WebhookKind;
   url: string;
+  email?: string;
   enabled: boolean;
   events?: string[];
   has_secret: boolean;
@@ -1300,7 +1303,8 @@ export type AuditCategory =
   | "node_meta"
   | "tokens"
   | "net_probe"
-  | "runtime";
+  | "runtime"
+  | "operations";
 
 // 审计事件结果状态（Go: AuditStatus）
 export type AuditStatus = "success" | "failed";
@@ -1318,6 +1322,7 @@ export interface AuditEvent {
   summary: string;
   detail?: Record<string, string>;
   client_ip?: string;
+  actor?: string;
 }
 
 // 审计查询响应（Go: AuditListResponse）

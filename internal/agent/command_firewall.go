@@ -55,6 +55,12 @@ func init() {
 // 不读取任何用户参数，也不存在任何写操作路径。
 func handleNetFirewallStatus(_ context.Context, _ protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
 	engines, listen, route := collectFirewallStatusSnapshot()
+	if engines == nil {
+		engines = []protocol.FirewallEngine{}
+	}
+	if listen == nil {
+		listen = []protocol.PortBinding{}
+	}
 	status := protocol.NetFirewallStatus{
 		OS:              runtime.GOOS,
 		Engines:         engines,

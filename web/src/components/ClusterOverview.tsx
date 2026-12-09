@@ -17,9 +17,11 @@ import {
 import type { ClusterSummary, NodeRecord } from "../types/backplane";
 import { computeNodeHeatScore, formatBytes, formatThroughput, formatUptime, heatToColor } from "../utils/thermal";
 import { CustomSelect } from "./CustomSelect";
+import { useConsoleRole } from "./ConsoleAuth";
 import { NodeDeleteConfirmModal, NodeMetaEditModal } from "./overview/NodeModals";
 import { ResourceGauge } from "./overview/ResourceGauge";
 import { InventoryTable } from "./overview/InventoryTable";
+import { GroupInspectionModal } from "./overview/GroupInspectionModal";
 
 const UNGROUPED = "__ungrouped__";
 
@@ -33,6 +35,7 @@ interface ClusterOverviewProps {
 }
 
 export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDeleted }: ClusterOverviewProps) {
+  const role = useConsoleRole();
   const [summary, setSummary] = useState<ClusterSummary | null>(null);
   // == 分组 / 标签筛选状态（与现有状态筛选、搜索关键词 AND 协同）==
   const [groupFilter, setGroupFilter] = useState<string>(""); // "" 全部；__ungrouped__ 未分组；其余为具体分组名
@@ -40,6 +43,7 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
   // == 节点 meta 编辑 / 删除确认弹窗目标 ==
   const [metaEditNode, setMetaEditNode] = useState<NodeRecord | null>(null);
   const [deleteConfirmNode, setDeleteConfirmNode] = useState<NodeRecord | null>(null);
+  const [inspectionOpen, setInspectionOpen] = useState(false);
 
   const fetchSummary = useCallback(async () => {
     try {
@@ -265,6 +269,11 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
 
           {/* 分组 / 标签筛选栏 */}
           <div className="flex flex-wrap items-center gap-2">
+            {role !== "viewer" && allGroups.length > 0 && (
+              <button type="button" onClick={() => setInspectionOpen(true)} className="bp-btn rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-sky-500">
+                分组巡检
+              </button>
+            )}
             <CustomSelect
               value={groupFilter}
               onChange={(v: string) => setGroupFilter(v)}
@@ -595,8 +604,7 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
                     {node.host.cpu_model || node.host.os_pretty || node.host.os}
                   </span>
                   <span className="flex shrink-0 items-center gap-2">
-                    {/* meta 编辑入口：阻止冒泡，不触发节点选中 */}
-                    <button
+                    {role !== "viewer" && <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -607,9 +615,8 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
                     >
                       <Pencil className="h-3 w-3" />
                       <span>编辑</span>
-                    </button>
-                    {/* 仅离线节点可删除；在线节点隐藏删除按钮 */}
-                    {!isOnline && (
+                    </button>}
+                    {role === "admin" && !isOnline && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -637,6 +644,8 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
           })}
         </div>
       </div>
+
+      {inspectionOpen && <GroupInspectionModal groups={allGroups} initialGroup={groupFilter} onClose={() => setInspectionOpen(false)} />}
 
       {/* 节点 meta 编辑弹窗 */}
       {metaEditNode && (

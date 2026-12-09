@@ -14,18 +14,19 @@ import (
 )
 
 // TestStorePersistFailureRollback 红线：persist() 失败必须回滚内存，
-// 绝不允许「落盘失败但内存留存新数据」。通过只读目录制造 MkdirAll/CreateTemp 失败。
+// 绝不允许「落盘失败但内存留存新数据」。通过目录占位与文件路径阻断制造 uid 无关的确定性落盘失败。
 func TestStorePersistFailureRollback(t *testing.T) {
 	base := t.TempDir()
 	roDir := filepath.Join(base, "ro-data")
 	if err := os.MkdirAll(roDir, 0o750); err != nil {
 		t.Fatalf("mkdir ro-data: %v", err)
 	}
+	targetFile := filepath.Join(roDir, "webservices_targets.json")
 	st := newWebservicesTargetStore(roDir)
 
-	// 只读期间 upsert：应失败且内存不留新数据。
-	if err := os.Chmod(roDir, 0o500); err != nil {
-		t.Fatalf("chmod readonly: %v", err)
+	// 阶段 1：同名目录阻断 rename → 即使在 root 容器内也必然落盘失败，且内存不留新数据。
+	if err := os.MkdirAll(targetFile, 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
 	}
 	if _, err := st.upsert("n1", protocol.WebSvcTargetConfig{
 		Kind: protocol.WebSvcKindNginx, Name: "目标A", Password: "pw-a", Enabled: true,
@@ -40,18 +41,22 @@ func TestStorePersistFailureRollback(t *testing.T) {
 	}
 
 	// 恢复可写 → 成功新建目标B。
-	if err := os.Chmod(roDir, 0o750); err != nil {
-		t.Fatalf("chmod restore: %v", err)
+	if err := os.Remove(targetFile); err != nil {
+		t.Fatalf("remove blocker: %v", err)
 	}
 	cfgB, err := st.upsert("n1", protocol.WebSvcTargetConfig{Kind: protocol.WebSvcKindNginx, Name: "目标B"})
 	if err != nil {
 		t.Fatalf("upsert B after restore: %v", err)
 	}
 
-	// 只读期间 update B 与 insert C：均应失败且内存回滚到仅 B（名称原值）。
-	if err := os.Chmod(roDir, 0o500); err != nil {
-		t.Fatalf("chmod readonly: %v", err)
+	// 阶段 2：用普通文件作为父路径阻断 MkdirAll（ENOTDIR，uid 无关）→ update B 与 insert C 均应失败并回滚。
+	blockedParent := filepath.Join(base, "regular-blocker")
+	if err := os.WriteFile(blockedParent, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write regular blocker: %v", err)
 	}
+	origFilePath := st.filePath
+	st.filePath = filepath.Join(blockedParent, "webservices_targets.json")
+
 	if _, err := st.upsert("n1", protocol.WebSvcTargetConfig{
 		ID: cfgB.ID, Kind: protocol.WebSvcKindNginx, Name: "目标B-改",
 	}); err == nil {
@@ -64,24 +69,18 @@ func TestStorePersistFailureRollback(t *testing.T) {
 	}
 
 	// 恢复可写，断言内存未被污染：仅目标B 且名称未变。
-	if err := os.Chmod(roDir, 0o750); err != nil {
-		t.Fatalf("chmod restore: %v", err)
-	}
+	st.filePath = origFilePath
 	list := st.listByNode("n1")
 	if len(list) != 1 || list[0].ID != cfgB.ID || list[0].Name != "目标B" {
 		t.Fatalf("memory polluted after persist failure: %+v", list)
 	}
 
-	// 只读期间 delete：应失败且删除回滚（目标仍可见）。
-	if err := os.Chmod(roDir, 0o500); err != nil {
-		t.Fatalf("chmod readonly: %v", err)
-	}
+	// 阻断期间 delete：应失败且删除回滚（目标仍可见）。
+	st.filePath = filepath.Join(blockedParent, "webservices_targets.json")
 	if _, err := st.deleteTarget("n1", cfgB.ID); err == nil {
 		t.Fatal("expected delete error when persist fails")
 	}
-	if err := os.Chmod(roDir, 0o750); err != nil {
-		t.Fatalf("chmod restore: %v", err)
-	}
+	st.filePath = origFilePath
 	if !st.hasTarget("n1", cfgB.ID) {
 		t.Fatal("delete not rolled back: target disappeared from memory")
 	}
@@ -115,19 +114,21 @@ func TestStoreUpsertRollbackKeepsCredentials(t *testing.T) {
 		t.Fatalf("initial upsert: %v", err)
 	}
 
-	// 制造落盘失败：把持久化文件替换为不可覆盖的只读目录同名路径。
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("chmod readonly dir: %v", err)
+	// 制造落盘失败：把持久化文件替换为不可覆盖的同名目录（uid 无关，root 容器下也必然 rename 失败）。
+	targetPath := filepath.Join(dir, "webservices_targets.json")
+	if err := os.Remove(targetPath); err != nil {
+		t.Fatalf("remove persisted file: %v", err)
+	}
+	if err := os.MkdirAll(targetPath, 0o700); err != nil {
+		t.Fatalf("mkdir target blocker: %v", err)
 	}
 	if _, err := st.upsert("n1", protocol.WebSvcTargetConfig{
 		ID: cfg.ID, Kind: protocol.WebSvcKindMySQL, Name: "主库-改",
 	}); err == nil {
-		os.Chmod(dir, 0o750)
 		t.Fatal("expected persist failure when rename target path is a directory")
 	}
-	os.Chmod(dir, 0o750)
 
-	// 回滚后内存仍为旧数据（名称未变），且恢复可写后留空更新仍保留旧密码。
+	// 回滚后内存仍为旧数据（名称未变），且旧密码完好。
 	list := st.listByNode("n1")
 	if len(list) != 1 || list[0].Name != "主库" || list[0].Password != "pw-secret" {
 		t.Fatalf("rollback lost prior state: %+v", list)

@@ -59,7 +59,7 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 
 	category := strings.TrimSpace(q.Get("category"))
 	if category != "" && !auditValidCategory(AuditCategory(category)) {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("非法的审计分类 %q（合法值: service/sources/ai_endpoints/webservices/alerts/bmc_power/node_meta/tokens/net_probe）", category))
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("非法的审计分类 %q", category))
 		return
 	}
 	status := strings.TrimSpace(q.Get("status"))
@@ -174,6 +174,7 @@ func (s *Server) auditRecord(r *http.Request, category AuditCategory, action, no
 		Summary:       summary,
 		Detail:        SanitizeAuditDetail(detail),
 		ClientIP:      extractClientIP(r),
+		Actor:         requestConsoleUser(r).Username,
 	}
 	if nodeID != "" {
 		if rec, ok := s.store.GetNode(nodeID); ok {

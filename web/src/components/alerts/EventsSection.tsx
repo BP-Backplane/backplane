@@ -43,8 +43,8 @@ export function EventsSection({
   errorMsg: string | null;
   ackPendingIds: Set<string>;
   onRefresh: () => void;
-  onAck: (e: AlertEvent) => void;
-  onAckAll: () => void;
+  onAck?: (e: AlertEvent) => void;
+  onAckAll?: () => void;
   firingTotal: number;
 }) {
   return (
@@ -97,7 +97,7 @@ export function EventsSection({
               className="w-52 rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
             />
           </div>
-          <button
+          {onAckAll && <button
             type="button"
             disabled={firingTotal === 0}
             onClick={onAckAll}
@@ -106,7 +106,7 @@ export function EventsSection({
           >
             <Check className="h-3.5 w-3.5" />
             <span>一键确认全部 ({firingTotal})</span>
-          </button>
+          </button>}
           <button
             type="button"
             disabled={loading}
@@ -143,7 +143,7 @@ export function EventsSection({
               key={ev.id}
               event={ev}
               ackPending={ackPendingIds.has(ev.id)}
-              onAck={() => onAck(ev)}
+              onAck={onAck ? () => onAck(ev) : undefined}
             />
           ))}
         </div>
@@ -159,7 +159,7 @@ function AlertEventRow({
 }: {
   event: AlertEvent;
   ackPending: boolean;
-  onAck: () => void;
+  onAck?: () => void;
 }) {
   return (
     <div
@@ -213,7 +213,7 @@ function AlertEventRow({
         </div>
       </div>
 
-      {event.status === "firing" && (
+      {onAck && event.status === "firing" && (
         <button
           type="button"
           disabled={ackPending}

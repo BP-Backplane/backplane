@@ -73,7 +73,7 @@ func newAlertStore(dataDir string) (*AlertStore, error) {
 	return st, nil
 }
 
-// alertDefaultRules 返回 7 条内置默认规则（覆盖全部 7 个 AlertType）。
+// alertDefaultRules 返回内置规则。新增硬件规则由运维按需启用。
 // 阈值/时长为保守默认值，用户可在规则管理页修改。
 func alertDefaultRules() []AlertRule {
 	return []AlertRule{
@@ -84,11 +84,15 @@ func alertDefaultRules() []AlertRule {
 		{ID: "ar_raid_degraded", Name: "RAID 降级", Enabled: true, Type: AlertTypeRAIDDegraded, Severity: SeverityCritical, DurationSec: 0},
 		{ID: "ar_kernel_alert", Name: "内核异常日志", Enabled: true, Type: AlertTypeKernelAlert, Severity: SeverityCritical, DurationSec: 0},
 		{ID: "ar_disk_io_saturation", Name: "磁盘 IO 饱和", Enabled: true, Type: AlertTypeDiskIOSaturation, Severity: SeverityWarning, Threshold: 95, DurationSec: 180},
+		{ID: "ar_smart_bad_sector", Name: "S.M.A.R.T. 坏道或介质错误", Type: AlertTypeSMARTBadSector, Severity: SeverityCritical, Threshold: 1},
+		{ID: "ar_disk_temp_high", Name: "物理硬盘过温", Type: AlertTypeDiskTempHigh, Severity: SeverityWarning, Threshold: 60},
+		{ID: "ar_kernel_mce", Name: "CPU Machine Check 异常", Type: AlertTypeKernelMCE, Severity: SeverityCritical},
+		{ID: "ar_kernel_pcie_aer", Name: "PCIe AER 错误", Type: AlertTypeKernelPCIEAER, Severity: SeverityWarning},
 	}
 }
 
 // loadRules 加载规则文件；文件不存在/为空时种入默认规则并落盘（幂等初始化）。
-// 文件已存在时无论用户如何修改都不覆盖；解析失败仅告警不阻断启动。
+// 已有规则保留用户设置，仅追加缺失的新硬件规则。
 func (st *AlertStore) loadRules() error {
 	raw, err := os.ReadFile(st.rulesPath)
 	if err == nil && len(raw) > 0 {
@@ -98,6 +102,18 @@ func (st *AlertStore) loadRules() error {
 			return nil
 		}
 		st.rules = saved
+		ids := make(map[string]bool, len(saved))
+		for _, rule := range saved {
+			ids[rule.ID] = true
+		}
+		for _, rule := range alertDefaultRules() {
+			if isHardwareAlertRule(rule.Type) && !ids[rule.ID] {
+				st.rules = append(st.rules, rule)
+			}
+		}
+		if len(st.rules) != len(saved) {
+			return st.persistRulesLocked()
+		}
 		return nil
 	}
 	if err != nil && !os.IsNotExist(err) {
@@ -214,7 +230,7 @@ func alertValidateSeverity(sev string) error {
 }
 
 // UpsertRule 新增或更新一条规则：
-//   - 校验必填：Name 非空、Type 必须为 7 个合法 AlertType 之一、Severity 必须为 info|warning|critical；
+//   - 校验必填：Name 非空、Type 必须为支持的 AlertType、Severity 必须为 info|warning|critical；
 //   - ID 为空时自动生成（ar_ 前缀 + 随机后缀）；
 //   - ID 命中已有规则时整条替换（含 Enabled/Threshold 等全部字段）。
 //
@@ -225,7 +241,8 @@ func (st *AlertStore) UpsertRule(rule AlertRule) (AlertRule, error) {
 	}
 	switch rule.Type {
 	case AlertTypeNodeOffline, AlertTypeCPUHigh, AlertTypeMemHigh, AlertTypeTempHigh,
-		AlertTypeRAIDDegraded, AlertTypeKernelAlert, AlertTypeDiskIOSaturation:
+		AlertTypeRAIDDegraded, AlertTypeKernelAlert, AlertTypeDiskIOSaturation,
+		AlertTypeSMARTBadSector, AlertTypeDiskTempHigh, AlertTypeKernelMCE, AlertTypeKernelPCIEAER:
 	default:
 		return AlertRule{}, fmt.Errorf("非法的告警类型 %q", rule.Type)
 	}
@@ -631,6 +648,7 @@ func alertWebhookToView(t WebhookTarget) WebhookTargetView {
 		Name:             t.Name,
 		Kind:             t.Kind,
 		URL:              t.URL,
+		Email:            t.Email,
 		Enabled:          t.Enabled,
 		Events:           cloneStringSlice(t.Events),
 		HasSecret:        t.Secret != "",
@@ -668,22 +686,28 @@ func cloneStringSlice(s []string) []string {
 }
 
 // UpsertWebhook 新增或更新 Webhook 配置，返回脱敏视图：
-//   - 校验：Kind 必须为 generic/feishu/dingtalk/slack 之一、Name 非空、URL 非空且为 http/https；
+//   - 校验：Name 非空，按渠道类型校验 URL 或收件地址；
 //   - ID 为空时自动生成（wh_ 前缀 + 随机后缀）；
 //   - 更新已有记录时 Secret/SigningSecret 为空串则保留原密文（留空不覆盖，防误清凭据）。
 //
 // 持久化失败时回滚内存到变更前状态。
 func (st *AlertStore) UpsertWebhook(target WebhookTarget) (WebhookTargetView, error) {
 	switch target.Kind {
-	case WebhookKindGeneric, WebhookKindFeishu, WebhookKindDingtalk, WebhookKindSlack:
+	case WebhookKindGeneric, WebhookKindFeishu, WebhookKindDingtalk, WebhookKindSlack, WebhookKindWeCom:
+		if !alertURLIsHTTP(target.URL) {
+			return WebhookTargetView{}, fmt.Errorf("Webhook URL 必须为 http/https 地址")
+		}
+		target.Email = ""
+	case WebhookKindEmail:
+		if !validAlertMailbox(target.Email) {
+			return WebhookTargetView{}, fmt.Errorf("请输入一个有效的收件邮箱地址")
+		}
+		target.URL, target.Secret, target.SigningSecret = "", "", ""
 	default:
 		return WebhookTargetView{}, fmt.Errorf("非法的 Webhook 类型 %q", target.Kind)
 	}
 	if target.Name == "" {
 		return WebhookTargetView{}, fmt.Errorf("Webhook 名称不能为空")
-	}
-	if target.URL == "" || !alertURLIsHTTP(target.URL) {
-		return WebhookTargetView{}, fmt.Errorf("Webhook URL 必须为 http/https 地址（收到 %q）", target.URL)
 	}
 
 	st.mu.Lock()
@@ -716,10 +740,10 @@ func (st *AlertStore) UpsertWebhook(target WebhookTarget) (WebhookTargetView, er
 		} else {
 			// 留空不覆盖：Secret/SigningSecret 为空串时保留已存密文。
 			prev := st.webhooks[idx]
-			if target.Secret == "" {
+			if target.Kind != WebhookKindEmail && target.Secret == "" {
 				target.Secret = prev.Secret
 			}
-			if target.SigningSecret == "" {
+			if target.Kind != WebhookKindEmail && target.SigningSecret == "" {
 				target.SigningSecret = prev.SigningSecret
 			}
 			st.webhooks[idx] = target
