@@ -298,6 +298,7 @@ type InterfaceThroughput struct {
 // HeartbeatPayload is emitted periodically by an agent over the control stream.
 type HeartbeatPayload struct {
 	NodeID            string                `json:"node_id"`
+	AgentVersion      string                `json:"agent_version,omitempty"`
 	TimestampUnix     int64                 `json:"timestamp_unix"`
 	UptimeSec         uint64                `json:"uptime_sec"`
 	MemUsedBytes      uint64                `json:"mem_used_bytes"`

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
@@ -133,10 +134,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		Status:   AuditStatusSuccess,
 		Summary:  fmt.Sprintf("更新系统配置（心跳 %ds / 拓扑 %ds / DB %s）", saved.Intervals.HeartbeatIntervalSec, saved.Intervals.TopologyIntervalSec, saved.Database.Driver),
 		Detail: map[string]string{
-			"channel":    saved.Updates.Channel,
-			"db_driver":  saved.Database.Driver,
-			"broadcast":  fmt.Sprintf("%v", body.Broadcast),
-			"migrated":   fmt.Sprintf("%v", migration != nil),
+			"channel":   saved.Updates.Channel,
+			"db_driver": saved.Database.Driver,
+			"broadcast": fmt.Sprintf("%v", body.Broadcast),
+			"migrated":  fmt.Sprintf("%v", migration != nil),
 		},
 	})
 
@@ -233,14 +234,35 @@ func (s *Server) handleBatchUpdateAgents(w http.ResponseWriter, r *http.Request)
 		NodeIDs       []string `json:"node_ids"`
 		TargetVersion string   `json:"target_version"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "无效的批量更新请求: "+err.Error())
+		return
+	}
+	seen := make(map[string]struct{}, len(body.NodeIDs))
+	selected := make([]string, 0, len(body.NodeIDs))
+	for _, nodeID := range body.NodeIDs {
+		nodeID = strings.TrimSpace(nodeID)
+		if nodeID == "" {
+			continue
+		}
+		if _, ok := seen[nodeID]; ok {
+			continue
+		}
+		seen[nodeID] = struct{}{}
+		selected = append(selected, nodeID)
+	}
+	if len(selected) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请至少选择一台 Agent；不会因目标为空而升级整个集群")
+		return
+	}
+	if len(selected) > 512 {
+		writeJSONError(w, http.StatusBadRequest, "单次最多可选择 512 台 Agent")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 
-	outcomes := s.BatchUpdateAgents(ctx, body.NodeIDs, body.TargetVersion)
+	outcomes := s.BatchUpdateAgents(ctx, selected, body.TargetVersion)
 	okCount := 0
 	for _, o := range outcomes {
 		if o.OK {
