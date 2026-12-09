@@ -33,7 +33,7 @@ func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink,
 		out, err := runCmdWithTimeout(
 			8*time.Second,
 			"nvidia-smi",
-			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total",
+			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,driver_version",
 			"--format=csv,noheader,nounits",
 		)
 		if err == nil {
@@ -181,7 +181,12 @@ func ParseNvidiaSMIQuery(output string) []protocol.GPUDynamicMetric {
 		if err != nil {
 			continue
 		}
+		var driverVersion string
+		if len(cols) > 13 {
+			driverVersion = cleanNA(cols[13])
+		}
 		out = append(out, protocol.GPUDynamicMetric{
+			DriverVersion:  driverVersion,
 			Index:          idx,
 			BDF:            graph.NormalizeBDF(cols[1]),
 			Name:           cols[2],

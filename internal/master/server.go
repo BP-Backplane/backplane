@@ -89,8 +89,9 @@ type Server struct {
 	// 由 perfMu 保护读写。
 	perfCacheTTL time.Duration
 
-	settingsMu    sync.RWMutex
-	settingsStore *SettingsStore
+	settingsMu        sync.RWMutex
+	settingsStore     *SettingsStore
+	versionBaselineMu sync.Mutex
 }
 
 // BmcCredential stores Redfish/BMC access credentials on Master.
@@ -235,6 +236,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/topology", s.handleGetNodeTopology)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
+	s.mux.HandleFunc("GET /api/v1/versions/inventory", s.handleVersionInventory)
+	s.mux.HandleFunc("PUT /api/v1/versions/baseline", s.handleSetVersionBaseline)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/ai", s.handleNodeAI)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.handleNodeTerminalWS)
