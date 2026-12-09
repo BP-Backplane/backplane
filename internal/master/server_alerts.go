@@ -315,9 +315,10 @@ func (s *Server) handleUpsertAlertWebhook(w http.ResponseWriter, r *http.Request
 	}
 	target.Name = strings.TrimSpace(target.Name)
 	target.URL = strings.TrimSpace(target.URL)
+	target.Email = strings.TrimSpace(target.Email)
 	target.Kind = strings.TrimSpace(target.Kind)
 
-	if target.URL != "" && s.webhookDisp != nil {
+	if target.Kind != WebhookKindEmail && target.URL != "" && s.webhookDisp != nil {
 		if _, _, err := s.webhookDisp.webhookTargetAllowed(target.URL); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -438,7 +439,7 @@ func (s *Server) handleTestAlertWebhook(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	// 到达对端：HTTP 200，ok 反映 2xx，非 2xx 附错误信息供前端提示。
-	ok2xx := code >= 200 && code < 300
+	ok2xx := err == nil && code >= 200 && code < 300
 	if errMsg == "" && !ok2xx {
 		errMsg = fmt.Sprintf("Webhook 目标返回非 2xx 状态码: %d", code)
 	}

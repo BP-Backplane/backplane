@@ -40,7 +40,7 @@ type TabId = "events" | "rules" | "webhooks";
 const TABS: Array<{ id: TabId; label: string; icon: typeof Bell }> = [
   { id: "events", label: "实时与历史告警", icon: BellRing },
   { id: "rules", label: "告警规则", icon: ScrollText },
-  { id: "webhooks", label: "Webhook 通知渠道", icon: Webhook },
+  { id: "webhooks", label: "通知渠道", icon: Webhook },
 ];
 
 export interface AlertsCenterViewProps {
@@ -313,9 +313,10 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
       const status = typeof json.status_code === "number" ? json.status_code : -1;
       const ms = typeof json.elapsed_ms === "number" ? Math.round(json.elapsed_ms) : -1;
       if (json.ok && status >= 200 && status < 300) {
-        toast.success(`测试发送成功：目标 HTTP ${status}，耗时 ${ms}ms`);
+        const result = wh.kind === "email" ? "SMTP 中继已接收" : `目标 HTTP ${status}`;
+        toast.success(`测试发送成功：${result}，耗时 ${ms}ms`);
       } else {
-        toast.warning(`测试发送完成但目标返回 HTTP ${status}，耗时 ${ms}ms`);
+        toast.warning(json.error || `目标返回 HTTP ${status}，耗时 ${ms}ms`);
       }
     } catch (err) {
       toast.error(`测试请求异常: ${String(err)}`);
@@ -453,7 +454,7 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
         <WebhookEditModal
           existing={editingWebhook === "new" ? null : editingWebhook}
           onClose={() => setEditingWebhook(null)}
-          onSave={(body, close) => void handleSaveWebhook(body, close)}
+          onSave={handleSaveWebhook}
         />
       )}
     </div>

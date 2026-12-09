@@ -23,8 +23,8 @@ func TestDefaultRulesSeeded(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := st.ListRules()
-	if len(rules) != 7 {
-		t.Fatalf("默认规则数量 = %d, 期望 7", len(rules))
+	if len(rules) != 11 {
+		t.Fatalf("默认规则数量 = %d, 期望 11", len(rules))
 	}
 	seen := map[string]bool{}
 	for _, r := range rules {
@@ -36,6 +36,7 @@ func TestDefaultRulesSeeded(t *testing.T) {
 	for _, typ := range []string{
 		AlertTypeNodeOffline, AlertTypeCPUHigh, AlertTypeMemHigh, AlertTypeTempHigh,
 		AlertTypeRAIDDegraded, AlertTypeKernelAlert, AlertTypeDiskIOSaturation,
+		AlertTypeSMARTBadSector, AlertTypeDiskTempHigh, AlertTypeKernelMCE, AlertTypeKernelPCIEAER,
 	} {
 		if !seen[typ] {
 			t.Fatalf("默认规则未覆盖 AlertType %s", typ)
@@ -51,8 +52,8 @@ func TestDefaultRulesSeeded(t *testing.T) {
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if len(saved) != 7 {
-		t.Fatalf("持久化规则数量 = %d, 期望 7", len(saved))
+	if len(saved) != 11 {
+		t.Fatalf("持久化规则数量 = %d, 期望 11", len(saved))
 	}
 }
 
@@ -73,8 +74,8 @@ func TestDefaultRulesIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := st2.ListRules()
-	if len(rules) != 7 {
-		t.Fatalf("重复初始化后规则数量 = %d, 期望 7（幂等失败）", len(rules))
+	if len(rules) != 11 {
+		t.Fatalf("重复初始化后规则数量 = %d, 期望 11（幂等失败）", len(rules))
 	}
 	got, ok := st2.GetRule(modified.ID)
 	if !ok || got.Name != "用户自定义名称" {
@@ -88,7 +89,7 @@ func TestPureMemoryMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.ListRules()) != 7 {
+	if len(st.ListRules()) != 11 {
 		t.Fatal("纯内存模式也应有默认规则")
 	}
 	if _, isNew, err := st.TriggerEvent(st.ListRules()[0], "n1", "h1", "标题", "详情", 100); err != nil || !isNew {
@@ -153,7 +154,7 @@ func TestUpsertRuleValidation(t *testing.T) {
 		}
 	}
 	// 校验失败不得污染存储。
-	if n := len(st.ListRules()); n != 7 {
+	if n := len(st.ListRules()); n != 11 {
 		t.Fatalf("校验失败污染了规则存储: %d", n)
 	}
 	// 自动生成 ID。
@@ -177,8 +178,8 @@ func TestUpsertRuleValidation(t *testing.T) {
 	if got2.ID != got.ID || got2.Name != "改名" {
 		t.Fatalf("整条替换失败: %+v", got2)
 	}
-	if n := len(st.ListRules()); n != 8 {
-		t.Fatalf("替换后规则数量 = %d, 期望 8", n)
+	if n := len(st.ListRules()); n != 12 {
+		t.Fatalf("替换后规则数量 = %d, 期望 12", n)
 	}
 }
 

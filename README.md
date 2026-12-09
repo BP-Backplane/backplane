@@ -37,16 +37,18 @@
 5. 🌐 **全网拓扑与未纳管发现**：融合 LLDP、ARP 邻接表与 CIDR 路由探测自动绘制二/三层网络拓扑，识别交换机、路由器与局域网未纳管主机并支持一键引导接入。
 6. 🖥️ **BMC / IPMI 带外管理**：自动发现本机 BMC IP / MAC，集中托管带外凭据，支持远程开机、关机、硬重启、定位灯与状态查询。
 7. ⚙️ **服务管理、进程监控与内核日志**：支持 `systemd` 服务启停/重启/重载（带核心服务防误停保护）、Unit 配置可视化编辑、进程 CPU / 内存 / 磁盘 IO / 网络速率排序，以及 `dmesg` 硬件异常告警高亮。
-8. 📦 **APT 软件源管理**：自动解析传统 `sources.list` 与 DEB822 `.sources` 配置，支持一键预览切换主流镜像源、在线编辑与 `apt-get update`（失败支持自动回滚）。
+8. 📦 **多发行版软件源管理**：支持 APT（传统 `sources.list` 与 DEB822 `.sources`）、DNF / YUM、Pacman、APK 和 Zypper，提供镜像切换预览、配置编辑、软件源刷新与回滚。
 9. 🌐 **Web/中间件服务监控**：自动识别 Nginx / Apache / PHP-FPM / MySQL / Tomcat 等常见 Web 与中间件服务的进程、端口与存活状态，健康度集中可视化。
 10. 🔬 **综合性能瓶颈诊断**：深入 CPU 每核 8 维时间片热力图、软中断（/proc/softirqs）与 PSI 压力分析，内置规则诊断引擎输出 CPU / 磁盘 IO / 内存 / 网络 / Web 服务分类分级瓶颈结论。
 11. 🚨 **磁盘 IO 吃满告警**：基于 %util / await / 队列深度阈值实时判定块设备饱和等级，在主机视图中展示醒目告警条并一键跳转性能分析页定位归因。
-12. 📢 **统一告警中心与 Webhook 推送**：S.M.A.R.T. 坏道/过温、RAID 降级、节点失联等硬件告警集中评估分级，支持 Webhook / 飞书 / 钉钉 / 企业微信多渠道通知与告警关闭审计。
+12. 📢 **统一告警中心与 Webhook 推送**：集中评估温度过高、RAID 降级、节点失联和内核异常等告警，可按需启用 S.M.A.R.T. 坏道、物理盘过温、MCE 和 PCIe AER 专项规则。支持通用 Webhook、飞书、钉钉、Slack、企业微信和邮件通知。
 13. 🗂️ **节点分组与删除**：集群节点自定义分组、批量操作与节点删除（级联清理告警/审计/目标配置等关联数据）。
 14. 📝 **操作审计日志**：凭据更新、BMC 电源、AI 端点、Web 目标配置等高危写路径全程落审计入盘，Web 端可检索回溯。
 15. 🧰 **网络与防火墙只读诊断**：节点网络与防火墙规则只读采集与分级诊断结论展示，绝不回显任何敏感信息。
 16. 🌍 **全集群 Web 服务总览**：`GET /api/v1/webservices/overview` 一次聚合全集群 Web/中间件服务健康度与 QPS/连接数汇总（短 TTL 缓存 + 单飞防重入，凭据永不出 Master）。
 17. 📦 **容器与 VM 运行时管控**：节点 Docker/Podman 容器与 QEMU/KVM 虚拟机的引擎状态、实例列表查看与启停/重启控制及日志抽屉。
+18. 💻 **浏览器终端**：通过 Yamux 反向隧道访问节点主机及支持的 LXC、Docker 和 Podman 容器，无需开放 SSH 端口。
+19. 📈 **节点指标历史**：支持回看最近 24 小时的 CPU、内存、网络与磁盘指标，按分钟聚合的数据可持久化。
 
 ### 系统架构
 
@@ -83,6 +85,8 @@
 ---
 
 ## 快速开始
+
+仓库的 Gitea 工作流配置了 `main` 分支的滚动 `latest` 和 `v*` 标签的版本发布，构建多平台二进制文件并附带 SHA-256 校验文件。
 
 ### 环境要求
 
@@ -255,17 +259,21 @@ cd web && pnpm install && pnpm dev
 go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
 ```
 
+### 邮件告警配置
+
+在 Master 进程环境中设置 `BACKPLANE_SMTP_RELAY`（例如 `smtp://smtp.example.com:587` 或 `smtps://smtp.example.com:465`）与 `BACKPLANE_SMTP_FROM`。中继需要认证时设置 `BACKPLANE_SMTP_USERNAME` 和 `BACKPLANE_SMTP_PASSWORD`。重启 Master 后在告警中心添加邮件渠道、填写收件地址并发送测试消息。
+
 ---
 
 ## 路线图
 
-- [ ] **告警中心与通知推送**：围绕 S.M.A.R.T. 坏道/过温、RAID 降级、节点失联、内核硬件错误（MCE / PCIe AER）提供 Webhook、飞书、钉钉、企业微信与邮件告警。
-- [ ] **WebSSH 终端与批量运维**：复用 Yamux 反向隧道在浏览器内直连节点终端（无需暴露 SSH 端口），支持分组批量执行巡检命令。
-- [ ] **多用户认证与 RBAC 审计**：登录鉴权、只读 / 运维 / 管理员角色隔离与高危操作审计日志。
-- [ ] **长周期时序监控与 Prometheus 集成**：节点指标长期持久化回溯，并暴露标准 `/metrics` 接口对接 Prometheus / Grafana。
-- [ ] **多发行版包源与固件基线**：扩展 `dnf / yum`（RHEL / Rocky / openEuler）软件源管理，以及 BIOS / BMC / GPU 驱动版本一致性核查。
+- [x] **补充硬件告警规则与通知渠道**：支持 S.M.A.R.T. 坏道、硬盘过温、MCE / PCIe AER 专项规则，以及企业微信与邮件通知。
+- [ ] **分组批量运维**：按节点分组批量执行巡检命令。
+- [ ] **多用户认证与 RBAC**：增加控制台登录鉴权，隔离只读、运维和管理员权限，并在操作审计中记录操作者账号。
+- [ ] **长期指标保留与 Prometheus 集成**：将节点指标保留期扩展到 24 小时以上，并暴露标准 `/metrics` 接口供 Prometheus 采集、Grafana 展示。
+- [ ] **固件与驱动版本基线**：核查 BIOS、BMC 和 GPU 驱动版本的一致性。
 - [ ] **Agent 控制台一键热升级**：在 Web 端向单台或全集群下发新版 `bp-agent`，自动校验 SHA-256 并平滑重启。
-- [ ] **容器化与官方 Release 制品**：提供多架构 `Dockerfile`、`docker-compose.yml` 与自动化构建发布。
+- [ ] **容器化部署**：提供支持多架构的 `Dockerfile` 和 `docker-compose.yml`。
 
 ---
 

@@ -93,7 +93,7 @@ func TestAlertRulesGetDefaultAndPutMergeSemantics(t *testing.T) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		t.Fatalf("decode rules: %v", err)
 	}
-	if len(list.Rules) != 7 {
+	if len(list.Rules) != 11 {
 		t.Fatalf("expected 7 default rules, got %d", len(list.Rules))
 	}
 
