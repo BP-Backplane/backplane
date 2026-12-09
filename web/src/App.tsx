@@ -3,6 +3,7 @@ import { Activity, Menu } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import { BackplaneMark } from "./components/BackplaneLogo";
 import { AlertsCenterView } from "./components/AlertsCenterView";
+import { AuditLogView } from "./components/AuditLogView";
 import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
@@ -40,6 +41,7 @@ export function App() {
     const p = window.location.pathname;
     if (p === "/bmc") return "bmc";
     if (p === "/alerts") return "alerts";
+    if (p === "/audit") return "audit";
     if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
       return "topology";
     }
@@ -74,6 +76,8 @@ export function App() {
       url.pathname = "/topology";
     } else if (view === "alerts") {
       url.pathname = "/alerts";
+    } else if (view === "audit") {
+      url.pathname = "/audit";
     } else {
       url.pathname = "/";
     }
@@ -108,6 +112,8 @@ export function App() {
         setRouteView("bmc");
       } else if (p === "/alerts") {
         setRouteView("alerts");
+      } else if (p === "/audit") {
+        setRouteView("audit");
       } else if (p === "/topology" || p === "/network" || new URLSearchParams(window.location.search).get("view") === "topology") {
         setRouteView("topology");
       } else {
@@ -445,6 +451,8 @@ export function App() {
                   refreshSignal={alertRefreshSignal}
                   onFiringCountChange={setFiringAlertCount}
                 />
+              ) : routeView === "audit" ? (
+                <AuditLogView nodes={nodes} />
               ) : routeView === "topology" ? (
                 <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
               ) : (
