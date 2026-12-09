@@ -174,7 +174,6 @@ func auditDo(t *testing.T, ts *httptest.Server, method, path string, body any, h
 	return res, raw
 }
 
-// auditListEvents 拉取全部审计事件（limit=500 上限，测试数据量远小于此）。
 // hookHost 提取 httptest 服务 URL 的 host:port（供内嵌 userinfo 的 webhook URL 拼用，
 // 保留回环地址语义以命中 allowPrivateForTest 放行）。
 func hookHost(tsURL string) string {
@@ -185,6 +184,7 @@ func hookHost(tsURL string) string {
 	return u.Host
 }
 
+// auditListEvents 拉取全部审计事件（limit=500 上限，测试数据量远小于此）。
 func auditListEvents(t *testing.T, ts *httptest.Server, query string) AuditListResponse {
 	t.Helper()
 	resp, raw := auditDo(t, ts, "GET", "/api/v1/audit?"+query, nil, nil)
