@@ -48,6 +48,7 @@ export function ProcessListPanel({
   return (
     <div className="space-y-4">
       <MultiLineChart
+        showWeek
         title="整机 CPU 与内存使用率趋势"
         subtitle="近 24 小时历史 · 支持时间段切换与滚轮缩放"
         series={[

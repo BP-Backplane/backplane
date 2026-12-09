@@ -41,6 +41,7 @@ type Config struct {
 	WebServicesStore  *webservicesTargetStore
 	AlertSMTP         AlertSMTPConfig
 	ConsoleAuth       *ConsoleAuth
+	MetricsToken      string
 }
 
 // CommandExecutor 抽象 Master 通过在线节点 Agent 下发指令的能力，便于批量探测注入假实现做单测。
@@ -225,6 +226,7 @@ func (s *Server) registerRoutes() {
 		s.registerConsoleAuthRoutes()
 	}
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /metrics", s.handlePrometheusMetrics)
 	s.mux.HandleFunc("GET /api/v1/cluster/summary", s.handleClusterSummary)
 	s.mux.HandleFunc("POST /api/v1/enroll", s.handleEnroll)
 	s.mux.HandleFunc("GET /api/v1/agent/connect", s.handleAgentConnect)

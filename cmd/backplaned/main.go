@@ -85,6 +85,7 @@ func main() {
 		AuditStore:        auditSt,
 		WebServicesStore:  wsSt,
 		ConsoleAuth:       consoleAuth,
+		MetricsToken:      os.Getenv("BACKPLANE_METRICS_TOKEN"),
 		AlertSMTP: master.AlertSMTPConfig{
 			Relay:    os.Getenv("BACKPLANE_SMTP_RELAY"),
 			From:     os.Getenv("BACKPLANE_SMTP_FROM"),
