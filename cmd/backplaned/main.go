@@ -47,6 +47,12 @@ func main() {
 		HeartbeatInterval: *hbInterval,
 		HeartbeatTimeout:  *hbTimeout,
 		WebFS:             web.DistFS(),
+		AlertSMTP: master.AlertSMTPConfig{
+			Relay:    os.Getenv("BACKPLANE_SMTP_RELAY"),
+			From:     os.Getenv("BACKPLANE_SMTP_FROM"),
+			Username: os.Getenv("BACKPLANE_SMTP_USERNAME"),
+			Password: os.Getenv("BACKPLANE_SMTP_PASSWORD"),
+		},
 	}, store, hub, logger, events)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

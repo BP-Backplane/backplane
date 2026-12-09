@@ -32,6 +32,7 @@ type Config struct {
 	InitialToken      string
 	ReusableToken     bool
 	WebFS             fs.FS
+	AlertSMTP         AlertSMTPConfig
 }
 
 // CommandExecutor 抽象 Master 通过在线节点 Agent 下发指令的能力，便于批量探测注入假实现做单测。
@@ -138,7 +139,9 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 	}
 	s.alertStore = alerts
 	s.webhookDisp = newWebhookDispatcher(alerts)
+	s.webhookDisp.smtp = s.cfg.AlertSMTP
 	s.alertEval = newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events)
+	s.alertEval.hardwareExecutor = func() CommandExecutor { return s.executor }
 }
 
 // initAuditStore 初始化审计存储。初始化失败不阻断 Master 启动：auditStore 保持 nil，

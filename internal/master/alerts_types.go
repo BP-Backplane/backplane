@@ -12,6 +12,10 @@ const (
 	AlertTypeRAIDDegraded     = "raid_degraded"
 	AlertTypeKernelAlert      = "kernel_alert"
 	AlertTypeDiskIOSaturation = "disk_io_saturation"
+	AlertTypeSMARTBadSector   = "smart_bad_sector"
+	AlertTypeDiskTempHigh     = "disk_temp_high"
+	AlertTypeKernelMCE        = "kernel_mce"
+	AlertTypeKernelPCIEAER    = "kernel_pcie_aer"
 )
 
 // Alert severity constants.
@@ -34,6 +38,8 @@ const (
 	WebhookKindFeishu   = "feishu"
 	WebhookKindDingtalk = "dingtalk"
 	WebhookKindSlack    = "slack"
+	WebhookKindWeCom    = "wecom"
+	WebhookKindEmail    = "email"
 )
 
 // ErrNodeOnlineDeleteForbidden rejects node deletion while the node is still online.
@@ -82,6 +88,7 @@ type WebhookTarget struct {
 	Name          string   `json:"name"`
 	Kind          string   `json:"kind"`
 	URL           string   `json:"url"`
+	Email         string   `json:"email,omitempty"`
 	Enabled       bool     `json:"enabled"`
 	Events        []string `json:"events"`
 	Secret        string   `json:"secret,omitempty"`
@@ -94,6 +101,7 @@ type WebhookTargetView struct {
 	Name             string   `json:"name"`
 	Kind             string   `json:"kind"`
 	URL              string   `json:"url"`
+	Email            string   `json:"email,omitempty"`
 	Enabled          bool     `json:"enabled"`
 	Events           []string `json:"events"`
 	HasSecret        bool     `json:"has_secret"`

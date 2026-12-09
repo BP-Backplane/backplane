@@ -118,6 +118,10 @@ const ALERT_TYPE_LABELS: Record<AlertType, string> = {
   raid_degraded: "RAID 降级",
   kernel_alert: "内核异常",
   disk_io_saturation: "磁盘 IO 饱和",
+  smart_bad_sector: "S.M.A.R.T. 坏道或介质错误",
+  disk_temp_high: "物理硬盘过温",
+  kernel_mce: "CPU Machine Check 异常",
+  kernel_pcie_aer: "PCIe AER 错误",
 };
 
 const WEBHOOK_KIND_LABELS: Record<WebhookKind, string> = {
@@ -125,6 +129,8 @@ const WEBHOOK_KIND_LABELS: Record<WebhookKind, string> = {
   feishu: "飞书",
   dingtalk: "钉钉",
   slack: "Slack",
+  wecom: "企业微信",
+  email: "邮件",
 };
 
 export const ALERT_TYPES: AlertType[] = [
@@ -135,9 +141,13 @@ export const ALERT_TYPES: AlertType[] = [
   "raid_degraded",
   "kernel_alert",
   "disk_io_saturation",
+  "smart_bad_sector",
+  "disk_temp_high",
+  "kernel_mce",
+  "kernel_pcie_aer",
 ];
 
-export const WEBHOOK_KINDS: WebhookKind[] = ["generic", "feishu", "dingtalk", "slack"];
+export const WEBHOOK_KINDS: WebhookKind[] = ["generic", "feishu", "dingtalk", "slack", "wecom", "email"];
 
 /** severity 中文标签；非法值原样返回以便排查。 */
 export function severityLabel(severity: AlertSeverity | string): string {
@@ -267,6 +277,7 @@ export interface WebhookDraftInput {
   name: string;
   kind: WebhookKind;
   url: string;
+  email?: string;
   enabled: boolean;
   events: string[];
   secret: string;
@@ -305,7 +316,11 @@ export function buildWebhookBody(input: WebhookDraftInput): WebhookBodyResult {
   if (!name) return { ok: false, error: "名称不能为空" };
 
   const url = input.url.trim();
-  if (!isValidWebhookUrl(url)) {
+  const email = input.email?.trim() ?? "";
+  if (input.kind === "email" && !/^[^\s@]+@[^\s@]+$/.test(email)) {
+    return { ok: false, error: "请输入有效的收件邮箱地址" };
+  }
+  if (input.kind !== "email" && !isValidWebhookUrl(url)) {
     return { ok: false, error: `URL 须为可解析的 http/https 地址：${input.url || "(空)"}` };
   }
   if (!WEBHOOK_KINDS.includes(input.kind)) {
@@ -317,15 +332,15 @@ export function buildWebhookBody(input: WebhookDraftInput): WebhookBodyResult {
   const body: Record<string, unknown> = {
     name,
     kind: input.kind,
-    url,
+    ...(input.kind === "email" ? { email } : { url }),
     enabled: input.enabled,
     events,
   };
 
   const secret = input.secret.trim();
-  if (secret) body.secret = secret;
+  if (input.kind !== "email" && secret) body.secret = secret;
   const signingSecret = input.signing_secret.trim();
-  if (signingSecret) body.signing_secret = signingSecret;
+  if (input.kind !== "email" && signingSecret) body.signing_secret = signingSecret;
 
   return { ok: true, body };
 }

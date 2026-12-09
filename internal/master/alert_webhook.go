@@ -107,6 +107,7 @@ const WebhookDispatchMaxConcurrent = 8
 type WebhookDispatcher struct {
 	store  *AlertStore
 	client *http.Client
+	smtp   AlertSMTPConfig
 
 	// allowPrivateForTest 为 true 时跳过私网/回环/link-local 拦截（仍拒非 http/https），
 	// 仅供单测用 httptest.Server（127.0.0.1 回环地址）做真实 HTTP 往返；生产构造恒为 false。
@@ -292,6 +293,17 @@ func (d *WebhookDispatcher) renderWebhookMessage(ev AlertEvent, target WebhookTa
 			m.extraURL = fmt.Sprintf("timestamp=%d&sign=%s", tsMS, alertDingtalkSign(tsMS, target.SigningSecret))
 		}
 		return m
+	case WebhookKindWeCom:
+		m := base
+		if len(text) > 2048 {
+			end := 2045
+			for text[end]&0xc0 == 0x80 {
+				end--
+			}
+			text = text[:end] + "..."
+		}
+		m.Payload = map[string]any{"msgtype": "text", "text": map[string]string{"content": text}}
+		return m
 	case WebhookKindSlack:
 		m := base
 		m.Payload = map[string]any{
@@ -314,6 +326,12 @@ func (d *WebhookDispatcher) renderWebhookMessage(ev AlertEvent, target WebhookTa
 // 返回 HTTP 状态码；2xx 返回 nil 错误，非 2xx 返回附带 body 摘要的错误。
 // ctx 透传给 http.NewRequestWithContext（支持 TestWebhook 的 ctx 超时）。
 func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarget, ev AlertEvent) (int, error) {
+	if target.Kind == WebhookKindEmail {
+		if err := d.smtp.deliver(ctx, target.Email, d.renderWebhookMessage(ev, target)); err != nil {
+			return 0, err
+		}
+		return http.StatusNoContent, nil
+	}
 	_, verifiedIPs, err := d.webhookTargetAllowed(target.URL)
 	if err != nil {
 		return 0, err
@@ -341,7 +359,7 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Backplane-Signature", alertHmacSHA256Hex(secret, raw))
-		return d.doRequest(ctx, req, verifiedIPs)
+		return d.doRequest(ctx, req, verifiedIPs, false)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, finalURL, bytes.NewReader(raw))
@@ -349,7 +367,7 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return d.doRequest(ctx, req, verifiedIPs)
+	return d.doRequest(ctx, req, verifiedIPs, target.Kind == WebhookKindWeCom)
 }
 
 // alertDialFn TCP 拨号函数注入点（单测断言实际拨号 IP 用）；默认 net.Dialer.DialContext。
@@ -364,8 +382,11 @@ var alertDialFn func(ctx context.Context, network, addr string) (net.Conn, error
 // 已通过 SSRF 校验的 IP 列表直接拨号，杜绝「校验时解析」与「连接时解析」两次
 // DNS 之间被翻转的 TOCTOU 窗口。URL 中的原始 host:port 保持交给 TLS SNI/
 // Host 头（DialContext 收到的 address 仍是 host:port，只替换拨号 IP）。
-func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, verifiedIPs []net.IP) (int, error) {
+func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, verifiedIPs []net.IP, wecom bool) (int, error) {
 	client := *d.client // 复制超时配置
+	if wecom {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	client.Transport = &http.Transport{
 		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }, // 不走代理，确保直连已校验 IP
 		DialContext: func(ctx2 context.Context, _, addr string) (net.Conn, error) {
@@ -385,15 +406,29 @@ func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, ve
 	defer client.CloseIdleConnections() // 一次性 Transport，用完释放连接池
 	resp, err := client.Do(req)
 	if err != nil {
+		if wecom {
+			return 0, fmt.Errorf("企业微信 Webhook 请求失败")
+		}
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	// 排空 body 以复用连接（限长 4KB，避免大响应拖慢投递）。
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return resp.StatusCode, nil
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("Webhook 目标返回非 2xx 状态码: %d", resp.StatusCode)
 	}
-	return resp.StatusCode, fmt.Errorf("Webhook 目标返回非 2xx 状态码: %d", resp.StatusCode)
+	body := io.LimitReader(resp.Body, 4096)
+	if wecom {
+		var result struct {
+			ErrorCode *int `json:"errcode"`
+		}
+		if err := json.NewDecoder(body).Decode(&result); err != nil || result.ErrorCode == nil {
+			return resp.StatusCode, fmt.Errorf("企业微信响应格式无效")
+		}
+		if *result.ErrorCode != 0 {
+			return resp.StatusCode, fmt.Errorf("企业微信拒绝消息（错误码 %d）", *result.ErrorCode)
+		}
+	}
+	_, _ = io.Copy(io.Discard, body)
+	return resp.StatusCode, nil
 }
 
 // webhookMatchesEvent 判断目标订阅是否匹配事件：
@@ -466,8 +501,8 @@ func (d *WebhookDispatcher) TestWebhook(ctx context.Context, target WebhookTarge
 		NodeID:          "probe",
 		Hostname:        "probe",
 		Severity:        SeverityInfo,
-		Title:           "Webhook 连通性测试",
-		Detail:          "来自 Backplane 告警中心的 Webhook 探测事件",
+		Title:           "告警通知连通性测试",
+		Detail:          "来自 Backplane 告警中心的探测事件",
 		Status:          AlertStatusFiring,
 		TriggeredAtUnix: time.Now().Unix(),
 	}
