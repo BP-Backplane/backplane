@@ -30,6 +30,9 @@ const (
 	FrameTopologyReport FrameType = "topology_report"
 	FrameCommandReq     FrameType = "command_req"
 	FrameCommandResp    FrameType = "command_resp"
+	FrameTerminalOpen   FrameType = "terminal_open"
+	FrameFileDownload   FrameType = "file_download"
+	FrameFileUpload     FrameType = "file_upload"
 	FrameAck            FrameType = "ack"
 	FrameError          FrameType = "error"
 )

@@ -14,6 +14,7 @@ import (
 func DefaultYamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.KeepAliveInterval = 15 * time.Second
+	cfg.MaxStreamWindowSize = 2 * 1024 * 1024
 	cfg.LogOutput = io.Discard
 	return cfg
 }

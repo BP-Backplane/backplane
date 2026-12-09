@@ -219,13 +219,13 @@ func serviceMain(argc, argv uintptr) uintptr {
 
 	procWaitForSingleObject.Call(stopEvent, infiniteWait)
 
-	reportStatus(serviceStopPending, noError, 5000)
+	reportStatus(serviceStopPending, noError, 15000)
 	if serviceCtxCancel != nil {
 		serviceCtxCancel()
 	}
 	select {
 	case <-serviceDoneCh:
-	case <-time.After(4 * time.Second):
+	case <-time.After(15 * time.Second):
 	}
 	reportStatus(serviceStoppedState, noError, 0)
 	return noError
