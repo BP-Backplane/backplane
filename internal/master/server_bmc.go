@@ -6,9 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
@@ -122,4 +127,667 @@ func bmcPowerDefaultErr(msg string) string {
 		return "BMC 电源指令执行失败"
 	}
 	return strings.TrimSpace(msg)
+}
+func (s *Server) handleProbeAppliance(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ViaNodeID string `json:"via_node_id"`
+		TargetIP  string `json:"target_ip"`
+		Protocol  string `json:"protocol"` // "redfish" or "snmp"
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		Community string `json:"community"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "探测请求格式无效")
+		return
+	}
+	targetIP := strings.TrimSpace(body.TargetIP)
+	if targetIP == "" {
+		writeJSONError(w, http.StatusBadRequest, "请提供目标 IP 地址")
+		return
+	}
+
+	viaID := strings.TrimSpace(body.ViaNodeID)
+	if viaID == "" {
+		viaID = s.selectProxyForTarget(targetIP)
+	}
+	if viaID == "" {
+		writeJSONError(w, http.StatusServiceUnavailable, "当前没有在线节点可用于代理探测")
+		return
+	}
+
+	username := strings.TrimSpace(body.Username)
+	password := body.Password
+
+	protocolName := "redfish"
+	community := ""
+	if strings.EqualFold(body.Protocol, "snmp") {
+		protocolName = "snmp"
+		community = body.Community
+	}
+	outcome := s.probeBMCTarget(r.Context(), viaID, targetIP, protocolName, username, password, community)
+
+	// 单目标探测保持旧接口语义：无代理节点回 503（noProxy 标志），探测失败回 502，成功回 200，避免影响现有前端调用方。
+	if !outcome.resp.OK {
+		status := http.StatusBadGateway
+		if outcome.noProxy {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, outcome.resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, outcome.resp)
+}
+
+// MaxBatchProbeIPs 限制单次批量 BMC 探测的 IP 数量上限，防止放大代理探测负载。
+const MaxBatchProbeIPs = 64
+
+// maxBatchProbeConcurrency 限制批量探测同时下发到 Agent 的并发指令数。
+const maxBatchProbeConcurrency = 8
+
+// handleBatchProbeBMC 接受 IP 列表并做有界并发 Redfish 探测，复用单目标探测的核心链路
+// （凭据解析 resolveBMCCredentialLocked、selectProxyForTarget 选代理、ExecuteCommand 分发 probe_redfish、
+// applianceCache 缓存更新与 saveBMCStateLocked 持久化）。
+func (s *Server) handleBatchProbeBMC(w http.ResponseWriter, r *http.Request) {
+	var req protocol.BmcBatchProbeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "批量探测请求格式无效")
+		return
+	}
+	ips := make([]string, 0, len(req.IPs))
+	seen := make(map[string]struct{}, len(req.IPs))
+	for _, raw := range req.IPs {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		ips = append(ips, ip)
+	}
+	if len(ips) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请至少提供一个目标 IP 地址")
+		return
+	}
+	if len(ips) > MaxBatchProbeIPs {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("单次批量探测最多 %d 个 IP（当前 %d）", MaxBatchProbeIPs, len(ips)))
+		return
+	}
+
+	results := make([]protocol.BmcBatchProbeItem, len(ips))
+	sem := make(chan struct{}, maxBatchProbeConcurrency)
+	var wg sync.WaitGroup
+	for i, ip := range ips {
+		wg.Add(1)
+		go func(idx int, targetIP string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				results[idx] = protocol.BmcBatchProbeItem{IP: targetIP, Error: "请求已取消", ErrorKind: protocol.BmcErrorOther}
+				return
+			}
+			start := time.Now()
+			outcome := s.probeBMCTarget(r.Context(), "", targetIP, "redfish", "", "", "")
+			item := protocol.BmcBatchProbeItem{
+				IP:        targetIP,
+				OK:        outcome.resp.OK,
+				ElapsedMs: time.Since(start).Milliseconds(),
+			}
+			if !item.OK {
+				item.Error = strings.TrimSpace(outcome.resp.Error)
+				if item.Error == "" {
+					item.Error = "probe failed without telemetry"
+				}
+				item.ErrorKind = ClassifyBMCProbeError(item.Error)
+			}
+			results[idx] = item
+		}(i, ip)
+	}
+	wg.Wait()
+
+	// 批量探测的内存态（LastError/LastProbedAt/applianceCache）已在各 goroutine 内按锁语义更新，
+	// 这里统一落盘一次，避免最多 64 次重复写盘。saveBMCStateLocked 以原子 tmp+rename 写文件，
+	// 与并发中的 probe_redfish 单目标落盘互不冲突。
+	s.applianceMu.RLock()
+	_ = s.saveBMCStateLocked()
+	s.applianceMu.RUnlock()
+
+	writeJSON(w, http.StatusOK, protocol.BmcBatchProbeResponse{Results: results})
+}
+
+// probeOutcome 携带探测结果与「无可用代理」标志，调用方据此区分 503（无代理）与 502（代理执行失败），
+// 不再依赖错误消息文本匹配。
+type probeOutcome struct {
+	resp    *protocol.CommandResponse
+	noProxy bool
+}
+
+// probeBMCTarget 复用单目标探测核心逻辑：选代理节点、解析缓存凭据、经 Agent 执行 probe_redfish，
+// 并在 applianceMu 锁语义下更新缓存与持久化错误状态。viaID 为空时自动选择代理。
+func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolName, username, password, community string) probeOutcome {
+	viaID = strings.TrimSpace(viaID)
+	if viaID == "" {
+		viaID = s.selectProxyForTarget(targetIP)
+	}
+	if viaID == "" {
+		return probeOutcome{resp: &protocol.CommandResponse{OK: false, Error: "当前没有在线节点可用于代理探测"}, noProxy: true}
+	}
+
+	if !strings.EqualFold(protocolName, "snmp") {
+		s.applianceMu.RLock()
+		savedUser, savedPass, _ := s.resolveBMCCredentialLocked(targetIP)
+		s.applianceMu.RUnlock()
+		if username == "" && password == "" {
+			username = savedUser
+			password = savedPass
+		} else if username != "" && password == "" && username == savedUser {
+			password = savedPass
+		}
+	}
+
+	action := "probe_redfish"
+	params := map[string]any{
+		"target_ip": targetIP,
+		"username":  username,
+		"password":  password,
+	}
+	if strings.EqualFold(protocolName, "snmp") {
+		action = "probe_snmp"
+		params = map[string]any{
+			"target_ip": targetIP,
+			"community": community,
+		}
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	resp, err := s.executor.ExecuteCommand(cmdCtx, viaID, protocol.CommandRequest{
+		Action: action,
+		Params: params,
+	})
+	nowUnix := time.Now().Unix()
+	if err != nil {
+		s.applianceMu.Lock()
+		s.bmcAuth.LastError[targetIP] = err.Error()
+		s.bmcAuth.LastProbedAt[targetIP] = nowUnix
+		_ = s.saveBMCStateLocked()
+		s.applianceMu.Unlock()
+		return probeOutcome{resp: &protocol.CommandResponse{OK: false, Error: err.Error()}}
+	}
+
+	s.applianceMu.Lock()
+	s.bmcAuth.LastProbedAt[targetIP] = nowUnix
+	if resp.OK && resp.Data != nil {
+		s.bmcAuth.LastError[targetIP] = ""
+		s.applianceCache[targetIP] = resp.Data
+	} else {
+		errMsg := strings.TrimSpace(resp.Error)
+		if errMsg == "" {
+			errMsg = "probe failed without telemetry"
+		}
+		s.bmcAuth.LastError[targetIP] = errMsg
+	}
+	_ = s.saveBMCStateLocked()
+	s.applianceMu.Unlock()
+
+	if resp.OK && resp.Data != nil {
+		s.events.Publish("appliance_updated", viaID, map[string]any{
+			"target_ip": targetIP,
+			"data":      resp.Data,
+		})
+	}
+	return probeOutcome{resp: resp}
+}
+
+// ClassifyBMCProbeError 将探测失败信息归一化为 timeout/auth/unreachable/tls/other 五类，便于前端按类提示与重试。
+// 匹配顺序刻意安排：网络连接不可达（含 dial ...: i/o timeout）先归 unreachable，
+// 其后才是通用 timeout/deadline；TLS 证书问题先于认证失败（避免证书报错被 401/403 语义吞掉）。
+func ClassifyBMCProbeError(errMsg string) protocol.BmcErrorKind {
+	lower := strings.ToLower(errMsg)
+	switch {
+	// 1. 网络连接不可达：优先于通用超时，确保 "dial tcp ...: i/o timeout"、connection refused、no route 等归 unreachable。
+	case strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "no route") || strings.Contains(lower, "unreachable") ||
+		strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host"):
+		return protocol.BmcErrorUnreachable
+	// 2. TLS/证书问题：先于认证失败匹配。
+	case strings.Contains(lower, "x509") || strings.Contains(lower, "tls") || strings.Contains(lower, "certificate"):
+		return protocol.BmcErrorTLS
+	// 3. 认证/授权失败。
+	case strings.Contains(lower, "401") || strings.Contains(lower, "403") || strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "forbidden") || strings.Contains(lower, "authentication"):
+		return protocol.BmcErrorAuth
+	// 4. 通用超时（此时已排除 dial 层 i/o timeout）。
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") || strings.Contains(lower, "超时"):
+		return protocol.BmcErrorTimeout
+	default:
+		return protocol.BmcErrorOther
+	}
+}
+
+func (s *Server) selectProxyForTarget(targetIP string) string {
+	nodes := s.store.ListNodes()
+	liveOnline := make([]NodeRecord, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Status == graph.StatusOnline && s.executor.HasSession(n.ID) {
+			liveOnline = append(liveOnline, n)
+		}
+	}
+	if len(liveOnline) == 0 {
+		// Fall back to StatusOnline if Hub has no live sessions tracked (e.g. unit tests with mocked Hub).
+		for _, n := range nodes {
+			if n.Status == graph.StatusOnline {
+				liveOnline = append(liveOnline, n)
+			}
+		}
+	}
+	if len(liveOnline) == 0 {
+		return ""
+	}
+	sort.Slice(liveOnline, func(i, j int) bool { return liveOnline[i].ID < liveOnline[j].ID })
+
+	// 1. Prefer an active node that observed targetIP in its ARP table.
+	for _, n := range liveOnline {
+		if rep, ok := s.store.GetTopologyReport(n.ID); ok {
+			for _, subNode := range rep.Graph.Nodes {
+				if subNode.ID != n.ID || subNode.Metadata == nil {
+					continue
+				}
+				if rawARPs, ok := subNode.Metadata["arp_neighbors"].([]any); ok {
+					for _, item := range rawARPs {
+						if m, ok := item.(map[string]any); ok && fmt.Sprint(m["ip"]) == targetIP {
+							return n.ID
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Next, prefer an active node on a matching CIDR subnet (longest prefix first).
+	if targetAddr, err := netip.ParseAddr(strings.TrimSpace(targetIP)); err == nil {
+		bestID := ""
+		bestBits := -1
+		for _, n := range liveOnline {
+			for _, pfx := range parseHostCIDRs(n.Host) {
+				if pfx.Contains(targetAddr) && pfx.Bits() > bestBits {
+					bestBits = pfx.Bits()
+					bestID = n.ID
+				}
+			}
+		}
+		if bestID != "" {
+			return bestID
+		}
+	}
+
+	// 3. Deterministic fallback to first active node.
+	return liveOnline[0].ID
+}
+
+// BmcDeviceRecord combines auto-discovered BMC ARP/port metadata with cached Redfish telemetry, credential status, and owning host mapping.
+type BmcDeviceRecord struct {
+	IP              string         `json:"ip"`
+	MAC             string         `json:"mac,omitempty"`
+	Vendor          string         `json:"vendor,omitempty"`
+	ManagedNodeID   string         `json:"managed_node_id,omitempty"`
+	ManagedHostname string         `json:"managed_hostname,omitempty"`
+	ManagedHostIP   string         `json:"managed_host_ip,omitempty"`
+	OpenPorts       []any          `json:"open_ports,omitempty"`
+	SeenBy          []string       `json:"seen_by,omitempty"`
+	Redfish         map[string]any `json:"redfish,omitempty"`
+	AuthSource      string         `json:"auth_source"`
+	AuthUsername    string         `json:"auth_username,omitempty"`
+	HasPassword     bool           `json:"has_password"`
+	LastError       string         `json:"last_error,omitempty"`
+	LastProbedAt    int64          `json:"last_probed_at,omitempty"`
+}
+
+func (s *Server) bmcStatePath() string {
+	if strings.TrimSpace(s.cfg.DataDir) == "" {
+		return ""
+	}
+	return filepath.Join(s.cfg.DataDir, "bmc_credentials.json")
+}
+
+func (s *Server) loadBMCState() {
+	p := s.bmcStatePath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var loaded bmcPersistedState
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		s.logger.Printf("warning: failed to parse %s: %v", p, err)
+		return
+	}
+	s.applianceMu.Lock()
+	defer s.applianceMu.Unlock()
+	if loaded.PerHostAuth == nil {
+		loaded.PerHostAuth = make(map[string]BmcCredential)
+	}
+	if loaded.LastError == nil {
+		loaded.LastError = make(map[string]string)
+	}
+	if loaded.LastProbedAt == nil {
+		loaded.LastProbedAt = make(map[string]int64)
+	}
+	s.bmcAuth = loaded
+}
+
+func (s *Server) saveBMCStateLocked() error {
+	p := s.bmcStatePath()
+	if p == "" {
+		return nil
+	}
+	raw, err := json.MarshalIndent(s.bmcAuth, "", "  ")
+	if err != nil {
+		return err
+	}
+	// 手写 tmp+WriteFile+Rename 段收口为同包共享的 writeFileAtomic（atomic_file.go）：
+	// 同样含父目录 MkdirAll 兜底、0600 权限、临时文件 defer 清理与原子 rename。
+	// 原 MkdirAll 为 0750、writeFileAtomic 兜底为 0700——实际运行中 bmc_credentials.json
+	// 的父目录（DataDir）总是先于本函数存在（NewServer 已建），MkdirAll 对已存在
+	// 目录不生效、不改权限，行为等价。
+	return writeFileAtomic(p, raw)
+}
+
+// ApplianceCacheSnapshot 返回 applianceCache 的只读快照副本，供测试与只读消费方使用。
+func (s *Server) ApplianceCacheSnapshot(ip string) map[string]any {
+	s.applianceMu.RLock()
+	defer s.applianceMu.RUnlock()
+	cached, ok := s.applianceCache[ip]
+	if !ok {
+		return nil
+	}
+	cp := make(map[string]any, len(cached))
+	for k, v := range cached {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (s *Server) resolveBMCCredentialLocked(ip string) (username, password, source string) {
+	if c, ok := s.bmcAuth.PerHostAuth[ip]; ok && strings.TrimSpace(c.Username) != "" {
+		return strings.TrimSpace(c.Username), c.Password, "custom"
+	}
+	if strings.TrimSpace(s.bmcAuth.DefaultAuth.Username) != "" {
+		return strings.TrimSpace(s.bmcAuth.DefaultAuth.Username), s.bmcAuth.DefaultAuth.Password, "default"
+	}
+	return "", "", "none"
+}
+
+func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Scope    string `json:"scope"`
+		TargetIP string `json:"target_ip"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Clear    bool   `json:"clear"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "凭证请求格式无效")
+		return
+	}
+	scope := strings.TrimSpace(strings.ToLower(body.Scope))
+	if scope == "" {
+		scope = "default"
+	}
+	if scope != "default" && scope != "host" {
+		writeJSONError(w, http.StatusBadRequest, "作用域必须为 default 或 host")
+		return
+	}
+	targetIP := strings.TrimSpace(body.TargetIP)
+	if scope == "host" && targetIP == "" {
+		writeJSONError(w, http.StatusBadRequest, "独立凭证必须指定目标 IP 地址")
+		return
+	}
+
+	s.applianceMu.Lock()
+	defer s.applianceMu.Unlock()
+
+	if body.Clear {
+		if scope == "default" {
+			s.bmcAuth.DefaultAuth = BmcCredential{}
+		} else {
+			delete(s.bmcAuth.PerHostAuth, targetIP)
+		}
+	} else {
+		username := strings.TrimSpace(body.Username)
+		if username == "" {
+			writeJSONError(w, http.StatusBadRequest, "请输入用户名")
+			return
+		}
+		password := body.Password
+		if password == "" {
+			if scope == "default" {
+				password = s.bmcAuth.DefaultAuth.Password
+			} else if existing, ok := s.bmcAuth.PerHostAuth[targetIP]; ok {
+				password = existing.Password
+			}
+		}
+		if password == "" {
+			writeJSONError(w, http.StatusBadRequest, "请输入密码")
+			return
+		}
+		cred := BmcCredential{Username: username, Password: password}
+		if scope == "default" {
+			s.bmcAuth.DefaultAuth = cred
+		} else {
+			s.bmcAuth.PerHostAuth[targetIP] = cred
+		}
+	}
+
+	if err := s.saveBMCStateLocked(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存凭证失败: %v", err))
+		return
+	}
+
+	// 审计埋点（bmc_power 分类）：红线——绝不记录明文密码，仅记录是否携带/清除密码。
+	auditTarget := targetIP
+	if scope == "default" {
+		auditTarget = "default"
+	}
+	clearFlag := "false"
+	if body.Clear {
+		clearFlag = "true"
+	}
+	hasPassword := "false"
+	if !body.Clear && body.Password != "" {
+		hasPassword = "true"
+	}
+	s.auditRecord(r, AuditCategoryBMCPower, "bmc_credentials_update", "", auditTarget,
+		AuditStatusSuccess, fmt.Sprintf("更新 BMC 凭证（scope=%s）", scope),
+		map[string]string{
+			"scope":        scope,
+			"target_ip":    auditTarget,
+			"username":     strings.TrimSpace(body.Username),
+			"has_password": hasPassword,
+			"clear":        clearFlag,
+		})
+
+	resp := map[string]any{
+		"ok": true,
+		"default_auth": map[string]any{
+			"configured":   strings.TrimSpace(s.bmcAuth.DefaultAuth.Username) != "" && s.bmcAuth.DefaultAuth.Password != "",
+			"username":     strings.TrimSpace(s.bmcAuth.DefaultAuth.Username),
+			"has_password": s.bmcAuth.DefaultAuth.Password != "",
+		},
+	}
+	if scope == "host" {
+		u, p, src := s.resolveBMCCredentialLocked(targetIP)
+		resp["target_ip"] = targetIP
+		resp["auth_source"] = src
+		resp["auth_username"] = u
+		resp["has_password"] = p != ""
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListBMCs(w http.ResponseWriter, r *http.Request) {
+	byIP := make(map[string]*BmcDeviceRecord)
+	seenMap := make(map[string]map[string]struct{})
+
+	for _, n := range s.store.ListNodes() {
+		rep, ok := s.store.GetTopologyReport(n.ID)
+		if !ok {
+			continue
+		}
+		for _, subNode := range rep.Graph.Nodes {
+			if subNode.ID != n.ID || subNode.Metadata == nil {
+				continue
+			}
+			rawARPs, ok := subNode.Metadata["arp_neighbors"].([]any)
+			if !ok {
+				continue
+			}
+			for _, item := range rawARPs {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := m["role"].(string)
+				if role != "BMC" {
+					continue
+				}
+				ip := fmt.Sprint(m["ip"])
+				if ip == "" {
+					continue
+				}
+				rec, exists := byIP[ip]
+				if !exists {
+					mac := fmt.Sprint(m["mac"])
+					vendor, _ := m["vendor"].(string)
+					ports, _ := m["open_ports"].([]any)
+					rec = &BmcDeviceRecord{
+						IP:        ip,
+						MAC:       mac,
+						Vendor:    vendor,
+						OpenPorts: ports,
+					}
+					byIP[ip] = rec
+					seenMap[ip] = make(map[string]struct{})
+				}
+				seenMap[ip][n.Host.Hostname] = struct{}{}
+			}
+		}
+	}
+
+	// Bind each host's locally-discovered IPMI BMC IP/MAC directly to its owning managed node.
+	for _, n := range s.store.ListNodes() {
+		bmcIP := strings.TrimSpace(n.Host.BMC.IP)
+		bmcMAC := strings.ToLower(strings.TrimSpace(n.Host.BMC.MAC))
+		if bmcIP == "" && bmcMAC == "" {
+			continue
+		}
+		var targetRec *BmcDeviceRecord
+		if bmcIP != "" {
+			targetRec = byIP[bmcIP]
+		}
+		if targetRec == nil && bmcMAC != "" {
+			for _, candidate := range byIP {
+				if strings.EqualFold(candidate.MAC, bmcMAC) {
+					targetRec = candidate
+					break
+				}
+			}
+		}
+		if targetRec == nil && bmcIP != "" {
+			targetRec = &BmcDeviceRecord{
+				IP:     bmcIP,
+				MAC:    bmcMAC,
+				Vendor: strings.TrimSpace(n.Host.DMI.SysVendor),
+			}
+			byIP[bmcIP] = targetRec
+			seenMap[bmcIP] = make(map[string]struct{})
+		}
+		if targetRec != nil {
+			if targetRec.MAC == "" && bmcMAC != "" {
+				targetRec.MAC = bmcMAC
+			}
+			targetRec.ManagedNodeID = n.ID
+			targetRec.ManagedHostname = n.Host.Hostname
+			if len(n.Host.PrimaryIPs) > 0 {
+				targetRec.ManagedHostIP = n.Host.PrimaryIPs[0]
+			}
+		}
+	}
+
+	// Merge cached Redfish results (including any manually probed BMC IPs not in ARP)
+	s.applianceMu.RLock()
+	for ip, cached := range s.applianceCache {
+		rf, hasRF := cached["redfish"].(map[string]any)
+		if !hasRF {
+			// Also handle typed *topology.RedfishTelemetry marshaled via JSON or direct map
+			if _, ok := cached["redfish"]; !ok {
+				continue
+			}
+		}
+		rec, exists := byIP[ip]
+		if !exists {
+			rec = &BmcDeviceRecord{IP: ip, Vendor: "Manual Redfish"}
+			byIP[ip] = rec
+			seenMap[ip] = make(map[string]struct{})
+		}
+		if hasRF {
+			rec.Redfish = rf
+		} else {
+			// Marshal/unmarshal generic struct from cached["redfish"] so JSON shape is uniform
+			if b, err := json.Marshal(cached["redfish"]); err == nil {
+				var m map[string]any
+				if json.Unmarshal(b, &m) == nil {
+					rec.Redfish = m
+				}
+			}
+		}
+	}
+	for ip, rec := range byIP {
+		u, p, src := s.resolveBMCCredentialLocked(ip)
+		rec.AuthSource = src
+		rec.AuthUsername = u
+		rec.HasPassword = p != ""
+		rec.LastError = s.bmcAuth.LastError[ip]
+		rec.LastProbedAt = s.bmcAuth.LastProbedAt[ip]
+	}
+	defaultAuthUser := strings.TrimSpace(s.bmcAuth.DefaultAuth.Username)
+	defaultAuthPass := s.bmcAuth.DefaultAuth.Password != ""
+	s.applianceMu.RUnlock()
+
+	list := make([]BmcDeviceRecord, 0, len(byIP))
+	for ip, rec := range byIP {
+		for host := range seenMap[ip] {
+			rec.SeenBy = append(rec.SeenBy, host)
+		}
+		sort.Strings(rec.SeenBy)
+		list = append(list, *rec)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].IP < list[j].IP
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bmcs": list,
+		"default_auth": map[string]any{
+			"configured":   defaultAuthUser != "" && defaultAuthPass,
+			"username":     defaultAuthUser,
+			"has_password": defaultAuthPass,
+		},
+	})
+}
+
+type BmcCredential struct {
+	Username string `json:"username"`
+	Password string `json:"password,omitempty"`
+}
+
+type bmcPersistedState struct {
+	DefaultAuth  BmcCredential            `json:"default_auth,omitempty"`
+	PerHostAuth  map[string]BmcCredential `json:"per_host_auth,omitempty"`
+	LastError    map[string]string        `json:"last_error,omitempty"`
+	LastProbedAt map[string]int64         `json:"last_probed_at,omitempty"`
 }
