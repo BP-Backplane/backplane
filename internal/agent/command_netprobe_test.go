@@ -11,9 +11,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -302,5 +305,91 @@ func TestNetProbeHTTPSTTrustedCertificateSuccess(t *testing.T) {
 	}
 	if len(r.TLSSubject) > 120 {
 		t.Fatalf("TLSSubject 应 <=120 字符，得到 %d", len(r.TLSSubject))
+	}
+}
+
+func TestNetProbeRedirectLoopLimit(t *testing.T) {
+	// 自跳循环重定向：CheckRedirect 上限 3 次后 MustStop/报错，
+	// 客户端在 HTTP 阶段终止且 TCP 阶段已回填。
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Redirect(w, r, "/", http.StatusFound)
+	}))
+	defer srv.Close()
+	port := httptestPortForTest(t, srv.URL)
+
+	resp := netProbeHandlerForTest(t, protocol.NetProbeRequest{Host: "127.0.0.1", Port: port, Mode: string(protocol.NetProbeModeHTTP), TimeoutMs: 2000})
+	if !resp.OK {
+		t.Fatal("重定向循环也应 OK:true（分段回填语义）")
+	}
+	r := netProbeResultForTest(t, resp)
+	if !r.TCPConnected || r.TcpMs < 0 {
+		t.Fatalf("TCP 阶段应已回填: %+v", r)
+	}
+	// 重定向超限归 other（http.Client 包装的 too many redirects），且请求次数受限。
+	if r.ErrorKind == "" {
+		t.Fatalf("期望重定向失败有归类，得到空: %+v", r)
+	}
+	if n := atomic.LoadInt32(&hits); n > 4 {
+		t.Fatalf("重定向次数应被限制在 ~3+1，实际 %d", n)
+	}
+}
+
+func TestNetProbeHTTPBudgetExhaustedClassifiedTimeout(t *testing.T) {
+	// 预算耗尽路径：慢 handler 使 client.Timeout 到达 0 边界附近，
+	// 错误必须归 timeout（ctx 承载超时，不因 Timeout 失效退化为 other）。
+	var (
+		mu       sync.Mutex
+		hijacked []net.Conn
+		srv      *httptest.Server
+	)
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range hijacked {
+			_ = c.Close()
+		}
+		if srv != nil {
+			srv.Close()
+		}
+	}()
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			mu.Lock()
+			hijacked = append(hijacked, conn)
+			mu.Unlock()
+		}
+	}))
+	port := httptestPortForTest(t, srv.URL)
+
+	resp := netProbeHandlerForTest(t, protocol.NetProbeRequest{Host: "127.0.0.1", Port: port, Mode: string(protocol.NetProbeModeHTTP), TimeoutMs: 500})
+	r := netProbeResultForTest(t, resp)
+	if r.ErrorKind != protocol.NetErrorKindTimeout {
+		t.Fatalf("预算耗尽期望 ErrorKind=timeout，得到 %q (%s)", r.ErrorKind, r.Error)
+	}
+	if !r.TCPConnected {
+		t.Fatal("TCP 阶段应已成功（分段回填）")
+	}
+}
+
+func TestX509SubjectTextRuneTruncation(t *testing.T) {
+	// 多字节（中文）Subject 超 120 rune：截断必须是 rune 安全。
+	cn := strings.Repeat("网间连通性探针测试组织名称示例段落补充文字", 12) // 12*18=216 runes
+	out := x509SubjectText(cn, []string{"回环测试"}, nil, true)
+	if utf8.RuneCountInString(out) != 120 {
+		t.Fatalf("期望 rune 长度 120，得到 %d（%q）", utf8.RuneCountInString(out), out)
+	}
+	// 截断处不得产生非法 UTF-8 序列（rune 截断天然保证，这里显式断言可解码）。
+	if !utf8.ValidString(out) {
+		t.Fatal("截断结果必须是合法 UTF-8")
+	}
+	// 短输入原样拼接；全空回退 rawFallback。
+	if got := x509SubjectText("Example CN", []string{"Acme"}, nil, true); got != "Example CN, Acme" {
+		t.Fatalf("短输入拼接不符: %q", got)
+	}
+	if got := x509SubjectText("", nil, func() string { return "raw-name" }, true); got != "raw-name" {
+		t.Fatalf("空输入应回退 raw: %q", got)
 	}
 }

@@ -127,22 +127,30 @@ Public Profile State             : ON
 	if !ok || len(got) != 3 {
 		t.Fatalf("混合解析失败: (%v, %d)", ok, len(got))
 	}
-	if got[0] && got[1] && !got[2] == false {
-		// 顺序无关，只校验存在一真一假。
-		var hasTrue, hasFalse bool
-		for _, s := range got {
-			if s {
-				hasTrue = true
-			} else {
-				hasFalse = true
-			}
+	// 顺序无关，只校验存在一真一假（[ON,OFF,ON] 与 [OFF,ON,ON] 均合法）。
+	var hasTrue, hasFalse bool
+	for _, st := range got {
+		if st {
+			hasTrue = true
+		} else {
+			hasFalse = true
 		}
-		if !hasTrue || !hasFalse {
-			t.Fatalf("混合样本期望一真一假，得到 %v", got)
-		}
+	}
+	if !hasTrue || !hasFalse {
+		t.Fatalf("混合样本期望一真一假，得到 %v", got)
 	}
 	if _, ok := parseNetshAllProfilesStateText("拒绝访问。"); ok {
 		t.Fatal("权限错误输出不应解析成功")
+	}
+	// 截断输出：只剩部分 profile 行也应解析出已出现的部分（调用方据 err!=nil 保持 Enabled=nil）。
+	truncated := "State: ALL PROFILES\nDomain Profile State             : ON\n"
+	if got, ok := parseNetshAllProfilesStateText(truncated); !ok || len(got) != 1 || !got[0] {
+		t.Fatalf("截断输出期望解析出 1 条 ON，得到 (%v, %v)", ok, got)
+	}
+	// 混合且截断：[ON,OFF] 部分缺失第三 profile。
+	mixedTrunc := "State: ALL PROFILES\nDomain Profile State             : ON\nPrivate Profile State             : OFF\n"
+	if got, ok := parseNetshAllProfilesStateText(mixedTrunc); !ok || len(got) != 2 || got[0] != true || got[1] != false {
+		t.Fatalf("混合截断输出期望 [true,false]，得到 (%v, %v)", ok, got)
 	}
 }
 
