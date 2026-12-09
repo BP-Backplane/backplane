@@ -132,6 +132,7 @@ func auditWriteAtomic(path string, data []byte) error {
 }
 
 // Record 记录一条审计事件：
+// WARNING: 落盘失败时返回的 error 调用方必须忽略（best-effort），绝不因此中断业务。
 //   - 补 ID（"au_" + randomHex(6)）；TimestampUnix 为 0 时取当前时间；
 //   - 校验 Category/Status 合法，非法返回 error（不写入）；
 //   - 写入后统一裁剪（超 auditEventsMax 从最旧删）；
