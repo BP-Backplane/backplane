@@ -103,4 +103,23 @@ func TestBlueprintCatalogAndNodeMatching(t *testing.T) {
 			t.Fatalf("match %s unexpected entry=%+v bpLen=%d", tc.nodeID, resp.Entry, len(resp.Blueprint))
 		}
 	}
+
+	// 3. Built-in shared non-PCIe SXM2 accelerator & heatsink GLBs should be served with glTF binary MIME type.
+	for _, asset := range []string{
+		"components/accelerators/nvidia/tesla-v100-sxm2/model.glb",
+		"components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb",
+	} {
+		glbReq := httptest.NewRequest(http.MethodGet, "/api/v1/blueprints/item/"+asset, nil)
+		glbRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(glbRec, glbReq)
+		if glbRec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", asset, glbRec.Code, glbRec.Body.String())
+		}
+		if ct := glbRec.Header().Get("Content-Type"); ct != "model/gltf-binary" {
+			t.Fatalf("%s Content-Type=%q, want model/gltf-binary", asset, ct)
+		}
+		if raw := glbRec.Body.Bytes(); len(raw) < 12 || string(raw[:4]) != "glTF" {
+			t.Fatalf("%s invalid header: len=%d", asset, len(raw))
+		}
+	}
 }

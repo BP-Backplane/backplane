@@ -1,5 +1,39 @@
 import type { GPUDynamicMetric, GraphNode, NodeRecord, NodeTopologyResponse } from "../types/backplane";
-import type { HardwareBlueprint3D } from "../types/blueprint";
+import type { BlueprintAcceleratorsSpec, HardwareBlueprint3D } from "../types/blueprint";
+
+export const DEFAULT_NON_PCIE_ACCELERATOR_GLB =
+  "components/accelerators/nvidia/tesla-v100-sxm2/model.glb";
+
+export const DEFAULT_NON_PCIE_HEATSINK_GLB =
+  "components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb";
+
+export function resolveAcceleratorGlbAssetPath(
+  acc: Pick<BlueprintAcceleratorsSpec, "layout" | "model_glb"> | undefined | null
+): string | null {
+  if (!acc) return null;
+  if (acc.model_glb && acc.model_glb.trim() !== "") {
+    return acc.model_glb.trim().replace(/^\/+/, "");
+  }
+  const layout = (acc.layout || "").trim().toLowerCase();
+  if (!layout || layout.includes("pcie")) {
+    return null;
+  }
+  return DEFAULT_NON_PCIE_ACCELERATOR_GLB;
+}
+
+export function resolveAcceleratorHeatsinkGlbAssetPath(
+  acc: Pick<BlueprintAcceleratorsSpec, "layout" | "heatsink_glb"> | undefined | null
+): string | null {
+  if (!acc) return null;
+  if (acc.heatsink_glb && acc.heatsink_glb.trim() !== "") {
+    return acc.heatsink_glb.trim().replace(/^\/+/, "");
+  }
+  const layout = (acc.layout || "").trim().toLowerCase();
+  if (!layout || layout.includes("pcie")) {
+    return null;
+  }
+  return DEFAULT_NON_PCIE_HEATSINK_GLB;
+}
 
 export interface MappedDriveSlot {
   bayIndex: number;

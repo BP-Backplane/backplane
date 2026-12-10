@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildParametricFallbackBlueprint, mapGPUsToBlueprintSlots } from "./blueprintFallback";
+import {
+  DEFAULT_NON_PCIE_ACCELERATOR_GLB,
+  DEFAULT_NON_PCIE_HEATSINK_GLB,
+  buildParametricFallbackBlueprint,
+  mapGPUsToBlueprintSlots,
+  resolveAcceleratorGlbAssetPath,
+  resolveAcceleratorHeatsinkGlbAssetPath,
+} from "./blueprintFallback";
 import type { NodeRecord, NodeTopologyResponse } from "../types/backplane";
 
 describe("blueprintFallback", () => {
@@ -56,5 +63,25 @@ describe("blueprintFallback", () => {
     expect(mapped[0].gpuNode?.id).toBe("g0");
     expect(mapped[1].gpuNode).toBeUndefined();
     expect(mapped[2].metric?.temp_c).toBe(48);
+  });
+
+  it("resolves non-PCIe accelerator layouts to the shared SXM2 GLB by default", () => {
+    expect(resolveAcceleratorGlbAssetPath({ layout: "sxm-baseboard" })).toBe(
+      DEFAULT_NON_PCIE_ACCELERATOR_GLB
+    );
+    expect(resolveAcceleratorGlbAssetPath({ layout: "oam-baseboard" })).toBe(
+      DEFAULT_NON_PCIE_ACCELERATOR_GLB
+    );
+    expect(resolveAcceleratorGlbAssetPath({ layout: "pcie-fhfl" })).toBeNull();
+    expect(
+      resolveAcceleratorGlbAssetPath({
+        layout: "pcie-fhfl",
+        model_glb: "/components/accelerators/custom/card.glb",
+      })
+    ).toBe("components/accelerators/custom/card.glb");
+    expect(resolveAcceleratorHeatsinkGlbAssetPath({ layout: "sxm-baseboard" })).toBe(
+      DEFAULT_NON_PCIE_HEATSINK_GLB
+    );
+    expect(resolveAcceleratorHeatsinkGlbAssetPath({ layout: "pcie-fhfl" })).toBeNull();
   });
 });
