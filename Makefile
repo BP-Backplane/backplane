@@ -13,7 +13,7 @@ all: build
 build: build-web build-master build-agent
 
 build-web:
-	cd web && (npm ci || npm install)
+	cd web && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund)
 	cd web && npm run build
 
 build-master: build-web
