@@ -11,16 +11,72 @@ on:
       - main
   workflow_dispatch:
 
+# 按分支/PR 编号分组：同一分支的新提交取消旧任务，不同分支互不排队。
 concurrency:
-  group: build-release-${{ github.ref }}
+  group: build-release-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
+env:
+  # GitHub 官方环境走默认源（Node dist、go.dev/dl、proxy.golang.org），
+  # 不使用国内镜像；国内镜像仅用于自建 Gitea runner。
+  npm_config_registry: https://registry.npmjs.org
+
 jobs:
+  frontend:
+    name: Web frontend (test + build)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies & run frontend tests + build
+        run: |
+          cd web
+          npm --version
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+
+  go-test:
+    name: Go vet + unit tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go vet and unit tests
+        run: |
+          go vet ./...
+          if command -v gcc >/dev/null 2>&1; then
+            CGO_ENABLED=1 go test -count=1 -race ./...
+          else
+            go test -count=1 ./...
+          fi
+
   build-and-release:
+    name: Build & release binaries
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
+    needs: [frontend, go-test]
+    if: github.event_name != 'pull_request'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,22 +94,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Install web dependencies & run frontend tests + build
+      - name: Build web assets (embedded into master binary)
         run: |
           cd web
-          npm --version
-          npm ci
-          npm test
+          npm ci --no-audit --no-fund
           npm run build
-
-      - name: Run Go vet and unit tests
-        run: |
-          go vet ./...
-          if command -v gcc >/dev/null 2>&1; then
-            CGO_ENABLED=1 go test -count=1 -race ./...
-          else
-            go test -count=1 ./...
-          fi
 
       - name: Build cross-platform release binaries
         run: |
@@ -105,7 +150,7 @@ jobs:
           ls -lh dist
 
       - name: Publish rolling 'latest' or tagged release
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
           API_URL: ${{ github.api_url }}
           REPO: ${{ github.repository }}
