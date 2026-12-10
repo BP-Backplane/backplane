@@ -11,7 +11,6 @@
   <img alt="Go" src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat&logo=go&logoColor=white" />
   <img alt="Frontend" src="https://img.shields.io/badge/React%2019-Three.js%20%7C%20Tailwind%20v4-38BDF8?style=flat&logo=react&logoColor=white" />
   <img alt="Arch" src="https://img.shields.io/badge/Linux%20%7C%20Windows%20%7C%20macOS-amd64%20%7C%20arm64-4F46E5?style=flat" />
-  <img alt="Single Binary" src="https://img.shields.io/badge/Delivery-Single%20Binary-10B981?style=flat" />
 </p>
 
 <p><strong><a href="README.md">English</a> ｜ 简体中文</strong></p>
@@ -27,23 +26,23 @@
 
 <br>
 
-**Backplane** 是一款面向物理服务器、AI 算力节点与异构集群的**全栈硬件可视化与运维控制平台**。它支持以零外部数据库依赖的单文件方式开箱运行（亦可按需无损迁移至 **PostgreSQL / MySQL**），通过 **WebSocket + Yamux** 反向长连接纳管跨架构服务器与桌面终端，将单机 **2D PCB / 3D 官方机箱蓝图数字孪生**、多厂商 **GPU/NPU 卡间互联矩阵（HCCS / NVLink / MetaXLink / xGMI / PCIe）**、**AI 推理/训练服务监控**、RAID 与 S.M.A.R.T. 硬盘体检、全网连接发现、BMC 带外控制、**跨平台网页终端与可视化文件管理**统一收敛在一个现代 Web 控制台中。
+**Backplane** 是一款面向物理服务器与集群的**可视化运维平台**。将主机 2D PCB / 3D 官方机箱蓝图数字孪生、GPU/NPU 卡间互联拓扑、AI 推理/训练服务监控、RAID 与 S.M.A.R.T. 硬盘状态、全网连接发现、BMC 整合控制、可视化文件管理、终端管理统一集成在 WebUI 中
 
 ---
 
 ## 主要功能
 
-1. 🚀 **单文件开箱与外部数据库迁移**：默认通过 `go:embed` 内嵌前端且内置原子 JSON 存储，无需外部依赖；在系统设置中支持一键测试连接并无损双向迁移至 **PostgreSQL（`pgx`）** 或 **MySQL / MariaDB**，兼容 Linux / Windows / macOS 全平台 Agent 自动分发（`/install-agent.sh`、`/install-agent.ps1` 与 `/downloads/`）。
-2. 🔌 **反向多路复用隧道**：`bp-agent` 主动通过 WebSocket + Yamux 反向连接 Master，被控机无需开放入站端口，支持 NAT / 内网环境与 Linux / Windows / macOS（`amd64` / `arm64`）异构节点。
-3. 🧩 **2D 平面 + 3D 官方蓝图双模硬件数字孪生**：
+1. **单文件开箱与外部数据库迁移**：默认通过 `go:embed` 内嵌前端且内置原子 JSON 存储，无需外部依赖；在系统设置中支持一键测试连接并无损双向迁移至 **PostgreSQL（`pgx`）** 或 **MySQL / MariaDB**，兼容 Linux / Windows / macOS 全平台 Agent 自动分发（`/install-agent.sh`、`/install-agent.ps1` 与 `/downloads/`）。
+2. **反向多路复用隧道**：`bp-agent` 主动通过 WebSocket + Yamux 反向连接 Master，被控机无需开放入站端口，支持 NAT / 内网环境与 Linux / Windows / macOS（`amd64` / `arm64`）异构节点。
+3. **2D 平面 + 3D 官方蓝图双模硬件数字孪生**：
    - **平面拓扑**：自动绘制 **系统主板（CPU / NUMA / 内存）→ 加速卡基板 → I/O 与存储扩展 → 虚拟实例** 正交布线图，支持拖拽排版持久化。
    - **3D 拓扑图（Three.js PBR）**：接入官方与社区维护的 [Backplane-Blueprint](https://git.itouc.cn/Backplane/Backplane-Blueprint) 蓝图库（未命中机型自动参数化生成），支持 360° 旋转/缩放/平移、`透视机壳 / 开盖内部 / 合盖外观`切换、精准丝印标注、前盘位/风扇墙/内存/CPU/GPU 热力与 3D 互联光路联动、UID 定位灯闪烁以及点击硬件检视详情。
-4. ⚡ **全厂商卡间互联矩阵与链路健康**：统一呈现华为昇腾 **HCCS**、NVIDIA **NVLink / PCIe**、沐曦 **MetaXLink / PCIe** 与 AMD **xGMI** 的 N×N 互联拓扑矩阵，展示活跃链路数、规格（如 `Gen4 x16`、`25.8 GB/s/L`）、单/双向带宽、累计或实时 TX/RX 流量与重试/错误计数。
-5. 🤖 **AI 服务与算力监控（按需显隐）**：自动探测节点上的 **vLLM、SGLang、Ollama、llama.cpp、Xinference、ComfyUI、Triton、PD Router** 推理服务与训练任务（含 GPU/NPU 显存、吞吐与近 30 分钟趋势），支持自定义端点注册；仅在检测到 AI 服务或活跃计算进程时在节点中显示 **AI 服务** 导航。
-6. 💾 **磁盘管理、S.M.A.R.T. 与 RAID 阵列**：展示各挂载分区容量、底层归属硬盘及实时温度；支持 NVMe 原生 Admin ioctl 直采与 `smartctl -x` 完整 SATA / SAS / MegaRAID 透传体检，统一汇总健康范围、告警阈值与阵列状态。
-7. 🌐 **全网拓扑与未纳管发现**：融合 LLDP、ARP 邻接表与 CIDR 路由探测自动绘制二/三层网络拓扑，识别交换机、路由器与局域网未纳管主机并支持一键引导接入。
-8. 🖥️ **BMC / IPMI 带外管理与固件基线**：自动发现本机 BMC IP / MAC 并托管凭据，支持远程开机、关机、硬重启、定位灯及 **固件与 GPU 驱动版本基线** 核查对齐。
-9. ⚙️ **服务管理、进程监控与内核日志**：支持 `systemd` 服务启停/重启/重载（带核心服务防误停保护）、Unit 配置可视化编辑、进程 CPU / 内存 / 磁盘 IO / 网络速率排序，以及 `dmesg` 硬件异常告警高亮。
+4. **全厂商卡间互联矩阵与链路健康**：统一呈现华为昇腾 **HCCS**、NVIDIA **NVLink / PCIe**、沐曦 **MetaXLink / PCIe** 与 AMD **xGMI** 的 N×N 互联拓扑矩阵，展示活跃链路数、规格（如 `Gen4 x16`、`25.8 GB/s/L`）、单/双向带宽、累计或实时 TX/RX 流量与重试/错误计数。
+5. **AI 服务与算力监控（按需显隐）**：自动探测节点上的 **vLLM、SGLang、Ollama、llama.cpp、Xinference、ComfyUI、Triton、PD Router** 推理服务与训练任务（含 GPU/NPU 显存、吞吐与近 30 分钟趋势），支持自定义端点注册；仅在检测到 AI 服务或活跃计算进程时在节点中显示 **AI 服务** 导航。
+6. **磁盘管理、S.M.A.R.T. 与 RAID 阵列**：展示各挂载分区容量、底层归属硬盘及实时温度；支持 NVMe 原生 Admin ioctl 直采与 `smartctl -x` 完整 SATA / SAS / MegaRAID 透传体检，统一汇总健康范围、告警阈值与阵列状态。
+7. **全网拓扑与未纳管发现**：融合 LLDP、ARP 邻接表与 CIDR 路由探测自动绘制二/三层网络拓扑，识别交换机、路由器与局域网未纳管主机并支持一键引导接入。
+8. **BMC / IPMI 带外管理与固件基线**：自动发现本机 BMC IP / MAC 并托管凭据，支持远程开机、关机、硬重启、定位灯及 **固件与 GPU 驱动版本基线** 核查对齐。
+9. **服务管理、进程监控与内核日志**：支持 `systemd` 服务启停/重启/重载（带核心服务防误停保护）、Unit 配置可视化编辑、进程 CPU / 内存 / 磁盘 IO / 网络速率排序，以及 `dmesg` 硬件异常告警高亮。
 10. 📦 **多发行版软件源管理**：支持 APT（传统 `sources.list` 与 DEB822 `.sources`）、DNF / YUM、Pacman、APK 和 Zypper，提供镜像切换预览、配置编辑、软件源刷新与回滚。
 11. 🌐 **Web/中间件服务监控与总览**：自动识别 Nginx / Apache / PHP-FPM / MySQL / Tomcat 等常见服务进程与健康度，`GET /api/v1/webservices/overview` 一次聚合全集群 Web/中间件状态（凭据永不出 Master）。
 12. 🔬 **综合性能瓶颈诊断**：深入 CPU 每核 8 维时间片热力图、软中断（/proc/softirqs）与 PSI 压力分析，内置规则诊断引擎输出 CPU / 磁盘 IO / 内存 / 网络 / Web 服务分类分级瓶颈结论，并实时判定块设备 IO 饱和告警。
@@ -55,26 +54,6 @@
     - **文件管理**：流式大文件上传下载、点击列头排序、集成 CodeMirror 6 多语言高亮编辑器（支持 **常规 / Vim** 模式）；Linux 支持图形化 `chmod / chown` 归属与权限设置，Windows 独立支持 **NTFS ACL 显式规则、继承开关、所有者与 DOS 属性（R/H/S/A）** 管理。
 17. 🛠️ **系统设置、动态探测调度与集群在线自更新**：支持在线热调心跳/拓扑/AI/告警采集间隔并实时广播至全部在线 Agent；支持 `latest / stable` 发行通道切换检查、Master 一键平滑重启/升级及所选在线 Agent 批量 SHA-256 校验自更新；同步提供 `/metrics` Prometheus 7 天指标留存与抓取端点。
 
-### 系统架构
-
-```text
-                    HTTP API + 实时 WS 事件流
-  ┌───────────────────┐ ◀───────────────────────▶ ┌──────────────────────────────────┐
-  │    Web 控制台      │                           │       backplaned (Master)        │
-  │ React 19 + Vite   │                           │  状态存储 · 内嵌前端 · Agent分发  │
-  └───────────────────┘                           └──────────┬─────────────┬─────────┘
-                                                              │             │
-                              WebSocket + Yamux 反向隧道      │             │ 带外 IPMI / Redfish
-                        ┌────────────────────────────────────┘             ▼
-                        ▼                                        ┌───────────────────┐
-  ┌─────────────────────────────────────────┐                    │  BMC / iDRAC /    │
-  │      bp-agent (amd64 / arm64 节点)       │                    │    iLO / iBMC     │
-  │ 硬件拓扑 · SMART · RAID · systemd · APT │                    └───────────────────┘
-  └─────────────────────────────────────────┘
-```
-
----
-
 ## 3D 硬件蓝图与数字孪生
 
 Backplane 与独立蓝图仓库 [**Backplane-Blueprint**](https://git.itouc.cn/Backplane/Backplane-Blueprint) 深度集成，以 **设备大类 → 品牌 → 机型** 的结构化规范（Schema v1.1 + 可选 `.glb` 外壳）描述真实机箱与主板图纸：
@@ -85,23 +64,9 @@ Backplane 与独立蓝图仓库 [**Backplane-Blueprint**](https://git.itouc.cn/B
 
 ---
 
-## 硬件与平台支持
-
-| 类别 | 已支持能力 | 说明 |
-| --- | --- | --- |
-| **加速卡（GPU / NPU）** | 华为昇腾（`npu-smi` + HCCS）、NVIDIA（`nvidia-smi` + NVLink + PCIe）、沐曦 MetaX（`mx-smi` + MetaXLink）、AMD ROCm、Linux DRM | 自动识别多卡拓扑、互联矩阵与带宽/错误、温度、显存、功耗与驱动版本 |
-| **硬件 RAID** | LSI / Broadcom MegaRAID（原生 ioctl + 多卡 + StorCLI）、HPE / Microsemi SmartPQI（BMIC ioctl） | 无需强制安装厂商 CLI 即可采集阵列与成员盘 |
-| **软件存储 / 卷管理** | Linux `mdadm`、ZFS、Btrfs、LVM | 自动反查分区底层物理硬盘与阵列归属 |
-| **硬盘 S.M.A.R.T.** | NVMe（原生 ioctl 直采 + `smartctl`）、ATA/SATA、SAS/SCSI、MegaRAID 透传盘 | 含读/写/校验错误、坏道表、温度、寿命与 PHY 误码 |
-| **虚拟化与容器** | Proxmox VE（LXC / QEMU）、libvirt / KVM、Docker、containerd、Podman | 支持在拓扑、运行时与网页终端/文件管理中直接操作实例 |
-| **网络与带外** | LLDP、ARP、CIDR 路由探测、IPMI / Redfish（`ipmitool`） | 自动发现邻居设备、BMC 带外口及固件清单 |
-| **操作系统与架构** | Master：Linux `amd64` / `arm64`<br>Agent：Linux / Windows / macOS（`amd64` / `arm64`） | Master 同时托管 6 平台 Agent 二进制包与一键接入脚本；Windows 支持原生服务运行与 NTFS ACL 管理 |
-
----
-
 ## 快速开始
 
-仓库的 Gitea 工作流配置了 `main` 分支的滚动 `latest` 和 `v*` 标签的版本发布，构建多平台二进制文件并附带 SHA-256 校验文件。
+仓库提供 `main` 分支的滚动 `latest` 和 `v*` 标签的版本发布，构建多平台二进制文件并附带 SHA-256 校验文件。
 
 ### 环境要求
 
@@ -139,6 +104,16 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/bp-agent-linux-a
 ```
 
 ### 方式二：Linux 生产环境部署 Master（`systemd`）
+
+#### 推荐：使用交互式安装 / 更新 / 卸载脚本
+
+```bash
+sudo bash scripts/backplane.sh
+```
+
+脚本提供双语引导（`CN`/`EN`，回车默认 `CN`），覆盖：端口与挂载 IP 配置、自定义安装/数据路径、源码构建或拉取 Release、顺便在本机安装 `bp-agent`、易装增强包（`smartmontools` / `ipmitool` / `lldpd`）检测安装与硬件驱动类工具（`*-smi`）手动提醒、上游三种更新模式（`git pull main` / 最新构建 `latest` / 正式发布 `v*` Release），以及带节点残留校验的一键卸载（未删除全部 `bp-agent` 前禁止选中卸载 Master）。
+
+#### 手动部署步骤
 
 1. **安装 `backplaned` 并托管 Agent 分发包**（用于启用一键接入脚本）：
 
