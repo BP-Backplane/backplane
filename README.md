@@ -143,7 +143,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/bp-agent-linux-a
 #### Recommended: Interactive Setup, Update & Uninstall Script
 
 ```bash
-sudo bash scripts/backplane.sh
+sudo bash backplane.sh
 ```
 
 Supports bilingual (`CN`/`EN`, default `CN`) guided installation (source build or release download, listen IP/port, install/data paths, optional local `bp-agent`, easy package detection for `smartmontools`/`ipmitool`/`lldpd` + manual reminder for GPU/NPU SMI tools), upstream updates (`git pull` main / rolling `latest` / stable `v*` release), and guarded uninstall.
