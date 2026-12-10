@@ -411,14 +411,12 @@ inspect_master_installation() {
   MASTER_SRC_DIR="${REPO_DIR:-}"
   MASTER_REPO_URL="${DEFAULT_GITEA_BASE}/${DEFAULT_GITEA_OWNER}/${DEFAULT_REPO_NAME}"
   MASTER_VERSION=""
-  MASTER_SERVICE_FILE=""
 
   load_kv_file "${BACKPLANE_CONFIG_DIR}/master.conf"
 
   local unit="${BACKPLANE_SYSTEMD_DIR}/backplaned.service"
   if [ -f "$unit" ]; then
     MASTER_INSTALLED=1
-    MASTER_SERVICE_FILE="$unit"
     local exec_line=""
     exec_line="$(read_systemd_execstart "$unit" || true)"
     if [ -n "$exec_line" ]; then
@@ -432,7 +430,6 @@ inspect_master_installation() {
     fi
   elif [ -f "${BACKPLANE_INITD_DIR}/backplaned" ]; then
     MASTER_INSTALLED=1
-    MASTER_SERVICE_FILE="${BACKPLANE_INITD_DIR}/backplaned"
   fi
 
   if [ -n "$MASTER_LISTEN" ]; then
@@ -479,14 +476,12 @@ inspect_agent_installation() {
   AGENT_BIN=""
   AGENT_STATE_DIR="$BACKPLANE_DEFAULT_AGENT_DATA"
   AGENT_MASTER_URL=""
-  AGENT_SERVICE_FILE=""
 
   load_kv_file "${BACKPLANE_CONFIG_DIR}/agent.conf"
 
   local unit="${BACKPLANE_SYSTEMD_DIR}/bp-agent.service"
   if [ -f "$unit" ]; then
     AGENT_INSTALLED=1
-    AGENT_SERVICE_FILE="$unit"
     local exec_line=""
     exec_line="$(read_systemd_execstart "$unit" || true)"
     if [ -n "$exec_line" ]; then
@@ -500,7 +495,6 @@ inspect_agent_installation() {
     fi
   elif [ -f "${BACKPLANE_INITD_DIR}/bp-agent" ]; then
     AGENT_INSTALLED=1
-    AGENT_SERVICE_FILE="${BACKPLANE_INITD_DIR}/bp-agent"
   fi
 
   if [ -z "$AGENT_BIN" ]; then
@@ -671,7 +665,6 @@ check_master_uninstall_guard() {
   MASTER_UNINSTALL_REASON=""
   CLUSTER_TOTAL_NODES=0
   CLUSTER_ONLINE_NODES=0
-  CLUSTER_CHECK_SOURCE="none"
 
   local reasons=()
 
@@ -683,7 +676,6 @@ check_master_uninstall_guard() {
 
   local health_pair=""
   if health_pair="$(query_master_health_nodes "$MASTER_PORT")"; then
-    CLUSTER_CHECK_SOURCE="health_api"
     CLUSTER_TOTAL_NODES="${health_pair%%:*}"
     CLUSTER_ONLINE_NODES="${health_pair##*:}"
     if [ "${CLUSTER_TOTAL_NODES:-0}" -gt 0 ] 2>/dev/null; then
@@ -695,12 +687,10 @@ check_master_uninstall_guard() {
     local cfg_driver=""
     cfg_driver="$(grep -o '"driver"[[:space:]]*:[[:space:]]*"[^"]*"' "${MASTER_DATA_DIR}/settings.json" 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     if [ "$cfg_driver" = "mysql" ] || [ "$cfg_driver" = "postgres" ]; then
-      CLUSTER_CHECK_SOURCE="external_db_stopped"
       reasons+=("$(t \
         "Master 使用外部数据库 (${cfg_driver}) 且服务当前未启动，无法离线确认节点是否已全部清除，请先启动 Master 服务" \
         "Master uses external DB (${cfg_driver}) while stopped; start Master first to verify 0 remaining bp-agent nodes")")
     elif [ -f "${MASTER_DATA_DIR}/state.json" ]; then
-      CLUSTER_CHECK_SOURCE="state_json"
       CLUSTER_TOTAL_NODES="$(count_nodes_in_state_json "${MASTER_DATA_DIR}/state.json")"
       if [ "${CLUSTER_TOTAL_NODES:-0}" -gt 0 ] 2>/dev/null; then
         reasons+=("$(t \
@@ -709,7 +699,6 @@ check_master_uninstall_guard() {
       fi
     fi
   elif [ -f "${MASTER_DATA_DIR}/state.json" ]; then
-    CLUSTER_CHECK_SOURCE="state_json"
     CLUSTER_TOTAL_NODES="$(count_nodes_in_state_json "${MASTER_DATA_DIR}/state.json")"
     if [ "${CLUSTER_TOTAL_NODES:-0}" -gt 0 ] 2>/dev/null; then
       reasons+=("$(t \
@@ -1017,7 +1006,7 @@ build_from_source_dir() {
 # Detect whether base URL is GitHub or Gitea/Forgejo
 is_github_url() {
   case "$1" in
-    *github.com*|*api.github.com*) return 0 ;;
+    *github.com*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1486,7 +1475,7 @@ run_master_install_wizard() {
       err "$(t "无效端口: ${listen_port}" "Invalid port: ${listen_port}")"
       continue
     fi
-    if is_port_in_use "$listen_port" && [ "$listen_port" != "$MASTER_PORT" -o "$MASTER_INSTALLED" -eq 0 ]; then
+    if is_port_in_use "$listen_port" && { [ "$listen_port" != "$MASTER_PORT" ] || [ "$MASTER_INSTALLED" -eq 0 ]; }; then
       warn "$(t "端口 ${listen_port} 当前似乎已被占用！" "Port ${listen_port} appears to be in use!")"
       if ! prompt_yes_no "$(t '仍要使用该端口吗？' 'Use this port anyway?')" "n"; then
         continue
