@@ -619,7 +619,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
                   type="button"
                   onClick={() => void loadDirectory(r)}
                   className={clsx(
-                    "inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px]",
+                    "inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[13px]",
                     curPath.startsWith(r)
                       ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
                       : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -736,7 +736,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
             type="button"
             onClick={() => setShowHidden((v) => !v)}
             className={clsx(
-              "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px]",
+              "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[13px]",
               showHidden
                 ? "border-sky-500/35 bg-sky-500/10 text-sky-300"
                 : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -780,7 +780,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
             <button
               type="button"
               onClick={() => setUploads((prev) => prev.filter((u) => u.status === "uploading"))}
-              className="text-[11px] text-zinc-400 hover:text-zinc-200"
+              className="text-[13px] text-zinc-400 hover:text-zinc-200"
             >
               清除已完成
             </button>
@@ -846,7 +846,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs tabular-nums">
-              <thead className="border-b border-zinc-800 bg-zinc-950/60 text-[11px] text-zinc-400">
+              <thead className="border-b border-zinc-800 bg-zinc-950/60 text-[13px] text-zinc-400">
                 <tr>
                   <SortableHeader
                     label="名称"
@@ -921,7 +921,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
                           {entry.name}
                         </span>
                         {entry.is_symlink && entry.link_target && (
-                          <span className="truncate font-mono text-[10px] text-zinc-500">
+                          <span className="truncate font-mono text-xs text-zinc-500">
                             → {entry.link_target}
                           </span>
                         )}
@@ -930,7 +930,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
                     <td className="py-2 pr-3 font-mono text-zinc-400">
                       {entry.is_dir ? "-" : formatBytes(entry.size)}
                     </td>
-                    <td className="py-2 pr-3 font-mono text-[11px] text-zinc-400">
+                    <td className="py-2 pr-3 font-mono text-[13px] text-zinc-400">
                       <button
                         type="button"
                         onClick={() => void openPermModal(entry)}
@@ -949,7 +949,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
                             : ""}
                       </button>
                     </td>
-                    <td className="py-2 pr-3 font-mono text-[11px] text-zinc-400">
+                    <td className="py-2 pr-3 font-mono text-[13px] text-zinc-400">
                       <button
                         type="button"
                         onClick={() => void openPermModal(entry)}
@@ -963,7 +963,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
                           : "-"}
                       </button>
                     </td>
-                    <td className="py-2 pr-3 font-mono text-[11px] text-zinc-400">
+                    <td className="py-2 pr-3 font-mono text-[13px] text-zinc-400">
                       {entry.mod_time_unix
                         ? new Date(entry.mod_time_unix * 1000).toLocaleString([], { hour12: false })
                         : "-"}
@@ -1337,11 +1337,11 @@ function ChmodModal({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-semibold text-zinc-100">权限与归属设置</h3>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300">
                 {entry.is_dir ? "文件夹" : "文件"}
               </span>
             </div>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-400">{entry.path}</p>
+            <p className="mt-0.5 truncate font-mono text-[13px] text-zinc-400">{entry.path}</p>
           </div>
           <button
             type="button"
@@ -1356,7 +1356,7 @@ function ChmodModal({
         {/* Owner & Group */}
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-[11px] text-zinc-400">所有者 (Owner / UID)</label>
+            <label className="mb-1 block text-[13px] text-zinc-400">所有者 (Owner / UID)</label>
             <input
               type="text"
               list="bp-chmod-users"
@@ -1376,7 +1376,7 @@ function ChmodModal({
             )}
           </div>
           <div>
-            <label className="mb-1 block text-[11px] text-zinc-400">所属组 (Group / GID)</label>
+            <label className="mb-1 block text-[13px] text-zinc-400">所属组 (Group / GID)</label>
             <input
               type="text"
               list="bp-chmod-groups"
@@ -1400,13 +1400,13 @@ function ChmodModal({
         {/* Live Mode Preview */}
         <div className="mt-3 flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5">
           <div>
-            <div className="text-[10px] text-zinc-500">当前权限与归属预览</div>
+            <div className="text-xs text-zinc-500">当前权限与归属预览</div>
             <div className="mt-0.5 font-mono text-xs font-semibold text-sky-300">
               {symbolic} {owner || "-"}:{group || "-"}
             </div>
           </div>
           <div className="text-right">
-            <div className="text-[10px] text-zinc-500">八进制数值</div>
+            <div className="text-xs text-zinc-500">八进制数值</div>
             <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-zinc-100">
               {octal}
             </div>
@@ -1415,7 +1415,7 @@ function ChmodModal({
 
         {/* Quick Presets */}
         <div className="mt-3">
-          <div className="mb-1.5 text-[11px] text-zinc-400">常用预设</div>
+          <div className="mb-1.5 text-[13px] text-zinc-400">常用预设</div>
           <div className="flex flex-wrap gap-1.5">
             {CHMOD_PRESETS.map((p) => {
               const active = octal === p.mode;
@@ -1425,7 +1425,7 @@ function ChmodModal({
                   type="button"
                   onClick={() => setPerm(parseOctalMode(p.mode))}
                   className={clsx(
-                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition-colors",
+                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[13px] transition-colors",
                     active
                       ? "border-sky-500/45 bg-sky-500/15 text-sky-200"
                       : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
@@ -1442,7 +1442,7 @@ function ChmodModal({
         {/* 3x3 Permission Matrix */}
         <div className="mt-4 overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950/60">
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-zinc-800 bg-zinc-900/70 text-[11px] text-zinc-400">
+            <thead className="border-b border-zinc-800 bg-zinc-900/70 text-[13px] text-zinc-400">
               <tr>
                 <th className="py-2 pl-3.5 pr-2 font-medium">角色</th>
                 {bits.map((b) => (
@@ -1457,7 +1457,7 @@ function ChmodModal({
                 <tr key={r.key}>
                   <td className="py-2.5 pl-3.5 pr-2">
                     <div className="font-medium text-zinc-200">{r.title}</div>
-                    <div className="font-mono text-[10px] text-zinc-500">{r.sub}</div>
+                    <div className="font-mono text-xs text-zinc-500">{r.sub}</div>
                   </td>
                   {bits.map((b) => {
                     const checked = perm[r.key][b.key];
@@ -1469,7 +1469,7 @@ function ChmodModal({
                           aria-checked={checked}
                           onClick={() => toggleBit(r.key, b.key)}
                           className={clsx(
-                            "mx-auto inline-flex h-7 w-14 items-center justify-center rounded-lg border font-mono text-[11px] font-medium transition-colors",
+                            "mx-auto inline-flex h-7 w-14 items-center justify-center rounded-lg border font-mono text-[13px] font-medium transition-colors",
                             checked
                               ? "border-sky-500/45 bg-sky-500/20 text-sky-200"
                               : "border-zinc-800 bg-zinc-900/70 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"
@@ -1489,7 +1489,7 @@ function ChmodModal({
         {/* Special bits + Recursive directory toggle */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] text-zinc-500">特殊标志:</span>
+            <span className="text-[13px] text-zinc-500">特殊标志:</span>
             {(
               [
                 { key: "suid", label: "SUID (4)" },
@@ -1504,7 +1504,7 @@ function ChmodModal({
                   type="button"
                   onClick={() => setPerm((prev) => ({ ...prev, [sp.key]: !prev[sp.key] }))}
                   className={clsx(
-                    "rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                    "rounded-md border px-2 py-0.5 font-mono text-[13px] transition-colors",
                     active
                       ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
                       : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"

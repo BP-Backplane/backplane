@@ -367,12 +367,12 @@ export function FileEditorModal({
                 {file.path}
               </h3>
               {isDirty && !file.truncated && (
-                <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-300">
                   未保存
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-[11px] text-zinc-400 tabular-nums">
+            <p className="mt-0.5 text-[13px] text-zinc-400 tabular-nums">
               大小 {formatBytes(file.size)}
               {file.mode_octal ? ` · 权限 ${file.mode_octal}` : ""}
               {file.truncated && (
@@ -395,7 +395,7 @@ export function FileEditorModal({
                 type="button"
                 onClick={() => handleModeChange("standard")}
                 className={clsx(
-                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors",
                   editorMode === "standard"
                     ? "bg-sky-500/20 text-sky-200"
                     : "text-zinc-400 hover:text-zinc-200"
@@ -409,7 +409,7 @@ export function FileEditorModal({
                 type="button"
                 onClick={() => handleModeChange("vim")}
                 className={clsx(
-                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors",
                   editorMode === "vim"
                     ? "bg-emerald-500/20 text-emerald-200"
                     : "text-zinc-400 hover:text-zinc-200"
@@ -423,7 +423,7 @@ export function FileEditorModal({
                 type="button"
                 onClick={() => handleModeChange("plain")}
                 className={clsx(
-                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors",
                   editorMode === "plain"
                     ? "bg-zinc-800 text-zinc-100"
                     : "text-zinc-400 hover:text-zinc-200"
@@ -453,7 +453,7 @@ export function FileEditorModal({
               type="button"
               onClick={() => setWordWrap((w) => !w)}
               className={clsx(
-                "inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] transition-colors",
+                "inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[13px] transition-colors",
                 wordWrap
                   ? "border-sky-500/35 bg-sky-500/10 text-sky-300"
                   : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -519,7 +519,7 @@ export function FileEditorModal({
         </div>
 
         {/* Bottom hint bar */}
-        <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 text-[13px] text-zinc-500">
           <span>
             {editorMode === "vim"
               ? "Vim 模式：i 进入编辑，Esc 返回命令模式，/ 搜索，:w 保存，:wq 保存并退出"

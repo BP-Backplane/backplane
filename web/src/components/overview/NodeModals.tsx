@@ -132,7 +132,7 @@ export function NodeMetaEditModal({
                   {tags.map((tag) => (
                     <span
                       key={tag}
-                      className="inline-flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-800/70 px-2 py-0.5 text-[11px] text-zinc-200"
+                      className="inline-flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-800/70 px-2 py-0.5 text-[13px] text-zinc-200"
                     >
                       {tag}
                       <button
@@ -297,7 +297,7 @@ export function NodeDeleteConfirmModal({
 
         {isOnline && (
           <div className="mt-3 space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
-            <div className="text-[11px] font-medium text-zinc-400">目标主机数据目录清理选项</div>
+            <div className="text-[13px] font-medium text-zinc-400">目标主机数据目录清理选项</div>
             <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2 text-xs hover:border-zinc-700">
               <input
                 type="radio"
@@ -308,7 +308,7 @@ export function NodeDeleteConfirmModal({
               />
               <div>
                 <div className="font-medium text-zinc-200">仅删除服务和程序（保留数据目录）</div>
-                <div className="text-[11px] text-zinc-500">移除 bp-agent 服务、二进制与节点凭证，保留数据目录</div>
+                <div className="text-[13px] text-zinc-500">移除 bp-agent 服务、二进制与节点凭证，保留数据目录</div>
               </div>
             </label>
             <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2 text-xs hover:border-zinc-700">
@@ -321,7 +321,7 @@ export function NodeDeleteConfirmModal({
               />
               <div>
                 <div className="font-medium text-zinc-200">彻底删除服务、程序与数据</div>
-                <div className="text-[11px] text-zinc-500">同时清空目标主机上的 bp-agent 状态数据目录（不可恢复）</div>
+                <div className="text-[13px] text-zinc-500">同时清空目标主机上的 bp-agent 状态数据目录（不可恢复）</div>
               </div>
             </label>
           </div>
@@ -330,7 +330,7 @@ export function NodeDeleteConfirmModal({
         {uninstallFailedMsg && (
           <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
             <div className="font-medium">远端自动卸载失败</div>
-            <p className="mt-1 text-[11px] text-rose-300/90">{uninstallFailedMsg}</p>
+            <p className="mt-1 text-[13px] text-rose-300/90">{uninstallFailedMsg}</p>
           </div>
         )}
 

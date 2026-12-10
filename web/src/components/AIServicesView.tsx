@@ -386,7 +386,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
               {nodeId ? "本机 AI 服务与算力负载" : "集群 AI 服务与算力监控"}
             </h2>
             {collectedAtUnix ? (
-              <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] tabular-nums text-zinc-400">
+              <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[13px] tabular-nums text-zinc-400">
                 更新于 {new Date(collectedAtUnix * 1000).toLocaleTimeString([], { hour12: false })}
               </span>
             ) : null}
@@ -513,7 +513,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                 <Cpu className="h-3.5 w-3.5 text-sky-400" />
                 <span>本机加速器实时状态 ({nodeGPUs.length} 卡)</span>
               </div>
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[13px] text-zinc-500">
                 {nodeDetail?.gpu_processes?.length ?? 0} 个活跃显存进程
               </span>
             </div>
@@ -530,9 +530,9 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                       <span className="font-mono font-semibold text-zinc-100">
                         {prefix} {g.index}
                       </span>
-                      <span className="truncate text-[11px] text-zinc-400">{g.name}</span>
+                      <span className="truncate text-[13px] text-zinc-400">{g.name}</span>
                     </div>
-                    <div className="mt-2 space-y-1.5 text-[11px] tabular-nums">
+                    <div className="mt-2 space-y-1.5 text-[13px] tabular-nums">
                       <div>
                         <div className="flex justify-between text-zinc-400">
                           <span>显存</span>
@@ -569,7 +569,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                 <Activity className="h-3.5 w-3.5 text-sky-400" />
                 <span>算力与 AI 节点分布 ({aiNodes.length})</span>
               </div>
-              <span className="text-[11px] text-zinc-500">点击节点查看单机 AI 详情与单卡显存分布</span>
+              <span className="text-[13px] text-zinc-500">点击节点查看单机 AI 详情与单卡显存分布</span>
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
               {aiNodes.map((n) => {
@@ -593,11 +593,11 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                           {n.hostname || n.node_id}
                         </span>
                       </div>
-                      <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                      <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-xs text-zinc-300">
                         {n.gpu_count} 卡
                       </span>
                     </div>
-                    <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-400 tabular-nums">
+                    <div className="mt-2 flex items-center justify-between text-[13px] text-zinc-400 tabular-nums">
                       <span>
                         推理 {n.service_count} · 训练 {n.training_count}
                       </span>
@@ -611,7 +611,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                             style={{ width: `${Math.min(100, Math.max(0, vramPct))}%` }}
                           />
                         </div>
-                        <div className="mt-1 text-right text-[10px] tabular-nums text-zinc-500">
+                        <div className="mt-1 text-right text-xs tabular-nums text-zinc-500">
                           VRAM {formatGiBFromMB(n.vram_used_mb)} / {formatGiBFromMB(n.vram_total_mb)}
                         </div>
                       </div>
@@ -722,14 +722,14 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className={clsx("rounded border px-1.5 py-0.5 text-[11px] font-semibold", eng.badge)}>
+                      <span className={clsx("rounded border px-1.5 py-0.5 text-[13px] font-semibold", eng.badge)}>
                         {eng.label}
                       </span>
-                      <span className={clsx("rounded border px-1.5 py-0.5 text-[10px] font-medium", role.cls)}>
+                      <span className={clsx("rounded border px-1.5 py-0.5 text-xs font-medium", role.cls)}>
                         {role.label}
                       </span>
                       <h3 className="truncate text-sm font-semibold text-zinc-100">{svc.name}</h3>
-                      <span className={clsx("inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px]", st.cls)}>
+                      <span className={clsx("inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[13px]", st.cls)}>
                         <span className={clsx("h-1.5 w-1.5 rounded-full", st.dot)} />
                         {st.label}
                       </span>
@@ -737,24 +737,24 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                         <button
                           type="button"
                           onClick={() => onSelectNode?.(svc.node_id!, "ai")}
-                          className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-sky-500/40 hover:text-sky-300"
+                          className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[13px] text-zinc-300 hover:border-sky-500/40 hover:text-sky-300"
                         >
                           <span>{svc.hostname}</span>
-                          <ExternalLink className="h-2.5 w-2.5" />
+                          <ExternalLink className="h-3 w-3" />
                         </button>
                       )}
-                      <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
+                      <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-xs uppercase tracking-wide text-zinc-400">
                         {svc.source}
                       </span>
                       {svc.tensor_parallel && svc.tensor_parallel > 1 ? (
-                        <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                        <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-xs text-zinc-300">
                           TP={svc.tensor_parallel}
                         </span>
                       ) : null}
                     </div>
 
                     {/* Endpoint / Container / PID sub-line */}
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-400 tabular-nums">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-zinc-400 tabular-nums">
                       {svc.endpoint && (
                         <span className="inline-flex items-center gap-1 font-mono text-zinc-300">
                           {svc.endpoint}
@@ -853,7 +853,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                   <div className="lg:col-span-5">
                     {isTraining ? (
                       <div>
-                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-zinc-400">
+                        <div className="flex items-center justify-between gap-2 text-[13px] font-medium text-zinc-400">
                           <span className="inline-flex items-center gap-1.5">
                             <Flame className="h-3 w-3 text-orange-400" />
                             <span>训练命令</span>
@@ -865,14 +865,14 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                                 onClick={() =>
                                   setExpandedCmdIds((prev) => ({ ...prev, [svc.id]: !prev[svc.id] }))
                                 }
-                                className="text-[10px] text-sky-400 hover:text-sky-300"
+                                className="text-xs text-sky-400 hover:text-sky-300"
                               >
                                 {expandedCmdIds[svc.id] ? "收起" : "展开"}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleCopy(`cmd:${svc.id}`, svc.cmdline!)}
-                                className="inline-flex items-center gap-0.5 text-[10px] text-zinc-400 hover:text-zinc-200"
+                                className="inline-flex items-center gap-0.5 text-xs text-zinc-400 hover:text-zinc-200"
                                 title="复制完整命令"
                               >
                                 {copiedId === `cmd:${svc.id}` ? (
@@ -887,7 +887,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                         </div>
                         <div
                           className={clsx(
-                            "mt-1 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-zinc-300",
+                            "mt-1 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2.5 py-2 font-mono text-[13px] leading-relaxed text-zinc-300",
                             expandedCmdIds[svc.id] ? "max-h-72" : "max-h-24"
                           )}
                         >
@@ -896,7 +896,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                       </div>
                     ) : (
                       <div>
-                        <div className="text-[11px] font-medium text-zinc-400">
+                        <div className="text-[13px] font-medium text-zinc-400">
                           承载模型 ({svc.models?.length ?? 0})
                         </div>
                         {svc.models && svc.models.length > 0 ? (
@@ -907,7 +907,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                                 <span
                                   key={mod.id}
                                   className={clsx(
-                                    "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px]",
+                                    "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[13px]",
                                     svc.engine === "ollama" && !mod.loaded
                                       ? "border-zinc-800 bg-zinc-950 text-zinc-400"
                                       : "border-sky-500/25 bg-sky-500/10 text-sky-200"
@@ -923,12 +923,12 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                                     />
                                   )}
                                   <span className="max-w-[260px] truncate">{mod.id}</span>
-                                  {ctx && <span className="text-[10px] text-zinc-400">{ctx}</span>}
+                                  {ctx && <span className="text-xs text-zinc-400">{ctx}</span>}
                                   {mod.quantization && (
-                                    <span className="text-[10px] text-amber-300/90">{mod.quantization}</span>
+                                    <span className="text-xs text-amber-300/90">{mod.quantization}</span>
                                   )}
                                   {mod.vram_bytes ? (
-                                    <span className="text-[10px] text-indigo-300">
+                                    <span className="text-xs text-indigo-300">
                                       {formatBytesCompact(mod.vram_bytes)}
                                     </span>
                                   ) : null}
@@ -947,12 +947,12 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
 
                   {/* Bound GPU / VRAM */}
                   <div className="lg:col-span-3">
-                    <div className="text-[11px] font-medium text-zinc-400">算力卡与显存占用</div>
+                    <div className="text-[13px] font-medium text-zinc-400">算力卡与显存占用</div>
                     {gpuText || (svc.vram_used_mb ?? 0) > 0 ? (
                       <div className="mt-1.5 space-y-1">
                         <div className="flex items-center gap-2 text-xs tabular-nums">
                           {gpuText && (
-                            <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                            <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[13px] text-indigo-300">
                               {gpuText}
                             </span>
                           )}
@@ -963,7 +963,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                           )}
                         </div>
                         {svc.gpu_processes && svc.gpu_processes.length > 0 && (
-                          <div className="text-[10px] tabular-nums text-zinc-500">
+                          <div className="text-xs tabular-nums text-zinc-500">
                             {svc.gpu_processes.length} 个显存进程句柄
                           </div>
                         )}
@@ -975,9 +975,9 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
 
                   {/* Live Prometheus / Queue Metrics */}
                   <div className="lg:col-span-4">
-                    <div className="text-[11px] font-medium text-zinc-400">实时性能遥测</div>
+                    <div className="text-[13px] font-medium text-zinc-400">实时性能遥测</div>
                     {svc.metrics?.has_prometheus_metrics ? (
-                      <div className="mt-1.5 space-y-1.5 text-[11px] tabular-nums">
+                      <div className="mt-1.5 space-y-1.5 text-[13px] tabular-nums">
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-200">
                           <span>
                             吞吐 <strong className="text-emerald-300">{svc.metrics.gen_toks_per_sec.toFixed(1)}</strong>{" "}
@@ -997,7 +997,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                         </div>
 
                         <div>
-                          <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                          <div className="flex items-center justify-between text-xs text-zinc-400">
                             <span>KV Cache</span>
                             <span
                               className={clsx(
@@ -1023,7 +1023,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                         </div>
 
                         {(svc.metrics.avg_ttft_ms || svc.metrics.avg_e2e_ms || svc.metrics.spec_accept_rate_pct) ? (
-                          <div className="flex flex-wrap items-center gap-x-3 text-[10px] text-zinc-400">
+                          <div className="flex flex-wrap items-center gap-x-3 text-xs text-zinc-400">
                             {svc.metrics.avg_ttft_ms ? (
                               <span>TTFT {svc.metrics.avg_ttft_ms.toFixed(0)}ms</span>
                             ) : null}
@@ -1076,9 +1076,9 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                 className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs"
               >
                 <span className="font-medium text-zinc-200">{ep.name}</span>
-                <span className="font-mono text-[11px] text-zinc-400">{ep.url}</span>
+                <span className="font-mono text-[13px] text-zinc-400">{ep.url}</span>
                 {ep.has_key && (
-                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-300">
                     API Key
                   </span>
                 )}

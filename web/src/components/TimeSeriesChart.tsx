@@ -338,7 +338,7 @@ export function TimeSeriesChart({
                   setZoomRange(null);
                 }}
                 className={clsx(
-                  "rounded px-1.5 py-0.5 text-[11px] transition-colors",
+                  "rounded px-1.5 py-0.5 text-[13px] transition-colors",
                   preset === r.id
                     ? "bg-blue-500/20 text-blue-200"
                     : "text-zinc-400 hover:text-zinc-200"
@@ -559,7 +559,7 @@ export function TimeSeriesChart({
                   type="button"
                   onClick={() => toggleSeries(s.key)}
                   className={clsx(
-                    "bp-btn inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors",
+                    "bp-btn inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[13px] transition-colors",
                     active
                       ? "border-zinc-700 bg-zinc-800/80 text-zinc-200"
                       : "border-zinc-800/80 bg-zinc-950/50 text-zinc-500 hover:text-zinc-300"

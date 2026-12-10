@@ -55,7 +55,7 @@ export function DiskIOTabPanel({
   return (
     <div className="space-y-4">
       {saturatedDiskSummaries.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2 text-[11px] text-red-300">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2 text-[13px] text-red-300">
           <span className="inline-flex items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             检测到 {saturatedDiskSummaries.length} 个块设备 IO 吃满：
@@ -65,7 +65,7 @@ export function DiskIOTabPanel({
             <button
               type="button"
               onClick={onOpenPerf}
-              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-red-500/45 bg-red-500/15 px-2 py-1 text-[11px] text-red-200 hover:bg-red-500/25"
+              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-red-500/45 bg-red-500/15 px-2 py-1 text-[13px] text-red-200 hover:bg-red-500/25"
             >
               <Gauge className="h-3 w-3" />
               查看性能分析
@@ -88,7 +88,7 @@ export function DiskIOTabPanel({
       <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
         <div className="mb-2.5 flex items-center justify-between text-xs font-semibold text-zinc-200">
           <span>块设备与阵列实时硬盘 IO 状态（/proc/diskstats）</span>
-          <span className="font-normal text-[11px] text-zinc-500">
+          <span className="font-normal text-[13px] text-zinc-500">
             共 {disks.length} 个设备
           </span>
         </div>
@@ -97,7 +97,7 @@ export function DiskIOTabPanel({
             <div className="py-10 text-center text-xs text-zinc-500">暂无磁盘 IO 数据</div>
           ) : (
             <table className="w-full border-collapse text-left text-xs tabular-nums">
-              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                 <tr>
                   <SortableTh label="设备" sortKey="name" sort={diskSort} defaultDir="asc" onSort={(k, d) => onDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
                   <SortableTh label="型号 / 容量" sortKey="size" sort={diskSort} defaultDir="desc" onSort={(k, d) => onDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
@@ -114,7 +114,7 @@ export function DiskIOTabPanel({
                     <td className="px-3 py-2 font-mono font-medium text-zinc-100">
                       <span>{d.name}</span>
                       {d.kind === "raid" && (
-                        <span className="ml-1.5 rounded border border-sky-500/35 bg-sky-500/15 px-1 text-[10px] text-sky-300">
+                        <span className="ml-1.5 rounded border border-sky-500/35 bg-sky-500/15 px-1 text-xs text-sky-300">
                           RAID
                         </span>
                       )}
@@ -168,14 +168,14 @@ export function DiskIOTabPanel({
               ? "各服务硬盘 IO 占用（按 /proc/<pid>/io 聚合 cgroup 服务）"
               : `${managerMeta.tabTitle}硬盘 IO 占用`}
           </span>
-          <span className="font-normal text-[11px] text-zinc-500">点击服务可查看日志</span>
+          <span className="font-normal text-[13px] text-zinc-500">点击服务可查看日志</span>
         </div>
         <div className="max-h-[420px] overflow-auto rounded-lg border border-zinc-800/80 bg-zinc-950/70">
           {serviceDiskIOList.length === 0 ? (
             <div className="py-10 text-center text-xs text-zinc-500">暂无活跃服务 IO 数据</div>
           ) : (
             <table className="w-full border-collapse text-left text-xs tabular-nums">
-              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                 <tr>
                   <SortableTh label={managerMeta.unitTerm} sortKey="name" sort={svcDiskSort} defaultDir="asc" onSort={(k, d) => onSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />
                   <SortableTh label="PID" sortKey="pid" sort={svcDiskSort} defaultDir="asc" onSort={(k, d) => onSvcDiskSort((p) => toggleSortState(p, k, d))} className="px-3" />

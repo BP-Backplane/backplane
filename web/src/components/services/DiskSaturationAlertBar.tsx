@@ -30,11 +30,11 @@ export function DiskSaturationAlertBar({ saturatedDiskSummaries, onOpenPerf }: D
             const awaitMs = s.disk.await_ms ?? 0;
             const inFlight = s.disk.in_flight ?? 0;
             return (
-              <div key={s.disk.name} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-red-200/90">
+              <div key={s.disk.name} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-red-200/90">
                 <span className="font-mono font-medium text-red-200">{s.disk.name}</span>
                 <span
                   className={clsx(
-                    "inline-block rounded border px-1 py-0.5 text-[10px] font-medium",
+                    "inline-block rounded border px-1 py-0.5 text-xs font-medium",
                     levelMeta.cls
                   )}
                 >

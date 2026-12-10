@@ -69,7 +69,7 @@ export function SortableTh<K extends string>({
             <ArrowDown className="h-3 w-3 shrink-0" />
           )
         ) : (
-          <ArrowUpDown className="h-2.5 w-2.5 shrink-0 opacity-45" />
+          <ArrowUpDown className="h-3 w-3 shrink-0 opacity-45" />
         )}
       </button>
     </th>

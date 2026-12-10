@@ -41,7 +41,7 @@ export function InventoryTable({
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
-              <tr className="border-b border-zinc-800/70 text-[11px] font-medium text-zinc-500">
+              <tr className="border-b border-zinc-800/70 text-[13px] font-medium text-zinc-500">
                 <th className="pb-2 pr-3">型号</th>
                 {showVendor && <th className="pb-2 pr-3">厂商</th>}
                 <th className="pb-2 pr-3 text-right">节点</th>

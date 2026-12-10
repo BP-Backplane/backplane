@@ -87,7 +87,7 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
             ? `在目标主机（${targetLabel}）按所选平台执行以下命令即可自动下载并注册：`
             : "在待接入主机按所选平台执行以下命令即可自动下载并注册（无需预先在拓扑中发现）："}
         </p>
-        <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+        <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[13px]">
           <button
             type="button"
             onClick={() => setReusable(false)}
@@ -111,7 +111,7 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
         </div>
       </div>
 
-      <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+      <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[13px]">
         {PLATFORM_TABS.map((tab) => (
           <button
             key={tab.id}
@@ -127,22 +127,22 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
         ))}
       </div>
 
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[13px] text-zinc-500">
         {platform === "windows" ? "⚠ 以管理员身份运行 PowerShell 执行：" : "以 root/sudo 权限执行："}
         {platformMeta.hint}
       </p>
 
-      <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200 select-all">
+      <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[13px] leading-relaxed text-zinc-200 select-all">
         {loading ? "正在从 Master 签发注册令牌..." : installCmd}
       </pre>
 
       {error && (
-        <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-300">
+        <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[13px] text-red-300">
           签发令牌失败（{error}），请点击「刷新令牌」重试
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[13px]">
         <div className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 text-zinc-500">当前 Token：</span>
           <code className="truncate font-mono text-zinc-200 select-all">
@@ -153,7 +153,7 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
           <button
             type="button"
             onClick={() => void handleCopy(token, "注册 Token")}
-            className="bp-btn shrink-0 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700"
+            className="bp-btn shrink-0 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-xs text-zinc-300 hover:bg-zinc-700"
           >
             仅复制 Token
           </button>
@@ -161,7 +161,7 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
       </div>
 
       <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/40 px-3 py-2">
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-[13px] text-zinc-500">
           离线下载区（6 平台二进制）：下载后请以{" "}
           <code className="font-mono text-zinc-400">.sha256</code> 校验文件核对完整性
           （Linux/macOS 用{" "}
@@ -176,14 +176,14 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
             <div key={entry.filename} className="flex min-w-0 flex-col">
               <a
                 href={`/downloads/${entry.filename}`}
-                className="truncate text-[11px] text-zinc-400 underline hover:text-zinc-200"
+                className="truncate text-[13px] text-zinc-400 underline hover:text-zinc-200"
                 title={entry.filename}
               >
                 {entry.label}
               </a>
               <a
                 href={`/downloads/${entry.filename}.sha256`}
-                className="truncate font-mono text-[10px] text-zinc-600 underline hover:text-zinc-400"
+                className="truncate font-mono text-xs text-zinc-600 underline hover:text-zinc-400"
                 title={`${entry.filename}.sha256`}
               >
                 .sha256
@@ -194,7 +194,7 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-        <span className="text-[11px] text-zinc-500">
+        <span className="text-[13px] text-zinc-500">
           自动识别平台架构，校验 SHA-256 后注册系统服务/守护进程；亦可在上方离线下载区手动部署
         </span>
         <div className="flex items-center gap-2">
@@ -246,7 +246,7 @@ export function EnrollAgentModal({ open, onClose }: EnrollAgentModalProps) {
             </div>
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">接入新主机 (Agent 一键纳管)</h3>
-              <p className="text-[11px] text-zinc-400">
+              <p className="text-[13px] text-zinc-400">
                 适用于跨网段、未触发 ARP 探测或新装系统的 Linux / macOS / Windows 主机
               </p>
             </div>

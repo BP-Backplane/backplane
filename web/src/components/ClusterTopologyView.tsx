@@ -697,7 +697,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
       </div>
 
       {/* Device Icon Legend + Subnet Color Legend */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-[11px] text-zinc-400">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-[13px] text-zinc-400">
         <div className="flex flex-wrap items-center gap-3">
           <span className="text-zinc-500">设备图标：</span>
           <span className="inline-flex items-center gap-1.5"><DeviceCategoryIcon cat="ROUTER" size="sm" />路由器</span>
@@ -792,17 +792,17 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                   <div className="flex min-w-0 items-center gap-1.5">
                     <DeviceCategoryIcon cat="VM" size="sm" />
                     <div className="min-w-0">
-                      <div className="truncate font-mono text-[11px] font-medium leading-tight text-blue-100">
+                      <div className="truncate font-mono text-[13px] font-medium leading-tight text-blue-100">
                         {node.name}
                       </div>
                       {guestIP && (
-                        <div className="truncate font-mono text-[9px] leading-tight text-zinc-400">
+                        <div className="truncate font-mono text-xs leading-tight text-zinc-400">
                           {guestIP}
                         </div>
                       )}
                     </div>
                   </div>
-                  <span className="shrink-0 rounded bg-blue-500/15 px-1 py-0.5 font-mono text-[9px] text-blue-300">
+                  <span className="shrink-0 rounded bg-blue-500/15 px-1 py-0.5 font-mono text-xs text-blue-300">
                     {node.kind} {String(node.metadata?.vmid ?? "")}
                   </span>
                 </div>
@@ -855,31 +855,31 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                   </div>
 
                   {isUnmanaged || isInfra ? (
-                    <span className={clsx("shrink-0 rounded border px-1 py-0.5 text-[9px]", roleInfo.tone)}>
+                    <span className={clsx("shrink-0 rounded border px-1 py-0.5 text-xs", roleInfo.tone)}>
                       {roleInfo.label}
                     </span>
                   ) : isHub ? (
-                    <span className="shrink-0 font-mono text-[10px] text-zinc-400">VLAN/子网</span>
+                    <span className="shrink-0 font-mono text-xs text-zinc-400">VLAN/子网</span>
                   ) : isMultiIP ? (
                     <span
                       title={`多网卡镜像 (${subnets.join(", ")})`}
-                      className="shrink-0 rounded border border-indigo-500/40 bg-indigo-500/15 px-1 py-0.5 text-[9px] font-medium text-indigo-300"
+                      className="shrink-0 rounded border border-indigo-500/40 bg-indigo-500/15 px-1 py-0.5 text-xs font-medium text-indigo-300"
                     >
                       多IP×{subnets.length}
                     </span>
                   ) : (
-                    <span className="shrink-0 font-mono text-[9px] text-zinc-400">
+                    <span className="shrink-0 font-mono text-xs text-zinc-400">
                       {String(node.metadata?.arch ?? "")}
                     </span>
                   )}
                 </div>
 
                 {!isHub && !isInfra && !isUnmanaged && (
-                  <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-400 tabular-nums">
+                  <div className="flex items-center justify-between gap-1 text-xs text-zinc-400 tabular-nums">
                     <span className="truncate font-mono text-zinc-300">{branchIP}</span>
                     <div className="flex shrink-0 items-center gap-1">
                       {guestCount > 0 && (
-                        <span className="rounded bg-blue-500/15 px-1 text-[9px] text-blue-300">
+                        <span className="rounded bg-blue-500/15 px-1 text-xs text-blue-300">
                           {guestCount} 虚机/LXC
                         </span>
                       )}
@@ -904,13 +904,13 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                 )}
 
                 {isHub && (
-                  <div className="text-[10px] text-zinc-400 tabular-nums">
+                  <div className="text-xs text-zinc-400 tabular-nums">
                     {node.metadata?.discovered ? "ARP 探测网段" : `${String(node.metadata?.host_count ?? 0)} 台直连主机`}
                   </div>
                 )}
 
                 {(isUnmanaged || isInfra) && (
-                  <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400 tabular-nums">
+                  <div className="flex items-center justify-between gap-1.5 text-xs text-zinc-400 tabular-nums">
                     {(() => {
                       const ap = node.metadata?.appliance_telemetry as Record<string, any> | undefined;
                       const rf = ap?.redfish as Record<string, any> | undefined;
@@ -933,7 +933,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                           e.stopPropagation();
                           setActionNode(node);
                         }}
-                        className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                        className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
                       >
                         纳管
                       </button>
@@ -944,7 +944,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                           e.stopPropagation();
                           setActionNode(node);
                         }}
-                        className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                        className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300 hover:bg-zinc-700"
                       >
                         {isAppliance ? "闭源/只读" : "详情"}
                       </button>
@@ -971,7 +971,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
               <div className="flex items-center gap-3">
                 <DeviceCategoryIcon cat={visualCategoryOf(actionNode)} />
                 <div>
-                  <span className={clsx("rounded border px-1.5 py-0.5 text-[10px]", roleDisplay(actionNode).tone)}>
+                  <span className={clsx("rounded border px-1.5 py-0.5 text-xs", roleDisplay(actionNode).tone)}>
                     {roleDisplay(actionNode).label}
                   </span>
                   <h3 className="mt-1 font-mono text-base font-semibold text-zinc-100">
@@ -1029,7 +1029,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                     const snmp = ap?.snmp as Record<string, any> | undefined;
                     if (rf) {
                       return (
-                        <div className="space-y-1.5 rounded-lg border border-rose-500/30 bg-rose-950/15 p-3 text-[11px]">
+                        <div className="space-y-1.5 rounded-lg border border-rose-500/30 bg-rose-950/15 p-3 text-[13px]">
                           <div className="font-medium text-rose-300">Redfish 实机遥测</div>
                           <div className="grid grid-cols-2 gap-1.5 text-zinc-300">
                             <div>型号：<span className="font-mono">{String(rf.manufacturer || "")} {String(rf.model || "-")}</span></div>
@@ -1038,7 +1038,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                             <div>BIOS：<span className="font-mono">{String(rf.bios_version || "-")}</span></div>
                           </div>
                           {Array.isArray(rf.temperatures) && rf.temperatures.length > 0 && (
-                            <div className="truncate text-[10px] text-zinc-400">
+                            <div className="truncate text-xs text-zinc-400">
                               温度：{(rf.temperatures as Array<{ name: string; value: number }>).slice(0, 4).map((t) => `${t.name}=${t.value}°C`).join(" · ")}
                             </div>
                           )}
@@ -1048,14 +1048,14 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                     if (snmp) {
                       const ifaces = (snmp.interfaces as Array<{ name: string; oper_up: boolean; speed_mbps: number }>) || [];
                       return (
-                        <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-cyan-950/15 p-3 text-[11px]">
+                        <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-cyan-950/15 p-3 text-[13px]">
                           <div className="flex items-center justify-between">
                             <span className="font-medium text-cyan-300">SNMPv2c 交换机实测 ({String(snmp.sys_name || actionNode.name)})</span>
                             <span className="font-mono text-zinc-300">{String(snmp.ports_up)}/{String(snmp.ports_total)} Up</span>
                           </div>
-                          <div className="truncate text-[10px] text-zinc-400">{String(snmp.sys_descr || "")}</div>
+                          <div className="truncate text-xs text-zinc-400">{String(snmp.sys_descr || "")}</div>
                           {ifaces.length > 0 && (
-                            <div className="max-h-28 overflow-y-auto space-y-0.5 border-t border-zinc-800/80 pt-1.5 font-mono text-[10px]">
+                            <div className="max-h-28 overflow-y-auto space-y-0.5 border-t border-zinc-800/80 pt-1.5 font-mono text-xs">
                               {ifaces.slice(0, 20).map((ifc) => (
                                 <div key={ifc.name} className="flex justify-between">
                                   <span className="text-zinc-300">{ifc.name}</span>

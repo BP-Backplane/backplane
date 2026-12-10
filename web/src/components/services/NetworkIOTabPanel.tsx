@@ -81,7 +81,7 @@ export function NetworkIOTabPanel({
       <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-zinc-200">
           <span>各服务网络上下行速率（按活跃 TCP 套接字归属服务实时统计）</span>
-          <span className="font-normal text-[11px] text-zinc-500">
+          <span className="font-normal text-[13px] text-zinc-500">
             共 {serviceNetList.length} 个有活跃连接的服务
           </span>
         </div>
@@ -92,7 +92,7 @@ export function NetworkIOTabPanel({
             </div>
           ) : (
             <table className="w-full border-collapse text-left text-xs tabular-nums">
-              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                 <tr>
                   <SortableTh label={managerMeta.unitTerm} sortKey="name" sort={svcNetSort} defaultDir="asc" onSort={(k, d) => onSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />
                   <SortableTh label="活跃 TCP 连接" sortKey="conns" sort={svcNetSort} defaultDir="desc" onSort={(k, d) => onSvcNetSort((p) => toggleSortState(p, k, d))} className="px-3" />
@@ -180,7 +180,7 @@ export function NetworkIOTabPanel({
             <div className="py-10 text-center text-xs text-zinc-500">暂无匹配的监听端口</div>
           ) : (
             <table className="w-full border-collapse text-left text-xs">
-              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                 <tr>
                   <SortableTh label="协议" sortKey="proto" sort={portSort} defaultDir="asc" onSort={(k, d) => onPortSort((p) => toggleSortState(p, k, d))} className="px-3" />
                   <SortableTh label="端口" sortKey="port" sort={portSort} defaultDir="asc" onSort={(k, d) => onPortSort((p) => toggleSortState(p, k, d))} className="px-3" />
@@ -206,7 +206,7 @@ export function NetworkIOTabPanel({
                       <td className="px-3 py-2 font-mono">
                         <span
                           className={clsx(
-                            "rounded border px-1.5 py-0.5 text-[11px]",
+                            "rounded border px-1.5 py-0.5 text-[13px]",
                             isWildcard
                               ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
                               : "border-zinc-700 bg-zinc-900 text-zinc-300"
@@ -222,7 +222,7 @@ export function NetworkIOTabPanel({
                           <button
                             type="button"
                             onClick={() => onOpenService(unit)}
-                            className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[11px] text-sky-300 hover:bg-sky-500/20"
+                            className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[13px] text-sky-300 hover:bg-sky-500/20"
                           >
                             {unit}
                           </button>
@@ -246,7 +246,7 @@ export function NetworkIOTabPanel({
           </div>
           <div className="max-h-72 overflow-auto rounded-lg border border-zinc-800/80 bg-zinc-950/70">
             <table className="w-full border-collapse text-left text-xs tabular-nums">
-              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                 <tr>
                   <SortableTh label="接口" sortKey="name" sort={ifaceSort} defaultDir="asc" onSort={(k, d) => onIfaceSort((p) => toggleSortState(p, k, d))} className="px-3" />
                   <SortableTh label="实时下行 RX" sortKey="rx_bps" sort={ifaceSort} defaultDir="desc" onSort={(k, d) => onIfaceSort((p) => toggleSortState(p, k, d))} className="px-3" />
