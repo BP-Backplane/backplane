@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -283,5 +284,174 @@ func TestDispatcherFailureClassification(t *testing.T) {
 	wrapped := fmt.Errorf("%w (win32 code 87)", errServiceNotActive)
 	if !errors.Is(wrapped, errServiceNotActive) {
 		t.Error("wrapped errServiceNotActive must satisfy errors.Is")
+	}
+}
+
+func TestParseFlagsDefaults(t *testing.T) {
+	f, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(nil): %v", err)
+	}
+	if f.masterURL != "http://127.0.0.1:8080" {
+		t.Errorf("default masterURL = %q, want http://127.0.0.1:8080", f.masterURL)
+	}
+	if f.token != "" || f.stateDir != "" || f.hbInterval != 0 {
+		t.Errorf("unexpected defaults: %+v", f)
+	}
+	if f.installService || f.uninstallService || f.runService {
+		t.Errorf("service flags must default to false: %+v", f)
+	}
+}
+
+func TestParseFlagsAllFlags(t *testing.T) {
+	f, err := parseFlags([]string{
+		"-master", "http://m:9090",
+		"-token", "tok-123",
+		"-state-dir", "/var/lib/bp-agent",
+		"-heartbeat-interval", "30s",
+		"-service",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if f.masterURL != "http://m:9090" || f.token != "tok-123" ||
+		f.stateDir != "/var/lib/bp-agent" || f.hbInterval != 30*time.Second {
+		t.Errorf("unexpected flags: %+v", f)
+	}
+	if !f.runService || f.installService || f.uninstallService {
+		t.Errorf("service flags wrong: %+v", f)
+	}
+}
+
+func TestParseFlagsServiceModeMutuallyParsed(t *testing.T) {
+	for _, args := range [][]string{
+		{"-install-service"},
+		{"-uninstall-service"},
+	} {
+		f, err := parseFlags(args)
+		if err != nil {
+			t.Fatalf("parseFlags(%v): %v", args, err)
+		}
+		if !f.installService && !f.uninstallService {
+			t.Errorf("parseFlags(%v): expected a service flag to be set, got %+v", args, f)
+		}
+	}
+}
+
+func TestParseFlagsHelp(t *testing.T) {
+	// ContinueOnError FlagSet returns flag.ErrHelp for -help; usage text is
+	// printed by the flag package itself.
+	if _, err := parseFlags([]string{"-help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Errorf("-help should yield flag.ErrHelp, got %v", err)
+	}
+}
+
+func TestParseFlagsInvalid(t *testing.T) {
+	if _, err := parseFlags([]string{"-no-such-flag"}); err == nil {
+		t.Fatal("unknown flag should produce an error")
+	}
+	if _, err := parseFlags([]string{"-heartbeat-interval", "not-a-duration"}); err == nil {
+		t.Fatal("invalid duration should produce an error")
+	}
+}
+
+func TestResolveStateDir(t *testing.T) {
+	if got := resolveStateDir(""); got != getStateDirDefault() {
+		t.Errorf("empty flag should fall back to default, got %q", got)
+	}
+	for _, explicit := range []string{"/var/lib/bp-agent", "./data/agent", "."} {
+		if got := resolveStateDir(explicit); got != explicit {
+			t.Errorf("explicit flag %q must be preserved, got %q", explicit, got)
+		}
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	// Save and restore the linker-injected version variable.
+	saved := version
+	defer func() { version = saved }()
+
+	cases := []struct {
+		name         string
+		versionVar   string
+		buildVersion string
+		want         string
+	}{
+		{"real version wins", "1.2.3", "9.9.9", "1.2.3"},
+		{"dev placeholder defers to buildinfo", "0.1.0-dev", "2.0.0", "2.0.0"},
+		{"empty version uses buildinfo", "", "2.0.0", "2.0.0"},
+		{"all empty falls back to placeholder", "", "", "0.1.0-dev"},
+		{"only placeholder present", "0.1.0-dev", "", "0.1.0-dev"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			version = tc.versionVar
+			if got := resolveVersion(tc.buildVersion); got != tc.want {
+				t.Errorf("resolveVersion(%q) with version=%q = %q, want %q",
+					tc.buildVersion, tc.versionVar, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEffectiveVersionNeverEmpty(t *testing.T) {
+	if got := effectiveVersion(); got == "" {
+		t.Fatal("effectiveVersion must never be empty")
+	}
+}
+
+func TestNewAgentConfig(t *testing.T) {
+	logger := log.New(io.Discard, "[test] ", 0)
+	f := cliFlags{
+		masterURL:  "http://m:8080",
+		token:      "tok",
+		hbInterval: 45 * time.Second,
+	}
+	cfg := newAgentConfig(f, "3.1.4", "/state/dir", logger)
+	if cfg.MasterURL != f.masterURL || cfg.EnrollToken != f.token ||
+		cfg.StateDir != "/state/dir" || cfg.AgentVersion != "3.1.4" ||
+		cfg.HeartbeatInterval != 45*time.Second || cfg.Logger != logger {
+		t.Fatalf("newAgentConfig mapping wrong: %+v", cfg)
+	}
+}
+
+func TestRunRejectsEmptyMasterURL(t *testing.T) {
+	logger := log.New(io.Discard, "[test] ", 0)
+	err := run(cliFlags{masterURL: ""}, logger)
+	if err == nil {
+		t.Fatal("run with empty master URL should fail")
+	}
+	if !strings.Contains(err.Error(), "init agent") {
+		t.Errorf("expected wrapped init error, got: %v", err)
+	}
+}
+
+func TestRunServiceBranchesUnsupported(t *testing.T) {
+	logger := log.New(io.Discard, "[test] ", 0)
+	if err := run(cliFlags{installService: true}, logger); err == nil {
+		t.Error("install-service branch should return an error on non-Windows")
+	}
+	if err := run(cliFlags{uninstallService: true}, logger); err == nil {
+		t.Error("uninstall-service branch should return an error on non-Windows")
+	}
+}
+
+func TestSetupContextUsableAndCancellable(t *testing.T) {
+	logger := log.New(io.Discard, "[test] ", 0)
+	ctx, stop := setupContext(false, logger)
+	defer stop()
+	if ctx == nil || stop == nil {
+		t.Fatal("setupContext must return a usable context and cancel func")
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("fresh context must not be pre-cancelled")
+	default:
+	}
+	stop()
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("stop() must cancel the context")
 	}
 }
