@@ -48,7 +48,7 @@ func consoleOriginAllowed(r *http.Request) bool {
 func consoleRequiredRole(pattern string) consoleRole {
 	switch pattern {
 	case "GET /api/v1/auth/session", "POST /api/v1/auth/logout", "POST /api/v1/auth/password",
-		"GET /api/v1/cluster/summary", "GET /api/v1/ws/events", "GET /api/v1/nodes", "GET /api/v1/nodes/{id}",
+		"GET /api/v1/versions/inventory", "GET /api/v1/cluster/summary", "GET /api/v1/ws/events", "GET /api/v1/nodes", "GET /api/v1/nodes/{id}",
 		"GET /api/v1/nodes/{id}/topology", "GET /api/v1/nodes/{id}/metrics/history", "GET /api/v1/nodes/{id}/kernel-logs",
 		"GET /api/v1/nodes/{id}/ai", "GET /api/v1/ai/overview", "GET /api/v1/topology", "GET /api/v1/bmc",
 		"GET /api/v1/alerts/rules", "GET /api/v1/alerts/history", "GET /api/v1/webservices/overview",

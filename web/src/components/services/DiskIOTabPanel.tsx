@@ -74,6 +74,7 @@ export function DiskIOTabPanel({
         </div>
       )}
       <MultiLineChart
+        showWeek
         title="物理磁盘总读写吞吐趋势"
         subtitle="近 24 小时历史 · 支持时间段切换与滚轮缩放"
         series={[

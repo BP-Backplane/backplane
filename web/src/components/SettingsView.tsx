@@ -43,7 +43,7 @@ const DEFAULT_INTERVALS: ProbeIntervalsConfig = {
 };
 
 const DEFAULT_RETENTION: RetentionConfig = {
-  metrics_hours: 24,
+  metrics_hours: 168,
   sensor_hours: 24,
   kernel_lines: 100000,
   audit_max_rows: 2000,

@@ -5,6 +5,8 @@ import {
   CHART_RANGE_PRESETS,
   DEFAULT_CHART_PRESET,
   MAX_CHART_SPAN_SEC,
+  HOST_METRIC_PRESETS,
+  HOST_METRIC_SPAN_SEC,
   MIN_CHART_SPAN_SEC,
   computeTimeDomain,
   findNearestIndexByTS,
@@ -33,6 +35,7 @@ interface MultiLineChartProps {
   minY?: number;
   maxY?: number;
   height?: number;
+  showWeek?: boolean;
 }
 
 export function MultiLineChart({
@@ -44,6 +47,7 @@ export function MultiLineChart({
   minY = 0,
   maxY,
   height = 220,
+  showWeek = false,
 }: MultiLineChartProps) {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -72,12 +76,13 @@ export function MultiLineChart({
     return () => ro.disconnect();
   }, [data.length]);
 
+  const maxSpan = showWeek ? HOST_METRIC_SPAN_SEC : MAX_CHART_SPAN_SEC;
   const totalPts = data.length;
   const latestTS = totalPts > 0 ? data[totalPts - 1].ts : 0;
 
   const [domainStart, domainEnd] = useMemo(
-    () => computeTimeDomain(latestTS, preset, customRange),
-    [latestTS, preset, customRange]
+    () => computeTimeDomain(latestTS, preset, customRange, maxSpan),
+    [latestTS, preset, customRange, maxSpan]
   );
 
   const visibleData = useMemo(() => {
@@ -94,7 +99,7 @@ export function MultiLineChart({
   const domainSpan = Math.max(1, domainEnd - domainStart);
   const showDateInTicks = domainSpan > 10 * 3600;
   const showSecInTicks = domainSpan <= 2 * 3600;
-  const canZoomOut = totalPts > 0 && domainSpan < MAX_CHART_SPAN_SEC;
+  const canZoomOut = totalPts > 0 && domainSpan < maxSpan;
   const canZoomIn = totalPts > 0 && domainSpan > MIN_CHART_SPAN_SEC;
   const canReset = preset !== DEFAULT_CHART_PRESET || customRange !== null;
 
@@ -106,16 +111,16 @@ export function MultiLineChart({
   const applyZoom = (factor: number, anchorRatio = 0.5) => {
     if (totalPts === 0) return;
     const nextSpan = Math.round(domainSpan * factor);
-    if (nextSpan >= MAX_CHART_SPAN_SEC) {
+    if (nextSpan >= maxSpan) {
       setCustomRange(null);
-      setPreset("24h");
+      setPreset(showWeek ? "7d" : "24h");
       return;
     }
     const clampedSpan = Math.max(MIN_CHART_SPAN_SEC, nextSpan);
     const anchor = domainStart + domainSpan * Math.max(0, Math.min(1, anchorRatio));
     let nextS = Math.round(anchor - clampedSpan * anchorRatio);
     let nextE = nextS + clampedSpan;
-    const minAllowed = latestTS - MAX_CHART_SPAN_SEC;
+    const minAllowed = latestTS - maxSpan;
     if (nextE > latestTS) {
       nextS -= nextE - latestTS;
       nextE = latestTS;
@@ -275,7 +280,7 @@ export function MultiLineChart({
           })}
 
           <div className="ml-1 inline-flex items-center rounded border border-zinc-800 bg-zinc-950 p-0.5">
-            {CHART_RANGE_PRESETS.map((r) => (
+            {(showWeek ? HOST_METRIC_PRESETS : CHART_RANGE_PRESETS).map((r) => (
               <button
                 key={r.id}
                 type="button"
