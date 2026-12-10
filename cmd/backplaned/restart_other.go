@@ -9,7 +9,7 @@ import (
 )
 
 func execUpdatedSelf(logger *log.Logger) {
-	exe, err := os.Executable()
+	exe, err := locateExecutable()
 	if err != nil {
 		logger.Fatalf("restart locate executable failed: %v", err)
 	}
