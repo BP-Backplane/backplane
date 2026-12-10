@@ -15,9 +15,6 @@
 
 <p><strong><a href="README.md">English</a> ｜ 简体中文</strong></p>
 
-<a href="#主要功能">主要功能</a> ｜
-<a href="#3d-硬件蓝图与数字孪生">3D 蓝图</a> ｜
-<a href="#硬件与平台支持">硬件支持</a> ｜
 <a href="#快速开始">快速开始</a> ｜
 <a href="#路线图">路线图</a> ｜
 <a href="#仓库结构与测试">仓库结构</a>
@@ -28,72 +25,56 @@
 
 **Backplane** 是一款面向物理服务器与集群的**可视化运维平台**。将主机 2D PCB / 3D 官方机箱蓝图数字孪生、GPU/NPU 卡间互联拓扑、AI 推理/训练服务监控、RAID 与 S.M.A.R.T. 硬盘状态、全网连接发现、BMC 整合控制、可视化文件管理、终端管理统一集成在 WebUI 中
 
----
-
-## 主要功能
-
-1. **单文件开箱与外部数据库迁移**：默认通过 `go:embed` 内嵌前端且内置原子 JSON 存储，无需外部依赖；在系统设置中支持一键测试连接并无损双向迁移至 **PostgreSQL（`pgx`）** 或 **MySQL / MariaDB**，兼容 Linux / Windows / macOS 全平台 Agent 自动分发（`/install-agent.sh`、`/install-agent.ps1` 与 `/downloads/`）。
-2. **反向多路复用隧道**：`bp-agent` 主动通过 WebSocket + Yamux 反向连接 Master，被控机无需开放入站端口，支持 NAT / 内网环境与 Linux / Windows / macOS（`amd64` / `arm64`）异构节点。
-3. **2D 平面 + 3D 官方蓝图双模硬件数字孪生**：
-   - **平面拓扑**：自动绘制 **系统主板（CPU / NUMA / 内存）→ 加速卡基板 → I/O 与存储扩展 → 虚拟实例** 正交布线图，支持拖拽排版持久化。
-   - **3D 拓扑图（Three.js PBR）**：接入官方与社区维护的 [Backplane-Blueprint](https://git.itouc.cn/Backplane/Backplane-Blueprint) 蓝图库（未命中机型自动参数化生成），支持 360° 旋转/缩放/平移、`透视机壳 / 开盖内部 / 合盖外观`切换、精准丝印标注、前盘位/风扇墙/内存/CPU/GPU 热力与 3D 互联光路联动、UID 定位灯闪烁以及点击硬件检视详情。
-4. **全厂商卡间互联矩阵与链路健康**：统一呈现华为昇腾 **HCCS**、NVIDIA **NVLink / PCIe**、沐曦 **MetaXLink / PCIe** 与 AMD **xGMI** 的 N×N 互联拓扑矩阵，展示活跃链路数、规格（如 `Gen4 x16`、`25.8 GB/s/L`）、单/双向带宽、累计或实时 TX/RX 流量与重试/错误计数。
-5. **AI 服务与算力监控（按需显隐）**：自动探测节点上的 **vLLM、SGLang、Ollama、llama.cpp、Xinference、ComfyUI、Triton、PD Router** 推理服务与训练任务（含 GPU/NPU 显存、吞吐与近 30 分钟趋势），支持自定义端点注册；仅在检测到 AI 服务或活跃计算进程时在节点中显示 **AI 服务** 导航。
-6. **磁盘管理、S.M.A.R.T. 与 RAID 阵列**：展示各挂载分区容量、底层归属硬盘及实时温度；支持 NVMe 原生 Admin ioctl 直采与 `smartctl -x` 完整 SATA / SAS / MegaRAID 透传体检，统一汇总健康范围、告警阈值与阵列状态。
-7. **全网拓扑与未纳管发现**：融合 LLDP、ARP 邻接表与 CIDR 路由探测自动绘制二/三层网络拓扑，识别交换机、路由器与局域网未纳管主机并支持一键引导接入。
-8. **BMC / IPMI 带外管理与固件基线**：自动发现本机 BMC IP / MAC 并托管凭据，支持远程开机、关机、硬重启、定位灯及 **固件与 GPU 驱动版本基线** 核查对齐。
-9. **服务管理、进程监控与内核日志**：支持 `systemd` 服务启停/重启/重载（带核心服务防误停保护）、Unit 配置可视化编辑、进程 CPU / 内存 / 磁盘 IO / 网络速率排序，以及 `dmesg` 硬件异常告警高亮。
-10. 📦 **多发行版软件源管理**：支持 APT（传统 `sources.list` 与 DEB822 `.sources`）、DNF / YUM、Pacman、APK 和 Zypper，提供镜像切换预览、配置编辑、软件源刷新与回滚。
-11. 🌐 **Web/中间件服务监控与总览**：自动识别 Nginx / Apache / PHP-FPM / MySQL / Tomcat 等常见服务进程与健康度，`GET /api/v1/webservices/overview` 一次聚合全集群 Web/中间件状态（凭据永不出 Master）。
-12. 🔬 **综合性能瓶颈诊断**：深入 CPU 每核 8 维时间片热力图、软中断（/proc/softirqs）与 PSI 压力分析，内置规则诊断引擎输出 CPU / 磁盘 IO / 内存 / 网络 / Web 服务分类分级瓶颈结论，并实时判定块设备 IO 饱和告警。
-13. 📢 **统一告警中心与多渠道推送**：集中评估温度、RAID 降级、失联与内核异常等告警，支持 S.M.A.R.T. 坏道、物理盘过温、MCE 与 PCIe AER 专项规则，支持通用 Webhook、飞书、钉钉、Slack、企业微信与邮件通知。
-14. 🗂️ **节点分组、审计与安全认证**：支持节点自定义分组、分组批量巡检与级联删除；内置三角色 RBAC 控制台认证（`只读` / `运维` / `管理员`）及关键写操作全程审计留痕。
-15. 📦 **容器与 VM 运行时管控**：支持 Docker / Podman / LXC 容器与 QEMU / KVM 虚拟机引擎状态、实例查看、启停/重启控制及实时日志抽屉。
-16. 💻 **跨平台浏览器终端与可视化文件管理**：
-    - **运维终端**：免开放 SSH 访问 Linux 宿主机、LXC / Docker / Podman 容器，原生支持 Windows（**CMD / PowerShell 切换**）与 macOS 交互终端。
-    - **文件管理**：流式大文件上传下载、点击列头排序、集成 CodeMirror 6 多语言高亮编辑器（支持 **常规 / Vim** 模式）；Linux 支持图形化 `chmod / chown` 归属与权限设置，Windows 独立支持 **NTFS ACL 显式规则、继承开关、所有者与 DOS 属性（R/H/S/A）** 管理。
-17. 🛠️ **系统设置、动态探测调度与集群在线自更新**：支持在线热调心跳/拓扑/AI/告警采集间隔并实时广播至全部在线 Agent；支持 `latest / stable` 发行通道切换检查、Master 一键平滑重启/升级及所选在线 Agent 批量 SHA-256 校验自更新；同步提供 `/metrics` Prometheus 7 天指标留存与抓取端点。
-
-## 3D 硬件蓝图与数字孪生
-
-Backplane 与独立蓝图仓库 [**Backplane-Blueprint**](https://git.itouc.cn/Backplane/Backplane-Blueprint) 深度集成，以 **设备大类 → 品牌 → 机型** 的结构化规范（Schema v1.1 + 可选 `.glb` 外壳）描述真实机箱与主板图纸：
-
-- **首批内置及远端同步机型（5 品牌 / 8 款机型）**：Dell `PowerEdge R730` / `R740`、HPE `ProLiant DL380 Gen10`、Inspur `NF5280M5` / `NF5288M5` / `NF5468M6`、HuaKun `AT3500 G3 (Atlas 800 9000)`、Enginetech `EG520-G30`。
-- **图纸级精细建模**：依据官方硬件手册校准左右挂耳（含 Dell 蓝光 LCD 屏与电源/VGA/USB）、带盘位编号与协议标签的前部盘托、中空 7 叶风墙模组、铜热管铝鳍片 CPU 散热器、带通道丝印与配色卡扣的 DIMM 槽、1536×1536 铜箔阻焊与白字丝印 PCB 贴图（PCH / PERC / M.2 / OCP / CMOS / PCIe Riser）、后置 IEC C14 + U 型拉手冗余电源及全厂商互联光路。
-- **实时同步与参数化兜底**：管理员可在控制台 3D 视图点击 **「同步蓝图库」** 直接从 Git 归档拉取最新蓝图并缓存；未收录机型或虚拟机自动依据 SMBIOS 与拓扑图生成参数化 3D 模型。
-
----
+Backplane 需要先安装 Master 程序作为主控并提供 WebUI，然后在需要管理的主机中安装 bp-agent 探针即可使用
 
 ## 快速开始
 
-仓库提供 `main` 分支的滚动 `latest` 和 `v*` 标签的版本发布，构建多平台二进制文件并附带 SHA-256 校验文件。
+仓库提供 `main` 分支的滚动 `latest` 和 `v*` 标签的版本发布
 
 ### 环境要求
 
-| 角色 | 最低要求 | 可选增强工具（未安装可自动降级） |
-| --- | --- | --- |
-| **源码编译** | Go `1.24+`、Node.js `20+`（自带 `npm`） | `make` |
-| **Master (`backplaned`)** | Linux `amd64` / `arm64` | — |
-| **Agent (`bp-agent`)** | Linux `amd64` / `arm64`（`root` 运行）、Windows / macOS | `smartmontools`、`ipmitool`、`lldpd`、`nvidia-smi` / `rocm-smi` / `mx-smi` / `npu-smi` |
+| 角色 | 环境要求 |
+| --- | --- |
+| **源码编译** | Go `1.24+`、Node.js `20+` |
+| **Master (`backplaned`)** | Linux |
+| **Agent (`bp-agent`)** | Linux 、Windows 、macOS |
 
-### 方式一：源码一键编译
+### 部署方法
+
+我们主要讲 Master 节点的部署方法，Master 部署完，bp-agent 可以直接进 Backplane 的 WebUI 复制一键脚本部署就行，很简单，这里不讲了
+
+#### 全自动部署
+
+注意，全自动部署必须是在 Linux 下进行（废话，Master 节点不也只支持在 Linux 下部署 (*老大真的有人会在 Windows 部署网站吗...* 小声)）
 
 ```bash
+# 克隆仓库
+git clone https://git.itouc.cn/Backplane/backplane.git
+cd backplane
+
+bash backplane.sh
+# 然后你跟着脚本的指引安装就可以啦
+```
+
+#### 手动编译部署
+
+```bash
+# 克隆仓库
 git clone https://git.itouc.cn/Backplane/backplane.git
 cd backplane
 
 # 编译当前平台二进制（自动先构建 web 前端并嵌入 backplaned）
 make build
 
-# 或交叉编译 Linux 生产产物（输出到 bin/ 目录）
+# 或交叉编译 Linux 生产产物
 make build-linux
 # 生成：
-#   bin/backplaned-linux-amd64
-#   bin/bp-agent-linux-amd64
-#   bin/bp-agent-linux-arm64
+#   bin/backplaned-linux-amd64 <- 这是 Master 程序
+#   bin/bp-agent-linux-amd64 <- 这是探针程序
+#   bin/bp-agent-linux-arm64 <- 这也是探针程序
 ```
 
-如在 Windows 或无 `make` 环境下手动构建：
+在 Windows 下或无 `make` 环境下的手动构建：
 
 ```bash
 cd web && npm install && npm run build && cd ..
@@ -103,29 +84,20 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/bp-agent-linux-a
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/bp-agent-linux-arm64 ./cmd/bp-agent
 ```
 
-### 方式二：Linux 生产环境部署 Master（`systemd`）
+或者你也可以不手动编译，你直接下仓库的 Release 也可以
 
-#### 推荐：使用交互式安装 / 更新 / 卸载脚本
-
-```bash
-sudo bash backplane.sh
-```
-
-脚本提供双语引导（`CN`/`EN`，回车默认 `CN`），覆盖：端口与挂载 IP 配置、自定义安装/数据路径、源码构建或拉取 Release、顺便在本机安装 `bp-agent`、可选硬件增强包（`smartmontools` / `ipmitool` / `lldpd`）检测安装与仅在检测到加速卡时提示驱动工具、上游三种更新模式（`git pull main` / 最新构建 `latest` / 正式发布 `v*` Release），以及带节点残留校验的一键卸载（未删除全部 `bp-agent` 前禁止选中卸载 Master）。
-
-#### 手动部署步骤
-
-1. **安装 `backplaned` 并托管 Agent 分发包**（用于启用一键接入脚本）：
+接着我们部署它，执行下面的指令
 
 ```bash
 sudo install -m 0755 bin/backplaned-linux-amd64 /usr/local/bin/backplaned
+# 注意，这里的 bin/backplaned-linux-amd64 是我们刚刚手动编译出来的，如果你直接下载这个文件下来了，你直接选中你下载的文件进行安装就行... 下面的同理
 
 sudo mkdir -p /var/lib/backplane/master/agents
 sudo install -m 0755 bin/bp-agent-linux-amd64 /var/lib/backplane/master/agents/bp-agent-linux-amd64
 sudo install -m 0755 bin/bp-agent-linux-arm64 /var/lib/backplane/master/agents/bp-agent-linux-arm64
 ```
 
-2. **创建 `/etc/systemd/system/backplaned.service`**：
+接着创建 `/etc/systemd/system/backplaned.service` 服务文件，然后写入：
 
 ```ini
 [Unit]
@@ -135,9 +107,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/backplaned \
-  -listen 0.0.0.0:18080 \
-  -data-dir /var/lib/backplane/master \
+ExecStart=/usr/local/bin/backplaned \ # 这个是 Backplaned 的程序的地址
+  -listen 0.0.0.0:8080 \ # 这个是你要监听的 ip 和 端口，你可以自己改
+  -data-dir /var/lib/backplane/master \ # 这个是放 Master 数据的目录
   -reusable-token=true
 Restart=always
 RestartSec=3
@@ -146,7 +118,7 @@ RestartSec=3
 WantedBy=multi-user.target
 ```
 
-3. **启动服务并查看初始注册口令**：
+然后我们启动服务并查看初始注册密码：
 
 ```bash
 sudo systemctl daemon-reload
@@ -154,14 +126,13 @@ sudo systemctl enable --now backplaned
 sudo journalctl -u backplaned -n 20 --no-pager
 ```
 
-浏览器访问 `http://<MASTER_IP>:18080` 登录 Web 控制台。首次启动会创建 `admin` 账号。默认初始密码位于 `<data-dir>/console-initial-password`，由 Master 以 `0600` 权限写入并在日志中打印文件路径。也可在首次启动前设置 `BACKPLANE_ADMIN_PASSWORD`（至少 12 字节）指定初始密码。首次登录后可从右上角账号菜单修改密码。
+浏览器访问 `http://<MASTER_IP>:8080` 登录 Web 控制台。首次启动会创建 `admin` 账号。默认初始密码位于 `<data-dir>/console-initial-password`，由 Master 以 `0600` 权限写入并在日志中打印文件路径。也可在首次启动前设置 `BACKPLANE_ADMIN_PASSWORD` 指定初始密码。登录后可以修改成你喜欢的密码
 
-<details>
-<summary>查看 <code>backplaned</code> 全部启动参数</summary>
+backplaned 的全部启动参数
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-listen` | `:8080` | HTTP / WebSocket 监听地址（如 `0.0.0.0:18080`） |
+| `-listen` | `:8080` | HTTP / WebSocket 监听地址（如 `0.0.0.0:8080`） |
 | `-data-dir` | `./data` | Master 状态与节点持久化目录（默认扫描 `<data-dir>/agents`） |
 | `-agent-bin-dir` | `""` | 自定义 `bp-agent-*` 托管目录 |
 | `-token` | `""` | 指定固定初始注册口令（留空则自动随机生成） |
@@ -169,87 +140,7 @@ sudo journalctl -u backplaned -n 20 --no-pager
 | `-heartbeat-interval` | `5s` | 下发给 Agent 的默认心跳间隔 |
 | `-heartbeat-timeout` | `15s` | 超过该时间未收到心跳则将节点标记为离线 |
 
-</details>
-
-### 方式三：被控节点一键脚本接入（推荐）
-
-在 Web 控制台点击右上角 **「接入主机」** 生成或复制 Token，在任意目标 Linux 主机（自动识别 `amd64` / `arm64`）上执行：
-
-```bash
-curl -fsSL http://<MASTER_IP>:18080/install-agent.sh | \
-  sudo bash -s -- \
-  --master http://<MASTER_IP>:18080 \
-  --token <ENROLL_TOKEN>
-```
-
-脚本会自动完成架构识别、从 Master 下载 `bp-agent` 并校验 SHA-256、安装 `/etc/systemd/system/bp-agent.service` 并启动上线。Windows 节点亦可使用 `/install-agent.ps1` 一键安装并注册为系统服务。
-
-### 方式四：被控节点手动 `systemd` 部署（离线 / 内网场景）
-
-直接拷贝对应架构的 `bp-agent` 到目标机器：
-
-```bash
-sudo install -m 0755 bp-agent-linux-amd64 /usr/local/bin/bp-agent
-sudo mkdir -p /var/lib/backplane/agent
-```
-
-创建 `/etc/systemd/system/bp-agent.service`：
-
-```ini
-[Unit]
-Description=Backplane Hardware & Telemetry Agent
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/bp-agent \
-  -master http://<MASTER_IP>:18080 \
-  -token <ENROLL_TOKEN> \
-  -state-dir /var/lib/backplane/agent
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-```
-
-启用并启动：
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now bp-agent
-sudo systemctl status bp-agent --no-pager
-```
-
-> 首次注册成功后，凭证会自动持久化保存在 `-state-dir` 中，后续重启无需重新注册。
-
-<details>
-<summary>查看 <code>bp-agent</code> 全部启动参数</summary>
-
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `-master` | `http://127.0.0.1:8080` | Master 控制面地址（支持 `http://` 与 `https://`） |
-| `-token` | `""` | 首次接入所需的注册口令（已注册节点重连自动使用本地凭证） |
-| `-state-dir` | `./data/agent` | 节点身份与凭证持久化目录 |
-| `-heartbeat-interval` | `0` | 覆盖心跳间隔（`0` 表示遵循 Master 默认值） |
-
-</details>
-
-### 方式五：本地开发模式（前后端热更新）
-
-```bash
-# 终端 1：启动 Master（默认监听 :8080，日志输出初始 Token）
-go run ./cmd/backplaned -listen :8080 -data-dir ./data/master
-
-# 终端 2：启动前端 Vite 开发服（监听 :5173，自动代理 /api 与 WS 到 :8080）
-cd web && npm install && npm run dev
-
-# 终端 3：启动本地 Agent 联调
-go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
-```
-
-### 方式六：Docker / Docker Compose 容器化部署
+#### Docker / Docker Compose 容器化部署
 
 仓库提供多架构 `Dockerfile`（`linux/amd64` + `linux/arm64`，两阶段构建：`node:22` 编译内嵌前端、`golang:1.24` 编译 Master，Alpine 运行时以非 root 用户运行）与开箱即用的 `docker-compose.yml`：
 
@@ -263,6 +154,19 @@ docker buildx build --platform linux/amd64,linux/arm64 -t backplane:latest .
 
 Master 监听 `:8080`，全部状态持久化在 `/var/lib/backplane/master`。通过环境变量（或 `.env` 文件）设置 `BACKPLANE_ADMIN_PASSWORD` 可指定初始 `admin` 密码；未设置时生成随机密码并写入数据卷内的 `console-initial-password` 文件。
 
+### 本地开发模式
+
+```bash
+# 启动 Master（默认监听 :8080，日志输出初始 Token）
+go run ./cmd/backplaned -listen :8080 -data-dir ./data/master
+
+# 启动前端 Vite 开发服（监听 :5173，自动代理 /api 与 WS 到 :8080）
+cd web && npm install && npm run dev
+
+# 启动本地 Agent 联调
+go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
+```
+
 ### 控制台角色
 
 | 角色 | 权限 |
@@ -270,8 +174,6 @@ Master 监听 `:8080`，全部状态持久化在 `/var/lib/backplane/master`。�
 | 只读 | 查看拓扑、3D 蓝图、指标、服务状态与告警。 |
 | 运维 | 另可执行分组巡检、启停服务和运行时实例、编辑节点元数据及确认告警。 |
 | 管理员 | 管理账号、系统设置、蓝图同步、数据库迁移、接入令牌、凭据与通知配置，可访问审计、终端及节点文件。 |
-
-支持通过 HTTPS 反向代理访问控制台。代理应保留外部 `Host` 并设置 `X-Forwarded-Proto: https`。已有 Agent 继续使用节点凭证连接。
 
 ### 邮件告警配置
 
