@@ -21,6 +21,9 @@ func init() {
 	registerTimeout(protocol.ActionAgentSelfUpdate, 120*time.Second)
 }
 
+// stageAgentUpdateFn is the seam tests use to intercept staging of a downloaded update.
+var stageAgentUpdateFn = stageAndScheduleAgentUpdate
+
 func intParam(params map[string]any, key string) int {
 	if params == nil {
 		return 0
@@ -122,7 +125,7 @@ func handleAgentSelfUpdate(ctx context.Context, req protocol.CommandRequest, cct
 		}
 	}
 
-	if err := stageAndScheduleAgentUpdate(tmpPath, cctx.Client); err != nil {
+	if err := stageAgentUpdateFn(tmpPath, cctx.Client); err != nil {
 		_ = os.Remove(tmpPath)
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
