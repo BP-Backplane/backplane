@@ -1,0 +1,1 @@
+# 占位文件：保证未构建前端时 go:embed all:dist 与 go vet/go test/go build 仍可编译。
