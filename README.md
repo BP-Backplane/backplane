@@ -107,7 +107,7 @@ The Gitea workflow builds multi-platform binaries with SHA-256 checksums for rol
 
 | Role | Minimum Requirements | Optional Tools (Graceful Fallback) |
 | --- | --- | --- |
-| **Source Build** | Go `1.24+`, Node.js `20+`, `pnpm` | `make` |
+| **Source Build** | Go `1.24+`, Node.js `20+` (`npm`) | `make` |
 | **Master (`backplaned`)** | Linux `amd64` / `arm64` | — |
 | **Agent (`bp-agent`)** | Linux `amd64` / `arm64` (`root`), Windows, or macOS | `smartmontools`, `ipmitool`, `lldpd`, `nvidia-smi` / `rocm-smi` / `mx-smi` / `npu-smi` |
 
@@ -131,7 +131,7 @@ make build-linux
 Manual build on Windows or without `make`:
 
 ```bash
-cd web && pnpm install && pnpm build && cd ..
+cd web && npm install && npm run build && cd ..
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/backplaned-linux-amd64 ./cmd/backplaned
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/bp-agent-linux-amd64 ./cmd/bp-agent
@@ -266,7 +266,7 @@ sudo systemctl status bp-agent --no-pager
 go run ./cmd/backplaned -listen :8080 -data-dir ./data/master
 
 # Terminal 2: Start Vite dev server (:5173, proxies /api & WS to :8080)
-cd web && pnpm install && pnpm dev
+cd web && npm install && npm run dev
 
 # Terminal 3: Connect a local Agent
 go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
@@ -355,5 +355,5 @@ go vet ./...
 go test -count=1 -race ./...
 
 # Frontend unit tests, type-check & production build
-cd web && pnpm test && pnpm exec tsc -b && pnpm build
+cd web && npm test && npx tsc -b && npm run build
 ```

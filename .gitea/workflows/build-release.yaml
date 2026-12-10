@@ -23,18 +23,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js & pnpm
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      - name: Enable pnpm
-        run: |
-          corepack enable || true
-          if ! command -v pnpm >/dev/null 2>&1; then
-            npm install -g pnpm@10
-          fi
-          pnpm --version
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -48,14 +42,12 @@ jobs:
           cache: true
 
       - name: Install web dependencies & run frontend tests + build
-        env:
-          npm_config_strict_dep_builds: "false"
         run: |
           cd web
-          pnpm --version
-          pnpm install --frozen-lockfile
-          pnpm test
-          pnpm build
+          npm --version
+          npm ci
+          npm test
+          npm run build
 
       - name: Run Go vet and unit tests
         env:

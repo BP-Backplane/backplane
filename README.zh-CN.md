@@ -107,7 +107,7 @@ Backplane 与独立蓝图仓库 [**Backplane-Blueprint**](https://git.itouc.cn/B
 
 | 角色 | 最低要求 | 可选增强工具（未安装可自动降级） |
 | --- | --- | --- |
-| **源码编译** | Go `1.24+`、Node.js `20+`、`pnpm` | `make` |
+| **源码编译** | Go `1.24+`、Node.js `20+`（自带 `npm`） | `make` |
 | **Master (`backplaned`)** | Linux `amd64` / `arm64` | — |
 | **Agent (`bp-agent`)** | Linux `amd64` / `arm64`（`root` 运行）、Windows / macOS | `smartmontools`、`ipmitool`、`lldpd`、`nvidia-smi` / `rocm-smi` / `mx-smi` / `npu-smi` |
 
@@ -131,7 +131,7 @@ make build-linux
 如在 Windows 或无 `make` 环境下手动构建：
 
 ```bash
-cd web && pnpm install && pnpm build && cd ..
+cd web && npm install && npm run build && cd ..
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/backplaned-linux-amd64 ./cmd/backplaned
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/bp-agent-linux-amd64 ./cmd/bp-agent
@@ -268,7 +268,7 @@ sudo systemctl status bp-agent --no-pager
 go run ./cmd/backplaned -listen :8080 -data-dir ./data/master
 
 # 终端 2：启动前端 Vite 开发服（监听 :5173，自动代理 /api 与 WS 到 :8080）
-cd web && pnpm install && pnpm dev
+cd web && npm install && npm run dev
 
 # 终端 3：启动本地 Agent 联调
 go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
@@ -355,5 +355,5 @@ go vet ./...
 go test -count=1 -race ./...
 
 # 前端单元测试、类型检查与生产构建
-cd web && pnpm test && pnpm exec tsc -b && pnpm build
+cd web && npm test && npx tsc -b && npm run build
 ```
