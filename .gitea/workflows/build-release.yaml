@@ -11,14 +11,24 @@ on:
       - main
   workflow_dispatch:
 
+# 按分支/PR 编号分组：同一分支的新提交取消旧任务，不同分支互不排队。
 concurrency:
-  group: build-release-${{ github.ref }}
+  group: build-release-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
-jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+env:
+  # 国内镜像与代理：Node 发行版走 npmmirror，Go 模块走 goproxy.cn，
+  # Go 工具链下载走 golang.google.cn（setup-go 支持 go-download-base-url）。
+  NODE_MIRROR: https://registry.npmmirror.com/-/binary/node
+  GO_DOWNLOAD_BASE_URL: https://golang.google.cn/dl
+  GOPROXY: https://goproxy.cn,direct
+  GOSUMDB: sum.golang.google.cn
+  npm_config_registry: https://registry.npmmirror.com
 
+jobs:
+  frontend:
+    name: Web frontend (test + build)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,21 +39,9 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        env:
-          http_proxy: http://100.68.147.94:10000
-          https_proxy: http://100.68.147.94:10000
-          HTTP_PROXY: http://100.68.147.94:10000
-          HTTPS_PROXY: http://100.68.147.94:10000
-        with:
-          go-version-file: go.mod
-          cache: true
+          mirror: ${{ env.NODE_MIRROR }}
 
       - name: Install web dependencies & run frontend tests + build
-        env:
-          npm_config_registry: https://registry.npmmirror.com
         run: |
           cd web
           npm --version
@@ -51,10 +49,21 @@ jobs:
           npm test
           npm run build
 
+  go-test:
+    name: Go vet + unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          go-download-base-url: ${{ env.GO_DOWNLOAD_BASE_URL }}
+
       - name: Run Go vet and unit tests
-        env:
-          GOPROXY: https://goproxy.cn,direct
-          GOSUMDB: sum.golang.google.cn
         run: |
           go vet ./...
           if command -v gcc >/dev/null 2>&1; then
@@ -63,10 +72,37 @@ jobs:
             go test -count=1 ./...
           fi
 
+  build-and-release:
+    name: Build & release binaries
+    runs-on: ubuntu-latest
+    needs: [frontend, go-test]
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+          mirror: ${{ env.NODE_MIRROR }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          go-download-base-url: ${{ env.GO_DOWNLOAD_BASE_URL }}
+
+      - name: Build web assets (embedded into master binary)
+        run: |
+          cd web
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: Build cross-platform release binaries
-        env:
-          GOPROXY: https://goproxy.cn,direct
-          GOSUMDB: sum.golang.google.cn
         run: |
           set -euo pipefail
           rm -rf dist
@@ -116,7 +152,7 @@ jobs:
           ls -lh dist
 
       - name: Publish rolling 'latest' or tagged release
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
           API_URL: ${{ github.api_url }}
           REPO: ${{ github.repository }}
