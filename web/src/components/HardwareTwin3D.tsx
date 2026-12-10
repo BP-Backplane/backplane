@@ -76,6 +76,9 @@ interface HardwareTwin3DProps {
   onOpenIssueModal?: () => void;
 }
 
+// Vertical offset (scene units) between an SXM2 card model and its heatsink model.
+const ACC_HEATSINK_LIFT = 3.15;
+
 const glbBufferCache = new Map<string, Promise<ArrayBuffer>>();
 
 function fetchGlbArrayBuffer(url: string): Promise<ArrayBuffer> {
@@ -910,7 +913,7 @@ export function HardwareTwin3D({
             const cardSize = cardBox.getSize(new THREE.Vector3());
             const cardCenter = cardBox.getCenter(new THREE.Vector3());
             const assembledMaxY = heatsinkTemplate
-              ? Math.max(cardBox.max.y, new THREE.Box3().setFromObject(heatsinkTemplate).max.y + 3.15)
+              ? Math.max(cardBox.max.y, new THREE.Box3().setFromObject(heatsinkTemplate).max.y + ACC_HEATSINK_LIFT)
               : cardBox.max.y;
             const assembledHeight = assembledMaxY - cardBox.min.y;
 
@@ -954,7 +957,7 @@ export function HardwareTwin3D({
 
               if (heatsinkTemplate) {
                 const hsClone = heatsinkTemplate.clone(true);
-                hsClone.position.set(-cardCenter.x, -cardBox.min.y + 3.15, -cardCenter.z);
+                hsClone.position.set(-cardCenter.x, -cardBox.min.y + ACC_HEATSINK_LIFT, -cardCenter.z);
                 slotPivot.add(hsClone);
               }
 

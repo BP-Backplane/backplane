@@ -11,7 +11,6 @@
   "default_for_layouts": ["sxm-baseboard", "oam-baseboard"],
   "model_glb": "model.glb",
   "heatsink_glb": "heatsink.glb",
-  "assembly_glb": "assembly.glb",
   "dimensions_mm": {
     "width_mm": 140,
     "height_mm": 15.5,
