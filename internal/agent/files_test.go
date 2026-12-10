@@ -132,7 +132,7 @@ func TestStreamingUploadAndDownloadRoundTrip(t *testing.T) {
 		Size:       int64(len(payload)),
 	})
 	go func() {
-		defer agentConn.Close()
+		defer func() { _ = agentConn.Close() }()
 		c.handleFileUploadStream(context.Background(), agentConn, reqFrame)
 	}()
 
@@ -165,7 +165,7 @@ func TestStreamingUploadAndDownloadRoundTrip(t *testing.T) {
 		Path:       destPath,
 	})
 	go func() {
-		defer dlAgentConn.Close()
+		defer func() { _ = dlAgentConn.Close() }()
 		c.handleFileDownloadStream(context.Background(), dlAgentConn, dlReqFrame)
 	}()
 
@@ -188,7 +188,6 @@ func TestStreamingUploadAndDownloadRoundTrip(t *testing.T) {
 		t.Fatalf("downloaded payload mismatch: got %d bytes want %d bytes", len(gotBytes), len(payload))
 	}
 }
-
 
 func TestWindowsPermissionHelpers(t *testing.T) {
 	if got := classifyWinMask(winMaskFull); got != "full" {

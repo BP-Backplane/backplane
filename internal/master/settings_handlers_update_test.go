@@ -10,7 +10,7 @@ import (
 
 func TestBatchAgentUpdateRequiresExplicitTargets(t *testing.T) {
 	srv := NewServer(Config{DataDir: t.TempDir()}, nil, nil, nil)
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	for _, body := range []string{`{}`, `{"node_ids":[]}`, `{"node_ids":["", "  "]}`} {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/system/update/agents", bytes.NewBufferString(body))
 		res := httptest.NewRecorder()
@@ -23,7 +23,7 @@ func TestBatchAgentUpdateRequiresExplicitTargets(t *testing.T) {
 
 func TestBatchAgentUpdateRejectsOversizedTargetList(t *testing.T) {
 	srv := NewServer(Config{DataDir: t.TempDir()}, nil, nil, nil)
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	var body bytes.Buffer
 	body.WriteString(`{"node_ids":[`)
 	for i := 0; i < 513; i++ {

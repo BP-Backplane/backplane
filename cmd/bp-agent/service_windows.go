@@ -139,7 +139,7 @@ func scmContext(logger *log.Logger) (context.Context, context.CancelFunc) {
 			if dispatcherFailure(derr) == outcomeNotSCMLaunched {
 				dispatchErr = fmt.Errorf("%w (win32 code %d)", errServiceNotActive, uint32(derr.(syscall.Errno)))
 			} else {
-				dispatchErr = fmt.Errorf("StartServiceCtrlDispatcherW: %w", derr)
+				dispatchErr = fmt.Errorf("StartServiceCtrlDispatcherW: %w", derr) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 			}
 			select {
 			case serviceStartedCh <- dispatchErr:
@@ -203,7 +203,7 @@ func serviceMain(argc, argv uintptr) uintptr {
 	)
 	if hand == 0 {
 		select {
-		case serviceStartedCh <- fmt.Errorf("RegisterServiceCtrlHandlerW: %w", err):
+		case serviceStartedCh <- fmt.Errorf("RegisterServiceCtrlHandlerW: %w", err): //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 		default:
 		}
 		return 1

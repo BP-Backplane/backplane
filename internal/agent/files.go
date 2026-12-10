@@ -281,7 +281,7 @@ func handleFSRead(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("打开文件失败: %v", err)}
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	buf := make([]byte, maxTextEditReadBytes+1)
 	n, rErr := io.ReadFull(f, buf)

@@ -144,7 +144,7 @@ func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Reques
 			writeJSONError(w, http.StatusInternalServerError, "读取 Agent 二进制校验失败")
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "计算 Agent SHA-256 失败")
@@ -165,7 +165,7 @@ func inferRequestOrigin(r *http.Request) string {
 		return ""
 	}
 	for _, c := range host {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == ':' || c == '-' || c == '[' || c == ']') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '.' && c != ':' && c != '-' && c != '[' && c != ']' {
 			return ""
 		}
 	}

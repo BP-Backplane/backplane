@@ -161,7 +161,7 @@ func webSvcHTTPGet(ctx context.Context, url, username, password string, timeout 
 		// Transport failure (refused/timeout/DNS): classify as not-accessible.
 		return nil, fmt.Errorf("%w: %s", errWebSvcUnreachable, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		// HTTP-layer rejection: 401/403 -> credentials_required, else not-accessible.
 		return nil, fmt.Errorf("%w: status endpoint %s returned HTTP %d", errWebSvcHTTPErr, url, resp.StatusCode)
@@ -353,7 +353,7 @@ func webSvcFastCGIStatus(socketPath string) (phpFPMStatus, error) {
 	if err != nil {
 		return phpFPMStatus{}, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return phpFPMStatus{}, err
 	}

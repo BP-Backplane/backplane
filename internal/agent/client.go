@@ -246,7 +246,7 @@ func (c *Client) ensureEnrolled(ctx context.Context) (*Credentials, error) {
 	if err != nil {
 		return nil, fmt.Errorf("enroll request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusCreated {
@@ -304,7 +304,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 		_ = ws.Close()
 		return fmt.Errorf("yamux client init failed: %w", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	// Ensure cancellation unblocks Yamux/WebSocket reads & Accept calls immediately
 	// rather than waiting on TCP/heartbeat timeouts (important for Windows SCM stop).
@@ -318,7 +318,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 	if err != nil {
 		return fmt.Errorf("open control stream: %w", err)
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	c.logger.Printf("connected to master %s as node_id=%s", c.cfg.MasterURL, creds.NodeID)
 

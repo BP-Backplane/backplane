@@ -162,7 +162,7 @@ func normalizeAndValidateSettings(in SystemSettings, prev SystemSettings) (Syste
 
 	// Intervals bounds validation & clamping
 	if out.Intervals.HeartbeatIntervalSec < 2 || out.Intervals.HeartbeatIntervalSec > 300 {
-		return out, fmt.Errorf("Agent 心跳间隔必须在 2 ~ 300 秒之间")
+		return out, fmt.Errorf("Agent 心跳间隔必须在 2 ~ 300 秒之间") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	if out.Intervals.HeartbeatTimeoutSec < 6 || out.Intervals.HeartbeatTimeoutSec > 600 {
 		return out, fmt.Errorf("离线超时判定必须在 6 ~ 600 秒之间")
@@ -180,7 +180,7 @@ func normalizeAndValidateSettings(in SystemSettings, prev SystemSettings) (Syste
 		return out, fmt.Errorf("告警规则评估间隔必须在 3 ~ 300 秒之间")
 	}
 	if out.Intervals.WebOverviewCacheTTLSec < 2 || out.Intervals.WebOverviewCacheTTLSec > 300 {
-		return out, fmt.Errorf("Web 总览缓存 TTL 必须在 2 ~ 300 秒之间")
+		return out, fmt.Errorf("Web 总览缓存 TTL 必须在 2 ~ 300 秒之间") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	if out.Intervals.PerfCacheTTLSec < 5 || out.Intervals.PerfCacheTTLSec > 600 {
 		return out, fmt.Errorf("性能分析缓存 TTL 必须在 5 ~ 600 秒之间")

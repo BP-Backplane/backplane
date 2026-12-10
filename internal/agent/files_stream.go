@@ -37,7 +37,7 @@ func (c *Client) handleFileDownloadStream(ctx context.Context, stream io.ReadWri
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("打开文件失败: %v", err))
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fi, err := f.Stat()
 	if err != nil {

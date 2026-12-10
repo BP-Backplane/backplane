@@ -138,7 +138,7 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&topo); err != nil {
 		t.Fatalf("decode topology: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err := topo.Validate(); err != nil {
 		t.Fatalf("topology invalid: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 	if err != nil || putResp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT layout failed: status=%v err=%v", putResp, err)
 	}
-	putResp.Body.Close()
+	_ = putResp.Body.Close()
 
 	getTopoResp, err := http.Get(ts.URL + "/api/v1/nodes/" + nodeID + "/topology")
 	if err != nil {
@@ -170,14 +170,14 @@ func TestEndToEndEnrollHeartbeatAndReconnect(t *testing.T) {
 		Layout map[string]master.NodeLayoutOverride `json:"layout"`
 	}
 	_ = json.NewDecoder(getTopoResp.Body).Decode(&withLayout)
-	getTopoResp.Body.Close()
+	_ = getTopoResp.Body.Close()
 	if ov, ok := withLayout.Layout[nodeID+":cpu:0"]; !ok || ov.Label != "Socket-0" || ov.X != 120 {
 		t.Fatalf("expected persisted layout override, got %+v", withLayout.Layout)
 	}
 
 	// Disconnect agent and ensure Master transitions node to offline.
 	cancel1()
-	<-done1
+	<-done1 //nolint:errcheck // 同步等待 goroutine 结束；错误已在 goroutine 内记录
 	waitForNodeStatus(t, ts.URL, graph.StatusOffline, 3*time.Second)
 
 	// Reconnect WITHOUT token using persisted agent credentials.
@@ -260,7 +260,7 @@ func TestClusterSummaryAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/v1/cluster/summary: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	var got master.ClusterSummary
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
@@ -440,7 +440,7 @@ func TestMergeKernelLogEntriesAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/v1/health: %v", err)
 	}
-	defer hResp.Body.Close()
+	defer func() { _ = hResp.Body.Close() }()
 	var health map[string]any
 	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode health: %v", err)
@@ -453,7 +453,7 @@ func TestMergeKernelLogEntriesAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/v1/nodes/n1/kernel-logs?since_idx=2: %v", err)
 	}
-	defer kResp.Body.Close()
+	defer func() { _ = kResp.Body.Close() }()
 	var kBody struct {
 		Entries     []protocol.DmesgEntry `json:"entries"`
 		Total       int                   `json:"total"`
@@ -501,14 +501,14 @@ func TestBatchProbeBMCConcurrencyLimitAndOverLimit(t *testing.T) {
 	}
 	overBody, _ := json.Marshal(map[string]any{"ips": ips})
 	overResp := post(string(overBody))
-	defer overResp.Body.Close()
+	defer func() { _ = overResp.Body.Close() }()
 	if overResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for >64 IPs, got %d", overResp.StatusCode)
 	}
 
 	// 空/全空白 IP 列表也必须拒绝。
 	emptyResp := post(`{"ips":["", "  "]}`)
-	defer emptyResp.Body.Close()
+	defer func() { _ = emptyResp.Body.Close() }()
 	if emptyResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty IP list, got %d", emptyResp.StatusCode)
 	}
@@ -524,7 +524,7 @@ func TestBatchProbeBMCConcurrencyLimitAndOverLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST probe-batch mixed: %v", err)
 	}
-	defer mixedResp.Body.Close()
+	defer func() { _ = mixedResp.Body.Close() }()
 	if mixedResp.StatusCode == http.StatusBadRequest {
 		t.Fatalf("deduped 32 valid IPs must not be rejected with 400")
 	}
@@ -557,7 +557,7 @@ func TestBatchProbeBMCConcurrencyLimitAndOverLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST probe-batch #2: %v", err)
 	}
-	defer bResp.Body.Close()
+	defer func() { _ = bResp.Body.Close() }()
 	if bResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", bResp.StatusCode)
 	}
@@ -682,7 +682,7 @@ func TestDownloadAgentBinaryCrossPlatformNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET windows bin: %v", err)
 	}
-	defer bResp.Body.Close()
+	defer func() { _ = bResp.Body.Close() }()
 	gotBin, _ := io.ReadAll(bResp.Body)
 	if bResp.StatusCode != http.StatusOK || !bytes.Equal(gotBin, winPayload) {
 		t.Fatalf("windows bin download mismatch: status=%d body=%q", bResp.StatusCode, string(gotBin))
@@ -693,7 +693,7 @@ func TestDownloadAgentBinaryCrossPlatformNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET legacy linux bin: %v", err)
 	}
-	defer legacyResp.Body.Close()
+	defer func() { _ = legacyResp.Body.Close() }()
 	if legacyResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for legacy linux name when only windows bin exists, got %d", legacyResp.StatusCode)
 	}
@@ -722,7 +722,7 @@ func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /install-agent.sh: %v", err)
 	}
-	defer sResp.Body.Close()
+	defer func() { _ = sResp.Body.Close() }()
 	if sResp.StatusCode != http.StatusOK {
 		t.Fatalf("unexpected status %d", sResp.StatusCode)
 	}
@@ -737,7 +737,7 @@ func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET binary: %v", err)
 	}
-	defer bResp.Body.Close()
+	defer func() { _ = bResp.Body.Close() }()
 	gotBin, _ := io.ReadAll(bResp.Body)
 	if bResp.StatusCode != http.StatusOK || !bytes.Equal(gotBin, amdPayload) {
 		t.Fatalf("binary download mismatch: status=%d body=%q", bResp.StatusCode, string(gotBin))
@@ -748,7 +748,7 @@ func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET sha256: %v", err)
 	}
-	defer shaResp.Body.Close()
+	defer func() { _ = shaResp.Body.Close() }()
 	gotSHA, _ := io.ReadAll(shaResp.Body)
 	if !strings.HasPrefix(string(gotSHA), hex.EncodeToString(wantSum[:])) {
 		t.Fatalf("unexpected sha256 response: %q", string(gotSHA))
@@ -759,7 +759,7 @@ func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET bad path: %v", err)
 	}
-	defer badResp.Body.Close()
+	defer func() { _ = badResp.Body.Close() }()
 	if badResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for invalid path, got %d", badResp.StatusCode)
 	}
@@ -767,7 +767,7 @@ func TestInstallAgentScriptAndDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET missing arm64: %v", err)
 	}
-	defer missResp.Body.Close()
+	defer func() { _ = missResp.Body.Close() }()
 	if missResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing arm64 binary, got %d", missResp.StatusCode)
 	}
@@ -783,7 +783,7 @@ func waitForNodeStatus(t *testing.T, baseURL string, want graph.NodeStatus, time
 				Nodes []master.NodeRecord `json:"nodes"`
 			}
 			_ = json.NewDecoder(resp.Body).Decode(&body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if len(body.Nodes) == 1 && body.Nodes[0].Status == want {
 				if body.Nodes[0].Secret != "" {
 					t.Fatalf("node secret must not be exposed in /api/v1/nodes")
@@ -805,7 +805,7 @@ func waitForNodeTopology(t *testing.T, baseURL, nodeID string, timeout time.Dura
 		if err == nil {
 			var rep protocol.NodeTopologyReport
 			_ = json.NewDecoder(resp.Body).Decode(&rep)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if len(rep.Graph.Nodes) >= 2 && rep.TopologyHash != "" {
 				if err := rep.Graph.Validate(); err != nil {
 					t.Fatalf("reported node topology invalid: %v", err)
@@ -851,7 +851,7 @@ func TestTopologyNon24CIDRAndProxySelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/v1/topology: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	var g graph.TopologyGraph
 	if err := json.NewDecoder(resp.Body).Decode(&g); err != nil {
@@ -942,7 +942,7 @@ func TestHandleProbeApplianceStatusCodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial events ws: %v", err)
 	}
-	defer wsConn.Close()
+	defer func() { _ = wsConn.Close() }()
 	_ = wsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 
 	postProbe := func(body string) (*http.Response, []byte) {
@@ -950,7 +950,7 @@ func TestHandleProbeApplianceStatusCodes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST appliances/probe: %v", err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		raw, _ := io.ReadAll(resp.Body)
 		return resp, raw
 	}
@@ -1048,7 +1048,7 @@ func TestBatchProbeBMCRequestCancel(t *testing.T) {
 			// 服务端随 ctx 结束关闭连接属合法快速返回。
 			return
 		}
-		defer r.resp.Body.Close()
+		defer func() { _ = r.resp.Body.Close() }()
 		if r.resp.StatusCode == http.StatusOK {
 			// 若 200 返回，须为已取消条目，不得为完整探测结果。
 			var body protocol.BmcBatchProbeResponse
@@ -1106,15 +1106,10 @@ func TestAgentBinaryCandidatesOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET darwin bin: %v", err)
 	}
-	defer darwinResp.Body.Close()
+	defer func() { _ = darwinResp.Body.Close() }()
 	if darwinResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("darwin download must not fall back to linux legacy name, got %d", darwinResp.StatusCode)
 	}
-}
-
-// tsURLHost 返回 httptest 服务 URL 的 host:port（inferRequestOrigin 对无 scheme 的 Host 返回裸 host:port）。
-func tsURLHost(rawURL string) string {
-	return rawURL
 }
 
 func TestInstallAgentScriptCrossPlatformFragments(t *testing.T) {
@@ -1128,7 +1123,7 @@ func TestInstallAgentScriptCrossPlatformFragments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /install-agent.sh: %v", err)
 	}
-	defer sResp.Body.Close()
+	defer func() { _ = sResp.Body.Close() }()
 	if sResp.StatusCode != http.StatusOK {
 		t.Fatalf("unexpected status %d", sResp.StatusCode)
 	}
@@ -1209,7 +1204,7 @@ func TestInstallAgentScriptMasterEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /install-agent.sh with hostile Host: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	scriptBytes, _ := io.ReadAll(resp.Body)
 	script := string(scriptBytes)
 	if strings.Contains(script, "rm -rf /") {
@@ -1231,7 +1226,7 @@ func TestInstallAgentPS1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /install-agent.ps1: %v", err)
 	}
-	defer pResp.Body.Close()
+	defer func() { _ = pResp.Body.Close() }()
 	if pResp.StatusCode != http.StatusOK {
 		t.Fatalf("unexpected status %d", pResp.StatusCode)
 	}
@@ -1293,7 +1288,7 @@ func TestInstallAgentPS1MasterEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /install-agent.ps1: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	scriptBytes, _ := io.ReadAll(resp.Body)
 	script := string(scriptBytes)
 	// scheme-ful Host 会被 inferRequestOrigin 拒绝（Host 头按 RFC 不得携带 scheme），渲染为空字面量
@@ -1314,7 +1309,7 @@ func TestInstallAgentPS1MasterEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /install-agent.ps1 with hostile Host: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	script2Bytes, _ := io.ReadAll(resp2.Body)
 	script2 := string(script2Bytes)
 	if strings.Contains(script2, "Start-Process cmd.exe") {
@@ -1361,7 +1356,7 @@ func TestDownloadAgentBinaryDarwinArm64AndWindowsAmd64FullFlow(t *testing.T) {
 		}
 		gotBin, _ := io.ReadAll(bResp.Body)
 		cd := bResp.Header.Get("Content-Disposition")
-		bResp.Body.Close()
+		_ = bResp.Body.Close()
 		if bResp.StatusCode != http.StatusOK || !bytes.Equal(gotBin, c.payload) {
 			t.Fatalf("%s: download mismatch: status=%d body=%q", c.name, bResp.StatusCode, string(gotBin))
 		}
@@ -1374,7 +1369,7 @@ func TestDownloadAgentBinaryDarwinArm64AndWindowsAmd64FullFlow(t *testing.T) {
 			t.Fatalf("%s: GET sha: %v", c.name, err)
 		}
 		gotSHA, _ := io.ReadAll(shaResp.Body)
-		shaResp.Body.Close()
+		_ = shaResp.Body.Close()
 		if shaResp.StatusCode != http.StatusOK {
 			t.Fatalf("%s: sha status = %d", c.name, shaResp.StatusCode)
 		}

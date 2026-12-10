@@ -314,7 +314,7 @@ func enableWinPrivileges(names ...string) {
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
 		return
 	}
-	defer tok.Close()
+	defer func() { _ = tok.Close() }()
 
 	for _, name := range names {
 		n16, err := windows.UTF16PtrFromString(name)

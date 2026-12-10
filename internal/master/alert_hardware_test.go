@@ -72,7 +72,7 @@ func TestWeComAcknowledgementAndEmailMessage(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Type != "text" || payload.Text.Content == "" {
 				t.Errorf("invalid WeCom payload: %+v (%v)", payload, err)
 			}
-			fmt.Fprintf(w, `{"errcode":%d}`, code)
+			_, _ = fmt.Fprintf(w, `{"errcode":%d}`, code)
 		}))
 		dispatcher := newWebhookDispatcher(nil)
 		dispatcher.allowPrivateForTest = true

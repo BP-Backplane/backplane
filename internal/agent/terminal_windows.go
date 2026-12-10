@@ -24,7 +24,7 @@ func buildWindowsCommandLine(req protocol.TerminalOpenRequest) (string, error) {
 		tool := findContainerCLIForTarget(strings.TrimSpace(req.TargetID))
 		return fmt.Sprintf(`%s exec -it "%s" /bin/sh -c "command -v bash >/dev/null 2>&1 && exec bash || exec sh"`, tool, strings.TrimSpace(req.TargetID)), nil
 	default:
-		return "", fmt.Errorf("Windows 节点不支持目标类型: %s", req.TargetType)
+		return "", fmt.Errorf("Windows 节点不支持目标类型: %s", req.TargetType) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 }
 

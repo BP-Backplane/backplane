@@ -194,7 +194,7 @@ func (s *Server) handleNodeFileDownload(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	_ = stream.SetDeadline(time.Now().Add(15 * time.Second))
 	reqFrame, err := protocol.NewFrame(protocol.FrameFileDownload, uint64(time.Now().UnixNano()), protocol.FileStreamRequest{
@@ -320,7 +320,7 @@ func (s *Server) handleNodeFileUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	_ = stream.SetDeadline(time.Now().Add(15 * time.Second))
 	reqFrame, err := protocol.NewFrame(protocol.FrameFileUpload, uint64(time.Now().UnixNano()), protocol.FileStreamRequest{

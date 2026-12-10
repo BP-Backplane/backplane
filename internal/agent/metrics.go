@@ -252,45 +252,6 @@ func readBlockMeta(dev string) (model string, sizeBytes uint64) {
 	return model, sizeBytes
 }
 
-func sumNetRateDelta(prev, cur map[string]NetInterfaceStat, dtSec float64) (rxBps, txBps uint64) {
-	if len(prev) == 0 || dtSec <= 0 {
-		return 0, 0
-	}
-	hasPhys := false
-	for name := range cur {
-		if name == "lo" {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join("/sys/class/net", name, "device")); err == nil {
-			hasPhys = true
-			break
-		}
-	}
-	for name, c := range cur {
-		if name == "lo" {
-			continue
-		}
-		if hasPhys {
-			if _, err := os.Stat(filepath.Join("/sys/class/net", name, "device")); err != nil {
-				continue
-			}
-		} else if isVirtualBridgeOrVeth(name) {
-			continue
-		}
-		p, ok := prev[name]
-		if !ok {
-			continue
-		}
-		if c.RxBytes >= p.RxBytes {
-			rxBps += uint64(float64(c.RxBytes-p.RxBytes) / dtSec)
-		}
-		if c.TxBytes >= p.TxBytes {
-			txBps += uint64(float64(c.TxBytes-p.TxBytes) / dtSec)
-		}
-	}
-	return rxBps, txBps
-}
-
 func isVirtualBridgeOrVeth(name string) bool {
 	for _, prefix := range []string{"veth", "docker", "br-", "virbr", "fwbr", "fwpr", "fwln", "tap"} {
 		if strings.HasPrefix(name, prefix) {

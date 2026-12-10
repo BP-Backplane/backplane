@@ -66,7 +66,9 @@ func resolveWinRightsMask(rights string, customMask uint32) uint32 {
 	}
 }
 
-func classifyWinAceInheritance(flags uint8, isDir bool) string {
+// classifyWinAceInheritance 仅被 windows 构建（files_perm_windows.go）使用，
+// linux 构建下 unused 属误报。
+func classifyWinAceInheritance(flags uint8, isDir bool) string { //nolint:unused // 仅 windows 构建使用
 	if !isDir {
 		return "this_only"
 	}

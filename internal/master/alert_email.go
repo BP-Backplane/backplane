@@ -40,7 +40,7 @@ func alertEmailMessage(from, to string, message webhookMessage) string {
 
 func (cfg AlertSMTPConfig) deliver(ctx context.Context, recipient string, message webhookMessage) error {
 	if cfg.Relay == "" {
-		return errors.New("Master 尚未配置 SMTP 中继")
+		return errors.New("Master 尚未配置 SMTP 中继") //nolint:staticcheck // ST1005: 以专有名词 Master 开头
 	}
 	if !validAlertMailbox(cfg.From) || !validAlertMailbox(recipient) {
 		return errors.New("SMTP 发件地址或收件地址无效")
@@ -56,11 +56,11 @@ func (cfg AlertSMTPConfig) deliver(ctx context.Context, recipient string, messag
 	if err != nil {
 		return errors.New("连接 SMTP 中继失败")
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	tlsConfig := &tls.Config{ServerName: relay.Hostname(), MinVersion: tls.VersionTLS12}
-	var transport net.Conn = conn
+	transport := conn
 	if relay.Scheme == "smtps" {
 		transport = tls.Client(conn, tlsConfig)
 	}
@@ -68,7 +68,7 @@ func (cfg AlertSMTPConfig) deliver(ctx context.Context, recipient string, messag
 	if err != nil {
 		return errors.New("SMTP 中继握手失败")
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	if relay.Scheme == "smtp" {
 		if err := client.StartTLS(tlsConfig); err != nil {
 			return errors.New("SMTP STARTTLS 握手失败")

@@ -25,16 +25,6 @@ var webSvcDefaultStatusPaths = map[string][]string{
 	protocol.WebSvcKindTomcat: {"/manager/status?XML=true"},
 }
 
-// webSvcDefaultPorts lists common listen ports per kind, used by the
-// platform-safe fallback discovery to flag candidate listeners.
-var webSvcDefaultPorts = map[string][]int{
-	protocol.WebSvcKindNginx:  {80, 443, 8080},
-	protocol.WebSvcKindApache: {80, 443, 8080},
-	protocol.WebSvcKindPHPFPM: {9000},
-	protocol.WebSvcKindMySQL:  {3306},
-	protocol.WebSvcKindTomcat: {8080, 8005, 8009},
-}
-
 // webSvcKnownKinds returns all known kinds in stable order.
 func webSvcKnownKinds() []string {
 	return []string{
@@ -59,32 +49,32 @@ func webSvcIsKnownKind(kind string) bool {
 // webSvcTarget is the normalized per-target probing input, decoded from
 // protocol.WebSvcTargetConfig received in req.Params["targets"].
 type webSvcTarget struct {
-	ID        string
-	Kind     string
-	Name     string
-	StatusURL string
+	ID         string
+	Kind       string
+	Name       string
+	StatusURL  string
 	SocketPath string
-	Host     string
-	Port     int
-	Username string
-	Password string
-	APIKey   string
-	Enabled  bool
+	Host       string
+	Port       int
+	Username   string
+	Password   string
+	APIKey     string
+	Enabled    bool
 }
 
 func webSvcTargetFromProto(cfg protocol.WebSvcTargetConfig) webSvcTarget {
 	return webSvcTarget{
-		ID:        cfg.ID,
-		Kind:     cfg.Kind,
-		Name:     cfg.Name,
-		StatusURL: cfg.StatusURL,
+		ID:         cfg.ID,
+		Kind:       cfg.Kind,
+		Name:       cfg.Name,
+		StatusURL:  cfg.StatusURL,
 		SocketPath: cfg.SocketPath,
-		Host:     cfg.Host,
-		Port:     cfg.Port,
-		Username: cfg.Username,
-		Password: cfg.Password,
-		APIKey:   cfg.APIKey,
-		Enabled:  cfg.Enabled,
+		Host:       cfg.Host,
+		Port:       cfg.Port,
+		Username:   cfg.Username,
+		Password:   cfg.Password,
+		APIKey:     cfg.APIKey,
+		Enabled:    cfg.Enabled,
 	}
 }
 
@@ -139,16 +129,6 @@ func (t webSvcTarget) statusCandidateURLs() []string {
 // Process base probe helpers (Linux; guarded by procMetricsSupported at call
 // sites so this file stays cross-platform)
 // ---------------------------------------------------------------------------
-
-// webSvcProcBase is the aggregated per-process footprint collected from /proc
-// for the process_probe fallback path.
-type webSvcProcBase struct {
-	WorkerCount int
-	RSSBytes    uint64
-	Threads     int
-	OpenFds     int // -1 when unavailable
-	ActiveConns int // -1 when unavailable
-}
 
 // parseProcStatusMem parses VmRSS from /proc/<pid>/status content (kB units).
 func parseProcStatusMem(content string) uint64 {
@@ -217,13 +197,13 @@ func parseProcNetTcpEstablished(content string, localPort int) int {
 //	 11 10 24
 //	Reading: 0 Writing: 1 Waiting: 1
 type nginxStubStatus struct {
-	ActiveConnections  int
+	ActiveConnections int
 	Accepted          uint64
 	Handled           uint64
 	RequestsTotal     uint64
-	Reading            int
-	Writing            int
-	Waiting            int
+	Reading           int
+	Writing           int
+	Waiting           int
 	found             bool
 }
 
@@ -369,13 +349,13 @@ type phpFPMStatus struct {
 	AcceptedConn       uint64
 	ListenQueue        int
 	ListenQueueLen     int
-	IdleProcesses     int
+	IdleProcesses      int
 	IdleProcessMax     int
-	ActiveProcesses   int
+	ActiveProcesses    int
 	MaxActiveProcesses int
 	TotalProcessesFork uint64
-	SlowRequests        uint64
-	Found                 bool
+	SlowRequests       uint64
+	Found              bool
 }
 
 // ParsePHPFPMStatusJSON parses the JSON form. Builds return either the pool
@@ -486,8 +466,8 @@ type mysqlStatus struct {
 	MaxConnections     int
 	HasMaxConnections  bool
 	HasExtendedStatus  bool
-	Found             bool
-	raw               map[string]string
+	Found              bool
+	raw                map[string]string
 
 	threadsWithRunningRaw string
 }
@@ -633,16 +613,16 @@ func stripTableBorders(s string) string {
 
 // tomcatManagerStatus is the parsed result of /manager/status?XML=true.
 type tomcatManagerStatus struct {
-	RequestProcessed   int
-	ThreadsBusy        int
-	ThreadsCurrent     int
-	Found             bool
+	RequestProcessed int
+	ThreadsBusy      int
+	ThreadsCurrent   int
+	Found            bool
 }
 
 // tomcatStatusXML is the raw decode model for the j2ee-manager status
 // document; attributes may drift, so only the two blocks we need are mapped.
 type tomcatStatusXML struct {
-	XMLName xml.Name `xml:"status"`
+	XMLName          xml.Name `xml:"status"`
 	RequestProcessor *struct {
 		ProcessRequestsProcessed int `xml:"processingTime,attr"`
 		ErrorCount               int `xml:"errorCount,attr"`

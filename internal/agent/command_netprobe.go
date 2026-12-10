@@ -146,7 +146,7 @@ func runNetProbe(callerCtx context.Context, req protocol.NetProbeRequest) protoc
 	}
 	result.TcpMs = msSince(start)
 	result.TCPConnected = true
-	conn.Close()
+	_ = conn.Close()
 	if protocol.NetProbeMode(req.Mode) == protocol.NetProbeModeTCP {
 		return result
 	}
@@ -183,7 +183,6 @@ func runNetProbe(callerCtx context.Context, req protocol.NetProbeRequest) protoc
 	if rt := transportFromContext(ctx); rt != nil {
 		client.Transport = rt
 	}
-	start = time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		// 超时判定以 ctx 截止为权威：预算耗尽（无论表现为 DeadlineExceeded 还是

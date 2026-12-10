@@ -329,10 +329,10 @@ func parseApkRepositories(content string) []PkgSourceEntry {
 			enabled = false
 			body = strings.TrimSpace(strings.TrimLeft(body, "#"))
 			// For commented lines, only treat as disabled repo entries if they start with @tag or URL/local path.
-			if !(strings.HasPrefix(body, "@") ||
-				strings.HasPrefix(body, "http://") ||
-				strings.HasPrefix(body, "https://") ||
-				strings.HasPrefix(body, "/")) {
+			if !strings.HasPrefix(body, "@") &&
+				!strings.HasPrefix(body, "http://") &&
+				!strings.HasPrefix(body, "https://") &&
+				!strings.HasPrefix(body, "/") {
 				continue
 			}
 		}

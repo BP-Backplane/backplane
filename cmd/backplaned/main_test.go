@@ -191,7 +191,7 @@ func TestRunHTTPServerFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer busy.Close()
+	defer func() { _ = busy.Close() }()
 
 	err = run(masterFlags{
 		listenAddr:        busy.Addr().String(),
@@ -283,7 +283,7 @@ func TestRunGeneratesAdminPasswordFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer busy.Close()
+	defer func() { _ = busy.Close() }()
 
 	err = run(masterFlags{
 		listenAddr:        busy.Addr().String(),

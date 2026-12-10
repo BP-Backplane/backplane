@@ -70,7 +70,7 @@ func collectMegaRAIDIoctl() []protocol.RAIDArray {
 	if f == nil {
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fd := f.Fd()
 	var all []protocol.RAIDArray
@@ -86,7 +86,7 @@ func collectMegaRAIDPDTargets() []MegaRAIDPDTarget {
 	if f == nil {
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fd := f.Fd()
 	var targets []MegaRAIDPDTarget

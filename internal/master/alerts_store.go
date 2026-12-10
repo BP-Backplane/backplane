@@ -695,7 +695,7 @@ func (st *AlertStore) UpsertWebhook(target WebhookTarget) (WebhookTargetView, er
 	switch target.Kind {
 	case WebhookKindGeneric, WebhookKindFeishu, WebhookKindDingtalk, WebhookKindSlack, WebhookKindWeCom:
 		if !alertURLIsHTTP(target.URL) {
-			return WebhookTargetView{}, fmt.Errorf("Webhook URL 必须为 http/https 地址")
+			return WebhookTargetView{}, fmt.Errorf("Webhook URL 必须为 http/https 地址") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 		}
 		target.Email = ""
 	case WebhookKindEmail:
@@ -707,7 +707,7 @@ func (st *AlertStore) UpsertWebhook(target WebhookTarget) (WebhookTargetView, er
 		return WebhookTargetView{}, fmt.Errorf("非法的 Webhook 类型 %q", target.Kind)
 	}
 	if target.Name == "" {
-		return WebhookTargetView{}, fmt.Errorf("Webhook 名称不能为空")
+		return WebhookTargetView{}, fmt.Errorf("Webhook 名称不能为空") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 
 	st.mu.Lock()
@@ -785,7 +785,7 @@ func (st *AlertStore) DeleteWebhook(id string) error {
 		}
 	}
 	if idx < 0 {
-		return fmt.Errorf("Webhook %s 不存在", id)
+		return fmt.Errorf("Webhook %s 不存在", id) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	next := make([]WebhookTarget, 0, len(st.webhooks)-1)
 	for i, t := range st.webhooks {

@@ -284,7 +284,7 @@ func TestWebSvcTargetCRUDAndRedaction(t *testing.T) {
 	if err2 != nil {
 		t.Fatalf("GET after restart: %v", err2)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	raw2, _ := io.ReadAll(resp2.Body)
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 after restart, got %d body=%s", resp2.StatusCode, string(raw2))
@@ -311,7 +311,7 @@ func TestWebSvcTargetCRUDAndRedaction(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on duplicate delete, got %d body=%s", resp.StatusCode, string(raw))
 	}
-	resp, raw = env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/webservices-targets", nil)
+	_, raw = env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/webservices-targets", nil)
 	if err := json.Unmarshal(raw, &listOut); err != nil || len(listOut.Targets) != 0 {
 		t.Fatalf("expected empty list after delete: err=%v out=%+v", err, listOut)
 	}
@@ -546,7 +546,7 @@ func TestPerfAnalysisCollectCacheAndRefresh(t *testing.T) {
 
 	// 缓存命中：refresh=1 之前再请求，executor 不应新增 perf_deep_snapshot 调用。
 	snapshotCallsBefore := len(env.exec.callsFor(protocol.ActionPerfDeepSnapshot))
-	resp, raw = env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/perf-analysis", nil)
+	resp, _ = env.doJSON(t, http.MethodGet, "/api/v1/nodes/n1/perf-analysis", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on cached hit, got %d", resp.StatusCode)
 	}
@@ -573,7 +573,7 @@ func TestPerfAnalysisCollectCacheAndRefresh(t *testing.T) {
 	}
 
 	// 离线节点且无缓存 → 503；未知节点 → 404。
-	resp, raw = env2.doJSON(t, http.MethodGet, "/api/v1/nodes/n404/perf-analysis", nil)
+	resp, _ = env2.doJSON(t, http.MethodGet, "/api/v1/nodes/n404/perf-analysis", nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on unknown node, got %d", resp.StatusCode)
 	}
@@ -776,7 +776,7 @@ func TestPerfAnalysisConcurrentDedup(t *testing.T) {
 			results <- reqResult{status: -1, raw: []byte(err.Error())}
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		results <- reqResult{status: resp.StatusCode, raw: raw}
 	}()
 
@@ -795,7 +795,7 @@ func TestPerfAnalysisConcurrentDedup(t *testing.T) {
 				results <- reqResult{status: -1, raw: []byte(err.Error())}
 				return
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			results <- reqResult{status: resp.StatusCode, raw: raw}
 		}()
 		time.Sleep(120 * time.Millisecond) // 给每个后到请求进入 handler 并登记等待的时间
@@ -883,7 +883,7 @@ func TestPerfAnalysisTTLRecollectAfterInjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		raw, _ := io.ReadAll(resp.Body)
 		return resp, raw
 	}
@@ -939,7 +939,7 @@ func TestWebSvcTargetBadInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post negative port: %v", err)
 	}
-	defer negResp.Body.Close()
+	defer func() { _ = negResp.Body.Close() }()
 	if negResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on port -1, got %d", negResp.StatusCode)
 	}
@@ -951,7 +951,7 @@ func TestWebSvcTargetBadInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post invalid json: %v", err)
 	}
-	defer badResp.Body.Close()
+	defer func() { _ = badResp.Body.Close() }()
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid json, got %d", badResp.StatusCode)
 	}
@@ -965,7 +965,7 @@ func TestWebSvcTargetBadInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post huge body: %v", err)
 	}
-	defer hugeResp.Body.Close()
+	defer func() { _ = hugeResp.Body.Close() }()
 	hugeRaw, _ := io.ReadAll(hugeResp.Body)
 	if hugeResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on oversized body (MaxBytesReader semantics), got %d body=%s", hugeResp.StatusCode, string(hugeRaw))
