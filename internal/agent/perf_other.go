@@ -24,6 +24,7 @@ func handlePerfDeepSnapshot(context.Context, protocol.CommandRequest, *CommandCo
 		PlatformSupported: false,
 		UnavailableReason: reason,
 		CollectedAtUnix:   time.Now().Unix(),
+		PerCoreCPU:        []protocol.CoreCPUStat{},
 		Disks:             []protocol.DiskPerfStat{},
 		DStateProcesses:   []protocol.ProcessPerfItem{},
 		TopCPUProcesses:   []protocol.ProcessPerfItem{},

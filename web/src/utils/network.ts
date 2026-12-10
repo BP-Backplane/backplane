@@ -374,8 +374,9 @@ export function firewallEngineSummary(status: NetFirewallStatus): {
   unknown: number;
   total: number;
 } {
-  const summary = { on: 0, off: 0, unknown: 0, total: status.engines.length };
-  for (const e of status.engines) {
+  const engines = Array.isArray(status.engines) ? status.engines : [];
+  const summary = { on: 0, off: 0, unknown: 0, total: engines.length };
+  for (const e of engines) {
     summary[firewallEngineState(e)]++;
   }
   return summary;

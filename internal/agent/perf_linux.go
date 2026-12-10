@@ -155,6 +155,7 @@ func collectPerfSnapshot(ctx context.Context) protocol.PerfSnapshot {
 	snap := protocol.PerfSnapshot{
 		PlatformSupported: true,
 		CollectedAtUnix:   now.Unix(),
+		PerCoreCPU:        []protocol.CoreCPUStat{},
 		Disks:             []protocol.DiskPerfStat{},
 		DStateProcesses:   []protocol.ProcessPerfItem{},
 		TopCPUProcesses:   []protocol.ProcessPerfItem{},

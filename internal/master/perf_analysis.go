@@ -49,6 +49,8 @@ func (s *Server) runPerfAnalysis(ctx context.Context, nodeID string, online, sta
 		NodeID:            nodeID,
 		AnalyzedAtUnix:    time.Now().Unix(),
 		PlatformSupported: false,
+		WebServices:       []protocol.WebSvcMetric{},
+		Findings:          []protocol.DiagFinding{},
 	}
 
 	// 1. 深度快照与 Web 服务指标并发下发，互不阻塞。
@@ -116,7 +118,11 @@ func (s *Server) runPerfAnalysis(ctx context.Context, nodeID string, online, sta
 	if snapOut.warn != "" {
 		report.Warnings = append(report.Warnings, redactStr(s, nodeID, snapOut.warn, redacted))
 	}
-	report.WebServices = metricOut.metrics
+	if metricOut.metrics != nil {
+		report.WebServices = metricOut.metrics
+	} else {
+		report.WebServices = []protocol.WebSvcMetric{}
+	}
 	if metricOut.warn != "" {
 		report.Warnings = append(report.Warnings, redactStr(s, nodeID, metricOut.warn, redacted))
 	}
@@ -207,6 +213,7 @@ func decodePerfSnapshot(data map[string]any) *protocol.PerfSnapshot {
 		}
 		var snap protocol.PerfSnapshot
 		if json.Unmarshal(b, &snap) == nil && (snap.CollectedAtUnix > 0 || snap.PlatformSupported) {
+			normalizePerfSnapshotSlices(&snap)
 			return &snap
 		}
 		return nil
@@ -237,4 +244,28 @@ func decodeAgentSlice[T any](data map[string]any, keys ...string) []T {
 		}
 	}
 	return nil
+}
+
+func normalizePerfSnapshotSlices(snap *protocol.PerfSnapshot) {
+	if snap == nil {
+		return
+	}
+	if snap.PerCoreCPU == nil {
+		snap.PerCoreCPU = []protocol.CoreCPUStat{}
+	}
+	if snap.Disks == nil {
+		snap.Disks = []protocol.DiskPerfStat{}
+	}
+	if snap.DStateProcesses == nil {
+		snap.DStateProcesses = []protocol.ProcessPerfItem{}
+	}
+	if snap.TopCPUProcesses == nil {
+		snap.TopCPUProcesses = []protocol.ProcessPerfItem{}
+	}
+	if snap.TopIOProcesses == nil {
+		snap.TopIOProcesses = []protocol.ProcessPerfItem{}
+	}
+	if snap.Softirqs != nil && snap.Softirqs.PerCore == nil {
+		snap.Softirqs.PerCore = []protocol.SoftirqCoreStat{}
+	}
 }

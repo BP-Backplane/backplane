@@ -1,9 +1,9 @@
 package master
 
 import (
-	"testing"
-
+	"encoding/json"
 	"strings"
+	"testing"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -532,6 +532,38 @@ func TestDiagnoseEvidenceAlwaysNonEmptyAndReal(t *testing.T) {
 		if f.Title == "" || f.Summary == "" {
 			t.Fatalf("finding %s missing title/summary", f.ID)
 		}
+	}
+}
+
+func TestDiagnoseFindingsSerializeNonNullArrays(t *testing.T) {
+	// Empty healthy report must serialize findings as [] (not null).
+	emptyFs, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", Snapshot: healthySnapshot()})
+	rawEmpty, err := json.Marshal(emptyFs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawEmpty) != "[]" {
+		t.Fatalf("empty findings JSON = %s, want []", rawEmpty)
+	}
+
+	// Finding without culprits (e.g. TCP retrans) must serialize culprits as [] (not null).
+	snap := healthySnapshot()
+	snap.NetworkPerf.RetransPct = 4.0
+	snap.NetworkPerf.OutSegsPerSec = 50
+	fs, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", Snapshot: snap})
+	f := findingByID(fs, "network_tcp_retrans_critical")
+	if f == nil {
+		t.Fatal("expected network_tcp_retrans_critical finding")
+	}
+	if f.Evidence == nil || f.Culprits == nil || f.Suggestions == nil {
+		t.Fatalf("finding slices must never be nil: %+v", *f)
+	}
+	rawFinding, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawFinding), ":null") {
+		t.Fatalf("finding JSON contains null array: %s", rawFinding)
 	}
 }
 

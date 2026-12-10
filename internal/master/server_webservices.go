@@ -279,7 +279,9 @@ func (s *Server) collectWebSvcMetrics(ctx context.Context, nodeID string) (webSv
 	case !metricsResp.OK:
 		errs = append(errs, fmt.Sprintf("指标采集失败: %s", strings.TrimSpace(metricsResp.Error)))
 	default:
-		payload.Metrics = decodeAgentSlice[protocol.WebSvcMetric](metricsResp.Data, "metrics")
+		if metrics := decodeAgentSlice[protocol.WebSvcMetric](metricsResp.Data, "metrics"); metrics != nil {
+			payload.Metrics = metrics
+		}
 	}
 
 	if len(payload.Discoveries) == 0 && len(payload.Metrics) == 0 && len(errs) > 0 {
@@ -307,6 +309,15 @@ func applyHasCredentials(discoveries []protocol.WebSvcDiscovery, targets []proto
 	out := make([]protocol.WebSvcDiscovery, len(discoveries))
 	copy(out, discoveries)
 	for i := range out {
+		if out[i].PIDs == nil {
+			out[i].PIDs = []int{}
+		}
+		if out[i].ListenPorts == nil {
+			out[i].ListenPorts = []int{}
+		}
+		if out[i].Endpoints == nil {
+			out[i].Endpoints = []string{}
+		}
 		for _, t := range targets {
 			if t.Kind != out[i].Kind {
 				continue

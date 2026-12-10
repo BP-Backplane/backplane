@@ -78,7 +78,7 @@ type DiagnoseInput struct {
 // overall severity: "critical" | "warning" | "info" | "none".
 // It is a pure function: no I/O, no mutation of the input.
 func DiagnosePerformance(input DiagnoseInput) ([]protocol.DiagFinding, string) {
-	var findings []protocol.DiagFinding
+	findings := []protocol.DiagFinding{}
 
 	if input.Snapshot == nil {
 		findings = append(findings, protocol.DiagFinding{
@@ -126,6 +126,17 @@ func DiagnosePerformance(input DiagnoseInput) ([]protocol.DiagFinding, string) {
 	overall := "none"
 	if len(findings) > 0 {
 		overall = findings[0].Severity
+	}
+	for i := range findings {
+		if findings[i].Evidence == nil {
+			findings[i].Evidence = []string{}
+		}
+		if findings[i].Culprits == nil {
+			findings[i].Culprits = []string{}
+		}
+		if findings[i].Suggestions == nil {
+			findings[i].Suggestions = []string{}
+		}
 	}
 	return findings, overall
 }
@@ -674,18 +685,21 @@ func webSvcFinding(id, severity, title, summary string, evidence, suggestions []
 // baseFinding builds a core finding without culprits/suggestions; callers that
 // need them either assign the fields directly or use baseFindingWithAdvice.
 func baseFinding(id, category, severity, title, summary string, evidence []string) protocol.DiagFinding {
-	return protocol.DiagFinding{
-		ID:       id,
-		Category: category,
-		Severity: severity,
-		Title:    title,
-		Summary:  summary,
-		Evidence: evidence,
-	}
+	return baseFindingWithAdvice(id, category, severity, title, summary, evidence, nil, nil)
 }
 
-// baseFindingWithAdvice builds a finding with culprits and suggestions attached.
+// baseFindingWithAdvice builds a finding with culprits and suggestions attached,
+// normalizing nil slices to empty slices so JSON never emits null for array fields.
 func baseFindingWithAdvice(id, category, severity, title, summary string, evidence, culprits, suggestions []string) protocol.DiagFinding {
+	if evidence == nil {
+		evidence = []string{}
+	}
+	if culprits == nil {
+		culprits = []string{}
+	}
+	if suggestions == nil {
+		suggestions = []string{}
+	}
 	return protocol.DiagFinding{
 		ID:          id,
 		Category:    category,
