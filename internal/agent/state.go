@@ -78,3 +78,15 @@ func (s *CredentialStore) Save(creds *Credentials) error {
 	}
 	return nil
 }
+
+// Clear removes persisted credentials so the agent can re-enroll with Master.
+func (s *CredentialStore) Clear() error {
+	s.mem = nil
+	if s.filePath == "" {
+		return nil
+	}
+	if err := os.Remove(s.filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove credentials: %w", err)
+	}
+	return nil
+}

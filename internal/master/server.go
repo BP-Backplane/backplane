@@ -233,6 +233,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/cluster/summary", s.handleClusterSummary)
 	s.mux.HandleFunc("POST /api/v1/enroll", s.handleEnroll)
 	s.mux.HandleFunc("GET /api/v1/agent/connect", s.handleAgentConnect)
+	s.mux.HandleFunc("POST /api/v1/agent/deregister", s.handleAgentDeregister)
 	s.mux.HandleFunc("GET /api/v1/ws/events", s.handleWSEvents)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)

@@ -43,14 +43,15 @@ detect_repo_dir() {
 # ==============================================================================
 # Plain-Text Styling Helpers
 # ==============================================================================
-if [ -t 1 ]; then
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   C_RESET='\033[0m'
   C_BOLD='\033[1m'
   C_DIM='\033[2m'
-  C_RED='\033[31m'
-  C_GREEN='\033[32m'
-  C_YELLOW='\033[33m'
-  C_CYAN='\033[36m'
+  C_RED='\033[91m'
+  C_GREEN='\033[92m'
+  C_YELLOW='\033[93m'
+  C_BLUE='\033[94m'
+  C_CYAN='\033[96m'
 else
   C_RESET=''
   C_BOLD=''
@@ -58,18 +59,29 @@ else
   C_RED=''
   C_GREEN=''
   C_YELLOW=''
+  C_BLUE=''
   C_CYAN=''
 fi
 
 hr() {
-  echo "------------------------------------------------------------------------"
+  printf "%b------------------------------------------------------------------------%b\n" "$C_DIM" "$C_RESET"
 }
 
 banner() {
   echo ""
-  echo "========================================================================"
-  printf "  %b%s%b\n" "$C_BOLD" "$1" "$C_RESET"
-  echo "========================================================================"
+  printf "%b========================================================================%b\n" "$C_CYAN" "$C_RESET"
+  printf "  %b%b%s%b\n" "$C_BOLD" "$C_CYAN" "$1" "$C_RESET"
+  printf "%b========================================================================%b\n" "$C_CYAN" "$C_RESET"
+}
+
+section_hdr() {
+  printf "%b%b%s%b\n" "$C_BOLD" "$C_BLUE" "$1" "$C_RESET"
+}
+
+menu_opt() {
+  local num="$1"
+  local label="$2"
+  printf "  %b%s)%b %s\n" "$C_CYAN" "$num" "$C_RESET" "$label"
 }
 
 info()  { printf "%b[INFO]%b %s\n" "$C_CYAN" "$C_RESET" "$*"; }
@@ -91,9 +103,9 @@ prompt_line() {
   local default_val="${2:-}"
   local reply=""
   if [ -n "$default_val" ]; then
-    printf "%s [%s]: " "$prompt" "$default_val" >&2
+    printf "%b?%b %b%s%b %b[%s]%b: " "$C_CYAN" "$C_RESET" "$C_BOLD" "$prompt" "$C_RESET" "$C_YELLOW" "$default_val" "$C_RESET" >&2
   else
-    printf "%s: " "$prompt" >&2
+    printf "%b?%b %b%s%b: " "$C_CYAN" "$C_RESET" "$C_BOLD" "$prompt" "$C_RESET" >&2
   fi
   if ! IFS= read -r reply; then
     reply=""
@@ -114,7 +126,7 @@ prompt_yes_no() {
   fi
   while true; do
     local ans=""
-    printf "%s [%s]: " "$prompt" "$hint" >&2
+    printf "%b?%b %b%s%b %b[%s]%b: " "$C_CYAN" "$C_RESET" "$C_BOLD" "$prompt" "$C_RESET" "$C_YELLOW" "$hint" "$C_RESET" >&2
     if ! IFS= read -r ans; then
       ans=""
     fi
@@ -122,14 +134,14 @@ prompt_yes_no() {
     case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
       y|yes) return 0 ;;
       n|no)  return 1 ;;
-      *) echo "$(t '请输入 y 或 n。' 'Please enter y or n.')" >&2 ;;
+      *) printf "%b%s%b\n" "$C_RED" "$(t '请输入 y 或 n。' 'Please enter y or n.')" "$C_RESET" >&2 ;;
     esac
   done
 }
 
 pause_enter() {
   echo ""
-  printf "%s" "$(t '按回车键继续...' 'Press Enter to continue...')"
+  printf "%b%s%b" "$C_DIM" "$(t '按回车键继续...' 'Press Enter to continue...')" "$C_RESET"
   IFS= read -r _ || true
 }
 
@@ -141,14 +153,14 @@ select_language() {
     return 0
   fi
   echo ""
-  echo "========================================================================"
-  echo "  Backplane 控制面安装与运维工具 / Backplane Setup & Management CLI"
-  echo "========================================================================"
-  echo "请选择界面语言 / Select interface language:"
-  echo "  1) 简体中文 (CN) [默认 / Default]"
-  echo "  2) English (EN)"
+  printf "%b========================================================================%b\n" "$C_CYAN" "$C_RESET"
+  printf "  %b%bBackplane 控制面安装与运维工具 / Backplane Setup & Management CLI%b\n" "$C_BOLD" "$C_CYAN" "$C_RESET"
+  printf "%b========================================================================%b\n" "$C_CYAN" "$C_RESET"
+  section_hdr "请选择界面语言 / Select interface language:"
+  printf "  %b1)%b 简体中文 (CN) %b[默认 / Default]%b\n" "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
+  printf "  %b2)%b English (EN)\n" "$C_CYAN" "$C_RESET"
   local choice=""
-  printf "请输入选项 / Enter choice [默认/Default: 1]: "
+  printf "%b?%b %b请输入选项 / Enter choice%b %b[默认/Default: 1]%b: " "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_YELLOW" "$C_RESET"
   if ! IFS= read -r choice; then
     choice=""
   fi
@@ -390,6 +402,7 @@ EOF
 
 inspect_master_installation() {
   MASTER_INSTALLED=0
+  MASTER_RUNNING=0
   MASTER_BIN=""
   MASTER_LISTEN=""
   MASTER_IP="$BACKPLANE_DEFAULT_IP"
@@ -440,6 +453,19 @@ inspect_master_installation() {
     fi
   elif [ -e "$MASTER_BIN" ]; then
     MASTER_INSTALLED=1
+  fi
+
+  if [ "${BACKPLANE_SANDBOX:-0}" != "1" ]; then
+    if command -v pgrep >/dev/null 2>&1 && pgrep -x backplaned >/dev/null 2>&1; then
+      MASTER_RUNNING=1
+      MASTER_INSTALLED=1
+    elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet backplaned 2>/dev/null; then
+      MASTER_RUNNING=1
+      MASTER_INSTALLED=1
+    elif command -v rc-service >/dev/null 2>&1 && rc-service backplaned status >/dev/null 2>&1; then
+      MASTER_RUNNING=1
+      MASTER_INSTALLED=1
+    fi
   fi
 
   if [ -z "$MASTER_BIN" ]; then
@@ -494,6 +520,9 @@ inspect_agent_installation() {
       AGENT_RUNNING=1
       AGENT_INSTALLED=1
     elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet bp-agent 2>/dev/null; then
+      AGENT_RUNNING=1
+      AGENT_INSTALLED=1
+    elif command -v rc-service >/dev/null 2>&1 && rc-service bp-agent status >/dev/null 2>&1; then
       AGENT_RUNNING=1
       AGENT_INSTALLED=1
     fi
@@ -707,17 +736,49 @@ check_master_uninstall_guard() {
 # ==============================================================================
 # Enhanced Tools Detection & Installation
 # ==============================================================================
-# Easy-to-install OS packages:
-#   smartctl  -> package smartmontools
-#   ipmitool  -> package ipmitool
-#   lldpctl   -> package lldpd
-# Hard / hardware-driver tools (remind user to install manually):
-#   nvidia-smi, rocm-smi, mx-smi, npu-smi
+# Detect discrete GPUs / NPUs via sysfs PCI class & vendor IDs (zero bridge/IOMMU false positives).
+# Emits "<needed_smi>|<description>" lines only for supported compute accelerator vendors:
+#   0x10de -> nvidia-smi
+#   0x1002 -> rocm-smi (only display/3D/accel classes, never AMD CPU bridges/IOMMU)
+#   0x9999 -> mx-smi
+#   0x19e5 -> npu-smi (skipping Hi171x BMC VGA 0x1711)
 detect_gpu_npu_hardware_hints() {
-  if ! command -v lspci >/dev/null 2>&1; then
-    return 0
-  fi
-  lspci 2>/dev/null | grep -iE 'nvidia|amd|ati|metax|iluvatar|huawei|ascend|3d controller|processing accelerators' || true
+  local dev cls vendor devid bdf needed label desc
+  for dev in /sys/bus/pci/devices/*; do
+    [ -r "${dev}/class" ] && [ -r "${dev}/vendor" ] && [ -r "${dev}/device" ] || continue
+    cls="$(tr '[:upper:]' '[:lower:]' < "${dev}/class" 2>/dev/null || true)"
+    vendor="$(tr '[:upper:]' '[:lower:]' < "${dev}/vendor" 2>/dev/null || true)"
+    devid="$(tr '[:upper:]' '[:lower:]' < "${dev}/device" 2>/dev/null || true)"
+
+    case "$cls" in
+      0x0300*|0x0302*|0x0380*|0x1200*) ;;
+      *) continue ;;
+    esac
+
+    needed=""
+    label=""
+    case "$vendor" in
+      0x10de) needed="nvidia-smi"; label="NVIDIA GPU" ;;
+      0x1002) needed="rocm-smi"; label="AMD Radeon/Instinct GPU" ;;
+      0x9999) needed="mx-smi"; label="MetaX GPU" ;;
+      0x19e5)
+        if [ "$devid" != "0x1711" ]; then
+          needed="npu-smi"
+          label="Huawei Ascend NPU"
+        fi
+        ;;
+    esac
+    [ -n "$needed" ] || continue
+
+    bdf="$(basename "$dev")"
+    desc="${label} (${bdf})"
+    if command -v lspci >/dev/null 2>&1; then
+      local line=""
+      line="$(lspci -s "$bdf" 2>/dev/null | head -n 1 || true)"
+      [ -n "$line" ] && desc="$line"
+    fi
+    echo "${needed}|${desc}"
+  done
 }
 
 pkg_install_packages() {
@@ -754,7 +815,7 @@ pkg_install_packages() {
 }
 
 run_enhanced_tools_wizard() {
-  banner "$(t '增强工具包检测与安装' 'Enhanced Hardware Tools Check & Install')"
+  banner "$(t '增强工具包检测' 'Hardware Tools Check')"
 
   local pm
   pm="$(detect_pkg_manager)"
@@ -765,83 +826,75 @@ run_enhanced_tools_wizard() {
   command -v lldpctl  >/dev/null 2>&1 && has_lldp=1
 
   local easy_missing=()
-  echo "$(t '【一】系统源可直接安装的工具包：' '[1] Easy-to-install OS packages:')"
   if [ "$has_smart" -eq 1 ]; then
-    printf "  [OK] smartmontools (smartctl) - %s\n" "$(t '磁盘 S.M.A.R.T. 完整体检' 'Full Disk S.M.A.R.T. diagnostics')"
+    printf "  %b[OK]%b smartmontools (smartctl) - %s\n" "$C_GREEN" "$C_RESET" "$(t '磁盘 S.M.A.R.T. 检测' 'Disk S.M.A.R.T. diagnostics')"
   else
-    printf "  [!!] smartmontools (smartctl) - %s [%s]\n" "$(t '缺失：读取完整磁盘健康与温度属性表' 'Missing: full disk S.M.A.R.T. health')" "$(t '可安装' 'Installable')"
+    printf "  %b[!!]%b smartmontools (smartctl) - %b%s%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$(t '未安装（磁盘 S.M.A.R.T. 检测）' 'Not installed (Disk S.M.A.R.T.)')" "$C_RESET"
     easy_missing+=("smartmontools")
   fi
 
   if [ "$has_ipmi" -eq 1 ]; then
-    printf "  [OK] ipmitool                 - %s\n" "$(t '本机带外 BMC 识别 / 风扇 / UID 定位灯' 'Local BMC discovery / fan / UID LED')"
+    printf "  %b[OK]%b ipmitool                 - %s\n" "$C_GREEN" "$C_RESET" "$(t '本机带外 BMC / UID 定位灯' 'Local BMC / UID LED')"
   else
-    printf "  [!!] ipmitool                 - %s [%s]\n" "$(t '缺失：本机带外 BMC/UID 定位灯控制' 'Missing: local IPMI/BMC & UID LED')" "$(t '可安装' 'Installable')"
+    printf "  %b[!!]%b ipmitool                 - %b%s%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$(t '未安装（本机带外 BMC / UID 定位灯）' 'Not installed (Local BMC / UID LED)')" "$C_RESET"
     easy_missing+=("ipmitool")
   fi
 
   if [ "$has_lldp" -eq 1 ]; then
-    printf "  [OK] lldpd (lldpctl)          - %s\n" "$(t '交换机/对端网口链路发现' 'Switch & peer port topology discovery')"
+    printf "  %b[OK]%b lldpd (lldpctl)          - %s\n" "$C_GREEN" "$C_RESET" "$(t '交换机链路邻居发现' 'Switch neighbor discovery')"
   else
-    printf "  [!!] lldpd (lldpctl)          - %s [%s]\n" "$(t '缺失：网口对端交换机拓扑识别' 'Missing: switch port neighbor discovery')" "$(t '可安装' 'Installable')"
+    printf "  %b[!!]%b lldpd (lldpctl)          - %b%s%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$(t '未安装（交换机链路邻居发现）' 'Not installed (Switch neighbor discovery)')" "$C_RESET"
     easy_missing+=("lldpd")
   fi
 
-  echo ""
-  echo "$(t '【二】需硬件驱动/厂商工具包（不支持脚本自动安装，缺失仅作提醒）：' '[2] Driver-coupled GPU/NPU tools (manual install required):')"
-  local smi_cmd smi_desc found_any_smi=0 missing_smi=0
-  for entry in \
-    "nvidia-smi|NVIDIA GPU $(t '驱动与状态采集' 'driver & NVLink telemetry')" \
-    "rocm-smi|AMD ROCm GPU $(t '驱动与算力采集' 'driver & telemetry')" \
-    "mx-smi|MetaX $(t '沐曦 GPU 驱动与 PCIe 拓扑' 'GPU driver & PCIe matrix')" \
-    "npu-smi|Huawei Ascend $(t '昇腾 NPU 驱动与 HCCS 互联' 'NPU driver & HCCS matrix')"
-  do
-    smi_cmd="${entry%%|*}"
-    smi_desc="${entry#*|}"
+  # Only report GPU/NPU SMI tools if actually present OR real accelerator PCI hardware is detected.
+  local smi_cmd
+  for smi_cmd in nvidia-smi rocm-smi mx-smi npu-smi; do
     if command -v "$smi_cmd" >/dev/null 2>&1; then
-      printf "  [OK] %-10s - %s\n" "$smi_cmd" "$smi_desc"
-      found_any_smi=1
-    else
-      printf "  [--] %-10s - %s (%s)\n" "$smi_cmd" "$smi_desc" "$(t '未安装' 'not installed')"
-      missing_smi=1
+      printf "  %b[OK]%b %-24s - %s\n" "$C_GREEN" "$C_RESET" "$smi_cmd" "$(t '已就绪' 'Ready')"
     fi
   done
 
-  local hw_hints=""
+  local hw_hints="" missing_gpu_notices=()
   hw_hints="$(detect_gpu_npu_hardware_hints || true)"
-  if [ -n "$hw_hints" ] && [ "$found_any_smi" -eq 0 ]; then
-    echo ""
-    warn "$(t '在 PCI 设备中检测到如下加速卡/显卡信号，但未检测到对应 *-smi 工具：' 'Detected accelerator/GPU PCI devices without matching *-smi tools:')"
-    printf '%s\n' "$hw_hints" | head -n 6 | sed 's/^/    /'
+  if [ -n "$hw_hints" ]; then
+    local needed desc
+    while IFS='|' read -r needed desc; do
+      [ -n "$needed" ] || continue
+      if ! command -v "$needed" >/dev/null 2>&1; then
+        missing_gpu_notices+=("${desc} -> ${needed}")
+      fi
+    done <<< "$hw_hints"
   fi
-  if [ "$missing_smi" -eq 1 ]; then
+  if [ "${#missing_gpu_notices[@]}" -gt 0 ]; then
     echo ""
-    info "$(t \
-      '提醒：NVIDIA/AMD/沐曦/昇腾等工具依赖内核驱动与厂商 SDK，本脚本不会擅自安装内核驱动；如当前主机配有对应硬件，请按厂商官方文档自行安装后即可自动被 bp-agent 识别。' \
-      'Note: GPU/NPU SMI tools require vendor kernel drivers/SDKs and are never auto-installed. If this host has accelerator cards, please install the vendor driver manually.')"
+    warn "$(t '检测到硬件加速卡，需自行按厂商文档安装对应驱动与工具后才可采集显卡/NPU 指标：' 'Detected accelerator hardware; please install vendor drivers/tools manually:')"
+    local item
+    for item in "${missing_gpu_notices[@]}"; do
+      echo "    - ${item}"
+    done
   fi
 
   if [ "${#easy_missing[@]}" -eq 0 ]; then
     echo ""
-    ok "$(t '所有常用易装增强包（smartmontools / ipmitool / lldpd）均已就绪。' 'All easy-to-install packages (smartmontools / ipmitool / lldpd) are already installed.')"
+    ok "$(t '系统增强工具包已全部就绪。' 'Hardware tools are ready.')"
     return 0
   fi
 
   if [ "$pm" = "none" ]; then
     echo ""
-    warn "$(t '未找到受支持的系统包管理器（apt/dnf/yum/pacman/zypper/apk），请手动安装：' 'No supported package manager found; please install manually: ') ${easy_missing[*]}"
+    warn "$(t '未检测到系统包管理器，如需上述缺失工具请手动安装：' 'No OS package manager detected; install manually if needed: ') ${easy_missing[*]}"
     return 0
   fi
 
   echo ""
-  if prompt_yes_no "$(t "检测到缺失易装增强包 [${easy_missing[*]}]，是否现在通过 ${pm} 安装？" "Install missing packages [${easy_missing[*]}] via ${pm} now?")" "y"; then
+  if prompt_yes_no "$(t "是否通过 ${pm} 安装缺失工具 [${easy_missing[*]}]？" "Install missing packages [${easy_missing[*]}] via ${pm}?")" "y"; then
     require_root || return 1
-    echo "$(t '选择要安装的包：' 'Choose packages to install:')"
-    echo "  1) $(t '全部安装' 'Install all'): ${easy_missing[*]}"
-    echo "  2) $(t '逐个确认' 'Confirm one by one')"
-    echo "  3) $(t '跳过安装' 'Skip')"
+    menu_opt "1" "$(t '全部安装' 'Install all'): ${easy_missing[*]}"
+    menu_opt "2" "$(t '逐个选择' 'Select one by one')"
+    menu_opt "3" "$(t '跳过' 'Skip')"
     local mode=""
-    mode="$(prompt_line "$(t '请输入选项' 'Choice')" "1")"
+    mode="$(prompt_line "$(t '请选择' 'Choice')" "1")"
     local to_install=()
     case "$mode" in
       1) to_install=("${easy_missing[@]}") ;;
@@ -854,7 +907,7 @@ run_enhanced_tools_wizard() {
         done
         ;;
       *)
-        info "$(t '已跳过增强工具安装。' 'Skipped enhanced packages installation.')"
+        info "$(t '已跳过。' 'Skipped.')"
         return 0
         ;;
     esac
@@ -862,16 +915,15 @@ run_enhanced_tools_wizard() {
     if [ "${#to_install[@]}" -gt 0 ]; then
       info "$(t "正在安装: ${to_install[*]} ..." "Installing: ${to_install[*]} ...")"
       if pkg_install_packages "$pm" "${to_install[@]}"; then
-        # Enable lldpd service if installed
         local p
         for p in "${to_install[@]}"; do
           if [ "$p" = "lldpd" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
             systemctl enable --now lldpd >/dev/null 2>&1 || true
           fi
         done
-        ok "$(t "增强工具安装完成: ${to_install[*]}" "Enhanced tools installed: ${to_install[*]}")"
+        ok "$(t "安装完成: ${to_install[*]}" "Installed: ${to_install[*]}")"
       else
-        warn "$(t '部分增强包安装失败，不影响 Backplane 主体功能（会自动降级）。' 'Package installation failed; Backplane core functions remain unaffected with graceful fallback.')"
+        warn "$(t '部分工具安装失败，不影响 Backplane 主体运行。' 'Some packages failed to install; core Backplane features remain unaffected.')"
       fi
     fi
   fi
@@ -890,10 +942,10 @@ check_build_dependencies() {
   [ "$need_go" -eq 0 ] && go_ver="$(go version 2>/dev/null || true)"
   [ "$need_node" -eq 0 ] && node_ver="$(node -v 2>/dev/null || true)"
 
-  echo "$(t '构建环境检测：' 'Build toolchain check:')"
-  [ "$need_git" -eq 0 ]  && echo "  [OK] git  ($(git --version))"    || echo "  [!!] git  $(t '未安装' 'missing')"
-  [ "$need_go" -eq 0 ]   && echo "  [OK] go   ($go_ver)"              || echo "  [!!] go   $(t '未安装 (需 1.24+)' 'missing (need 1.24+)')"
-  [ "$need_node" -eq 0 ] && echo "  [OK] node ($node_ver) + npm"      || echo "  [!!] node/npm $(t '未安装 (需 Node 20+)' 'missing (need Node 20+)')"
+  section_hdr "$(t '构建环境检测：' 'Build toolchain check:')"
+  [ "$need_git" -eq 0 ]  && printf "  %b[OK]%b git  (%s)\n" "$C_GREEN" "$C_RESET" "$(git --version)" || printf "  %b[!!]%b git  %b%s%b\n" "$C_YELLOW" "$C_RESET" "$C_RED" "$(t '未安装' 'missing')" "$C_RESET"
+  [ "$need_go" -eq 0 ]   && printf "  %b[OK]%b go   (%s)\n" "$C_GREEN" "$C_RESET" "$go_ver" || printf "  %b[!!]%b go   %b%s%b\n" "$C_YELLOW" "$C_RESET" "$C_RED" "$(t '未安装 (需 1.24+)' 'missing (need 1.24+)')" "$C_RESET"
+  [ "$need_node" -eq 0 ] && printf "  %b[OK]%b node (%s) + npm\n" "$C_GREEN" "$C_RESET" "$node_ver" || printf "  %b[!!]%b node/npm %b%s%b\n" "$C_YELLOW" "$C_RESET" "$C_RED" "$(t '未安装 (需 Node 20+)' 'missing (need Node 20+)')" "$C_RESET"
 
   if [ "$need_go" -eq 1 ] || [ "$need_node" -eq 1 ] || [ "$need_git" -eq 1 ]; then
     warn "$(t '当前缺少部分源码编译工具。如不想在本机配置 Go/Node，可返回选择「从 Release 下载预编译二进制安装」。' 'Some build tools are missing. You can install them or choose prebuilt Release download instead.')"
@@ -1245,6 +1297,18 @@ install_local_agent_service() {
   mkdir -p "$(dirname "$agent_bin")" "$state_dir"
   install -m 0755 "$src_bin" "$agent_bin"
 
+  # Clear stale credentials if pointing at a different Master URL.
+  if [ -f "${state_dir}/credentials.json" ]; then
+    local old_cred_raw="" old_cred_url=""
+    old_cred_raw="$(cat "${state_dir}/credentials.json" 2>/dev/null || true)"
+    old_cred_url="$(json_get_str "$old_cred_raw" "master_url" "")"
+    old_cred_url="${old_cred_url%/}"
+    if [ -n "$old_cred_url" ] && [ "$old_cred_url" != "${master_url%/}" ]; then
+      info "$(t "检测到旧 credentials.json 指向不同 Master (${old_cred_url})，已清理以便重新注册到 ${master_url}。" "Existing credentials.json points to ${old_cred_url}; clearing to re-enroll with ${master_url}.")"
+      rm -f "${state_dir}/credentials.json"
+    fi
+  fi
+
   local init_sys
   init_sys="$(detect_init_system)"
   case "$init_sys" in
@@ -1308,6 +1372,18 @@ EOF
   AGENT_MASTER_URL="$master_url"
   save_agent_meta
   ok "$(t "本机 bp-agent 已安装至 ${agent_bin} 并启动注册到 ${master_url}。" "Local bp-agent installed to ${agent_bin} and registered to ${master_url}.")"
+
+  if [ "${BACKPLANE_SANDBOX:-0}" != "1" ] && [ "$init_sys" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
+    sleep 2
+    local recent_log=""
+    recent_log="$(journalctl -u bp-agent -n 15 --no-pager 2>/dev/null || true)"
+    if printf '%s' "$recent_log" | grep -q 'enroll rejected\|status 401'; then
+      warn "$(t "bp-agent 注册或鉴权失败，请检查 Token / Master 地址或旧节点凭证：" "bp-agent registration/auth failed; check Token, Master URL, or stale credentials:")"
+      printf '%s\n' "$recent_log" | grep -E 'enroll rejected|status 401|loaded existing credentials' | tail -n 3 || true
+    elif printf '%s' "$recent_log" | grep -q 'connected to master'; then
+      ok "$(t "bp-agent 已成功连接并注册到 Master (${master_url})。" "bp-agent connected and enrolled to Master (${master_url}).")"
+    fi
+  fi
 }
 
 # ==============================================================================
@@ -1315,10 +1391,10 @@ EOF
 # ==============================================================================
 choose_repo_url_prompt() {
   local current="${1:-${DEFAULT_GITEA_BASE}/${DEFAULT_GITEA_OWNER}/${DEFAULT_REPO_NAME}}"
-  echo "$(t '选择仓库源：' 'Select repository source:')" >&2
-  echo "  1) Gitea (${DEFAULT_GITEA_BASE}/${DEFAULT_GITEA_OWNER}/${DEFAULT_REPO_NAME})" >&2
-  echo "  2) GitHub (${DEFAULT_GITHUB_BASE}/${DEFAULT_GITHUB_OWNER}/${DEFAULT_REPO_NAME})" >&2
-  echo "  3) $(t '自定义 Git 仓库地址 (如个人 Fork)' 'Custom Git repository URL (e.g. Fork)')" >&2
+  section_hdr "$(t '选择仓库源：' 'Select repository source:')" >&2
+  printf "  %b1)%b Gitea (%b%s/%s/%s%b)\n" "$C_CYAN" "$C_RESET" "$C_DIM" "$DEFAULT_GITEA_BASE" "$DEFAULT_GITEA_OWNER" "$DEFAULT_REPO_NAME" "$C_RESET" >&2
+  printf "  %b2)%b GitHub (%b%s/%s/%s%b)\n" "$C_CYAN" "$C_RESET" "$C_DIM" "$DEFAULT_GITHUB_BASE" "$DEFAULT_GITHUB_OWNER" "$DEFAULT_REPO_NAME" "$C_RESET" >&2
+  printf "  %b3)%b %s\n" "$C_CYAN" "$C_RESET" "$(t '自定义 Git 仓库地址 (如个人 Fork)' 'Custom Git repository URL (e.g. Fork)')" >&2
   local c=""
   c="$(prompt_line "$(t '请选择仓库源' 'Repository source')" "1")"
   case "$c" in
@@ -1343,9 +1419,9 @@ run_master_install_wizard() {
   banner "$(t "Backplane Master 安装与配置向导 (${arch})" "Backplane Master Setup Wizard (${arch})")"
 
   # 1. Source or Release
-  echo "$(t '请选择 Master 安装方式：' 'Select Master installation method:')"
-  echo "  1) $(t '从本地/远端 Git 源码构建安装 (需 Go 1.24+ & Node.js 20+)' 'Build from source (requires Go 1.24+ & Node.js 20+)')"
-  echo "  2) $(t '从上游 Release 下载预编译二进制安装 (无需 Go/Node)' 'Download prebuilt Release binary (no Go/Node required)')"
+  section_hdr "$(t '请选择 Master 安装方式：' 'Select Master installation method:')"
+  menu_opt "1" "$(t '从本地/远端 Git 源码构建安装 (需 Go 1.24+ & Node.js 20+)' 'Build from source (requires Go 1.24+ & Node.js 20+)')"
+  menu_opt "2" "$(t '从上游 Release 下载预编译二进制安装 (无需 Go/Node)' 'Download prebuilt Release binary (no Go/Node required)')"
   local install_mode=""
   install_mode="$(prompt_line "$(t '请选择安装方式' 'Installation method')" "1")"
 
@@ -1376,9 +1452,9 @@ run_master_install_wizard() {
     fi
   else
     repo_url="$(choose_repo_url_prompt "$MASTER_REPO_URL")"
-    echo "$(t '选择下载版本通道：' 'Select release channel:')"
-    echo "  1) $(t '最新构建 (Rolling latest)' 'Rolling latest build')"
-    echo "  2) $(t '最新正式版 (Stable v* Release)' 'Latest stable v* Release')"
+    section_hdr "$(t '选择下载版本通道：' 'Select release channel:')"
+    menu_opt "1" "$(t '最新构建 (Rolling latest)' 'Rolling latest build')"
+    menu_opt "2" "$(t '最新正式版 (Stable v* Release)' 'Latest stable v* Release')"
     local ch_choice=""
     ch_choice="$(prompt_line "$(t '版本通道' 'Channel')" "1")"
     [ "$ch_choice" = "2" ] && release_channel="stable" || release_channel="latest"
@@ -1463,12 +1539,12 @@ run_master_install_wizard() {
   listen_addr="$(format_listen_addr "$listen_ip" "$listen_port")"
   echo ""
   hr
-  echo "$(t '即将按以下配置部署 Backplane Master：' 'Deployment Summary:')"
-  echo "  $(t '安装方式' 'Method')      : $([ "$install_mode" = "1" ] && echo "$(t '源码编译' 'Build from source')" || echo "Release (${release_channel})")"
-  echo "  $(t '监听地址' 'Listen')      : ${listen_addr}"
-  echo "  $(t '安装路径' 'Master Bin')  : ${target_master_bin}"
-  echo "  $(t '数据目录' 'Data Dir')    : ${target_data_dir}"
-  echo "  $(t '本机 Agent' 'Local Agent'): $([ "$install_local_agent" -eq 1 ] && echo "$(t "是 (${target_agent_bin}, ${target_agent_state})" "Yes (${target_agent_bin}, ${target_agent_state})")" || echo "$(t '否' 'No')")"
+  section_hdr "$(t '即将按以下配置部署 Backplane Master：' 'Deployment Summary:')"
+  printf "  %-14s : %b%s%b\n" "$(t '安装方式' 'Method')" "$C_CYAN" "$([ "$install_mode" = "1" ] && echo "$(t '源码编译' 'Build from source')" || echo "Release (${release_channel})")" "$C_RESET"
+  printf "  %-14s : %b%s%b\n" "$(t '监听地址' 'Listen')" "$C_GREEN" "${listen_addr}" "$C_RESET"
+  printf "  %-14s : %b%s%b\n" "$(t '安装路径' 'Master Bin')" "$C_CYAN" "${target_master_bin}" "$C_RESET"
+  printf "  %-14s : %b%s%b\n" "$(t '数据目录' 'Data Dir')" "$C_CYAN" "${target_data_dir}" "$C_RESET"
+  printf "  %-14s : %s\n" "$(t '本机 Agent' 'Local Agent')" "$([ "$install_local_agent" -eq 1 ] && echo "$(t "是 (${target_agent_bin}, ${target_agent_state})" "Yes (${target_agent_bin}, ${target_agent_state})")" || echo "$(t '否' 'No')")"
   hr
   if ! prompt_yes_no "$(t '确认开始安装？' 'Proceed with installation?')" "y"; then
     info "$(t '已取消安装。' 'Installation cancelled.')"
@@ -1557,12 +1633,20 @@ run_master_install_wizard() {
     show_ip="$(printf '%s\n' "$detected_ips" | head -n 1 || true)"
     [ -z "$show_ip" ] && show_ip="127.0.0.1"
   fi
-  echo "  $(t '控制台访问地址' 'Console URL') : http://$(format_listen_addr "$show_ip" "$listen_port")"
-  if [ -f "${target_data_dir}/console-initial-password" ]; then
-    echo "  $(t '初始管理员账号' 'Admin User')  : admin"
-    echo "  $(t '初始密码文件' 'Password File')  : ${target_data_dir}/console-initial-password"
+  printf "  %-14s : %bhttp://%s%b\n" "$(t '控制台访问地址' 'Console URL')" "$C_CYAN" "$(format_listen_addr "$show_ip" "$listen_port")" "$C_RESET"
+  if [ -r "${target_data_dir}/console-initial-password" ]; then
+    local init_pwd=""
+    init_pwd="$(tr -d '\r\n' < "${target_data_dir}/console-initial-password" 2>/dev/null || true)"
+    printf "  %-14s : %badmin%b\n" "$(t '初始管理员账号' 'Admin User')" "$C_GREEN" "$C_RESET"
+    if [ -n "$init_pwd" ]; then
+      printf "  %-14s : %b%b%s%b\n" "$(t '初始管理员密码' 'Admin Pass')" "$C_BOLD" "$C_GREEN" "${init_pwd}" "$C_RESET"
+    fi
+    printf "  %-14s : %b%s%b\n" "$(t '密码保存路径' 'Passwd File')" "$C_DIM" "${target_data_dir}/console-initial-password" "$C_RESET"
+  elif [ -n "$admin_pass" ]; then
+    printf "  %-14s : %badmin%b\n" "$(t '初始管理员账号' 'Admin User')" "$C_GREEN" "$C_RESET"
+    printf "  %-14s : %b%b%s%b\n" "$(t '初始管理员密码' 'Admin Pass')" "$C_BOLD" "$C_GREEN" "${admin_pass}" "$C_RESET"
   fi
-  echo "  $(t '配置元信息' 'Metadata')    : ${BACKPLANE_CONFIG_DIR}/master.conf"
+  printf "  %-14s : %b%s%b\n" "$(t '配置元信息' 'Metadata')" "$C_DIM" "${BACKPLANE_CONFIG_DIR}/master.conf" "$C_RESET"
 }
 
 # ==============================================================================
@@ -1592,7 +1676,25 @@ run_local_agent_wizard() {
 
   local default_tok=""
   if [ -f "${MASTER_DATA_DIR}/state.json" ]; then
-    default_tok="$(extract_token_from_state_json "${MASTER_DATA_DIR}/state.json")"
+    local url_host="${master_url#*://}"
+    url_host="${url_host%%/*}"
+    url_host="${url_host%%:*}"
+    url_host="${url_host#[}"
+    url_host="${url_host%]}"
+    local is_local_master=0
+    case "$url_host" in
+      127.0.0.1|localhost|::1|0.0.0.0) is_local_master=1 ;;
+      *)
+        if [ -n "$MASTER_IP" ] && [ "$url_host" = "$MASTER_IP" ]; then
+          is_local_master=1
+        elif command -v hostname >/dev/null 2>&1 && hostname -I 2>/dev/null | tr ' ' '\n' | grep -Fxq "$url_host"; then
+          is_local_master=1
+        fi
+        ;;
+    esac
+    if [ "$is_local_master" -eq 1 ]; then
+      default_tok="$(extract_token_from_state_json "${MASTER_DATA_DIR}/state.json")"
+    fi
   fi
   local token=""
   token="$(prompt_line "$(t '请输入节点注册 Token' 'Enrollment token')" "$default_tok")"
@@ -1653,11 +1755,11 @@ run_update_wizard() {
   fi
 
   echo ""
-  echo "$(t '请选择更新方式（三种方式）：' 'Select update mode (3 options):')"
-  echo "  1) $(t '从 main 最新 commit 直接 git pull 更新并编译' 'Git pull latest commit on main and rebuild')"
-  echo "  2) $(t '从最新构建 (Rolling latest) 拉取预编译包更新' 'Pull from latest rolling build release')"
-  echo "  3) $(t '从正式发布的 Release (稳定正式版 v*) 更新' 'Update from official stable release (v*)')"
-  echo "  0) $(t '返回主菜单' 'Back to main menu')"
+  section_hdr "$(t '请选择更新方式：' 'Select update mode:')"
+  menu_opt "1" "$(t '从 main 最新 commit 直接 git pull 更新并编译' 'Git pull latest commit on main and rebuild')"
+  menu_opt "2" "$(t '从最新构建拉取预编译包更新' 'Pull from latest rolling build')"
+  menu_opt "3" "$(t '从正式发布的 Release 更新' 'Update from official release')"
+  menu_opt "0" "$(t '返回主菜单' 'Back to main menu')"
 
   local mode=""
   mode="$(prompt_line "$(t '请选择更新方式' 'Update mode')" "0")"
@@ -1809,8 +1911,13 @@ run_status_menu() {
     else
       echo "  health    : $(t '未响应' 'unreachable')"
     fi
-    if [ -f "${MASTER_DATA_DIR}/console-initial-password" ]; then
-      echo "  $(t '初始密码文件' 'Initial Passwd File'): ${MASTER_DATA_DIR}/console-initial-password"
+    if [ -r "${MASTER_DATA_DIR}/console-initial-password" ]; then
+      local init_pwd=""
+      init_pwd="$(tr -d '\r\n' < "${MASTER_DATA_DIR}/console-initial-password" 2>/dev/null || true)"
+      if [ -n "$init_pwd" ]; then
+        printf "  %s : %badmin / %s%b\n" "$(t '初始密码' 'Init Passwd')" "$C_GREEN" "${init_pwd}" "$C_RESET"
+      fi
+      printf "  %s : %b%s%b\n" "$(t '密码文件' 'Passwd File')" "$C_DIM" "${MASTER_DATA_DIR}/console-initial-password" "$C_RESET"
     fi
   else
     echo "  $(t '未安装' 'Not installed')"
@@ -1859,9 +1966,111 @@ stop_and_remove_service() {
   fi
 }
 
+# Reads node_id / node_secret / master_url from credentials.json (passed in)
+# and calls POST /api/v1/agent/deregister so Master removes this host's registration.
+# Returns:
+#   0 -> removed on Master (or already absent on Master)
+#   1 -> could not verify removal on Master
+deregister_agent_from_master() {
+  local master_url="$1"
+  local node_id="$2"
+  local node_secret="$3"
+
+  if [ -z "$node_id" ] || [ -z "$node_secret" ]; then
+    warn "$(t '未在 credentials.json 中检测到有效的节点凭据，跳过 Master 自动注销。' 'No valid node credentials found in credentials.json; skipping Master deregistration.')"
+    return 1
+  fi
+  if [ -z "$master_url" ]; then
+    warn "$(t "未检测到 Master 地址，无法自动从 Master 注销节点 ${node_id}。" "Master URL is unknown; cannot automatically deregister node ${node_id} from Master.")"
+    return 1
+  fi
+  if [ "${BACKPLANE_SANDBOX:-0}" = "1" ] && [ "${BACKPLANE_ALLOW_SANDBOX_DEREGISTER:-0}" != "1" ]; then
+    info "$(t "[Sandbox] 跳过向 Master (${master_url}) 注销节点 ${node_id}。" "[Sandbox] Skipping Master (${master_url}) deregistration for ${node_id}.")"
+    return 0
+  fi
+
+  local endpoint="${master_url%/}/api/v1/agent/deregister"
+  local body_file=""
+  local http_code=""
+  body_file="$(mktemp /tmp/backplane-dereg.XXXXXX)"
+
+  if command -v curl >/dev/null 2>&1; then
+    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time 5 \
+      -X POST \
+      -H "X-Backplane-Node-ID: ${node_id}" \
+      -H "X-Backplane-Node-Secret: ${node_secret}" \
+      "$endpoint" 2>/dev/null || echo "000")"
+  elif command -v python3 >/dev/null 2>&1; then
+    http_code="$(python3 -c '
+import sys, urllib.request, urllib.error
+url, nid, sec, out = sys.argv[1:5]
+req = urllib.request.Request(url, method="POST", headers={
+    "X-Backplane-Node-ID": nid,
+    "X-Backplane-Node-Secret": sec,
+})
+try:
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        with open(out, "wb") as f:
+            f.write(resp.read())
+        print(resp.status)
+except urllib.error.HTTPError as e:
+    with open(out, "wb") as f:
+        f.write(e.read())
+    print(e.code)
+except Exception:
+    print("000")
+' "$endpoint" "$node_id" "$node_secret" "$body_file" 2>/dev/null || echo "000")"
+  else
+    rm -f "$body_file"
+    warn "$(t '缺少 curl / python3，无法自动向 Master 请求注销该节点。' 'Neither curl nor python3 is available; cannot automatically deregister from Master.')"
+    return 1
+  fi
+
+  local body=""
+  body="$(cat "$body_file" 2>/dev/null || true)"
+  rm -f "$body_file"
+
+  case "$http_code" in
+    200)
+      ok "$(t "已自动从 Master (${master_url}) 删除主机注册记录: ${node_id}" "Automatically removed host registration ${node_id} from Master (${master_url}).")"
+      return 0
+      ;;
+    404)
+      if printf '%s' "$body" | grep -q '"error"'; then
+        info "$(t "Master (${master_url}) 上已不存在节点 ${node_id}，无需重复清理。" "Node ${node_id} is already absent on Master (${master_url}).")"
+        return 0
+      fi
+      warn "$(t "Master (${master_url}) 返回 404，可能尚未升级到支持自动注销的版本，请在控制台手动删除节点 ${node_id}。" "Master (${master_url}) returned 404 (Master may not support /api/v1/agent/deregister yet); remove ${node_id} manually in console if still listed.")"
+      return 1
+      ;;
+    401)
+      warn "$(t "Master (${master_url}) 拒绝注销凭证 (401)：该节点可能已被删除或凭证已失效。" "Master (${master_url}) rejected credentials (401): node may already be removed or secret invalid.")"
+      return 1
+      ;;
+    *)
+      warn "$(t "无法从 Master (${master_url}) 自动注销节点 ${node_id} (HTTP ${http_code})，若主机仍留在列表中请在控制台手动删除。" "Failed to deregister ${node_id} from Master (${master_url}) (HTTP ${http_code}); remove it manually in console if still listed.")"
+      return 1
+      ;;
+  esac
+}
+
 perform_uninstall_agent() {
   local scope="$1" # "service_and_bin" | "all"
   inspect_agent_installation
+
+  # Capture credentials BEFORE removing service/state so we can deregister on Master.
+  local cred_file="${AGENT_STATE_DIR}/credentials.json"
+  local cred_raw="" reg_master_url="$AGENT_MASTER_URL" reg_node_id="" reg_node_secret=""
+  if [ -n "$AGENT_STATE_DIR" ] && [ -r "$cred_file" ]; then
+    cred_raw="$(cat "$cred_file" 2>/dev/null || true)"
+    if [ -n "$cred_raw" ]; then
+      local parsed_url=""
+      parsed_url="$(json_get_str "$cred_raw" "master_url" "")"
+      [ -n "$parsed_url" ] && reg_master_url="$parsed_url"
+      reg_node_id="$(json_get_str "$cred_raw" "node_id" "")"
+      reg_node_secret="$(json_get_str "$cred_raw" "node_secret" "")"
+    fi
+  fi
 
   stop_and_remove_service "bp-agent"
   if [ -n "$AGENT_BIN" ] && [ -e "$AGENT_BIN" ]; then
@@ -1869,12 +2078,22 @@ perform_uninstall_agent() {
   fi
   rm -f "${BACKPLANE_CONFIG_DIR}/agent.conf"
 
+  local dereg_ok=0
+  if [ -n "$reg_node_id" ] && [ -n "$reg_node_secret" ]; then
+    if deregister_agent_from_master "$reg_master_url" "$reg_node_id" "$reg_node_secret"; then
+      dereg_ok=1
+    fi
+  fi
+
   if [ "$scope" = "all" ]; then
     if [ -n "$AGENT_STATE_DIR" ] && [ "$AGENT_STATE_DIR" != "/" ] && [ -d "$AGENT_STATE_DIR" ]; then
       rm -rf "$AGENT_STATE_DIR"
     fi
     ok "$(t '已卸载本机 bp-agent（已删除：服务、程序与状态数据）。' 'Uninstalled local bp-agent (removed service, binary, and state/data).')"
   else
+    if [ "$dereg_ok" -eq 1 ] && [ -f "$cred_file" ]; then
+      rm -f "$cred_file"
+    fi
     ok "$(t "已卸载本机 bp-agent（已删除：服务与程序；已保留数据目录 ${AGENT_STATE_DIR}）。" "Uninstalled local bp-agent (removed service & binary; preserved data dir ${AGENT_STATE_DIR}).")"
   fi
 }
@@ -1907,9 +2126,9 @@ perform_uninstall_master() {
 }
 
 ask_uninstall_scope() {
-  echo "$(t '请选择卸载清理范围：' 'Select uninstall scope:')" >&2
-  echo "  1) $(t '仅删除服务和程序（保留数据与配置文件，方便重装或保留库数据）' 'Service & binaries only (keep data & config)')" >&2
-  echo "  2) $(t '删除服务、数据和程序（彻底清理全部文件，不可恢复）' 'Service, data & binaries (complete wipe, irreversible)')" >&2
+  section_hdr "$(t '请选择卸载清理范围：' 'Select uninstall scope:')" >&2
+  printf "  %b1)%b %s\n" "$C_CYAN" "$C_RESET" "$(t '仅删除服务和程序' 'Service & binaries only')" >&2
+  printf "  %b2)%b %b%s%b\n" "$C_RED" "$C_RESET" "$C_YELLOW" "$(t '删除服务、数据和程序' 'Service, data & binaries')" "$C_RESET" >&2
   local c=""
   c="$(prompt_line "$(t '请输入范围选项' 'Select scope')" "1")"
   if [ "$c" = "2" ]; then
@@ -1945,23 +2164,23 @@ run_uninstall_menu() {
     fi
 
     echo ""
-    echo "$(t '请选择卸载操作：' 'Select uninstall action:')"
+    section_hdr "$(t '请选择卸载操作：' 'Select uninstall action:')"
     if [ "$AGENT_INSTALLED" -eq 1 ]; then
-      echo "  1) $(t '卸载本机 bp-agent' 'Uninstall local bp-agent')"
+      menu_opt "1" "$(t '卸载本机 bp-agent' 'Uninstall local bp-agent')"
     else
-      printf "  %b1) %s%b\n" "$C_DIM" "$(t '卸载本机 bp-agent (本机未安装)' 'Uninstall local bp-agent (not installed)')" "$C_RESET"
+      printf "  %b1) %s%b\n" "$C_DIM" "$(t '卸载本机 bp-agent [未安装]' 'Uninstall local bp-agent [not installed]')" "$C_RESET"
     fi
 
     if [ "$MASTER_UNINSTALL_LOCKED" -eq 1 ]; then
-      printf "  %b2) [不可选 / LOCKED] %s%b\n" "$C_RED" "$(t '卸载 Master（需先删除全部 bp-agent 才可选中）' 'Uninstall Master (LOCKED until all bp-agent instances are removed)')" "$C_RESET"
+      printf "  %b2) [不可选 / LOCKED] %s%b\n" "$C_RED" "$(t '卸载 Master' 'Uninstall Master')" "$C_RESET"
       printf "     %b↳ %s: %s%b\n" "$C_YELLOW" "$(t '锁定原因' 'Locked reason')" "$MASTER_UNINSTALL_REASON" "$C_RESET"
     elif [ "$MASTER_INSTALLED" -eq 1 ]; then
-      echo "  2) $(t '卸载 Master（所有 bp-agent 已清理，已解锁）' 'Uninstall Master (all bp-agent removed, unlocked)')"
+      printf "  %b2)%b %b%s%b\n" "$C_CYAN" "$C_RESET" "$C_GREEN" "$(t '卸载 Master' 'Uninstall Master')" "$C_RESET"
     else
-      printf "  %b2) %s%b\n" "$C_DIM" "$(t '卸载 Master (未安装)' 'Uninstall Master (not installed)')" "$C_RESET"
+      printf "  %b2) %s%b\n" "$C_DIM" "$(t '卸载 Master [未安装]' 'Uninstall Master [not installed]')" "$C_RESET"
     fi
-    echo "  3) $(t '刷新检测状态' 'Refresh detection status')"
-    echo "  0) $(t '返回主菜单' 'Back to main menu')"
+    menu_opt "3" "$(t '刷新检测状态' 'Refresh detection status')"
+    menu_opt "0" "$(t '返回主菜单' 'Back to main menu')"
 
     local choice=""
     choice="$(prompt_line "$(t '请输入选项' 'Enter choice')" "0")"
@@ -2063,17 +2282,33 @@ main_menu_loop() {
     inspect_master_installation
     inspect_agent_installation
     banner "$(t "Backplane 控制面管理向导 (${OS_PRETTY} / ${arch})" "Backplane Management CLI (${OS_PRETTY} / ${arch})")"
-    echo "  $(t 'Master 状态' 'Master Status') : $([ "$MASTER_INSTALLED" -eq 1 ] && echo "${MASTER_BIN} (${MASTER_LISTEN:-?})" || echo "$(t '未安装' 'Not installed')")"
-    echo "  $(t 'Agent  状态' 'Agent  Status') : $([ "$AGENT_INSTALLED" -eq 1 ] && echo "${AGENT_BIN}" || echo "$(t '未安装' 'Not installed')")"
+    if [ "$MASTER_INSTALLED" -eq 1 ]; then
+      if [ "$MASTER_RUNNING" -eq 1 ]; then
+        printf "  %-13s : %b[%s]%b %s (%s)\n" "$(t 'Master 状态' 'Master Status')" "$C_GREEN" "$(t '运行中' 'Running')" "$C_RESET" "$MASTER_BIN" "${MASTER_LISTEN:-?}"
+      else
+        printf "  %-13s : %b[%s]%b %s (%s)\n" "$(t 'Master 状态' 'Master Status')" "$C_YELLOW" "$(t '已停止' 'Stopped')" "$C_RESET" "$MASTER_BIN" "${MASTER_LISTEN:-?}"
+      fi
+    else
+      printf "  %-13s : %b[%s]%b\n" "$(t 'Master 状态' 'Master Status')" "$C_DIM" "$(t '未安装' 'Not installed')" "$C_RESET"
+    fi
+    if [ "$AGENT_INSTALLED" -eq 1 ]; then
+      if [ "$AGENT_RUNNING" -eq 1 ]; then
+        printf "  %-13s : %b[%s]%b %s\n" "$(t 'Agent 状态' 'Agent Status')" "$C_GREEN" "$(t '运行中' 'Running')" "$C_RESET" "$AGENT_BIN"
+      else
+        printf "  %-13s : %b[%s]%b %s\n" "$(t 'Agent 状态' 'Agent Status')" "$C_YELLOW" "$(t '已停止' 'Stopped')" "$C_RESET" "$AGENT_BIN"
+      fi
+    else
+      printf "  %-13s : %b[%s]%b\n" "$(t 'Agent 状态' 'Agent Status')" "$C_DIM" "$(t '未安装' 'Not installed')" "$C_RESET"
+    fi
     hr
-    echo "  1) $(t '安装 / 重新配置 Master（含构建或下载、本机 Agent 及增强工具）' 'Install / Reconfigure Master (build or release, local agent & tools)')"
-    echo "  2) $(t '单独安装 / 配置本机 bp-agent' 'Install / Configure local bp-agent standalone')"
-    echo "  3) $(t '检测上游更新与升级（git pull main / 最新构建 / 正式 Release）' 'Check upstream updates & upgrade (git main / latest / stable)')"
-    echo "  4) $(t '检测并安装增强硬件工具包（smartmontools / ipmitool / lldpd / GPU 提示）' 'Check & install enhanced hardware tools')"
-    echo "  5) $(t '查看服务运行状态与初始化信息' 'Show service status & bootstrap info')"
-    echo "  6) $(t '一键卸载 Master / bp-agent（含防误删校验）' 'One-click Uninstall Master / bp-agent (with safety guard)')"
-    echo "  7) $(t '切换语言 (当前: 中文 -> Switch to EN)' 'Switch Language (Current: EN -> 切到中文)')"
-    echo "  0) $(t '退出' 'Exit')"
+    menu_opt "1" "$(t '安装 / 重新配置 Master' 'Install / Reconfigure Master')"
+    menu_opt "2" "$(t '单独安装 / 配置本机 bp-agent' 'Install / Configure local bp-agent')"
+    menu_opt "3" "$(t '检测上游更新与升级' 'Check upstream updates & upgrade')"
+    menu_opt "4" "$(t '检测并安装增强硬件工具包' 'Check & install enhanced hardware tools')"
+    menu_opt "5" "$(t '查看服务运行状态与初始化信息' 'Show service status & bootstrap info')"
+    menu_opt "6" "$(t '一键卸载 Master / bp-agent' 'Uninstall Master / bp-agent')"
+    menu_opt "7" "$(t '切换语言 / Switch to EN' 'Switch Language / 切到中文')"
+    menu_opt "0" "$(t '退出' 'Exit')"
     echo ""
 
     local choice=""

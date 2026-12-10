@@ -1,7 +1,6 @@
-import { useEffect, useMemo } from "react";
+import { useEffect } from "react";
 import clsx from "clsx";
-import { BellRing, Cpu, Globe, Network, PanelLeftClose, PanelLeftOpen, ScrollText, Server, Settings, X } from "lucide-react";
-import type { NodeRecord } from "../types/backplane";
+import { BellRing, Cpu, Globe, Network, PanelLeftClose, PanelLeftOpen, ScrollText, Server, X } from "lucide-react";
 import { BackplaneLockup } from "./BackplaneLogo";
 import { useConsoleRole } from "./ConsoleAuth";
 
@@ -31,14 +30,12 @@ const NAV_ITEMS: NavItem[] = [
   { id: "alerts", label: "告警中心", icon: BellRing },
   { id: "audit", label: "操作审计", icon: ScrollText },
   { id: "web_overview", label: "Web 服务总览", icon: Globe },
-  { id: "settings", label: "系统设置", icon: Settings },
   { id: "versions", label: "固件与驱动", icon: Cpu },
 ];
 
 interface SidebarProps {
   activeView: RouteView;
-  nodes: NodeRecord[];
-  selectedNodeId: string | null;
+  hasSelectedNode: boolean;
   collapsed: boolean;
   mobileOpen: boolean;
   onlineCount: number;
@@ -47,14 +44,12 @@ interface SidebarProps {
   firingAlertCount?: number;
   onToggleCollapse: () => void;
   onNavigate: (view: RouteView) => void;
-  onSelectNode: (id: string) => void;
   onCloseMobile: () => void;
 }
 
 export function Sidebar({
   activeView,
-  nodes,
-  selectedNodeId,
+  hasSelectedNode,
   collapsed,
   mobileOpen,
   onlineCount,
@@ -62,7 +57,6 @@ export function Sidebar({
   firingAlertCount = 0,
   onToggleCollapse,
   onNavigate,
-  onSelectNode,
   onCloseMobile,
 }: SidebarProps) {
   const role = useConsoleRole();
@@ -74,17 +68,6 @@ export function Sidebar({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileOpen, onCloseMobile]);
-
-  const sortedNodes = useMemo(
-    () =>
-      [...nodes].sort((a, b) => {
-        if (a.status !== b.status) return a.status === "online" ? -1 : 1;
-        return (a.host.hostname || a.id).localeCompare(b.host.hostname || b.id, undefined, { numeric: true });
-      }),
-    [nodes]
-  );
-
-  const hasSelectedNode = Boolean(selectedNodeId);
 
   const renderBrand = (isMobile = false) => (
     <button
@@ -108,7 +91,7 @@ export function Sidebar({
             控制台
           </div>
         )}
-        {NAV_ITEMS.filter((item) => (item.id !== "audit" && item.id !== "settings") || role === "admin").map((item) => {
+        {NAV_ITEMS.filter((item) => item.id !== "audit" || role === "admin").map((item) => {
           const Icon = item.icon;
           const isActive = !hasSelectedNode && activeView === item.id;
           const badge = item.id === "alerts" && firingAlertCount > 0 ? firingAlertCount : 0;
@@ -159,51 +142,6 @@ export function Sidebar({
           );
         })}
       </nav>
-
-      {!isCollapsed && sortedNodes.length > 0 && (
-        <div className="mt-6 flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between px-3.5 pb-1.5 text-[12px] font-medium text-zinc-500">
-            <span>节点</span>
-            <span className="tabular-nums text-[11px] text-zinc-500">
-              {onlineCount}/{totalCount}
-            </span>
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
-            {sortedNodes.map((n) => {
-              const isActive = selectedNodeId === n.id;
-              const isOnline = n.status === "online";
-              return (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectNode(n.id);
-                    if (isMobile) onCloseMobile();
-                  }}
-                  className={clsx(
-                    "bp-btn group flex h-9 w-full shrink-0 items-center gap-2.5 rounded-full px-3.5 text-left text-[13px] font-medium transition-colors",
-                    isActive
-                      ? "bg-sky-500/[0.15] text-sky-200"
-                      : "text-zinc-300/90 hover:bg-white/[0.05] hover:text-white"
-                  )}
-                >
-                  <span
-                    className={clsx(
-                      "h-1.5 w-1.5 shrink-0 rounded-full",
-                      isOnline
-                        ? isActive
-                          ? "bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.8)]"
-                          : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.55)]"
-                        : "bg-zinc-600"
-                    )}
-                  />
-                  <span className="truncate">{n.host.hostname || n.id}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
     </div>
   );
 

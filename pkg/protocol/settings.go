@@ -2,8 +2,9 @@ package protocol
 
 // Settings & lifecycle management command actions sent from Master to Agents.
 const (
-	ActionConfigUpdate    = "config_update"
-	ActionAgentSelfUpdate = "agent_self_update"
+	ActionConfigUpdate       = "config_update"
+	ActionAgentSelfUpdate    = "agent_self_update"
+	ActionAgentSelfUninstall = "agent_self_uninstall"
 )
 
 // AgentIntervalsConfig carries dynamic sampling intervals pushed from Master to Agents.
