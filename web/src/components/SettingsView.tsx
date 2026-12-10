@@ -453,7 +453,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                 : "正在等待 Master 服务恢复连接..."}
             </span>
           </div>
-          <span className="font-mono text-[11px] text-zinc-500">Auto-Reconnect</span>
+          <span className="font-mono text-[13px] text-zinc-500">Auto-Reconnect</span>
         </div>
       ) : (
         settingsView?.restart_required && (
@@ -501,7 +501,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
           })}
         </nav>
 
-        <div className="flex items-center gap-3 pb-1 text-[11px] text-zinc-500">
+        <div className="flex items-center gap-3 pb-1 text-[13px] text-zinc-500">
           <span>
             版本 <span className="font-mono text-zinc-300">{sysInfo?.version || "-"}</span>
           </span>
@@ -530,7 +530,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
             <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-3">
               <div>
                 <h3 className="text-sm font-semibold text-zinc-100">节点链路与采集周期</h3>
-                <p className="mt-0.5 text-[11px] text-zinc-500">保存并广播后即时推送到在线 Agent</p>
+                <p className="mt-0.5 text-[13px] text-zinc-500">保存并广播后即时推送到在线 Agent</p>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <IntervalField
@@ -563,7 +563,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
             <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-3">
               <div>
                 <h3 className="text-sm font-semibold text-zinc-100">Master 后台轮询与缓存 TTL</h3>
-                <p className="mt-0.5 text-[11px] text-zinc-500">保存后即时热更新后台定时器</p>
+                <p className="mt-0.5 text-[13px] text-zinc-500">保存后即时热更新后台定时器</p>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <IntervalField
@@ -722,7 +722,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
               <div>
-                <label className="mb-1 block text-[11px] text-zinc-400">Gitea 站点地址</label>
+                <label className="mb-1 block text-[13px] text-zinc-400">Gitea 站点地址</label>
                 <input
                   type="text"
                   value={repoBaseURL}
@@ -731,7 +731,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-zinc-400">组织 / 所有者</label>
+                <label className="mb-1 block text-[13px] text-zinc-400">组织 / 所有者</label>
                 <input
                   type="text"
                   value={repoOwner}
@@ -740,7 +740,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-zinc-400">仓库名称</label>
+                <label className="mb-1 block text-[13px] text-zinc-400">仓库名称</label>
                 <input
                   type="text"
                   value={repoName}
@@ -749,7 +749,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-zinc-400">Release Token（私有仓库可选）</label>
+                <label className="mb-1 block text-[13px] text-zinc-400">Release Token（私有仓库可选）</label>
                 <input
                   type="password"
                   value={releaseToken}
@@ -795,11 +795,11 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                       <h4 className="text-sm font-semibold text-zinc-100">
                         {updateCheck.release_name || updateCheck.latest_version}
                       </h4>
-                      <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                      <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs text-zinc-300">
                         {updateCheck.has_update ? "有新版本可用" : "已是最新版本"}
                       </span>
                     </div>
-                    <p className="mt-1 font-mono text-[11px] text-zinc-400">
+                    <p className="mt-1 font-mono text-[13px] text-zinc-400">
                       Master 当前: {updateCheck.current_version} ({updateCheck.master_os}/{updateCheck.master_arch}) → 目标:{" "}
                       {updateCheck.latest_version}
                     </p>
@@ -821,7 +821,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                 </div>
 
                 {updateCheck.release_notes && (
-                  <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-400">
+                  <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[13px] text-zinc-400">
                     {updateCheck.release_notes}
                   </pre>
                 )}
@@ -831,7 +831,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h4 className="text-sm font-semibold text-zinc-100">在线节点 Agent 批量自更新</h4>
-                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                    <p className="mt-0.5 text-[13px] text-zinc-500">
                       同步 Master 本地安装包后，可勾选在线节点统一下发自更新并重启。
                     </p>
                   </div>
@@ -849,7 +849,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
 
                 <div className="overflow-x-auto rounded-lg border border-zinc-800">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[11px] text-zinc-400">
+                    <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
                       <tr>
                         <th className="py-2 pl-3 pr-2">
                           <input
@@ -901,10 +901,10 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                               />
                             </td>
                             <td className="py-2 pr-3 font-medium text-zinc-200">{ag.hostname || ag.node_id}</td>
-                            <td className="py-2 pr-3 font-mono text-[11px] text-zinc-400">
+                            <td className="py-2 pr-3 font-mono text-[13px] text-zinc-400">
                               {ag.os}/{ag.arch}
                             </td>
-                            <td className="py-2 pr-3 text-[11px]">
+                            <td className="py-2 pr-3 text-[13px]">
                               <span className="inline-flex items-center gap-1.5 text-zinc-300">
                                 <span
                                   className={clsx(
@@ -915,10 +915,10 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                                 {online ? "在线" : "离线"}
                               </span>
                             </td>
-                            <td className="py-2 pr-3 font-mono text-[11px] text-zinc-300">
+                            <td className="py-2 pr-3 font-mono text-[13px] text-zinc-300">
                               {ag.current_version || "0.1.0-dev"}
                             </td>
-                            <td className="py-2 pr-3 text-[11px] text-zinc-400">
+                            <td className="py-2 pr-3 text-[13px] text-zinc-400">
                               {ag.hosted_ready ? "已就绪" : "未同步"}
                             </td>
                           </tr>
@@ -985,12 +985,12 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold">{item.title}</span>
                       {activeNow && (
-                        <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                        <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-300">
                           运行中
                         </span>
                       )}
                     </div>
-                    <p className="mt-1 text-[11px] text-zinc-500">{item.desc}</p>
+                    <p className="mt-1 text-[13px] text-zinc-500">{item.desc}</p>
                   </button>
                 );
               })}
@@ -999,7 +999,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
             {dbDriver !== "local" && (
               <div className="grid grid-cols-1 gap-3 border-t border-zinc-800/80 pt-4 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">数据库主机 (Host)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">数据库主机 (Host)</label>
                   <input
                     type="text"
                     value={dbHost}
@@ -1008,7 +1008,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">端口 (Port)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">端口 (Port)</label>
                   <input
                     type="number"
                     value={dbPort}
@@ -1017,7 +1017,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">数据库名 (Database)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">数据库名 (Database)</label>
                   <input
                     type="text"
                     value={dbName}
@@ -1026,7 +1026,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">用户名 (Username)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">用户名 (Username)</label>
                   <input
                     type="text"
                     value={dbUser}
@@ -1035,7 +1035,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">密码 (Password)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">密码 (Password)</label>
                   <input
                     type="password"
                     value={dbPassword}
@@ -1045,7 +1045,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">SSL / TLS 模式</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">SSL / TLS 模式</label>
                   <select
                     value={dbSSLMode}
                     onChange={(e) => setDBSSLMode(e.target.value)}
@@ -1068,7 +1068,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">表前缀 (Table Prefix)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">表前缀 (Table Prefix)</label>
                   <input
                     type="text"
                     value={dbPrefix}
@@ -1077,7 +1077,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">连接池 MaxOpen / MaxIdle</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">连接池 MaxOpen / MaxIdle</label>
                   <div className="flex gap-2">
                     <input
                       type="number"
@@ -1098,7 +1098,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">连接最长存活 (秒)</label>
+                  <label className="mb-1 block text-[13px] text-zinc-400">连接最长存活 (秒)</label>
                   <input
                     type="number"
                     min={30}
@@ -1230,7 +1230,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
             ) : (
               <div className="overflow-x-auto rounded-lg border border-zinc-800">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[11px] text-zinc-400">
+                  <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
                     <tr>
                       <th className="py-2 pl-3 pr-3">文件名</th>
                       <th className="py-2 pr-3">目标平台</th>
@@ -1238,7 +1238,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                       <th className="py-2 pr-3">SHA-256</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-800/60 font-mono text-[11px]">
+                  <tbody className="divide-y divide-zinc-800/60 font-mono text-[13px]">
                     {(sysInfo.hosted_agents ?? []).map((bin) => (
                       <tr key={bin.filename} className="hover:bg-white/[0.02]">
                         <td className="py-2 pl-3 pr-3 text-zinc-200">{bin.filename}</td>
@@ -1317,7 +1317,7 @@ function IntervalField({
         onChange={(e) => onChange(Number(e.target.value) || 0)}
         className={INPUT_CLASS}
       />
-      {hint && <p className="mt-1 text-[10px] leading-snug text-zinc-500">{hint}</p>}
+      {hint && <p className="mt-1 text-xs leading-snug text-zinc-500">{hint}</p>}
     </div>
   );
 }
@@ -1325,8 +1325,8 @@ function IntervalField({
 function InfoTile({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2">
-      <div className="text-[10px] text-zinc-500">{label}</div>
-      <div className={clsx("mt-0.5 truncate text-zinc-200", mono && "font-mono text-[11px]")} title={value}>
+      <div className="text-xs text-zinc-500">{label}</div>
+      <div className={clsx("mt-0.5 truncate text-zinc-200", mono && "font-mono text-[13px]")} title={value}>
         {value}
       </div>
     </div>
@@ -1338,13 +1338,13 @@ function OutcomeList({ title, outcomes }: { title: string; outcomes: BroadcastNo
     <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-2">
       <div className="text-xs font-semibold text-zinc-200">{title}</div>
       {outcomes.length === 0 ? (
-        <div className="text-[11px] text-zinc-500">当前无在线节点。</div>
+        <div className="text-[13px] text-zinc-500">当前无在线节点。</div>
       ) : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {outcomes.map((o) => (
             <div
               key={o.node_id}
-              className="flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-[11px]"
+              className="flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-[13px]"
             >
               {o.ok ? (
                 <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -1353,7 +1353,7 @@ function OutcomeList({ title, outcomes }: { title: string; outcomes: BroadcastNo
               )}
               <div className="min-w-0">
                 <div className="truncate font-mono font-medium text-zinc-200">{o.hostname || o.node_id}</div>
-                <div className="truncate text-[10px] text-zinc-400">{o.ok ? o.message || "成功" : o.error}</div>
+                <div className="truncate text-xs text-zinc-400">{o.ok ? o.message || "成功" : o.error}</div>
               </div>
             </div>
           ))}

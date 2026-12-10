@@ -599,7 +599,7 @@ export function BmcManagerView() {
           </button>
           <span
             className={clsx(
-              "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px]",
+              "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[13px]",
               defaultAuth.configured
                 ? "border-emerald-500/30 bg-emerald-950/30 text-emerald-300"
                 : "border-amber-500/40 bg-amber-500/10 text-amber-300"
@@ -616,7 +616,7 @@ export function BmcManagerView() {
               : "默认凭据未配置：填写左侧用户名/密码并保存"}
           </span>
           {!defaultAuth.configured && bmcs.length > 0 && (
-            <span className="text-[11px] text-amber-400/80">
+            <span className="text-[13px] text-amber-400/80">
               建议先配置默认凭据再批量巡检（已存独立凭证的 IP 不受影响）
             </span>
           )}
@@ -667,7 +667,7 @@ export function BmcManagerView() {
       <div className="overflow-x-auto rounded-xl border border-zinc-800/90 bg-zinc-900/60">
         <table className="w-full border-collapse text-left text-xs">
           <thead>
-            <tr className="border-b border-zinc-800 bg-zinc-950/70 text-[11px] text-zinc-400">
+            <tr className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
               <th className="px-4 py-2.5 font-medium">健康</th>
               <th className="px-4 py-2.5 font-medium">BMC IP / MAC</th>
               <th className="px-4 py-2.5 font-medium">所属主机</th>
@@ -714,7 +714,7 @@ export function BmcManagerView() {
                     <td className="px-4 py-3">
                       <span
                         className={clsx(
-                          "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+                          "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium",
                           health === "ok"
                             ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                             : rf
@@ -742,7 +742,7 @@ export function BmcManagerView() {
                         <div className="mt-1 inline-flex flex-col items-start gap-0.5">
                           <span
                             className={clsx(
-                              "inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium",
+                              "inline-flex items-center rounded border px-1.5 py-0.5 text-xs font-medium",
                               BMC_ERROR_KIND_META[errorKind].badge
                             )}
                             title={BMC_ERROR_KIND_META[errorKind].hint}
@@ -751,14 +751,14 @@ export function BmcManagerView() {
                             {probeItem && ` · ${formatElapsedMs(probeItem.elapsed_ms)}`}
                           </span>
                           {rowErr && (
-                            <span className="max-w-[160px] truncate text-[10px] text-rose-400" title={rowErr}>
+                            <span className="max-w-[160px] truncate text-xs text-rose-400" title={rowErr}>
                               {rowErr}
                             </span>
                           )}
                         </div>
                       )}
                       {errorKind && probeItem?.ok === false && !rowErr && (
-                        <div className="mt-1 max-w-[160px] truncate text-[10px] text-rose-400">
+                        <div className="mt-1 max-w-[160px] truncate text-xs text-rose-400">
                           {probeItem.error || "探测失败"}
                         </div>
                       )}
@@ -766,7 +766,7 @@ export function BmcManagerView() {
 
                     <td className="px-4 py-3 font-mono">
                       <div className="font-semibold text-zinc-100">{b.ip}</div>
-                      <div className="text-[10px] text-zinc-500">{b.mac || "-"}</div>
+                      <div className="text-xs text-zinc-500">{b.mac || "-"}</div>
                     </td>
 
                     <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
@@ -780,17 +780,17 @@ export function BmcManagerView() {
                             {b.managed_hostname || b.managed_node_id}
                           </span>
                           {b.managed_host_ip && (
-                            <span className="font-mono text-[10px] text-blue-300/80">{b.managed_host_ip}</span>
+                            <span className="font-mono text-xs text-blue-300/80">{b.managed_host_ip}</span>
                           )}
                         </a>
                       ) : (
-                        <span className="text-[11px] text-zinc-500">未绑定主机</span>
+                        <span className="text-[13px] text-zinc-500">未绑定主机</span>
                       )}
                     </td>
 
                     <td className="px-4 py-3 text-zinc-300">
                       <div>{rf?.manufacturer || b.vendor || "-"}</div>
-                      <div className="text-[10px] text-zinc-500">
+                      <div className="text-xs text-zinc-500">
                         {b.seen_by?.length ? `邻接: ${b.seen_by.join(",")}` : "手动"}
                       </div>
                     </td>
@@ -798,7 +798,7 @@ export function BmcManagerView() {
                     <td className="px-4 py-3">
                       <span
                         className={clsx(
-                          "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                          "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs",
                           b.auth_source === "custom"
                             ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
                             : b.auth_source === "default"
@@ -806,11 +806,11 @@ export function BmcManagerView() {
                               : "border-zinc-700 bg-zinc-800/70 text-zinc-400"
                         )}
                       >
-                        <KeyRound className="h-2.5 w-2.5" />
+                        <KeyRound className="h-3 w-3" />
                         {authLabel}
                       </span>
                       {b.auth_source !== "none" && b.auth_source && (
-                        <div className="mt-0.5 text-[10px] text-zinc-500">
+                        <div className="mt-0.5 text-xs text-zinc-500">
                           {b.has_password ? "密码: ••••••" : "未存密码"}
                         </div>
                       )}
@@ -819,7 +819,7 @@ export function BmcManagerView() {
                           type="button"
                           disabled={savingHostCreds}
                           onClick={() => handleClearRowCredentials(b.ip)}
-                          className="mt-1 block text-[10px] text-zinc-500 underline decoration-zinc-600 underline-offset-2 hover:text-rose-300 disabled:opacity-50"
+                          className="mt-1 block text-xs text-zinc-500 underline decoration-zinc-600 underline-offset-2 hover:text-rose-300 disabled:opacity-50"
                           title={`清除 ${b.ip} 的独立凭证（PUT /api/v1/bmc/credentials scope=host clear=true）`}
                         >
                           清除独立凭证
@@ -829,7 +829,7 @@ export function BmcManagerView() {
 
                     <td className="px-4 py-3">
                       <div className="font-medium text-zinc-200">{rf?.model || "-"}</div>
-                      <div className="font-mono text-[10px] text-zinc-500">{rf?.serial_number || "-"}</div>
+                      <div className="font-mono text-xs text-zinc-500">{rf?.serial_number || "-"}</div>
                     </td>
 
                     <td className="px-4 py-3 tabular-nums">
@@ -837,7 +837,7 @@ export function BmcManagerView() {
                         <div className="flex items-center gap-1.5">
                           <span
                             className={clsx(
-                              "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                              "rounded px-1.5 py-0.5 text-xs font-medium",
                               rf.power_state?.toLowerCase() === "on"
                                 ? "bg-emerald-500/15 text-emerald-300"
                                 : "bg-zinc-800 text-zinc-400"
@@ -860,9 +860,9 @@ export function BmcManagerView() {
                         : "-"}
                     </td>
 
-                    <td className="px-4 py-3 font-mono text-[11px] text-zinc-400">
+                    <td className="px-4 py-3 font-mono text-[13px] text-zinc-400">
                       <div>{rf?.bios_version || "-"}</div>
-                      <div className="text-[10px] text-zinc-500">
+                      <div className="text-xs text-zinc-500">
                         {b.open_ports?.length ? b.open_ports.join(",") : "-"}
                       </div>
                     </td>
@@ -873,7 +873,7 @@ export function BmcManagerView() {
                           type="button"
                           disabled={isBusy || batchProgress !== null}
                           onClick={() => handleSingleProbe(b.ip)}
-                          className="bp-btn rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 hover:border-rose-500/50 hover:text-rose-200 disabled:opacity-40"
+                          className="bp-btn rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[13px] text-zinc-200 hover:border-rose-500/50 hover:text-rose-200 disabled:opacity-40"
                         >
                           {isBusy ? "采集中..." : "巡检"}
                         </button>
@@ -882,7 +882,7 @@ export function BmcManagerView() {
                           target="_blank"
                           rel="noreferrer"
                           title="在新标签页打开原生 BMC Web 控制台"
-                          className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-600"
+                          className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-600"
                         >
                           控制台
                           <ExternalLink className="h-3 w-3" />
@@ -910,7 +910,7 @@ export function BmcManagerView() {
             <div className="flex items-start justify-between border-b border-zinc-800 pb-3">
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
+                  <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-xs text-rose-300">
                     {inspected.redfish?.manufacturer || inspected.vendor || "BMC"}
                   </span>
                   <span className="font-mono text-xs text-zinc-400">{inspected.mac}</span>
@@ -952,7 +952,7 @@ export function BmcManagerView() {
                   <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
                   连接凭证配置
                 </div>
-                <span className="font-mono text-[11px] text-zinc-400">
+                <span className="font-mono text-[13px] text-zinc-400">
                   {inspected.auth_source === "custom"
                     ? `独立凭证 (${inspected.auth_username || "-"} / ${inspected.has_password ? "••••••" : "无密码"})`
                     : inspected.auth_source === "default"
@@ -1013,7 +1013,7 @@ export function BmcManagerView() {
                       <Thermometer className="h-3.5 w-3.5 text-amber-400" />
                       BMC 温度传感器 ({inspected.redfish.temperatures?.length ?? 0})
                     </div>
-                    <div className="max-h-44 space-y-1 overflow-y-auto text-[11px] tabular-nums">
+                    <div className="max-h-44 space-y-1 overflow-y-auto text-[13px] tabular-nums">
                       {(inspected.redfish.temperatures ?? []).map((t, i) => (
                         <div key={i} className="flex justify-between border-b border-zinc-800/50 py-1">
                           <span className="truncate pr-2 text-zinc-400">{t.name}</span>
@@ -1031,7 +1031,7 @@ export function BmcManagerView() {
                       <Fan className="h-3.5 w-3.5 text-sky-400" />
                       机箱风扇转速 ({inspected.redfish.fans?.length ?? 0})
                     </div>
-                    <div className="max-h-44 space-y-1 overflow-y-auto text-[11px] tabular-nums">
+                    <div className="max-h-44 space-y-1 overflow-y-auto text-[13px] tabular-nums">
                       {(inspected.redfish.fans ?? []).map((f, i) => (
                         <div key={i} className="flex justify-between border-b border-zinc-800/50 py-1">
                           <span className="truncate pr-2 text-zinc-400">{f.name}</span>
@@ -1058,7 +1058,7 @@ export function BmcManagerView() {
                       aria-checked={dangerEnabled}
                       onClick={() => setDangerEnabled((v) => !v)}
                       className={clsx(
-                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[13px] transition-colors",
                         dangerEnabled
                           ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
                           : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
@@ -1075,7 +1075,7 @@ export function BmcManagerView() {
                       >
                         <span
                           className={clsx(
-                            "absolute top-0.5 h-2.5 w-2.5 rounded-full bg-zinc-100 transition-all",
+                            "absolute top-0.5 h-3 w-3 rounded-full bg-zinc-100 transition-all",
                             dangerEnabled ? "left-3" : "left-0.5"
                           )}
                         />
@@ -1083,7 +1083,7 @@ export function BmcManagerView() {
                     </button>
                   </div>
                   {!dangerEnabled && (
-                    <div className="mt-2 text-[11px] text-zinc-500">
+                    <div className="mt-2 text-[13px] text-zinc-500">
                       只读模式：打开「危险操作」开关后可下发电源指令（off/cycle 需二次确认并输入目标 IP）
                     </div>
                   )}
@@ -1243,7 +1243,7 @@ function KpiCard({
       <div className="mt-2 text-2xl font-semibold tracking-tight text-zinc-100 tabular-nums">
         {value}
       </div>
-      <div className="mt-0.5 text-[11px] text-zinc-500 tabular-nums">{sub}</div>
+      <div className="mt-0.5 text-[13px] text-zinc-500 tabular-nums">{sub}</div>
     </div>
   );
 }

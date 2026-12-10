@@ -206,11 +206,11 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
             <Network className="h-4 w-4 text-blue-400" />
             <span>连通性探测工具</span>
-            <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-normal text-zinc-400">
+            <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs font-normal text-zinc-400">
               net_probe
             </span>
           </div>
-          <span className="text-[11px] text-zinc-500">
+          <span className="text-[13px] text-zinc-500">
             由节点本机发起 DNS / TCP / HTTP(S) 探测，诊断到外部服务的连通性
           </span>
         </div>
@@ -236,12 +236,12 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
               <span>{m.label}</span>
             </button>
           ))}
-          <span className="ml-1 text-[11px] text-zinc-500">{modeMeta.hint}</span>
+          <span className="ml-1 text-[13px] text-zinc-500">{modeMeta.hint}</span>
         </div>
 
         {/* 表单 */}
         <div className="flex flex-wrap items-end gap-3">
-          <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
+          <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
             <span>目标 Host（域名或 IP）</span>
             <input
               type="text"
@@ -257,7 +257,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
 
           {showPort && (
             <div className="flex flex-col gap-1">
-              <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
+              <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
                 <span>
                   端口 {modeMeta.portRequired ? "（必填）" : `（默认 ${modeMeta.defaultPort}）`}
                 </span>
@@ -280,7 +280,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
                     type="button"
                     onClick={() => setPortStr(String(p))}
                     className={clsx(
-                      "bp-btn rounded border px-1.5 py-0.5 text-[10px] tabular-nums transition-colors",
+                      "bp-btn rounded border px-1.5 py-0.5 text-xs tabular-nums transition-colors",
                       portStr === String(p)
                         ? "border-blue-500/50 bg-blue-500/15 text-blue-200"
                         : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:text-zinc-300"
@@ -294,7 +294,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
           )}
 
           {showPath && (
-            <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
+            <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
               <span>Path（默认 /）</span>
               <input
                 type="text"
@@ -309,7 +309,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
             </label>
           )}
 
-          <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
+          <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
             <span>超时（ms，500..8000）</span>
             <input
               type="text"
@@ -357,12 +357,12 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
             <Shield className="h-4 w-4 text-emerald-400" />
             <span>只读防火墙与端口态势</span>
-            <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-normal text-zinc-400">
+            <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs font-normal text-zinc-400">
               net_firewall_status
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[11px] text-emerald-400/90">只读诊断，不修改任何防火墙规则</span>
+            <span className="text-[13px] text-emerald-400/90">只读诊断，不修改任何防火墙规则</span>
             <button
               type="button"
               disabled={offline || fwLoading}
@@ -385,7 +385,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
         ) : (
           <>
             {/* 采集摘要 */}
-            <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-zinc-400">
+            <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] text-zinc-400">
               <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-semibold text-zinc-200">
                 {fwStatus.os || "未知系统"}
               </span>
@@ -423,13 +423,13 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
                 <div className="flex items-center gap-2 text-xs font-semibold text-zinc-300">
                   <Plug className="h-3.5 w-3.5 text-zinc-500" />
                   <span>端口监听表（{filteredPorts.length} 条）</span>
-                  <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-normal text-emerald-300">
+                  <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-xs font-normal text-emerald-300">
                     本次采集
                   </span>
-                  <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-normal text-sky-300">
+                  <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-xs font-normal text-sky-300">
                     心跳拓扑
                   </span>
-                  <span className="text-[10px] font-normal text-zinc-500">来源徽标</span>
+                  <span className="text-xs font-normal text-zinc-500">来源徽标</span>
                 </div>
                 <div className="relative">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
@@ -448,7 +448,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
                     无匹配监听端口
                   </div>
                 ) : (
-                  <table className="w-full text-left font-mono text-[11px]">
+                  <table className="w-full text-left font-mono text-[13px]">
                     <thead className="sticky top-0 bg-zinc-950 text-zinc-500">
                       <tr className="border-b border-zinc-800">
                         <th className="px-2.5 py-1.5 font-normal">协议</th>
@@ -498,11 +498,11 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
 
 function SourceBadge({ kind }: { kind: "collect" | "heartbeat" }) {
   return kind === "collect" ? (
-    <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1 py-0.2 text-[10px] text-emerald-300">
+    <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1 py-0.2 text-xs text-emerald-300">
       本次采集
     </span>
   ) : (
-    <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1 py-0.2 text-[10px] text-sky-300">
+    <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1 py-0.2 text-xs text-sky-300">
       心跳拓扑
     </span>
   );
@@ -515,7 +515,7 @@ function ProbeHistoryRow({ item }: { item: ProbeHistoryItem }) {
   const failed = Boolean(result.error);
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
         <Clock className="h-3 w-3 text-zinc-600" />
         <span className="tabular-nums text-zinc-500">
           {new Date(item.at_unix * 1000).toLocaleTimeString([], { hour12: false })}
@@ -551,7 +551,7 @@ function ProbeHistoryRow({ item }: { item: ProbeHistoryItem }) {
           )}
           {tlsExpiry && <StageBadge tone="border-purple-500/30 bg-purple-500/10 text-purple-300">{tlsExpiry}</StageBadge>}
           {result.tls_subject && (
-            <span className="max-w-[14rem] truncate font-mono text-[10px] text-zinc-500" title={result.tls_subject}>
+            <span className="max-w-[14rem] truncate font-mono text-xs text-zinc-500" title={result.tls_subject}>
               {result.tls_subject}
             </span>
           )}
@@ -559,13 +559,13 @@ function ProbeHistoryRow({ item }: { item: ProbeHistoryItem }) {
             <>
               <span
                 className={clsx(
-                  "rounded border px-1.5 py-0.2 text-[10px] font-semibold",
+                  "rounded border px-1.5 py-0.2 text-xs font-semibold",
                   netErrorKindTone(result.error_kind)
                 )}
               >
                 {netErrorKindText(result.error_kind)}
               </span>
-              <span className="max-w-[24rem] truncate text-[11px] text-red-300" title={result.error}>
+              <span className="max-w-[24rem] truncate text-[13px] text-red-300" title={result.error}>
                 {result.error}
               </span>
             </>
@@ -578,7 +578,7 @@ function ProbeHistoryRow({ item }: { item: ProbeHistoryItem }) {
 
 function StageBadge({ tone, children }: { tone: string; children: React.ReactNode }) {
   return (
-    <span className={clsx("rounded border px-1.5 py-0.2 text-[10px] tabular-nums", tone)}>{children}</span>
+    <span className={clsx("rounded border px-1.5 py-0.2 text-xs tabular-nums", tone)}>{children}</span>
   );
 }
 
@@ -596,7 +596,7 @@ function EngineCard({ engine }: { engine: FirewallEngine }) {
         </span>
         <span
           className={clsx(
-            "rounded border px-1.5 py-0.2 text-[10px] font-semibold",
+            "rounded border px-1.5 py-0.2 text-xs font-semibold",
             firewallEngineStateTone(state)
           )}
           title={
@@ -610,22 +610,22 @@ function EngineCard({ engine }: { engine: FirewallEngine }) {
       </div>
 
       {state === "unknown" && (
-        <p className="mt-1.5 text-[10px] text-zinc-500">
+        <p className="mt-1.5 text-xs text-zinc-500">
           {engine.note || "无法判断该引擎的启用状态（未安装或无权限查询），不代表防火墙已禁用。"}
         </p>
       )}
       {engine.state_text && state !== "unknown" && (
-        <p className="mt-1.5 truncate font-mono text-[10px] text-zinc-400" title={engine.state_text}>
+        <p className="mt-1.5 truncate font-mono text-xs text-zinc-400" title={engine.state_text}>
           {engine.state_text}
         </p>
       )}
 
       {(engine.state_text || engine.rules_text) && (
         <details className="mt-1.5">
-          <summary className="cursor-pointer select-none text-[10px] text-zinc-500 hover:text-zinc-300">
+          <summary className="cursor-pointer select-none text-xs text-zinc-500 hover:text-zinc-300">
             查看原始输出
           </summary>
-          <div className="mt-1 max-h-40 space-y-1.5 overflow-y-auto rounded border border-zinc-800 bg-zinc-900/70 p-2 font-mono text-[10px] text-zinc-400">
+          <div className="mt-1 max-h-40 space-y-1.5 overflow-y-auto rounded border border-zinc-800 bg-zinc-900/70 p-2 font-mono text-xs text-zinc-400">
             {engine.state_text && (
               <div>
                 <div className="mb-0.5 text-zinc-600">state_text:</div>

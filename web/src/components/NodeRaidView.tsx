@@ -148,13 +148,13 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                     <h3 className="text-sm font-semibold text-zinc-100">
                       {arr.name || arr.device}
                     </h3>
-                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[13px] text-zinc-300">
                       {arr.device}
                     </span>
-                    <span className="rounded border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-medium uppercase text-sky-300">
+                    <span className="rounded border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 text-[13px] font-medium uppercase text-sky-300">
                       {arr.level}
                     </span>
-                    <span className="rounded border border-zinc-700 bg-zinc-800/80 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
+                    <span className="rounded border border-zinc-700 bg-zinc-800/80 px-1.5 py-0.5 text-xs uppercase text-zinc-400">
                       {arr.kind}
                     </span>
                   </div>
@@ -170,7 +170,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                     {arr.controller_disks !== undefined && arr.controller_disks > 0 && (
                       <span>控制器物理盘：{arr.controller_disks} 块</span>
                     )}
-                    {arr.uuid && <span className="font-mono text-[11px] text-zinc-500">UUID {arr.uuid}</span>}
+                    {arr.uuid && <span className="font-mono text-[13px] text-zinc-500">UUID {arr.uuid}</span>}
                   </div>
                 </div>
               </div>
@@ -205,7 +205,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
               )}
               {arr.members && arr.members.some((m) => m.inferred) && (
                 <span
-                  className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300"
+                  className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[13px] text-amber-300"
                   title="控制器未暴露精确逻辑卷-物理盘映射表，以下成员归属按容量与 RAID 几何特征推断，仅供参考"
                 >
                   成员归属为启发式推断（未确认）
@@ -237,7 +237,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
               <div className="mt-4 overflow-x-auto rounded-lg border border-zinc-800/80 bg-zinc-950/50">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="border-b border-zinc-800/80 text-[11px] text-zinc-500">
+                    <tr className="border-b border-zinc-800/80 text-[13px] text-zinc-500">
                       <th className="px-3 py-2">成员序号 / 槽位</th>
                       <th className="px-3 py-2">成员标识 / 设备</th>
                       <th className="px-3 py-2">状态</th>
@@ -261,7 +261,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                               <HardDrive className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                               <span>{m.device || m.model}</span>
                               {m.role && m.role !== m.state && (
-                                <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-400">
                                   {m.role}
                                 </span>
                               )}
@@ -271,7 +271,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                             <span
                               title={m.state || undefined}
                               className={clsx(
-                                "inline-block rounded border px-2 py-0.5 text-[11px] font-medium",
+                                "inline-block rounded border px-2 py-0.5 text-[13px] font-medium",
                                 memberTone(m.state)
                               )}
                             >
@@ -279,7 +279,7 @@ export function NodeRaidView({ arrays }: NodeRaidViewProps) {
                             </span>
                             {m.inferred && (
                               <span
-                                className="ml-1.5 inline-block rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300"
+                                className="ml-1.5 inline-block rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-xs text-amber-300"
                                 title="该盘的逻辑卷归属由容量特征推断，非控制器直接映射"
                               >
                                 推断

@@ -92,7 +92,7 @@ function Card({
           {icon}
           <span>{title}</span>
         </div>
-        {right && <div className="text-[11px] tabular-nums text-zinc-500">{right}</div>}
+        {right && <div className="text-[13px] tabular-nums text-zinc-500">{right}</div>}
       </div>
       {children}
     </section>
@@ -111,7 +111,7 @@ function StatRow({
   title?: string;
 }) {
   return (
-    <div className="flex items-center justify-between gap-2 text-[11px]" title={title}>
+    <div className="flex items-center justify-between gap-2 text-[13px]" title={title}>
       <span className="text-zinc-400">{label}</span>
       <span
         className={clsx(
@@ -128,7 +128,7 @@ function StatRow({
 function PsiCard({ title, metric }: { title: string; metric: PSIMetric | null }) {
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5">
-      <div className="mb-1.5 text-[11px] font-medium text-zinc-300">{title}</div>
+      <div className="mb-1.5 text-[13px] font-medium text-zinc-300">{title}</div>
       {metric ? (
         <div className="space-y-1">
           <StatRow label="avg10" value={`${metric.avg10.toFixed(1)}%`} tone={metric.avg10 >= 20 ? "bad" : metric.avg10 >= 5 ? "warn" : undefined} />
@@ -137,7 +137,7 @@ function PsiCard({ title, metric }: { title: string; metric: PSIMetric | null })
           <StatRow label="累计 stall" value={formatTotalUs(metric.total_us)} title="PSI total_us 为内核累计 stall 时长" />
         </div>
       ) : (
-        <div className="py-2 text-[11px] text-zinc-500">当前内核未启用 PSI（/proc/pressure 不可用）</div>
+        <div className="py-2 text-[13px] text-zinc-500">当前内核未启用 PSI（/proc/pressure 不可用）</div>
       )}
     </div>
   );
@@ -177,12 +177,12 @@ function ProcessTable({
   }, [rows, sortKey]);
 
   if (sorted.length === 0) {
-    return <div className="py-6 text-center text-[11px] text-zinc-500">{emptyText}</div>;
+    return <div className="py-6 text-center text-[13px] text-zinc-500">{emptyText}</div>;
   }
   return (
     <div className="max-h-[300px] overflow-auto rounded-lg border border-zinc-800/80">
       <table className="w-full border-collapse text-left text-xs">
-        <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+        <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
           <tr>
             <th className="px-2.5 py-1.5 font-medium">PID</th>
             <th className="px-2.5 py-1.5 font-medium">进程</th>
@@ -196,18 +196,18 @@ function ProcessTable({
             <tr key={`${p.pid}:${p.command}`} className="hover:bg-zinc-900/80">
               <td className="px-2.5 py-1.5 font-mono tabular-nums text-zinc-300">{p.pid}</td>
               <td className="max-w-[280px] px-2.5 py-1.5">
-                <div className="truncate font-mono text-[11px] text-zinc-100" title={p.command}>
+                <div className="truncate font-mono text-[13px] text-zinc-100" title={p.command}>
                   {p.command}
                 </div>
-                {p.unit && <div className="truncate text-[10px] text-zinc-500">{p.unit}</div>}
+                {p.unit && <div className="truncate text-xs text-zinc-500">{p.unit}</div>}
               </td>
-              <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[11px]">
+              <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[13px]">
                 <span className={clsx((p.cpu_pct ?? 0) >= 80 ? "text-red-300" : "text-zinc-300")}>
                   {(p.cpu_pct ?? 0).toFixed(1)}%
                 </span>
                 <span className="ml-2 text-zinc-500">{formatBytes(p.rss_bytes ?? 0)}</span>
               </td>
-              <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[11px] text-zinc-300">
+              <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[13px] text-zinc-300">
                 {(p.read_bps ?? 0) + (p.write_bps ?? 0) > 0 ? (
                   <>
                     <span className="text-sky-300">R {formatThroughput(p.read_bps ?? 0)}</span>
@@ -219,7 +219,7 @@ function ProcessTable({
               </td>
               {showWchan && (
                 <td className="max-w-[220px] px-2.5 py-1.5">
-                  <span className="block truncate font-mono text-[11px] text-amber-300/90" title={p.wchan}>
+                  <span className="block truncate font-mono text-[13px] text-amber-300/90" title={p.wchan}>
                     {p.wchan || "-"}
                   </span>
                 </td>
@@ -347,17 +347,17 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
             系统性能分析
           </span>
           {report && (
-            <span className={clsx("rounded border px-2 py-0.5 text-[11px] font-medium", overallBadge.cls)}>
+            <span className={clsx("rounded border px-2 py-0.5 text-[13px] font-medium", overallBadge.cls)}>
               整体健康：{overallBadge.label}
             </span>
           )}
           {collectedAt > 0 && (
-            <span className="rounded-full border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] tabular-nums text-zinc-400">
+            <span className="rounded-full border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[13px] tabular-nums text-zinc-400">
               采集于 {new Date(collectedAt * 1000).toLocaleTimeString([], { hour12: false })}
             </span>
           )}
           {report && (severityCounts.critical > 0 || severityCounts.warning > 0) && (
-            <span className="text-[11px] tabular-nums text-zinc-400">
+            <span className="text-[13px] tabular-nums text-zinc-400">
               诊断 {findings.length} 项（严重 {severityCounts.critical} · 警告 {severityCounts.warning} · 提示 {severityCounts.info}）
             </span>
           )}
@@ -411,7 +411,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-0.5">
             <div className="font-medium">当前节点平台不支持性能深度诊断</div>
-            <div className="text-[11px] text-red-300/80">
+            <div className="text-[13px] text-red-300/80">
               {snapshot?.unavailable_reason ||
                 "性能分析依赖 Linux /proc 与 /sys 指标（stat / softirqs / PSI / vmstat），当前系统或容器环境无法采集。"}
               以下所有面板已隐藏，不展示任何推测数据。
@@ -440,16 +440,16 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                           {s.disk.name}
                         </span>
                         {s.disk.model && (
-                          <span className="truncate text-[10px] text-zinc-400">{s.disk.model}</span>
+                          <span className="truncate text-xs text-zinc-400">{s.disk.model}</span>
                         )}
-                        <span className={clsx("rounded border px-1.5 py-0.5 text-[10px]", badge.cls)}>
+                        <span className={clsx("rounded border px-1.5 py-0.5 text-xs", badge.cls)}>
                           {badge.label}
                         </span>
                         {Array.isArray(s.reasons) && s.reasons.length > 0 && (
-                          <span className="text-[10px] text-red-300/90">{s.reasons.join(" · ")}</span>
+                          <span className="text-xs text-red-300/90">{s.reasons.join(" · ")}</span>
                         )}
                       </div>
-                      <div className="mt-1.5 grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                      <div className="mt-1.5 grid grid-cols-3 gap-2 text-[13px] tabular-nums">
                         <span className={clsx((s.disk.util_pct ?? 0) >= 95 ? "text-red-300" : (s.disk.util_pct ?? 0) >= 80 ? "text-amber-300" : "text-zinc-300")}>
                           util {(s.disk.util_pct ?? 0).toFixed(1)}%
                         </span>
@@ -466,7 +466,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                         </span>
                       </div>
                       {Array.isArray(s.top_io) && s.top_io.length > 0 && (
-                        <div className="mt-1.5 border-t border-red-500/20 pt-1.5 text-[11px]">
+                        <div className="mt-1.5 border-t border-red-500/20 pt-1.5 text-[13px]">
                           <span className="text-zinc-400">Top IO 归因：</span>
                           {s.top_io.map((p) => (
                             <span key={p.pid} className="mr-2 font-mono text-zinc-300">
@@ -484,7 +484,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
 
           {/* 采集告警（后端 warnings，如部分 /proc 字段缺失） */}
           {(report.warnings?.length ?? 0) > 0 && (
-            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-300">
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[13px] text-amber-300">
               采集告警：{report.warnings!.join("；")}
             </div>
           )}
@@ -510,11 +510,11 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
               right={snapshot.softirqs ? `采样于 ${new Date(snapshot.softirqs.collected_at_unix * 1000).toLocaleTimeString([], { hour12: false })} · 速率按 total/s 降序` : undefined}
             >
               {softirqRows.length === 0 ? (
-                <div className="py-6 text-center text-[11px] text-zinc-500">未采集到每核 softirq 速率</div>
+                <div className="py-6 text-center text-[13px] text-zinc-500">未采集到每核 softirq 速率</div>
               ) : (
                 <div className="max-h-[320px] overflow-auto rounded-lg border border-zinc-800/80">
                   <table className="w-full border-collapse text-left text-xs">
-                    <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+                    <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                       <tr>
                         <th className="px-2.5 py-1.5 font-medium">核心</th>
                         <th className="px-2.5 py-1.5 font-medium">NET_RX</th>
@@ -530,23 +530,23 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                         const coreStat = perCoreCPU.find((c: CoreCPUStat) => c.core_id === row.core_id);
                         return (
                           <tr key={row.core_id} className="hover:bg-zinc-900/80">
-                            <td className="px-2.5 py-1.5 font-mono text-[11px] text-zinc-200">{row.core_id}</td>
-                            <td className={clsx("px-2.5 py-1.5 tabular-nums text-[11px]", row.net_rx_per_sec > 5000 ? "text-sky-300" : "text-zinc-300")}>
+                            <td className="px-2.5 py-1.5 font-mono text-[13px] text-zinc-200">{row.core_id}</td>
+                            <td className={clsx("px-2.5 py-1.5 tabular-nums text-[13px]", row.net_rx_per_sec > 5000 ? "text-sky-300" : "text-zinc-300")}>
                               {formatSoftirqRate(row.net_rx_per_sec)}
                             </td>
-                            <td className="px-2.5 py-1.5 tabular-nums text-[11px] text-zinc-300">{formatSoftirqRate(row.net_tx_per_sec)}</td>
-                            <td className={clsx("px-2.5 py-1.5 tabular-nums text-[11px]", row.block_per_sec > 2000 ? "text-amber-300" : "text-zinc-300")}>
+                            <td className="px-2.5 py-1.5 tabular-nums text-[13px] text-zinc-300">{formatSoftirqRate(row.net_tx_per_sec)}</td>
+                            <td className={clsx("px-2.5 py-1.5 tabular-nums text-[13px]", row.block_per_sec > 2000 ? "text-amber-300" : "text-zinc-300")}>
                               {formatSoftirqRate(row.block_per_sec)}
                             </td>
-                            <td className="px-2.5 py-1.5 tabular-nums text-[11px] text-zinc-300">{formatSoftirqRate(row.timer_per_sec)}</td>
-                            <td className="px-2.5 py-1.5 tabular-nums text-[11px] font-medium text-zinc-100">{formatSoftirqRate(row.total_per_sec)}</td>
+                            <td className="px-2.5 py-1.5 tabular-nums text-[13px] text-zinc-300">{formatSoftirqRate(row.timer_per_sec)}</td>
+                            <td className="px-2.5 py-1.5 tabular-nums text-[13px] font-medium text-zinc-100">{formatSoftirqRate(row.total_per_sec)}</td>
                             <td className="max-w-[160px] px-2.5 py-1.5">
                               {(coreStat?.anomalies?.length ?? 0) > 0 ? (
-                                <span className="block truncate text-[10px] text-amber-300" title={coreStat!.anomalies!.map(cpuAnomalyLabel).join("、")}>
+                                <span className="block truncate text-xs text-amber-300" title={coreStat!.anomalies!.map(cpuAnomalyLabel).join("、")}>
                                   {coreStat!.anomalies!.map(cpuAnomalyLabel).join("、")}
                                 </span>
                               ) : (
-                                <span className="text-[10px] text-zinc-600">-</span>
+                                <span className="text-xs text-zinc-600">-</span>
                               )}
                             </td>
                           </tr>
@@ -569,7 +569,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                     <StatRow label="阻塞 procs_blocked (D)" value={String(snapshot.proc_counters.procs_blocked)} tone={snapshot.proc_counters.procs_blocked > 0 ? "warn" : undefined} />
                   </div>
                 ) : (
-                  <div className="py-2 text-[11px] text-zinc-500">/proc/stat 与 /proc/interrupts 采样不可用</div>
+                  <div className="py-2 text-[13px] text-zinc-500">/proc/stat 与 /proc/interrupts 采样不可用</div>
                 )}
               </Card>
 
@@ -590,7 +590,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                     </div>
                   </div>
                 ) : (
-                  <div className="py-4 text-center text-[11px] text-zinc-500">
+                  <div className="py-4 text-center text-[13px] text-zinc-500">
                     当前内核未启用 PSI（need_psi=0 或容器内不可见），不展示任何推测数值
                   </div>
                 )}
@@ -623,7 +623,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                       </div>
                     </div>
                   ) : (
-                    <div className="py-2 text-[11px] text-zinc-500">/proc/meminfo 与 vmstat 采样不可用</div>
+                    <div className="py-2 text-[13px] text-zinc-500">/proc/meminfo 与 vmstat 采样不可用</div>
                   )}
                 </Card>
 
@@ -639,7 +639,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                       <StatRow label="rx_drop/s" value={snapshot.network_perf.rx_drop_per_sec.toFixed(1)} tone={snapshot.network_perf.rx_drop_per_sec > 0 ? "warn" : undefined} />
                       <StatRow label="tx_drop/s" value={snapshot.network_perf.tx_drop_per_sec.toFixed(1)} tone={snapshot.network_perf.tx_drop_per_sec > 0 ? "warn" : undefined} />
                       <StatRow label="rx_err/s · tx_err/s" value={`${snapshot.network_perf.rx_err_per_sec.toFixed(1)} · ${snapshot.network_perf.tx_err_per_sec.toFixed(1)}`} />
-                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 border-t border-zinc-800/70 pt-1.5 text-[11px] tabular-nums text-zinc-400">
+                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 border-t border-zinc-800/70 pt-1.5 text-[13px] tabular-nums text-zinc-400">
                         <span>TCP established <strong className="text-emerald-300">{snapshot.network_perf.tcp_established}</strong></span>
                         <span>time_wait {snapshot.network_perf.tcp_time_wait}</span>
                         <span className={snapshot.network_perf.tcp_close_wait > 10 ? "text-amber-300" : undefined}>
@@ -648,7 +648,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                       </div>
                     </div>
                   ) : (
-                    <div className="py-2 text-[11px] text-zinc-500">/proc/net/snmp 采样不可用</div>
+                    <div className="py-2 text-[13px] text-zinc-500">/proc/net/snmp 采样不可用</div>
                   )}
                 </Card>
               </div>
@@ -685,7 +685,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                     type="button"
                     onClick={() => setCategoryFilter(cf.id)}
                     className={clsx(
-                      "rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                      "rounded-lg border px-2.5 py-1 text-[13px] font-medium transition-colors",
                       categoryFilter === cf.id
                         ? "border-blue-500/50 bg-blue-500/15 text-blue-200"
                         : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -705,7 +705,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                     type="button"
                     onClick={() => setSeverityFilter(sf.id)}
                     className={clsx(
-                      "rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                      "rounded-lg border px-2.5 py-1 text-[13px] font-medium transition-colors",
                       severityFilter === sf.id
                         ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
                         : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -752,18 +752,18 @@ export function FindingRow({ finding, expanded, onToggle }: { finding: DiagFindi
         <span className="mt-0.5 shrink-0 text-zinc-500">
           {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </span>
-        <span className={clsx("mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium", badge.cls)}>
+        <span className={clsx("mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-xs font-medium", badge.cls)}>
           {badge.label}
         </span>
-        <span className="mt-0.5 shrink-0 rounded bg-zinc-800/90 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
+        <span className="mt-0.5 shrink-0 rounded bg-zinc-800/90 px-1.5 py-0.5 text-xs uppercase tracking-wide text-zinc-400">
           {DIAG_CATEGORY_LABELS[finding.category] ?? finding.category}
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-xs font-medium text-zinc-100">{finding.title}</span>
-          <span className="mt-0.5 line-clamp-2 block text-[11px] leading-relaxed text-zinc-400">{finding.summary}</span>
+          <span className="mt-0.5 line-clamp-2 block text-[13px] leading-relaxed text-zinc-400">{finding.summary}</span>
         </span>
         {culprits.length > 0 && (
-          <span className="hidden max-w-[220px] shrink-0 truncate text-[10px] text-zinc-500 sm:block" title={culprits.join("、")}>
+          <span className="hidden max-w-[220px] shrink-0 truncate text-xs text-zinc-500 sm:block" title={culprits.join("、")}>
             关联：{culprits.join("、")}
           </span>
         )}
@@ -773,10 +773,10 @@ export function FindingRow({ finding, expanded, onToggle }: { finding: DiagFindi
         <div className="space-y-3 border-t border-zinc-800/70 px-3.5 py-3">
           {evidence.length > 0 && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-zinc-300">证据</div>
+              <div className="mb-1 text-[13px] font-medium text-zinc-300">证据</div>
               <ul className="space-y-1">
                 {evidence.map((e, i) => (
-                  <li key={i} className="flex gap-1.5 font-mono text-[11px] leading-relaxed text-zinc-400">
+                  <li key={i} className="flex gap-1.5 font-mono text-[13px] leading-relaxed text-zinc-400">
                     <span className="shrink-0 text-zinc-600">›</span>
                     <span className="break-all">{e}</span>
                   </li>
@@ -786,10 +786,10 @@ export function FindingRow({ finding, expanded, onToggle }: { finding: DiagFindi
           )}
           {culprits.length > 0 && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-zinc-300">关联主体</div>
+              <div className="mb-1 text-[13px] font-medium text-zinc-300">关联主体</div>
               <div className="flex flex-wrap gap-1.5">
                 {culprits.map((c) => (
-                  <span key={c} className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                  <span key={c} className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[13px] text-zinc-300">
                     {c}
                   </span>
                 ))}
@@ -798,8 +798,8 @@ export function FindingRow({ finding, expanded, onToggle }: { finding: DiagFindi
           )}
           {suggestions.length > 0 && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-zinc-300">排查建议</div>
-              <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-zinc-400">
+              <div className="mb-1 text-[13px] font-medium text-zinc-300">排查建议</div>
+              <ol className="list-decimal space-y-1 pl-4 text-[13px] leading-relaxed text-zinc-400">
                 {suggestions.map((s, i) => (
                   <li key={i}>{s}</li>
                 ))}

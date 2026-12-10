@@ -163,7 +163,7 @@ export function NodeTerminalView({ node }: NodeTerminalViewProps) {
 
           {isWindowsHost && (!activeTab || activeTab.targetType === "host") && (
             <div
-              className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]"
+              className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[13px]"
               role="group"
               aria-label="Windows 终端 Shell 切换"
             >
@@ -200,7 +200,7 @@ export function NodeTerminalView({ node }: NodeTerminalViewProps) {
           {activeTab && (
             <span
               className={clsx(
-                "mr-1 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px]",
+                "mr-1 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[13px]",
                 connStates[activeTab.id] === "connected"
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                   : connStates[activeTab.id] === "connecting"
@@ -235,7 +235,7 @@ export function NodeTerminalView({ node }: NodeTerminalViewProps) {
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
-            <span className="px-1.5 font-mono text-[11px] tabular-nums text-zinc-300">{fontSize}px</span>
+            <span className="px-1.5 font-mono text-[13px] tabular-nums text-zinc-300">{fontSize}px</span>
             <button
               type="button"
               onClick={() => setFontSize((s) => Math.min(20, s + 1))}
@@ -260,7 +260,7 @@ export function NodeTerminalView({ node }: NodeTerminalViewProps) {
 
       {/* Quick running container chips for 1-click LXC / Docker shell */}
       {runningContainers.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 px-1 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5 px-1 text-[13px]">
           <span className="text-zinc-500">快捷直连容器:</span>
           {runningContainers.map((c: ExecTarget) => (
             <button
@@ -268,9 +268,9 @@ export function NodeTerminalView({ node }: NodeTerminalViewProps) {
               type="button"
               disabled={!isOnline}
               onClick={() => openNewTab(c.type, c.id, c.name || c.id)}
-              className="bp-btn inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/80 px-2 py-0.5 font-mono text-[11px] text-zinc-300 hover:border-sky-500/40 hover:text-sky-200 disabled:opacity-40"
+              className="bp-btn inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/80 px-2 py-0.5 font-mono text-[13px] text-zinc-300 hover:border-sky-500/40 hover:text-sky-200 disabled:opacity-40"
             >
-              <span className="rounded bg-zinc-800 px-1 text-[9px] uppercase text-zinc-400">
+              <span className="rounded bg-zinc-800 px-1 text-xs uppercase text-zinc-400">
                 {c.engine === "pve-lxc" ? `LXC#${c.id}` : c.type}
               </span>
               <span>{c.name}</span>
@@ -298,12 +298,12 @@ export function NodeTerminalView({ node }: NodeTerminalViewProps) {
                 <TerminalIcon className={clsx("h-3.5 w-3.5", active ? "text-sky-400" : "text-zinc-500")} />
                 <span className="max-w-[160px] truncate">{tab.title}</span>
                 {tab.targetType === "host" && isWindowsHost && (
-                  <span className="rounded bg-zinc-800 px-1 font-mono text-[9px] uppercase text-sky-300">
+                  <span className="rounded bg-zinc-800 px-1 font-mono text-xs uppercase text-sky-300">
                     {tab.shell === "cmd" ? "CMD" : "PS"}
                   </span>
                 )}
                 {tab.targetType !== "host" && (
-                  <span className="rounded bg-zinc-800 px-1 font-mono text-[9px] uppercase text-zinc-400">
+                  <span className="rounded bg-zinc-800 px-1 font-mono text-xs uppercase text-zinc-400">
                     {tab.targetType}
                   </span>
                 )}
@@ -542,7 +542,7 @@ function TerminalPane({
         <button
           type="button"
           onClick={() => termRef.current?.clear()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
           title="清屏"
         >
           <Trash2 className="h-3 w-3" />

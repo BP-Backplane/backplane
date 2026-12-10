@@ -379,7 +379,7 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
                 <Icon className="h-3.5 w-3.5" />
                 <span>{t.label}</span>
                 {t.id === "events" && serverFiringCount > 0 && (
-                  <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-1.5 text-[11px] tabular-nums text-rose-300">
+                  <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-1.5 text-[13px] tabular-nums text-rose-300">
                     {serverFiringCount}
                   </span>
                 )}

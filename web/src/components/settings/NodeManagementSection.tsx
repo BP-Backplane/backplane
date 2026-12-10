@@ -115,7 +115,7 @@ export function NodeManagementSection({
         <div className="mt-4 overflow-x-auto rounded-xl border border-zinc-800/80 bg-zinc-950/40">
           <table className="min-w-full divide-y divide-zinc-800/80 text-left text-xs">
             <thead>
-              <tr className="bg-zinc-950/80 text-[11px] font-medium text-zinc-400">
+              <tr className="bg-zinc-950/80 text-[13px] font-medium text-zinc-400">
                 <th className="px-3.5 py-2.5">主机与节点 ID</th>
                 <th className="px-3.5 py-2.5">状态</th>
                 <th className="px-3.5 py-2.5">系统 / IP / Agent</th>
@@ -149,13 +149,13 @@ export function NodeManagementSection({
                           {alias ? `${alias} (${hostname})` : hostname}
                         </span>
                       </div>
-                      <div className="mt-0.5 pl-4 font-mono text-[11px] text-zinc-500">{node.id}</div>
+                      <div className="mt-0.5 pl-4 font-mono text-[13px] text-zinc-500">{node.id}</div>
                     </td>
 
                     <td className="px-3.5 py-3 align-top whitespace-nowrap">
                       <span
                         className={clsx(
-                          "inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums",
+                          "inline-flex items-center rounded-md border px-2 py-0.5 text-[13px] font-medium tabular-nums",
                           isOnline
                             ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                             : "border-zinc-700 bg-zinc-800/60 text-zinc-400"
@@ -169,14 +169,14 @@ export function NodeManagementSection({
                       </span>
                     </td>
 
-                    <td className="px-3.5 py-3 align-top text-[11px] text-zinc-300">
+                    <td className="px-3.5 py-3 align-top text-[13px] text-zinc-300">
                       <div className="truncate max-w-[260px]" title={node.host.os_pretty || node.host.os}>
                         {node.host.os_pretty || node.host.os} ({node.host.arch})
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-zinc-400">
                         <span>{ipList.length > 0 ? ipList.slice(0, 2).join(", ") : "无 IP"}</span>
                         {node.agent_version && (
-                          <span className="rounded bg-zinc-800 px-1.5 py-px text-[10px] text-zinc-300">
+                          <span className="rounded bg-zinc-800 px-1.5 py-px text-xs text-zinc-300">
                             v{node.agent_version.replace(/^v/, "")}
                           </span>
                         )}
@@ -186,21 +186,21 @@ export function NodeManagementSection({
                     <td className="px-3.5 py-3 align-top">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {group && (
-                          <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                          <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-xs font-medium text-sky-300">
                             {group}
                           </span>
                         )}
                         {tags.map((tag) => (
                           <span
                             key={tag}
-                            className="rounded-full border border-zinc-700/80 bg-zinc-800/70 px-1.5 py-px text-[10px] text-zinc-300"
+                            className="rounded-full border border-zinc-700/80 bg-zinc-800/70 px-1.5 py-px text-xs text-zinc-300"
                           >
                             {tag}
                           </span>
                         ))}
                         {notes && (
                           <span
-                            className="inline-flex items-center gap-1 text-[11px] text-zinc-400"
+                            className="inline-flex items-center gap-1 text-[13px] text-zinc-400"
                             title={notes}
                           >
                             <StickyNote className="h-3 w-3 text-amber-400" />
@@ -208,7 +208,7 @@ export function NodeManagementSection({
                           </span>
                         )}
                         {!group && tags.length === 0 && !notes && (
-                          <span className="text-[11px] text-zinc-600">—</span>
+                          <span className="text-[13px] text-zinc-600">—</span>
                         )}
                       </div>
                     </td>

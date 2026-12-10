@@ -199,9 +199,9 @@ export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
                   <span className="font-semibold text-zinc-200">
                     #{g.index} {g.name}
                   </span>
-                  <span className="font-mono text-[11px] text-zinc-500">{g.bdf}</span>
+                  <span className="font-mono text-[13px] text-zinc-500">{g.bdf}</span>
                 </div>
-                <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] text-zinc-400">
+                <div className="mt-2 grid grid-cols-2 gap-1 text-[13px] text-zinc-400">
                   <span>温度：{g.temp_c.toFixed(0)}°C</span>
                   <span>功耗：{g.power_w.toFixed(0)}W</span>
                   <span>算力：{g.util_gpu_pct.toFixed(0)}%</span>
@@ -244,7 +244,7 @@ function SensorGroupCard({
               <span className="flex min-w-0 items-center gap-1.5">
                 <span className="truncate text-zinc-400">{item.name}</span>
                 {item.source && item.source !== "hwmon" && (
-                  <span className="shrink-0 rounded bg-zinc-800 px-1 py-0.2 text-[10px] uppercase text-zinc-400">
+                  <span className="shrink-0 rounded bg-zinc-800 px-1 py-0.2 text-xs uppercase text-zinc-400">
                     {item.source}
                   </span>
                 )}

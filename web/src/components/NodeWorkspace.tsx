@@ -207,21 +207,21 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
               <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-zinc-100">
                 <span>{node.host.hostname}</span>
                 {(node.host.dmi?.sys_vendor || node.host.dmi?.product_name) && (
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300">
                     {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
                   </span>
                 )}
                 {node.host.bmc?.ip && (
                   <a
                     href={`/bmc?node=${encodeURIComponent(node.id)}&ip=${encodeURIComponent(node.host.bmc.ip)}`}
-                    className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
+                    className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-xs text-rose-300 hover:bg-rose-500/20"
                     title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})，点击跳转 BMC 管理页并自动定位`}
                   >
                     BMC {node.host.bmc.ip}
                   </a>
                 )}
               </div>
-              <p className="text-[11px] text-zinc-400 tabular-nums">
+              <p className="text-[13px] text-zinc-400 tabular-nums">
                 {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
                 {formatBytes(node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes)}/
                 {formatBytes(node.host.mem_total_bytes)}
@@ -452,7 +452,7 @@ function TabButton({
       {badge && (
         <span
           className={clsx(
-            "rounded px-1.5 py-0.2 text-[10px] tabular-nums",
+            "rounded px-1.5 py-0.2 text-xs tabular-nums",
             badgeTone === "amber"
               ? "bg-amber-500/20 text-amber-300"
               : "bg-zinc-800 text-zinc-300"

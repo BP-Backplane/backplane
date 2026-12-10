@@ -91,7 +91,7 @@ export function BenchmarkModal({
         <div className="flex shrink-0 items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">在线推理测速 · {service.name}</h3>
-            <p className="mt-0.5 font-mono text-[11px] text-zinc-400">{service.endpoint}</p>
+            <p className="mt-0.5 font-mono text-[13px] text-zinc-400">{service.endpoint}</p>
           </div>
           <button
             type="button"
@@ -164,25 +164,25 @@ export function BenchmarkModal({
                 <>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <div>
-                      <div className="text-[10px] text-zinc-400">首字延迟 (TTFT)</div>
+                      <div className="text-xs text-zinc-400">首字延迟 (TTFT)</div>
                       <div className="mt-0.5 text-base font-semibold text-sky-300 tabular-nums">
                         {result.ttft_ms.toFixed(0)} ms
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-zinc-400">生成速度</div>
+                      <div className="text-xs text-zinc-400">生成速度</div>
                       <div className="mt-0.5 text-base font-semibold text-emerald-300 tabular-nums">
                         {result.toks_per_sec.toFixed(1)} tok/s
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-zinc-400">总耗时</div>
+                      <div className="text-xs text-zinc-400">总耗时</div>
                       <div className="mt-0.5 text-base font-semibold text-zinc-100 tabular-nums">
                         {result.total_ms.toFixed(0)} ms
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-zinc-400">输出 Tokens</div>
+                      <div className="text-xs text-zinc-400">输出 Tokens</div>
                       <div className="mt-0.5 text-base font-semibold text-zinc-100 tabular-nums">
                         {result.completion_tokens}
                       </div>
@@ -190,7 +190,7 @@ export function BenchmarkModal({
                   </div>
                   {result.output_preview && (
                     <div className="mt-3">
-                      <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                      <div className="mb-1 flex items-center justify-between text-[13px] text-zinc-400">
                         <span>模型输出</span>
                         <button
                           type="button"
@@ -198,7 +198,7 @@ export function BenchmarkModal({
                             void navigator.clipboard.writeText(result.output_preview || "");
                             toast.success("已复制模型输出");
                           }}
-                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
                         >
                           <Copy className="h-3 w-3" />
                           复制
@@ -307,7 +307,7 @@ export function LogsModal({
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">实时服务日志 · {service.name}</h3>
-            <p className="mt-0.5 font-mono text-[11px] text-zinc-400">
+            <p className="mt-0.5 font-mono text-[13px] text-zinc-400">
               {service.hostname || targetNodeId} · {service.source}: {target}
             </p>
           </div>
@@ -359,7 +359,7 @@ export function LogsModal({
           </div>
         </div>
 
-        <div className="mt-3 min-h-0 flex-1 overflow-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+        <div className="mt-3 min-h-0 flex-1 overflow-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-[13px] leading-relaxed text-zinc-300">
           {loading ? (
             <div className="flex h-full items-center justify-center gap-2 text-zinc-500">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -424,7 +424,7 @@ export function OllamaModelsModal({
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">Ollama 模型管理 · {service.name}</h3>
-            <p className="mt-0.5 font-mono text-[11px] text-zinc-400">{service.endpoint}</p>
+            <p className="mt-0.5 font-mono text-[13px] text-zinc-400">{service.endpoint}</p>
           </div>
           <button
             type="button"
@@ -477,12 +477,12 @@ export function OllamaModelsModal({
                     />
                     <span className="truncate font-mono text-xs font-medium text-zinc-100">{m.id}</span>
                     {m.quantization && (
-                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-amber-300">
+                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-amber-300">
                         {m.quantization}
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex gap-3 text-[11px] tabular-nums text-zinc-400">
+                  <div className="mt-0.5 flex gap-3 text-[13px] tabular-nums text-zinc-400">
                     <span>体积 {formatBytesCompact(m.size_bytes)}</span>
                     {m.loaded && m.vram_bytes ? (
                       <span className="text-indigo-300">显存 {formatBytesCompact(m.vram_bytes)}</span>
@@ -496,7 +496,7 @@ export function OllamaModelsModal({
                       type="button"
                       disabled={busyKey !== null}
                       onClick={() => void runAction("unload", m.id)}
-                      className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                      className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[13px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                     >
                       卸载显存
                     </button>
@@ -505,7 +505,7 @@ export function OllamaModelsModal({
                       type="button"
                       disabled={busyKey !== null}
                       onClick={() => void runAction("load", m.id)}
-                      className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                      className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[13px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
                     >
                       预热加载
                     </button>
