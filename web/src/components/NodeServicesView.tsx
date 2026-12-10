@@ -719,7 +719,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
             {snapshot && !platformUnsupported && (
               <span
                 className={clsx(
-                  "rounded border px-1.5 text-[10px] font-medium",
+                  "rounded border px-1.5 text-xs font-medium",
                   managerMeta.cls
                 )}
                 title={`服务管理器：${managerMeta.name}`}
@@ -728,7 +728,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
               </span>
             )}
             {services.length > 0 && (
-              <span className="rounded bg-zinc-800/90 px-1.5 text-[10px] tabular-nums text-zinc-300">
+              <span className="rounded bg-zinc-800/90 px-1.5 text-xs tabular-nums text-zinc-300">
                 {svcCounts.active}/{services.length}
               </span>
             )}
@@ -747,7 +747,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
             <Activity className="h-3.5 w-3.5" />
             <span>资源占用</span>
             {processes.length > 0 && (
-              <span className="rounded bg-zinc-800/90 px-1.5 text-[10px] tabular-nums text-zinc-300">
+              <span className="rounded bg-zinc-800/90 px-1.5 text-xs tabular-nums text-zinc-300">
                 Top {processes.length}
               </span>
             )}
@@ -766,7 +766,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
             <HardDrive className="h-3.5 w-3.5" />
             <span>硬盘 IO</span>
             {disks.length > 0 && (
-              <span className="rounded bg-zinc-800/90 px-1.5 text-[10px] tabular-nums text-zinc-300">
+              <span className="rounded bg-zinc-800/90 px-1.5 text-xs tabular-nums text-zinc-300">
                 {disks.length}
               </span>
             )}
@@ -784,7 +784,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
           >
             <Network className="h-3.5 w-3.5" />
             <span>网络与端口</span>
-            <span className="rounded bg-zinc-800/90 px-1.5 text-[10px] tabular-nums text-zinc-300">
+            <span className="rounded bg-zinc-800/90 px-1.5 text-xs tabular-nums text-zinc-300">
               {ports.length}
             </span>
           </button>
@@ -835,7 +835,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-0.5">
             <div className="font-medium">{unsupportedBannerMessage(managerKind)}</div>
-            <div className="text-[11px] text-red-300/80">
+            <div className="text-[13px] text-red-300/80">
               支持的服务管理器：Linux systemd / OpenRC / Alpine rc、macOS launchd、Windows SCM。
               其余子页（资源占用 / 硬盘 IO / 网络）仍可展示通用主机指标。
             </div>

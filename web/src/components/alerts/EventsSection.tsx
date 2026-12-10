@@ -65,7 +65,7 @@ export function EventsSection({
               )}
             >
               <span>{f.label}</span>
-              <span className="tabular-nums text-[11px] opacity-75">{counts[f.id]}</span>
+              <span className="tabular-nums text-[13px] opacity-75">{counts[f.id]}</span>
             </button>
           ))}
           <div className="mx-1 h-4 w-px bg-zinc-800" />
@@ -174,7 +174,7 @@ function AlertEventRow({
     >
       <span
         className={clsx(
-          "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold",
+          "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-xs font-semibold",
           severityTone(event.severity)
         )}
       >
@@ -182,32 +182,32 @@ function AlertEventRow({
       </span>
       <span
         className={clsx(
-          "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px]",
+          "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-xs",
           statusTone(event.status)
         )}
       >
         {statusLabel(event.status)}
       </span>
-      <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
+      <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-400">
         {alertTypeLabel(event.rule_type)}
       </span>
 
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
           <span className="text-xs font-semibold text-zinc-100">{event.title}</span>
-          <span className="text-[11px] text-zinc-500">
+          <span className="text-[13px] text-zinc-500">
             {event.hostname || event.node_id}
           </span>
-          <span className="text-[11px] text-zinc-500 tabular-nums" title={new Date(event.triggered_at_unix * 1000).toLocaleString()}>
+          <span className="text-[13px] text-zinc-500 tabular-nums" title={new Date(event.triggered_at_unix * 1000).toLocaleString()}>
             {relativeTimeLabel(event.triggered_at_unix)}（{formatUnixTime(event.triggered_at_unix)}）
           </span>
         </div>
         {event.detail && (
-          <p className="mt-0.5 break-all font-mono text-[11px] leading-relaxed text-zinc-400">
+          <p className="mt-0.5 break-all font-mono text-[13px] leading-relaxed text-zinc-400">
             {event.detail}
           </p>
         )}
-        <div className="mt-0.5 flex flex-wrap gap-x-3 text-[10px] text-zinc-600">
+        <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-zinc-600">
           {event.resolved_at_unix ? <span>恢复于 {formatUnixTime(event.resolved_at_unix)}</span> : null}
           {event.acked_at_unix ? <span>确认于 {formatUnixTime(event.acked_at_unix)}</span> : null}
         </div>
@@ -218,7 +218,7 @@ function AlertEventRow({
           type="button"
           disabled={ackPending}
           onClick={onAck}
-          className="bp-btn inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+          className="bp-btn inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[13px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
         >
           {ackPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
           <span>确认</span>

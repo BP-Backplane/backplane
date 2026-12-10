@@ -352,7 +352,7 @@ function AuditEventRow({
       >
         <span
           className={clsx(
-            "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold",
+            "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-xs font-semibold",
             categoryTone(event.category)
           )}
         >
@@ -360,13 +360,13 @@ function AuditEventRow({
         </span>
         <span
           className={clsx(
-            "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold",
+            "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-xs font-semibold",
             auditStatusTone(event.status)
           )}
         >
           {auditStatusLabel(event.status)}
         </span>
-        <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+        <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-xs text-zinc-400">
           {event.action}
         </span>
 
@@ -374,15 +374,15 @@ function AuditEventRow({
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span className="break-all text-xs font-semibold text-zinc-100">{event.summary}</span>
             {(event.hostname || event.node_id) && (
-              <span className="text-[11px] text-zinc-500">{event.hostname || event.node_id}</span>
+              <span className="text-[13px] text-zinc-500">{event.hostname || event.node_id}</span>
             )}
             {event.target && (
-              <span className="truncate font-mono text-[11px] text-zinc-500" title={event.target}>
+              <span className="truncate font-mono text-[13px] text-zinc-500" title={event.target}>
                 → {event.target}
               </span>
             )}
             <span
-              className="text-[11px] text-zinc-500 tabular-nums"
+              className="text-[13px] text-zinc-500 tabular-nums"
               title={new Date(event.timestamp_unix * 1000).toLocaleString()}
             >
               {auditRelativeTimeLabel(event.timestamp_unix)}（{formatAuditTime(event.timestamp_unix)}）
@@ -405,7 +405,7 @@ function AuditEventRow({
           {detailEntries.length > 0 && (
             <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-2">
               {detailEntries.map((entry) => (
-                <div key={entry.key} className="flex min-w-0 items-start gap-2 text-[11px]">
+                <div key={entry.key} className="flex min-w-0 items-start gap-2 text-[13px]">
                   <dt className="shrink-0 font-mono text-zinc-500">{entry.key}</dt>
                   <dd className="min-w-0 flex-1 break-all font-mono text-zinc-300">
                     {entry.redacted ? (
@@ -423,7 +423,7 @@ function AuditEventRow({
           )}
           {event.actor && <div className="text-xs text-zinc-400">操作者 <span className="font-mono text-zinc-200">{event.actor}</span></div>}
           {event.client_ip && (
-            <p className="mt-1.5 text-[11px] text-zinc-500">
+            <p className="mt-1.5 text-[13px] text-zinc-500">
               来源 IP：<span className="font-mono text-zinc-300">{event.client_ip}</span>
             </p>
           )}

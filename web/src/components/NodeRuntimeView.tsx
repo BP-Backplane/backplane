@@ -340,13 +340,13 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
             <Boxes className="h-4 w-4 text-sky-400" />
             <span>运行时引擎</span>
-            <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-normal text-zinc-400">
+            <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs font-normal text-zinc-400">
               runtime_list
             </span>
           </div>
           <div className="flex items-center gap-2">
             {list && (
-              <span className="text-[11px] tabular-nums text-zinc-500">
+              <span className="text-[13px] tabular-nums text-zinc-500">
                 采集于 {new Date(list.collected_at_unix * 1000).toLocaleTimeString([], { hour12: false })}
               </span>
             )}
@@ -403,17 +403,17 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
                       </span>
                       <span
                         className={clsx(
-                          "rounded border px-1.5 py-[2px] text-[10px] font-semibold",
+                          "rounded border px-1.5 py-[2px] text-xs font-semibold",
                           runtimeEngineAvailStateTone(state)
                         )}
                       >
                         {runtimeEngineAvailStateText(state)}
                       </span>
                     </div>
-                    <div className="mt-1.5 truncate font-mono text-[10px] text-zinc-500" title={engine.version || undefined}>
+                    <div className="mt-1.5 truncate font-mono text-xs text-zinc-500" title={engine.version || undefined}>
                       {engine.available ? engine.version || "版本未知" : "—"}
                     </div>
-                    <div className="mt-0.5 text-[10px] text-zinc-600">
+                    <div className="mt-0.5 text-xs text-zinc-600">
                       {runtimeEngineSupportsLogs(engine.engine) ? "支持日志拉取" : "不支持日志拉取"}
                     </div>
                   </div>
@@ -431,7 +431,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
             <Layers className="h-4 w-4 text-emerald-400" />
             <span>容器与 VM 实例</span>
             {list && (
-              <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] font-normal tabular-nums text-zinc-400">
+              <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[13px] font-normal tabular-nums text-zinc-400">
                 {formatCollectedAt(list.collected_at_unix)}
               </span>
             )}
@@ -450,7 +450,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
                 )}
               >
                 <span>{f.label}</span>
-                <span className="tabular-nums text-[11px] opacity-75">
+                <span className="tabular-nums text-[13px] opacity-75">
                   {f.id === "all" ? instances.length : instances.filter((i) => i.engine === f.id).length}
                 </span>
               </button>
@@ -493,7 +493,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
           </div>
         ) : (
           <div className="max-h-[30rem] overflow-auto rounded-lg border border-zinc-800">
-            <table className="w-full text-left text-[11px]">
+            <table className="w-full text-left text-[13px]">
               <thead className="sticky top-0 bg-zinc-950 text-zinc-500">
                 <tr className="border-b border-zinc-800">
                   <th className="px-2.5 py-2 font-normal">名称</th>
@@ -523,7 +523,7 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
         )}
 
         {list && !allUnavailable && instances.length > 0 && (
-          <p className="mt-2 text-[10px] text-zinc-600">
+          <p className="mt-2 text-xs text-zinc-600">
             控制动作仅支持 start / stop / restart（rm / destroy / exec 等一律被后端拒绝）；
             日志拉取仅 docker / podman 引擎可用。
           </p>
@@ -579,19 +579,19 @@ function InstanceRow({
         {instance.id}
       </td>
       <td className="px-2.5 py-1.5">
-        <span className="rounded border border-zinc-700 bg-zinc-800/70 px-1.5 py-[2px] font-mono text-[10px] uppercase text-zinc-300">
+        <span className="rounded border border-zinc-700 bg-zinc-800/70 px-1.5 py-[2px] font-mono text-xs uppercase text-zinc-300">
           {instance.engine}
         </span>
       </td>
       <td className="px-2.5 py-1.5" title={instance.status}>
-        <span className={clsx("inline-flex items-center gap-1 rounded border px-1.5 py-[2px] text-[10px] font-medium", runtimeInstanceStateTone(state))}>
-          {state === "running" && <Play className="h-2.5 w-2.5" />}
-          {state === "stopped" && <CircleStop className="h-2.5 w-2.5" />}
-          {state === "other" && <CirclePause className="h-2.5 w-2.5" />}
+        <span className={clsx("inline-flex items-center gap-1 rounded border px-1.5 py-[2px] text-xs font-medium", runtimeInstanceStateTone(state))}>
+          {state === "running" && <Play className="h-3 w-3" />}
+          {state === "stopped" && <CircleStop className="h-3 w-3" />}
+          {state === "other" && <CirclePause className="h-3 w-3" />}
           {runtimeInstanceStateText(state)}
         </span>
         {state === "other" && (
-          <span className="ml-1 font-mono text-[10px] text-zinc-500" title="引擎原始状态串">
+          <span className="ml-1 font-mono text-xs text-zinc-500" title="引擎原始状态串">
             {instance.status}
           </span>
         )}
@@ -628,7 +628,7 @@ function InstanceRow({
                 onClick={() => onControl(instance, op)}
                 title={hint ?? `${OP_LABELS[op]}该实例${op !== "start" ? "（需二次确认）" : ""}`}
                 className={clsx(
-                  "bp-btn inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-35",
+                  "bp-btn inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-35",
                   op === "start"
                     ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300 enabled:hover:bg-emerald-500/20"
                     : op === "restart"
@@ -637,13 +637,13 @@ function InstanceRow({
                 )}
               >
                 {isPending ? (
-                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  <Loader2 className="h-3 w-3 animate-spin" />
                 ) : op === "start" ? (
-                  <Play className="h-2.5 w-2.5" />
+                  <Play className="h-3 w-3" />
                 ) : op === "stop" ? (
-                  <CircleStop className="h-2.5 w-2.5" />
+                  <CircleStop className="h-3 w-3" />
                 ) : (
-                  <RotateCcw className="h-2.5 w-2.5" />
+                  <RotateCcw className="h-3 w-3" />
                 )}
                 {OP_LABELS[op]}
               </button>
@@ -658,9 +658,9 @@ function InstanceRow({
                 ? "查看容器日志（仅末尾 tail 行，只读）"
                 : `${instance.engine} 引擎不支持日志拉取（仅 docker/podman）`
             }
-            className="bp-btn inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300 transition-colors enabled:hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-35"
+            className="bp-btn inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-xs text-sky-300 transition-colors enabled:hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-35"
           >
-            <FileText className="h-2.5 w-2.5" />
+            <FileText className="h-3 w-3" />
             日志
           </button>
         </div>
@@ -701,10 +701,10 @@ function LogsDrawer({
             <span className="truncate text-sm font-semibold text-zinc-100" title={target.name}>
               {target.name || target.container}
             </span>
-            <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-[2px] font-mono text-[10px] uppercase text-zinc-400">
+            <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-[2px] font-mono text-xs uppercase text-zinc-400">
               {target.engine}
             </span>
-            <span className="truncate font-mono text-[10px] text-zinc-500" title={target.container}>
+            <span className="truncate font-mono text-xs text-zinc-500" title={target.container}>
               {target.container}
             </span>
           </div>
@@ -720,7 +720,7 @@ function LogsDrawer({
 
         {/* tail 档位 + 刷新 */}
         <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-800 px-4 py-2">
-          <span className="text-[11px] text-zinc-500">tail 行数：</span>
+          <span className="text-[13px] text-zinc-500">tail 行数：</span>
           {RUNTIME_TAIL_OPTIONS.map((n) => (
             <button
               key={n}
@@ -728,7 +728,7 @@ function LogsDrawer({
               disabled={loading || offline}
               onClick={() => onChangeTail(n)}
               className={clsx(
-                "bp-btn rounded border px-2 py-0.5 text-[11px] tabular-nums transition-colors disabled:opacity-40",
+                "bp-btn rounded border px-2 py-0.5 text-[13px] tabular-nums transition-colors disabled:opacity-40",
                 tail === n
                   ? "border-blue-500/50 bg-blue-500/15 text-blue-200"
                   : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
@@ -749,7 +749,7 @@ function LogsDrawer({
         </div>
 
         {result?.truncated && (
-          <div className="border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-[11px] text-amber-300">
+          <div className="border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-[13px] text-amber-300">
             日志已截断（仅展示末尾 {result.tail} 行，完整日志请在节点本机查看）
           </div>
         )}
@@ -768,7 +768,7 @@ function LogsDrawer({
           ) : result.logs.trim() === "" ? (
             <div className="px-4 py-8 text-center text-xs text-zinc-500">该容器/实例末尾 {result.tail} 行无日志输出</div>
           ) : (
-            <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-zinc-300">
+            <pre className="whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed text-zinc-300">
               {result.logs}
             </pre>
           )}

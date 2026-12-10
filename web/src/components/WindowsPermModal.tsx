@@ -159,11 +159,11 @@ export function WindowsPermModal({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-semibold text-zinc-100">Windows NTFS 安全与属性</h3>
-              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-300">
                 {entry.is_dir ? "文件夹" : "文件"}
               </span>
             </div>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-400">{entry.path}</p>
+            <p className="mt-0.5 truncate font-mono text-[13px] text-zinc-400">{entry.path}</p>
           </div>
           <button
             type="button"
@@ -201,7 +201,7 @@ export function WindowsPermModal({
             {/* Owner + Attributes */}
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-[11px] text-zinc-400">
+                <label className="mb-1 block text-[13px] text-zinc-400">
                   所有者 (NTFS Owner)
                 </label>
                 <input
@@ -216,7 +216,7 @@ export function WindowsPermModal({
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-zinc-400">DOS / 文件属性</label>
+                <label className="mb-1 block text-[13px] text-zinc-400">DOS / 文件属性</label>
                 <div className="flex flex-wrap gap-1.5">
                   {attrChips.map((chip) => {
                     const active = attrs[chip.key];
@@ -226,7 +226,7 @@ export function WindowsPermModal({
                         type="button"
                         onClick={() => setAttrs((prev) => ({ ...prev, [chip.key]: !prev[chip.key] }))}
                         className={clsx(
-                          "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] transition-colors",
+                          "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[13px] transition-colors",
                           active
                             ? "border-sky-500/45 bg-sky-500/15 text-sky-200"
                             : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
@@ -272,7 +272,7 @@ export function WindowsPermModal({
                   <button
                     type="button"
                     onClick={() => setDisablePromptOpen((v) => !v)}
-                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-amber-500/40 hover:text-amber-200"
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[13px] text-zinc-200 hover:border-amber-500/40 hover:text-amber-200"
                   >
                     禁用继承
                   </button>
@@ -280,7 +280,7 @@ export function WindowsPermModal({
                   <button
                     type="button"
                     onClick={() => setInheritACL(true)}
-                    className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
+                    className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[13px] text-emerald-300 hover:bg-emerald-500/20"
                   >
                     启用继承
                   </button>
@@ -288,7 +288,7 @@ export function WindowsPermModal({
               </div>
 
               {disablePromptOpen && inheritACL && (
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-2.5 text-[11px]">
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-2.5 text-[13px]">
                   <span className="text-zinc-400">如何处理当前从父对象继承的权限？</span>
                   <div className="flex flex-wrap gap-1.5">
                     <button
@@ -316,12 +316,12 @@ export function WindowsPermModal({
                 <span className="text-xs font-medium text-zinc-200">
                   显式访问控制规则 ({explicitRules.length})
                 </span>
-                <span className="text-[11px] text-zinc-500">拒绝 (Deny) 将优先于允许 (Allow)</span>
+                <span className="text-[13px] text-zinc-500">拒绝 (Deny) 将优先于允许 (Allow)</span>
               </div>
 
               <div className="overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950/60">
                 {explicitRules.length === 0 ? (
-                  <div className="px-3 py-4 text-center text-[11px] text-zinc-500">
+                  <div className="px-3 py-4 text-center text-[13px] text-zinc-500">
                     暂无显式规则（{inheritACL ? "当前完全依赖父目录继承规则" : "注意：没有任何规则将导致拒绝所有人访问"}）
                   </div>
                 ) : (
@@ -336,7 +336,7 @@ export function WindowsPermModal({
                           list="bp-win-identities"
                           value={rule.principal}
                           onChange={(e) => updateExplicitRule(idx, { principal: e.target.value })}
-                          className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-100 outline-none focus:border-sky-500/50 sm:col-span-4"
+                          className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[13px] text-zinc-100 outline-none focus:border-sky-500/50 sm:col-span-4"
                         />
                         <select
                           value={rule.type}
@@ -344,7 +344,7 @@ export function WindowsPermModal({
                             updateExplicitRule(idx, { type: e.target.value as WindowsACEType })
                           }
                           className={clsx(
-                            "rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] outline-none sm:col-span-2",
+                            "rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[13px] outline-none sm:col-span-2",
                             rule.type === "deny" ? "text-rose-300" : "text-emerald-300"
                           )}
                         >
@@ -357,7 +357,7 @@ export function WindowsPermModal({
                             updateExplicitRule(idx, { rights: e.target.value as WindowsACERights })
                           }
                           className={clsx(
-                            "rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 outline-none",
+                            "rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[13px] text-zinc-200 outline-none",
                             entry.is_dir ? "sm:col-span-3" : "sm:col-span-5"
                           )}
                         >
@@ -380,7 +380,7 @@ export function WindowsPermModal({
                                 inheritance: e.target.value as WindowsACEInheritance,
                               })
                             }
-                            className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 outline-none sm:col-span-2"
+                            className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[13px] text-zinc-300 outline-none sm:col-span-2"
                           >
                             {INHERIT_SCOPE_OPTIONS.map((opt) => (
                               <option key={opt.value} value={opt.value}>
@@ -412,12 +412,12 @@ export function WindowsPermModal({
                     value={newPrincipal}
                     onChange={(e) => setNewPrincipal(e.target.value)}
                     placeholder="添加用户或组 (如 Users / Everyone)"
-                    className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-100 outline-none focus:border-sky-500/50 sm:col-span-4"
+                    className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[13px] text-zinc-100 outline-none focus:border-sky-500/50 sm:col-span-4"
                   />
                   <select
                     value={newType}
                     onChange={(e) => setNewType(e.target.value as WindowsACEType)}
-                    className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none sm:col-span-2"
+                    className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-200 outline-none sm:col-span-2"
                   >
                     <option value="allow">允许</option>
                     <option value="deny">拒绝</option>
@@ -426,7 +426,7 @@ export function WindowsPermModal({
                     value={newRights}
                     onChange={(e) => setNewRights(e.target.value as WindowsACERights)}
                     className={clsx(
-                      "rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none",
+                      "rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-200 outline-none",
                       entry.is_dir ? "sm:col-span-3" : "sm:col-span-4"
                     )}
                   >
@@ -440,7 +440,7 @@ export function WindowsPermModal({
                     <select
                       value={newScope}
                       onChange={(e) => setNewScope(e.target.value as WindowsACEInheritance)}
-                      className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 outline-none sm:col-span-2"
+                      className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 outline-none sm:col-span-2"
                     >
                       {INHERIT_SCOPE_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -454,7 +454,7 @@ export function WindowsPermModal({
                       type="button"
                       disabled={!newPrincipal.trim()}
                       onClick={addRule}
-                      className="inline-flex items-center gap-1 rounded-md bg-sky-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                      className="inline-flex items-center gap-1 rounded-md bg-sky-600/80 px-2 py-1 text-[13px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
                     >
                       <Plus className="h-3 w-3" />
                       {entry.is_dir ? "" : "添加"}
@@ -467,21 +467,21 @@ export function WindowsPermModal({
             {/* Inherited DACL rules (read-only) */}
             {inheritedRules.length > 0 && (
               <div className="mt-4">
-                <div className="mb-1.5 text-[11px] font-medium text-zinc-400">
+                <div className="mb-1.5 text-[13px] font-medium text-zinc-400">
                   从父目录继承的权限 ({inheritedRules.length}) · 只读
                 </div>
                 <div className="divide-y divide-zinc-800/50 overflow-hidden rounded-xl border border-zinc-800/60 bg-zinc-950/35">
                   {inheritedRules.map((rule, idx) => (
                     <div
                       key={`inh-${rule.principal}-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11px] text-zinc-400"
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[13px] text-zinc-400"
                     >
                       <span className="font-mono text-zinc-300">{rule.principal}</span>
                       <div className="flex items-center gap-2">
                         <span className={rule.type === "deny" ? "text-rose-400" : "text-emerald-400"}>
                           {rule.type === "deny" ? "拒绝" : "允许"}
                         </span>
-                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300">
                           {RIGHTS_OPTIONS.find((o) => o.value === rule.rights)?.label ||
                             `自定义 (0x${(rule.mask ?? 0).toString(16).toUpperCase()})`}
                         </span>

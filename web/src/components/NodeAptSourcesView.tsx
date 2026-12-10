@@ -442,27 +442,27 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
               <Package className="h-4 w-4 text-sky-400" />
               <h2 className="text-sm font-semibold text-zinc-100">APT 软件源管理</h2>
               {snapshot?.os.pretty_name && (
-                <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+                <span className="rounded bg-zinc-800 px-2 py-0.5 text-[13px] text-zinc-300">
                   {snapshot.os.pretty_name}
                 </span>
               )}
               {snapshot?.os.codename && (
-                <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[13px] text-sky-300">
                   {snapshot.os.id}/{snapshot.os.codename}
                 </span>
               )}
               {snapshot?.os.arch && (
-                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[13px] text-zinc-300">
                   {snapshot.os.arch}
                 </span>
               )}
               {snapshot?.os.has_ubuntu_ports && (
-                <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300">
+                <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-xs text-violet-300">
                   ubuntu-ports
                 </span>
               )}
               {snapshot?.os.is_pve && (
-                <span className="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                <span className="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-300">
                   Proxmox VE
                 </span>
               )}
@@ -473,7 +473,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                 snapshot.active_mirrors.map((m) => (
                   <span
                     key={m}
-                    className="inline-flex items-center gap-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300"
+                    className="inline-flex items-center gap-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[13px] text-emerald-300"
                   >
                     <Globe className="h-3 w-3 text-emerald-400" />
                     {m}
@@ -588,14 +588,14 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold">{p.name}</span>
                         {p.supports_proxmox && snapshot.os.is_pve && (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-300">
                             含 PVE
                           </span>
                         )}
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-zinc-400">{p.host}</div>
+                      <div className="mt-1 truncate font-mono text-[13px] text-zinc-400">{p.host}</div>
                     </div>
-                    <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">{p.description}</p>
+                    <p className="mt-2 text-[13px] leading-relaxed text-zinc-500">{p.description}</p>
                   </button>
                 );
               })}
@@ -616,11 +616,11 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
               >
                 <div>
                   <span className="text-xs font-semibold">自定义镜像 / 内网源</span>
-                  <div className="mt-1 truncate font-mono text-[11px] text-zinc-400">
+                  <div className="mt-1 truncate font-mono text-[13px] text-zinc-400">
                     {customBaseUrl || "https://mirror.internal.lan"}
                   </div>
                 </div>
-                <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">
+                <p className="mt-2 text-[13px] leading-relaxed text-zinc-500">
                   指定内网 APT 缓存代理或私有镜像根路径
                 </p>
               </button>
@@ -784,26 +784,26 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                         <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2 text-xs">
                           <div className="flex items-center gap-2">
                             <span className="font-mono font-medium text-zinc-200">{ch.path}</span>
-                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-300">
                               {ch.action === "create" ? "新建" : "修改"}
                             </span>
                           </div>
-                          {ch.summary && <span className="text-[11px] text-zinc-400">{ch.summary}</span>}
+                          {ch.summary && <span className="text-[13px] text-zinc-400">{ch.summary}</span>}
                         </div>
                         <div className="grid grid-cols-1 divide-y divide-zinc-800 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                           <div className="p-2.5">
-                            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
                               变更前
                             </div>
-                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-zinc-400">
+                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed text-zinc-400">
                               {ch.before_content || "(空文件)"}
                             </pre>
                           </div>
                           <div className="p-2.5">
-                            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                            <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-emerald-400">
                               变更后
                             </div>
-                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-emerald-200">
+                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed text-emerald-200">
                               {ch.after_content}
                             </pre>
                           </div>
@@ -833,7 +833,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                     setNewFileContent(buildDefaultDropInTemplate("sources", snapshot.os.codename));
                     setNewFileOpen((prev) => !prev);
                   }}
-                  className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
+                  className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
                 >
                   <Plus className="h-3 w-3" />
                   新建源
@@ -878,13 +878,13 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                     value={newFileContent}
                     onChange={(e) => setNewFileContent(e.target.value)}
                     spellCheck={false}
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 p-2 font-mono text-[11px] text-zinc-100 focus:border-sky-500 focus:outline-none"
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 p-2 font-mono text-[13px] text-zinc-100 focus:border-sky-500 focus:outline-none"
                   />
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setNewFileOpen(false)}
-                      className="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                      className="rounded border border-zinc-700 px-2.5 py-1 text-[13px] text-zinc-300 hover:bg-zinc-800"
                     >
                       取消
                     </button>
@@ -892,7 +892,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                       type="button"
                       disabled={savingFile}
                       onClick={handleCreateDropIn}
-                      className="rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                      className="rounded bg-sky-600 px-2.5 py-1 text-[13px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
                     >
                       创建并保存
                     </button>
@@ -922,7 +922,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                         <div className="flex shrink-0 items-center gap-1">
                           <span
                             className={clsx(
-                              "rounded px-1.5 py-0.5 text-[10px]",
+                              "rounded px-1.5 py-0.5 text-xs",
                               f.format === "sources"
                                 ? "bg-violet-500/15 text-violet-300"
                                 : "bg-zinc-800 text-zinc-400"
@@ -930,12 +930,12 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                           >
                             {f.format === "sources" ? "DEB822" : "LIST"}
                           </span>
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] tabular-nums text-zinc-300">
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs tabular-nums text-zinc-300">
                             {enabledCount}/{entries.length}
                           </span>
                         </div>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[10px] text-zinc-500">{f.path}</div>
+                      <div className="mt-1 truncate font-mono text-xs text-zinc-500">{f.path}</div>
                     </button>
                   );
                 })}
@@ -954,12 +954,12 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                           {activeFile.path}
                         </span>
                         {!activeFile.exists && (
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-400">
                             尚未创建
                           </span>
                         )}
                         {dirty && (
-                          <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-300">
                             未保存修改
                           </span>
                         )}
@@ -1036,7 +1036,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                     ) : (
                       <div className="overflow-x-auto rounded-lg border border-zinc-800/90">
                         <table className="w-full text-left text-xs">
-                          <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[11px] text-zinc-400">
+                          <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
                             <tr>
                               <th className="px-3 py-2 font-medium">状态</th>
                               <th className="px-3 py-2 font-medium">类型</th>
@@ -1056,30 +1056,30 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                               >
                                 <td className="px-3 py-2 whitespace-nowrap">
                                   {entry.enabled ? (
-                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-xs text-emerald-300">
                                       启用
                                     </span>
                                   ) : (
-                                    <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                    <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-400">
                                       禁用
                                     </span>
                                   )}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-sky-300 whitespace-nowrap">
+                                <td className="px-3 py-2 font-mono text-[13px] text-sky-300 whitespace-nowrap">
                                   {(entry.types ?? []).join(" ")}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-zinc-200 break-all">
+                                <td className="px-3 py-2 font-mono text-[13px] text-zinc-200 break-all">
                                   {(entry.uris ?? []).join(", ")}
                                   {entry.signed_by && (
-                                    <div className="mt-0.5 text-[10px] text-zinc-500">
+                                    <div className="mt-0.5 text-xs text-zinc-500">
                                       signed-by: {entry.signed_by}
                                     </div>
                                   )}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
+                                <td className="px-3 py-2 font-mono text-[13px] text-zinc-300">
                                   {(entry.suites ?? []).join(" ")}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
+                                <td className="px-3 py-2 font-mono text-[13px] text-zinc-400">
                                   {entry.components?.join(" ") || "-"}
                                 </td>
                               </tr>
@@ -1171,7 +1171,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
               <Terminal className={clsx("h-4 w-4", cmdLog.ok ? "text-emerald-400" : "text-red-400")} />
               <span className={cmdLog.ok ? "text-emerald-300" : "text-red-300"}>{cmdLog.title}</span>
               {cmdLog.durationMs !== undefined && (
-                <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-xs text-zinc-400 tabular-nums">
                   {(cmdLog.durationMs / 1000).toFixed(1)}s
                 </span>
               )}
@@ -1183,7 +1183,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                   const ok = await copyTextToClipboard(cmdLog.text);
                   if (ok) toast.success("已复制命令输出");
                 }}
-                className="inline-flex items-center gap-1 rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                className="inline-flex items-center gap-1 rounded border border-zinc-800 px-2 py-1 text-[13px] text-zinc-400 hover:text-zinc-200"
               >
                 <Copy className="h-3 w-3" />
                 复制
@@ -1198,7 +1198,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
               </button>
             </div>
           </div>
-          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-800/80 bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-800/80 bg-black/50 p-3 font-mono text-[13px] leading-relaxed text-zinc-300">
             {cmdLog.text || "(无输出)"}
           </pre>
         </section>

@@ -64,7 +64,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
   return (
     <div className="space-y-3.5">
       {/* 8 维图例 */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-400">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
         {CPU_SLICE_KEYS.map((s) => (
           <span key={s.key} className="inline-flex items-center gap-1">
             <span className="h-2 w-2 rounded-sm" style={{ backgroundColor: s.color }} />
@@ -79,7 +79,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
       {/* 整机组件 8 维堆叠条 */}
       {aggregate && (
         <div>
-          <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+          <div className="mb-1 flex items-center justify-between text-[13px] text-zinc-400">
             <span className="inline-flex items-center gap-1.5">
               <Cpu className="h-3 w-3 text-sky-400" />
               <span>整机 CPU（{safePerCore.length} 核）</span>
@@ -115,7 +115,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
               type="button"
               onClick={() => setMode(m.id)}
               className={clsx(
-                "rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                "rounded-lg border px-2.5 py-1 text-[13px] font-medium transition-colors",
                 mode === m.id
                   ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
                   : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -125,7 +125,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
             </button>
           ))}
         </div>
-        <span className="text-[10px] tabular-nums text-zinc-500">
+        <span className="text-xs tabular-nums text-zinc-500">
           色阶 0 → {scaleMax}% · 悬停预览 · 点击锁定核心详情
         </span>
       </div>
@@ -159,10 +159,10 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
                 className="h-7 w-full rounded-sm"
                 style={{ backgroundColor: heatToColor(Math.min(1, pct / scaleMax)) }}
               />
-              <div className="mt-1 w-full text-center font-mono text-[10px] leading-tight text-zinc-300">
+              <div className="mt-1 w-full text-center font-mono text-xs leading-tight text-zinc-300">
                 {c.core_id.replace(/^cpu/, "")}
               </div>
-              <div className="text-[10px] tabular-nums text-zinc-400">{pct.toFixed(0)}%</div>
+              <div className="text-xs tabular-nums text-zinc-400">{pct.toFixed(0)}%</div>
               {anomalous && (
                 <AlertTriangle className="absolute -right-1 -top-1 h-3 w-3 text-amber-400 drop-shadow" />
               )}
@@ -183,7 +183,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
               {detailCore.core_id} 详情
               {!selectedCore && (
-                <span className="rounded border border-zinc-700 bg-zinc-900 px-1 py-0.2 text-[10px] font-normal text-zinc-400">
+                <span className="rounded border border-zinc-700 bg-zinc-900 px-1 py-0.2 text-xs font-normal text-zinc-400">
                   悬停预览 · 点击锁定
                 </span>
               )}
@@ -191,14 +191,14 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
                 <button
                   type="button"
                   onClick={() => setSelectedCoreId(null)}
-                  className="rounded border border-sky-500/40 bg-sky-500/10 px-1 py-0.2 text-[10px] font-normal text-sky-300 hover:bg-sky-500/20"
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-1 py-0.2 text-xs font-normal text-sky-300 hover:bg-sky-500/20"
                   title="取消锁定"
                 >
                   已锁定 · 点击解锁
                 </button>
               )}
             </span>
-            <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+            <span className="font-mono text-[13px] tabular-nums text-zinc-400">
               {formatCpuSlices(detailCore)}
             </span>
           </div>
@@ -208,7 +208,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
               {detailCore.anomalies!.map((a) => (
                 <span
                   key={a}
-                  className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-300"
+                  className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[13px] text-amber-300"
                 >
                   {CPU_ANOMALY_LABELS[a] ?? a}
                 </span>
@@ -216,7 +216,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
             </div>
           )}
 
-          <div className="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] sm:grid-cols-4">
+          <div className="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-1 text-[13px] sm:grid-cols-4">
             {CPU_SLICE_KEYS.map((s) => {
               const v = detailCore[s.key] as number;
               return (
@@ -236,7 +236,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
           {softirqByCore && softirqByCore[detailCore.core_id] ? (
             <SoftirqRateRow stat={softirqByCore[detailCore.core_id]} />
           ) : (
-            <div className="mt-2 text-[11px] text-zinc-500">
+            <div className="mt-2 text-[13px] text-zinc-500">
               该核 /proc/softirqs 速率未采集
             </div>
           )}
@@ -244,7 +244,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
       )}
 
       {safePerCore.length > 0 && (
-        <div className="text-right text-[10px] tabular-nums text-zinc-500">
+        <div className="text-right text-xs tabular-nums text-zinc-500">
           全部核心 SoftIRQ 合计 {formatSoftirqRate(totalSoftirqRate)}
         </div>
       )}
@@ -261,10 +261,10 @@ function SoftirqRateRow({ stat }: { stat: SoftirqCoreStat }) {
   ];
   return (
     <div className="mt-2.5 border-t border-zinc-800/70 pt-2">
-      <div className="mb-1 text-[11px] text-zinc-400">
+      <div className="mb-1 text-[13px] text-zinc-400">
         /proc/softirqs 速率（{formatSoftirqRate(stat.total_per_sec)} 总计）
       </div>
-      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[13px] sm:grid-cols-4">
         {items.map((it) => (
           <div key={it.label} className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">{it.label}</span>

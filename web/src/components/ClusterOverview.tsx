@@ -286,7 +286,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                       type="button"
                       onClick={() => toggleTagFilter(tag)}
                       className={clsx(
-                        "bp-btn rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                        "bp-btn rounded-full border px-2 py-0.5 text-[13px] transition-colors",
                         active
                           ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
                           : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -302,7 +302,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
               <button
                 type="button"
                 onClick={clearMetaFilters}
-                className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
+                className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700"
               >
                 <X className="h-3 w-3" />
                 <span>清筛选</span>
@@ -373,17 +373,17 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                         <span className="truncate text-sm font-semibold text-zinc-100">
                           {nodeMeta?.alias?.trim() ? `${nodeMeta.alias.trim()} (${node.host.hostname || node.id})` : node.host.hostname || node.id}
                         </span>
-                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs font-medium text-zinc-300">
                           {node.host.arch}
                         </span>
                         {node.host.virtualization?.platform === "pve" && (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-300">
                             PVE
                           </span>
                         )}
                         {nodeMeta?.group?.trim() && (
                           <span
-                            className="shrink-0 truncate rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                            className="shrink-0 truncate rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-xs font-medium text-sky-300"
                             title={`分组：${nodeMeta.group.trim()}`}
                           >
                             {nodeMeta.group.trim()}
@@ -400,7 +400,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                           {nodeTags.map((tag) => (
                             <span
                               key={tag}
-                              className="rounded-full border border-zinc-700/80 bg-zinc-800/70 px-1.5 py-px text-[10px] text-zinc-300"
+                              className="rounded-full border border-zinc-700/80 bg-zinc-800/70 px-1.5 py-px text-xs text-zinc-300"
                             >
                               {tag}
                             </span>
@@ -414,7 +414,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
                     <span
                       className={clsx(
-                        "shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums",
+                        "shrink-0 rounded-md border px-2 py-0.5 text-[13px] font-medium tabular-nums",
                         isOnline
                           ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                           : "border-red-500/30 bg-red-500/10 text-red-300"
@@ -432,7 +432,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                   {/* CPU + Memory bars */}
                   <div className="space-y-2 text-xs text-zinc-400">
                     <div>
-                      <div className="flex items-center justify-between text-[11px]">
+                      <div className="flex items-center justify-between text-[13px]">
                         <span className="truncate pr-2">
                           CPU ({node.host.cpu_cores}C · Load {load1.toFixed(2)})
                         </span>
@@ -452,7 +452,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                     </div>
 
                     <div>
-                      <div className="flex items-center justify-between text-[11px]">
+                      <div className="flex items-center justify-between text-[13px]">
                         <span>
                           内存 {formatBytes(memUsed)} / {formatBytes(memTotal)}
                         </span>
@@ -472,7 +472,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
                   {/* Storage partitions */}
                   <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-2.5">
-                    <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                    <div className="mb-1.5 flex items-center justify-between text-[13px] text-zinc-400">
                       <span className="flex items-center gap-1 font-medium text-zinc-300">
                         <HardDrive className="h-3 w-3 text-zinc-400" />
                         硬盘分区
@@ -488,7 +488,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                           const pPct = Math.min(100, Math.round((part.used_bytes / pTotal) * 100));
                           const pColor = pPct >= 90 ? "#ef4444" : pPct >= 75 ? "#f59e0b" : "#0ea5e9";
                           return (
-                            <div key={part.mount_point} className="text-[11px]">
+                            <div key={part.mount_point} className="text-[13px]">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="truncate font-mono text-zinc-300" title={`${part.device} (${part.fs_type || ""})`}>
                                   {part.mount_point}
@@ -511,7 +511,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                   </div>
 
                   {/* Network throughput (per-IP / per-NIC) */}
-                  <div className="rounded-lg border border-zinc-800/70 bg-zinc-950/40 p-2.5 text-[11px] tabular-nums">
+                  <div className="rounded-lg border border-zinc-800/70 bg-zinc-950/40 p-2.5 text-[13px] tabular-nums">
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex items-center gap-1 font-medium text-zinc-300">
                         <Network className="h-3 w-3 text-zinc-400" />
@@ -543,7 +543,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                             <div key={nic.name} className="flex items-center justify-between gap-2">
                               <span className="min-w-0 truncate text-zinc-300" title={nicTag}>
                                 <span>{ipLabel}</span>
-                                <span className="ml-1 text-[10px] text-zinc-500">({nicTag})</span>
+                                <span className="ml-1 text-xs text-zinc-500">({nicTag})</span>
                               </span>
                               <div className="flex shrink-0 items-center gap-2">
                                 <span className="text-emerald-400">↓ {formatThroughput(nic.rx_bps)}</span>
@@ -558,7 +558,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
 
                   {/* 24-slot segmented status pill bar */}
                   <div>
-                    <div className="mb-1 flex items-center justify-between text-[11px]">
+                    <div className="mb-1 flex items-center justify-between text-[13px]">
                       <span className="text-zinc-400">状态</span>
                       <span className="tabular-nums font-medium text-zinc-200">{uptimePct.toFixed(2)}%</span>
                     </div>
@@ -589,7 +589,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                   </div>
                 </div>
 
-                <div className="mt-3 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5 text-[11px] text-zinc-400">
+                <div className="mt-3 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5 text-[13px] text-zinc-400">
                   <span className="truncate text-zinc-500" title={node.host.cpu_model || undefined}>
                     {node.host.cpu_model || node.host.os_pretty || node.host.os}
                   </span>

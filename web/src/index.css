@@ -7,6 +7,9 @@
 }
 
 @layer base {
+  /* 字号阶梯：辅助文字最小档使用 text-xs（0.75rem，随根字号缩放，
+     桌面 13.5px / 移动端最低 12px），次级 13px，正文主档 14px。
+     禁止再引入 <12px 的 arbitrary 字号（图表 SVG 刻度除外）。 */
   html {
     font-size: 18px;
   }

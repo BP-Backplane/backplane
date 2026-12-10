@@ -201,7 +201,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
               )}
             >
               <span>{f.label}</span>
-              <span className="tabular-nums text-[11px] opacity-75">{kindCounts.get(f.id) ?? 0}</span>
+              <span className="tabular-nums text-[13px] opacity-75">{kindCounts.get(f.id) ?? 0}</span>
             </button>
           ))}
           <div className="relative ml-1">
@@ -218,7 +218,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
 
         <div className="flex items-center gap-2">
           {data && (
-            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] tabular-nums text-zinc-400">
+            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[13px] tabular-nums text-zinc-400">
               {formatCollectedAt(data.collected_at_unix)}
             </span>
           )}
@@ -254,7 +254,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
             <Settings2 className="h-3.5 w-3.5" />
             <span>目标与凭据</span>
             {targets.length > 0 && (
-              <span className="rounded bg-sky-500/20 px-1.5 text-[10px] tabular-nums text-sky-200">
+              <span className="rounded bg-sky-500/20 px-1.5 text-xs tabular-nums text-sky-200">
                 {targets.length}
               </span>
             )}
@@ -271,7 +271,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
 
       {/* 状态汇总条 */}
       {rows.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums text-zinc-400">
+        <div className="flex flex-wrap items-center gap-2 text-[13px] tabular-nums text-zinc-400">
           <span className="inline-flex items-center gap-1">
             <Globe className="h-3.5 w-3.5 text-sky-400" />
             共发现 {rows.length} 个 Web 服务实例
@@ -300,7 +300,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
               : "没有匹配当前过滤条件的实例"}
           </p>
           {rows.length === 0 && (
-            <p className="mt-1 text-[11px] text-zinc-600">
+            <p className="mt-1 text-[13px] text-zinc-600">
               可通过右上角「目标与凭据」手动添加监控目标并启用深度探测
             </p>
           )}
@@ -368,19 +368,19 @@ function WebSvcInstanceCard({
       {/* 卡片头：名称 + 类型 + 状态 + 来源徽标 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+          <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-xs font-medium text-violet-300">
             {WEBSVC_KIND_LABELS[row.kind]}
           </span>
           <span className="truncate text-sm font-medium text-zinc-100" title={row.name}>
             {row.name}
           </span>
-          <span className={clsx("rounded border px-1.5 py-0.5 text-[11px] font-medium", statusBadge.cls)}>
+          <span className={clsx("rounded border px-1.5 py-0.5 text-[13px] font-medium", statusBadge.cls)}>
             {statusBadge.label}
           </span>
           {metric && (
             <span
               className={clsx(
-                "rounded border px-1.5 py-0.5 text-[10px] font-medium",
+                "rounded border px-1.5 py-0.5 text-xs font-medium",
                 webSvcStatusSourceBadge(metric.status_source).cls
               )}
               title="指标采集来源"
@@ -389,13 +389,13 @@ function WebSvcInstanceCard({
             </span>
           )}
           {!metric && (
-            <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
+            <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-xs text-sky-300">
               仅发现
             </span>
           )}
         </div>
         {metric?.collected_at_unix ? (
-          <span className="shrink-0 text-[11px] tabular-nums text-zinc-500">
+          <span className="shrink-0 text-[13px] tabular-nums text-zinc-500">
             {formatCollectedAt(metric.collected_at_unix)}
           </span>
         ) : null}
@@ -403,7 +403,7 @@ function WebSvcInstanceCard({
 
       {/* 发现详情行：unit / pids / 端口 / 配置文件 */}
       {row.discovery && (
-        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] tabular-nums text-zinc-400">
+        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[13px] tabular-nums text-zinc-400">
           {row.discovery.unit_name && (
             <span className="font-mono text-zinc-300">{row.discovery.unit_name}</span>
           )}
@@ -422,7 +422,7 @@ function WebSvcInstanceCard({
 
       {/* 不可用原因友好引导条 */}
       {unavailableHint && (
-        <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-300">
+        <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[13px] leading-relaxed text-amber-300">
           <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{unavailableHint}</span>
         </div>
@@ -434,7 +434,7 @@ function WebSvcInstanceCard({
           <div className="grid grid-cols-3 gap-2">
             {coreWebSvcMetrics(metric).map((m) => (
               <div key={m.key} className="rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2.5 py-2">
-                <div className="truncate text-[10px] text-zinc-500" title={m.label}>
+                <div className="truncate text-xs text-zinc-500" title={m.label}>
                   {m.label}
                 </div>
                 <div
@@ -460,7 +460,7 @@ function WebSvcInstanceCard({
               </div>
             ))}
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-zinc-800/70 pt-2 text-[11px] tabular-nums text-zinc-400">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-zinc-800/70 pt-2 text-[13px] tabular-nums text-zinc-400">
             {commonWebSvcMetrics(metric).map((m) => (
               <span key={m.key} title={m.label}>
                 <span className="text-zinc-500">{m.label}</span> <span className="text-zinc-300">{m.value}</span>
@@ -469,7 +469,7 @@ function WebSvcInstanceCard({
           </div>
         </div>
       ) : (
-        <div className="mt-3 rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 px-3 py-2.5 text-[11px] leading-relaxed text-zinc-500">
+        <div className="mt-3 rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 px-3 py-2.5 text-[13px] leading-relaxed text-zinc-500">
           已自动发现进程与监听端口，但尚无运行指标。配置状态端点 / socket 路径（MySQL 等可填只读账号）
           后即可获得连接数、请求速率等深度指标。
         </div>
@@ -478,10 +478,10 @@ function WebSvcInstanceCard({
       {/* 原始探测输出（可折叠展示前 6 行） */}
       {metric?.raw_details && Object.keys(metric.raw_details).length > 0 && (
         <details className="mt-2 group">
-          <summary className="cursor-pointer select-none text-[11px] text-zinc-500 hover:text-zinc-300">
+          <summary className="cursor-pointer select-none text-[13px] text-zinc-500 hover:text-zinc-300">
             原始探测输出
           </summary>
-          <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-400">
+          <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[13px] leading-relaxed text-zinc-400">
             {Object.entries(metric.raw_details)
               .slice(0, 6)
               .map(([k, v]) => `${k}: ${v}`)
@@ -549,7 +549,7 @@ function TargetsModal({
         <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">Web 服务目标与凭据</h3>
-            <p className="mt-0.5 text-[11px] text-zinc-400">
+            <p className="mt-0.5 text-[13px] text-zinc-400">
               密码仅写不回显（留空不覆盖已存密码），建议使用只读账号 / 状态页访问白名单
             </p>
           </div>
@@ -573,20 +573,20 @@ function TargetsModal({
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                      <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-xs font-medium text-violet-300">
                         {WEBSVC_KIND_LABELS[t.kind]}
                       </span>
                       <span className="truncate font-mono text-xs font-medium text-zinc-100">{t.name}</span>
                       {t.enabled ? (
-                        <span className="rounded bg-emerald-500/15 px-1.5 text-[10px] text-emerald-300">已启用</span>
+                        <span className="rounded bg-emerald-500/15 px-1.5 text-xs text-emerald-300">已启用</span>
                       ) : (
-                        <span className="rounded bg-zinc-800 px-1.5 text-[10px] text-zinc-400">已停用</span>
+                        <span className="rounded bg-zinc-800 px-1.5 text-xs text-zinc-400">已停用</span>
                       )}
                       {t.has_password && (
-                        <span className="rounded bg-sky-500/10 px-1.5 text-[10px] text-sky-300">密码已存</span>
+                        <span className="rounded bg-sky-500/10 px-1.5 text-xs text-sky-300">密码已存</span>
                       )}
                     </div>
-                    <div className="mt-0.5 flex flex-wrap gap-x-3 text-[11px] tabular-nums text-zinc-400">
+                    <div className="mt-0.5 flex flex-wrap gap-x-3 text-[13px] tabular-nums text-zinc-400">
                       {t.status_url && <span className="font-mono">{t.status_url}</span>}
                       {t.socket_path && <span className="font-mono">socket {t.socket_path}</span>}
                       {t.host && (
@@ -597,7 +597,7 @@ function TargetsModal({
                       )}
                       {t.username && <span>账号 {t.username}</span>}
                       {t.api_key && (
-                        <span className="rounded bg-sky-500/10 px-1.5 text-[10px] text-sky-300">API Key 已配置</span>
+                        <span className="rounded bg-sky-500/10 px-1.5 text-xs text-sky-300">API Key 已配置</span>
                       )}
                     </div>
                   </div>
@@ -605,7 +605,7 @@ function TargetsModal({
                     <button
                       type="button"
                       onClick={() => setForm(webSvcTargetViewToForm(t))}
-                      className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
+                      className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[13px] text-zinc-300 hover:border-zinc-700"
                     >
                       编辑
                     </button>
@@ -622,7 +622,7 @@ function TargetsModal({
               ))}
             </div>
           ) : (
-            <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 py-6 text-center text-[11px] text-zinc-500">
+            <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 py-6 text-center text-[13px] text-zinc-500">
               尚未配置自定义目标。自动发现的实例默认只做进程/端口探测，
               添加目标后可启用状态页 / socket / 数据库账号深度监控。
             </div>

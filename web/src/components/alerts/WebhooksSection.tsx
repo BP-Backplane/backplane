@@ -88,7 +88,7 @@ export function WebhooksSection({
             >
               <span
                 className={clsx(
-                  "shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold",
+                  "shrink-0 rounded border px-1.5 py-0.5 text-xs font-semibold",
                   wh.kind === "generic"
                     ? "border-zinc-700 bg-zinc-800/60 text-zinc-300"
                     : "border-sky-500/35 bg-sky-500/10 text-sky-300"
@@ -97,11 +97,11 @@ export function WebhooksSection({
                 {webhookKindLabel(wh.kind)}
               </span>
               <span className="text-xs font-semibold text-zinc-100">{wh.name}</span>
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500" title={wh.email || wh.url}>
+              <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-zinc-500" title={wh.email || wh.url}>
                 {wh.email || wh.url}
               </span>
 
-              <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
+              <div className="flex shrink-0 items-center gap-1.5 text-xs">
                 <span
                   className={clsx(
                     "rounded border px-1.5 py-0.5",
@@ -135,7 +135,7 @@ export function WebhooksSection({
                   disabled={testPendingId === wh.id}
                   onClick={() => onTest(wh)}
                   title="发送测试消息"
-                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 disabled:opacity-50"
+                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700 disabled:opacity-50"
                 >
                   {testPendingId === wh.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
                   <span>测试</span>
@@ -144,7 +144,7 @@ export function WebhooksSection({
                   type="button"
                   onClick={() => onEdit(wh)}
                   title="编辑"
-                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
+                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700"
                 >
                   <Pencil className="h-3 w-3" />
                 </button>
@@ -153,7 +153,7 @@ export function WebhooksSection({
                   disabled={deletingId === wh.id}
                   onClick={() => onDelete(wh)}
                   title="删除"
-                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                  className="bp-btn inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[13px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                 >
                   {deletingId === wh.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
                 </button>

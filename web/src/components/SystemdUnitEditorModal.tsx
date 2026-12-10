@@ -300,7 +300,7 @@ export function SystemdUnitEditorModal({
               {unitInfo && (
                 <span
                   className={clsx(
-                    "rounded border px-1.5 py-0.5 text-[11px]",
+                    "rounded border px-1.5 py-0.5 text-[13px]",
                     unitInfo.mode === "dropin"
                       ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
                       : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
@@ -310,13 +310,13 @@ export function SystemdUnitEditorModal({
                 </span>
               )}
               {dirty && (
-                <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-300">
                   未保存修改
                 </span>
               )}
             </div>
             {unitInfo && (
-              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-zinc-400">
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[13px] text-zinc-400">
                 <span>目标路径：{unitInfo.target_path}</span>
                 {unitInfo.base_path && (
                   <button
@@ -354,10 +354,10 @@ export function SystemdUnitEditorModal({
               {/* Base reference preview when toggled in drop-in mode */}
               {showBaseRef && unitInfo?.base_content && (
                 <div className="max-h-44 overflow-auto border-b border-zinc-800 bg-zinc-950/90 p-3">
-                  <div className="mb-1 text-[11px] font-medium text-amber-300">
+                  <div className="mb-1 text-[13px] font-medium text-amber-300">
                     系统原文件只读参考（{unitInfo.base_path}）
                   </div>
-                  <pre className="font-mono text-[11px] leading-5 text-zinc-400 whitespace-pre">
+                  <pre className="font-mono text-[13px] leading-5 text-zinc-400 whitespace-pre">
                     {unitInfo.base_content}
                   </pre>
                 </div>
@@ -368,12 +368,12 @@ export function SystemdUnitEditorModal({
                 <div>
                   <div className="mb-2 flex items-center justify-between text-xs font-semibold text-zinc-200">
                     <span>已配置参数可视化编辑（与右侧实时同步）</span>
-                    <span className="font-normal text-[11px] text-zinc-500">
+                    <span className="font-normal text-[13px] text-zinc-500">
                       {parsedEntries.length} 项
                     </span>
                   </div>
                   {parsedEntries.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 py-5 text-center text-[11px] text-zinc-500">
+                    <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 py-5 text-center text-[13px] text-zinc-500">
                       当前文件暂无指令，点击下方常用 Tag 快速加入
                     </div>
                   ) : (
@@ -397,14 +397,14 @@ export function SystemdUnitEditorModal({
                                 className="flex min-w-0 items-center gap-1.5 text-left"
                                 title={`定位到第 ${entry.line} 行`}
                               >
-                                <span className="rounded bg-violet-500/15 px-1 text-[10px] text-violet-300">
+                                <span className="rounded bg-violet-500/15 px-1 text-xs text-violet-300">
                                   {entry.section || "?"}
                                 </span>
-                                <span className="truncate font-mono text-[11px] font-medium text-cyan-300">
+                                <span className="truncate font-mono text-[13px] font-medium text-cyan-300">
                                   {entry.key}
                                 </span>
                                 {spec && (
-                                  <span className="truncate text-[10px] text-zinc-500">
+                                  <span className="truncate text-xs text-zinc-500">
                                     {spec.label}
                                   </span>
                                 )}
@@ -455,7 +455,7 @@ export function SystemdUnitEditorModal({
                                       setServerDiags(null);
                                     }}
                                     className={clsx(
-                                      "rounded px-2.5 py-0.5 font-mono text-[11px]",
+                                      "rounded px-2.5 py-0.5 font-mono text-[13px]",
                                       entry.value.toLowerCase() === b
                                         ? "bg-emerald-500/20 text-emerald-300"
                                         : "text-zinc-400 hover:text-zinc-200"
@@ -504,7 +504,7 @@ export function SystemdUnitEditorModal({
                                             setServerDiags(null);
                                           }
                                         }}
-                                        className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                                        className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-xs text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
                                       >
                                         {spec.kind === "tokens" ? `+ ${opt}` : opt}
                                       </button>
@@ -533,7 +533,7 @@ export function SystemdUnitEditorModal({
                         value={tagSearch}
                         onChange={(e) => setTagSearch(e.target.value)}
                         placeholder="过滤指令..."
-                        className="w-32 rounded border border-zinc-800 bg-zinc-950 py-0.5 pl-6 pr-2 text-[11px] text-zinc-200 focus:border-blue-500 focus:outline-none"
+                        className="w-32 rounded border border-zinc-800 bg-zinc-950 py-0.5 pl-6 pr-2 text-[13px] text-zinc-200 focus:border-blue-500 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -546,7 +546,7 @@ export function SystemdUnitEditorModal({
                           type="button"
                           onClick={() => setTagSection(sec)}
                           className={clsx(
-                            "rounded border px-2 py-0.5 font-mono text-[11px]",
+                            "rounded border px-2 py-0.5 font-mono text-[13px]",
                             tagSection === sec
                               ? "border-violet-500/50 bg-violet-500/20 text-violet-200"
                               : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -568,7 +568,7 @@ export function SystemdUnitEditorModal({
                           onClick={() => handleInsertTag(spec)}
                           title={`${spec.section}.${spec.key}=${spec.defaultVal}`}
                           className={clsx(
-                            "bp-btn inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors",
+                            "bp-btn inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[13px] transition-colors",
                             exists && !spec.multi
                               ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
                               : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-sky-500/50 hover:text-sky-200"
@@ -576,7 +576,7 @@ export function SystemdUnitEditorModal({
                         >
                           <Plus className="h-3 w-3 shrink-0" />
                           <span className="font-mono">{spec.key}</span>
-                          <span className="text-[10px] text-zinc-500">{spec.label}</span>
+                          <span className="text-xs text-zinc-500">{spec.label}</span>
                         </button>
                       );
                     })}
@@ -650,7 +650,7 @@ export function SystemdUnitEditorModal({
 
               {/* Diagnostics panel */}
               <div className="max-h-36 overflow-y-auto border-t border-zinc-800 bg-zinc-900/80 px-3.5 py-2">
-                <div className="mb-1 flex items-center justify-between text-[11px]">
+                <div className="mb-1 flex items-center justify-between text-[13px]">
                   <span className="font-medium text-zinc-300">
                     实时语法与配置检错（{allDiags.length === 0 ? "无问题" : `${errorCount} 错误 / ${allDiags.length - errorCount} 警告`}）
                   </span>
@@ -658,7 +658,7 @@ export function SystemdUnitEditorModal({
                     type="button"
                     disabled={verifying}
                     onClick={() => void runServerVerify()}
-                    className="bp-btn inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-40"
+                    className="bp-btn inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[13px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-40"
                   >
                     <ShieldCheck className="h-3 w-3" />
                     <span>{verifying ? "校验中..." : "实机校验 (systemd-analyze)"}</span>
@@ -666,7 +666,7 @@ export function SystemdUnitEditorModal({
                 </div>
 
                 {allDiags.length === 0 ? (
-                  <div className="flex items-center gap-1.5 text-[11px] text-emerald-400">
+                  <div className="flex items-center gap-1.5 text-[13px] text-emerald-400">
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     <span>静态规则校验通过{serverDiags !== null ? " · systemd-analyze 实机校验通过" : ""}</span>
                   </div>
@@ -678,7 +678,7 @@ export function SystemdUnitEditorModal({
                         type="button"
                         onClick={() => d.line && jumpToLine(d.line)}
                         className={clsx(
-                          "flex w-full items-start gap-1.5 rounded px-1.5 py-0.5 text-left text-[11px] hover:bg-zinc-800/70",
+                          "flex w-full items-start gap-1.5 rounded px-1.5 py-0.5 text-left text-[13px] hover:bg-zinc-800/70",
                           d.severity === "error" ? "text-red-300" : "text-amber-300"
                         )}
                       >
@@ -703,7 +703,7 @@ export function SystemdUnitEditorModal({
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-900/95 px-4 py-2.5 text-xs">
-          <div className="text-[11px] text-zinc-500">
+          <div className="text-[13px] text-zinc-500">
             保存时自动备份 `.bak`，执行远程 `systemd-analyze verify` 与 `systemctl daemon-reload`
           </div>
           <div className="flex flex-wrap items-center gap-2">

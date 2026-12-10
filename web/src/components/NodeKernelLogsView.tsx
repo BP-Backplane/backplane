@@ -221,7 +221,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
             <AlertTriangle className="h-4 w-4" />
             <span>硬件 / GPU 内核异常告警 ({kernelAlerts.length})</span>
           </div>
-          <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11px] text-amber-200/90">
+          <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[13px] text-amber-200/90">
             {kernelAlerts.map((line, i) => (
               <div key={i} className="border-b border-amber-500/15 py-0.5 last:border-b-0">
                 {line}
@@ -244,12 +244,12 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
             {platformOriginLabel(defaultSourceFamily)}
           </span>
           {mixedSource && (
-            <span className="rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 text-[11px] text-blue-300">
+            <span className="rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 text-[13px] text-blue-300">
               存储日志含多来源混合条目，行内以来源徽标区分
             </span>
           )}
           {!mixedSource && defaultSourceFamily === "linux" && (
-            <span className="text-[11px] text-zinc-500">
+            <span className="text-[13px] text-zinc-500">
               日志来源：dmesg 或 journalctl -k（取决于 Agent 可用性）
             </span>
           )}
@@ -271,7 +271,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
                 )}
               >
                 <span>{f.label}</span>
-                <span className="tabular-nums text-[11px] opacity-75">{counts[f.id]}</span>
+                <span className="tabular-nums text-[13px] opacity-75">{counts[f.id]}</span>
               </button>
             ))}
           </div>
@@ -363,7 +363,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
             ) : (
               <div className="space-y-1">
                 {filtered.length > renderedEntries.length && (
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-zinc-400">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-[13px] text-zinc-400">
                     <span>
                       已持久化存储完整日志（当前匹配 {filtered.length} 条，展示最新 {renderedEntries.length} 条）
                     </span>
@@ -394,7 +394,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
                     >
                       <span
                         className={clsx(
-                          "mt-0.5 w-14 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] font-semibold uppercase",
+                          "mt-0.5 w-14 shrink-0 rounded border px-1 py-0.2 text-center text-xs font-semibold uppercase",
                           levelBadgeTone(entry.level)
                         )}
                         title={`原始级别: ${entry.level || "(缺省)"}`}
@@ -403,14 +403,14 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
                       </span>
                       {srcBadge && (
                         <span
-                          className="mt-0.5 hidden shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1 py-0.2 text-[10px] text-zinc-500 lg:inline-block"
+                          className="mt-0.5 hidden shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1 py-0.2 text-xs text-zinc-500 lg:inline-block"
                           title="日志来源"
                         >
                           {srcBadge}
                         </span>
                       )}
                       {entry.time && (
-                        <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
+                        <span className="shrink-0 text-[13px] text-zinc-500 tabular-nums">
                           {entry.time}
                         </span>
                       )}

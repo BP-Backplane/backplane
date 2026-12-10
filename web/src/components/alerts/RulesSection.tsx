@@ -96,16 +96,16 @@ export function RulesSection({
               <span className="text-xs font-semibold text-zinc-100">{rule.name}</span>
               <span
                 className={clsx(
-                  "rounded border px-1.5 py-0.5 text-[10px] font-semibold",
+                  "rounded border px-1.5 py-0.5 text-xs font-semibold",
                   severityTone(rule.severity)
                 )}
               >
                 {severityLabel(rule.severity)}
               </span>
-              <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
+              <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-400">
                 {alertTypeLabel(rule.type)}
               </span>
-              <span className="font-mono text-[11px] text-zinc-500">
+              <span className="font-mono text-[13px] text-zinc-500">
                 {ruleParamsSummary(rule)}
               </span>
 
@@ -113,7 +113,7 @@ export function RulesSection({
                 type="button"
                 disabled={!onEdit}
                 onClick={() => onEdit?.(rule)}
-                className="bp-btn ml-auto inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
+                className="bp-btn ml-auto inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700"
               >
                 <Pencil className="h-3 w-3" />
                 <span>编辑参数</span>
@@ -218,7 +218,7 @@ export function RuleEditModal({
               />
             </div>
           </div>
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[13px] text-zinc-500">
             阈值须为 ≥0 数值；持续/冷却须为非负整数秒。
           </p>
         </div>

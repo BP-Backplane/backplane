@@ -608,7 +608,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
               <h2 className="text-sm font-semibold text-zinc-100">软件源管理</h2>
               {snapshot?.manager && (
                 <span
-                  className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-200"
+                  className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[13px] font-semibold text-sky-200"
                   title={snapshot.manager_label || managerBadge}
                 >
                   {managerBadge}
@@ -616,7 +616,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
               )}
               {availableManagers.length > 1 && (
                 <div
-                  className="inline-flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]"
+                  className="inline-flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[13px]"
                   role="group"
                   aria-label="切换包管理器"
                 >
@@ -642,27 +642,27 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                 </div>
               )}
               {snapshot?.os.pretty_name && (
-                <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+                <span className="rounded bg-zinc-800 px-2 py-0.5 text-[13px] text-zinc-300">
                   {snapshot.os.pretty_name}
                 </span>
               )}
               {osReleaseTag && (
-                <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[13px] text-sky-300">
                   {osReleaseTag}
                 </span>
               )}
               {snapshot?.os.arch && (
-                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[13px] text-zinc-300">
                   {snapshot.os.arch}
                 </span>
               )}
               {snapshot?.os.has_ubuntu_ports && (
-                <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300">
+                <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-xs text-violet-300">
                   ubuntu-ports
                 </span>
               )}
               {snapshot?.os.is_pve && (
-                <span className="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                <span className="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-300">
                   Proxmox VE
                 </span>
               )}
@@ -673,7 +673,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                 snapshot.active_mirrors.map((m) => (
                   <span
                     key={m}
-                    className="inline-flex items-center gap-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300"
+                    className="inline-flex items-center gap-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[13px] text-emerald-300"
                   >
                     <Globe className="h-3 w-3 text-emerald-400" />
                     {m}
@@ -797,20 +797,20 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                         <span className="text-xs font-semibold">{p.name}</span>
                         <div className="flex items-center gap-1">
                           {p.supports_proxmox && snapshot.os.is_pve && (
-                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-300">
                               含 PVE
                             </span>
                           )}
                           {!p.supports_tls && caps?.supports_protocol && (
-                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-400">
                               仅 HTTP
                             </span>
                           )}
                         </div>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-zinc-400">{p.host}</div>
+                      <div className="mt-1 truncate font-mono text-[13px] text-zinc-400">{p.host}</div>
                     </div>
-                    <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">{p.description}</p>
+                    <p className="mt-2 text-[13px] leading-relaxed text-zinc-500">{p.description}</p>
                   </button>
                 );
               })}
@@ -831,11 +831,11 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
               >
                 <div>
                   <span className="text-xs font-semibold">自定义镜像 / 内网源</span>
-                  <div className="mt-1 truncate font-mono text-[11px] text-zinc-400">
+                  <div className="mt-1 truncate font-mono text-[13px] text-zinc-400">
                     {customBaseUrl || "https://mirror.internal.lan"}
                   </div>
                 </div>
-                <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">
+                <p className="mt-2 text-[13px] leading-relaxed text-zinc-500">
                   指定内网软件源缓存代理或私有镜像根路径
                 </p>
               </button>
@@ -1008,26 +1008,26 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                         <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2 text-xs">
                           <div className="flex items-center gap-2">
                             <span className="font-mono font-medium text-zinc-200">{ch.path}</span>
-                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-300">
                               {ch.action === "create" ? "新建" : "修改"}
                             </span>
                           </div>
-                          {ch.summary && <span className="text-[11px] text-zinc-400">{ch.summary}</span>}
+                          {ch.summary && <span className="text-[13px] text-zinc-400">{ch.summary}</span>}
                         </div>
                         <div className="grid grid-cols-1 divide-y divide-zinc-800 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                           <div className="p-2.5">
-                            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
                               变更前
                             </div>
-                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-zinc-400">
+                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed text-zinc-400">
                               {ch.before_content || "(空文件)"}
                             </pre>
                           </div>
                           <div className="p-2.5">
-                            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                            <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-emerald-400">
                               变更后
                             </div>
-                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-emerald-200">
+                            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed text-emerald-200">
                               {ch.after_content}
                             </pre>
                           </div>
@@ -1064,7 +1064,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                       );
                       setNewFileOpen((prev) => !prev);
                     }}
-                    className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
+                    className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
                   >
                     <Plus className="h-3 w-3" />
                     新建源
@@ -1120,13 +1120,13 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                     value={newFileContent}
                     onChange={(e) => setNewFileContent(e.target.value)}
                     spellCheck={false}
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 p-2 font-mono text-[11px] text-zinc-100 focus:border-sky-500 focus:outline-none"
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 p-2 font-mono text-[13px] text-zinc-100 focus:border-sky-500 focus:outline-none"
                   />
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setNewFileOpen(false)}
-                      className="rounded border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                      className="rounded border border-zinc-700 px-2.5 py-1 text-[13px] text-zinc-300 hover:bg-zinc-800"
                     >
                       取消
                     </button>
@@ -1134,7 +1134,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                       type="button"
                       disabled={savingFile}
                       onClick={handleCreateDropIn}
-                      className="rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                      className="rounded bg-sky-600 px-2.5 py-1 text-[13px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
                     >
                       创建并保存
                     </button>
@@ -1163,15 +1163,15 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-mono text-xs font-medium">{f.name}</span>
                         <div className="flex shrink-0 items-center gap-1">
-                          <span className={clsx("rounded px-1.5 py-0.5 text-[10px]", fmtBadge.className)}>
+                          <span className={clsx("rounded px-1.5 py-0.5 text-xs", fmtBadge.className)}>
                             {fmtBadge.label}
                           </span>
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] tabular-nums text-zinc-300">
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs tabular-nums text-zinc-300">
                             {enabledCount}/{entries.length}
                           </span>
                         </div>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[10px] text-zinc-500">{f.path}</div>
+                      <div className="mt-1 truncate font-mono text-xs text-zinc-500">{f.path}</div>
                     </button>
                   );
                 })}
@@ -1190,12 +1190,12 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                           {activeFile.path}
                         </span>
                         {!activeFile.exists && (
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-400">
                             尚未创建
                           </span>
                         )}
                         {dirty && (
-                          <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-300">
                             未保存修改
                           </span>
                         )}
@@ -1272,7 +1272,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                     ) : (
                       <div className="overflow-x-auto rounded-lg border border-zinc-800/90">
                         <table className="w-full text-left text-xs">
-                          <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[11px] text-zinc-400">
+                          <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
                             <tr>
                               <th className="px-3 py-2 font-medium">状态</th>
                               {hasSectionOrName && (
@@ -1295,11 +1295,11 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                               >
                                 <td className="whitespace-nowrap px-3 py-2">
                                   {entry.enabled ? (
-                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-xs text-emerald-300">
                                       启用
                                     </span>
                                   ) : (
-                                    <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                    <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-400">
                                       禁用
                                     </span>
                                   )}
@@ -1307,38 +1307,38 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                                 {hasSectionOrName && (
                                   <td className="px-3 py-2">
                                     {entry.section && (
-                                      <div className="font-mono text-[11px] font-medium text-zinc-200">
+                                      <div className="font-mono text-[13px] font-medium text-zinc-200">
                                         [{entry.section}]
                                       </div>
                                     )}
                                     {entry.name && (
-                                      <div className="mt-0.5 text-[10px] text-zinc-400">{entry.name}</div>
+                                      <div className="mt-0.5 text-xs text-zinc-400">{entry.name}</div>
                                     )}
                                     {!entry.section && !entry.name && (
                                       <span className="text-zinc-500">-</span>
                                     )}
                                   </td>
                                 )}
-                                <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-sky-300">
+                                <td className="whitespace-nowrap px-3 py-2 font-mono text-[13px] text-sky-300">
                                   {entry.types?.length ? entry.types.join(" ") : entry.format || "-"}
                                 </td>
-                                <td className="break-all px-3 py-2 font-mono text-[11px] text-zinc-200">
+                                <td className="break-all px-3 py-2 font-mono text-[13px] text-zinc-200">
                                   {entry.uris?.length ? entry.uris.join(", ") : "-"}
                                   {entry.signed_by && (
-                                    <div className="mt-0.5 text-[10px] text-zinc-500">
+                                    <div className="mt-0.5 text-xs text-zinc-500">
                                       key: {entry.signed_by}
                                     </div>
                                   )}
                                   {entry.options && (
-                                    <div className="mt-0.5 text-[10px] text-zinc-500">
+                                    <div className="mt-0.5 text-xs text-zinc-500">
                                       options: {entry.options}
                                     </div>
                                   )}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
+                                <td className="px-3 py-2 font-mono text-[13px] text-zinc-300">
                                   {entry.suites?.length ? entry.suites.join(" ") : "-"}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
+                                <td className="px-3 py-2 font-mono text-[13px] text-zinc-400">
                                   {entry.components?.length ? entry.components.join(" ") : "-"}
                                 </td>
                               </tr>
@@ -1440,7 +1440,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
               <Terminal className={clsx("h-4 w-4", cmdLog.ok ? "text-emerald-400" : "text-red-400")} />
               <span className={cmdLog.ok ? "text-emerald-300" : "text-red-300"}>{cmdLog.title}</span>
               {cmdLog.durationMs !== undefined && (
-                <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-zinc-400">
+                <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-xs tabular-nums text-zinc-400">
                   {(cmdLog.durationMs / 1000).toFixed(1)}s
                 </span>
               )}
@@ -1452,7 +1452,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                   const ok = await copyTextToClipboard(cmdLog.text);
                   if (ok) toast.success("已复制命令输出");
                 }}
-                className="inline-flex items-center gap-1 rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                className="inline-flex items-center gap-1 rounded border border-zinc-800 px-2 py-1 text-[13px] text-zinc-400 hover:text-zinc-200"
               >
                 <Copy className="h-3 w-3" />
                 复制
@@ -1467,7 +1467,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
               </button>
             </div>
           </div>
-          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-800/80 bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-800/80 bg-black/50 p-3 font-mono text-[13px] leading-relaxed text-zinc-300">
             {cmdLog.text || "(无输出)"}
           </pre>
         </section>
