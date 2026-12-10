@@ -15,7 +15,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 type identityEntry struct {

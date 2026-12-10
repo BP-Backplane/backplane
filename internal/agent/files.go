@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 const maxTextEditReadBytes = 2 * 1024 * 1024 // 2 MiB inline editor limit

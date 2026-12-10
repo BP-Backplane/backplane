@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // TestCommandRegistryCoverage verifies the refactor kept every action from the

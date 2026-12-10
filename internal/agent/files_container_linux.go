@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func resolveContainerFSPath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (string, string, error) {

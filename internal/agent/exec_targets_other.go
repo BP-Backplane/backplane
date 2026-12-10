@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func collectContainerExecTargets(ctx context.Context) []protocol.ExecTarget {

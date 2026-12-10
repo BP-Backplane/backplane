@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // Windows kernel/system-log collection (T-KLOG): backed by Get-WinEvent over the

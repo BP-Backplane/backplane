@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // DefaultBlueprintRepoURL is the upstream Git repository hosting server/device 3D blueprints.

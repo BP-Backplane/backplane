@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // TestStorePersistFailureRollback 红线：persist() 失败必须回滚内存，

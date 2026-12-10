@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // macOS kernel-log collection (T-KLOG): there is no dmesg syscall surface, so

@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func (c *Client) handleTerminalStream(ctx interface{ Done() <-chan struct{} }, stream io.ReadWriteCloser, initial *protocol.Frame) {

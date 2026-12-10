@@ -10,7 +10,7 @@ import (
 	"os/exec"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // 截断上限常量见 firewall_parse.go（同包共享）。

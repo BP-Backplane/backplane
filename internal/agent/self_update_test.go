@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func TestAgentSelfUpdateRequiresValidSHA256(t *testing.T) {

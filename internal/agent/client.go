@@ -19,9 +19,9 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
-	"github.com/BP-Backplane/backplane/internal/hostinfo"
-	"github.com/BP-Backplane/backplane/internal/topology"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/internal/hostinfo"
+	"git.itouc.cn/Backplane/backplane/internal/topology"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // Config configures the Backplane agent client runtime.
