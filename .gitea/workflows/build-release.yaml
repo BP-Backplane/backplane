@@ -72,10 +72,55 @@ jobs:
             go test -count=1 ./...
           fi
 
+  lint:
+    name: Lint (golangci-lint + shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # 需要完整历史 + origin/main 以便计算与 main 的 merge-base（只 lint 新增/改动代码）
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          go-download-base-url: ${{ env.GO_DOWNLOAD_BASE_URL }}
+
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
+      - name: Run golangci-lint
+        run: |
+          set -euo pipefail
+          GCL="$(go env GOPATH)/bin/golangci-lint"
+          # 存量代码尚未全部满足默认 linter 集合，先只 gate 相对 main 新增/改动的代码；
+          # 后续逐步清理存量后可切回全量 lint。
+          BASE="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+          if [ -n "${BASE}" ]; then
+            "${GCL}" run --new-from-rev="${BASE}" ./...
+          else
+            "${GCL}" run ./...
+          fi
+
+      - name: Run shellcheck on backplane.sh
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -y && sudo apt-get install -y shellcheck || true
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            # 与本地一致，gate warning/error 级别（存量 info/style 暂不阻断）
+            shellcheck -S warning backplane.sh
+          else
+            echo "shellcheck 不可用（镜像源/网络问题），跳过 shell lint"
+          fi
+
   build-and-release:
     name: Build & release binaries
     runs-on: ubuntu-latest
-    needs: [frontend, go-test]
+    needs: [frontend, go-test, lint]
     if: github.event_name != 'pull_request'
     steps:
       - name: Checkout repository
