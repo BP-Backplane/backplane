@@ -1,21 +1,46 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Menu, Settings } from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Activity, Loader2, Menu, Settings } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import { BackplaneMark } from "./components/BackplaneLogo";
-import { AlertsCenterView } from "./components/AlertsCenterView";
-import { AuditLogView } from "./components/AuditLogView";
-import { BmcManagerView } from "./components/BmcManagerView";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { ConsoleAccountMenu, ConsoleGate, useConsoleRole } from "./components/ConsoleAuth";
-import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
-import { SettingsView } from "./components/SettingsView";
-import { VersionBaselineView } from "./components/VersionBaselineView";
-import { WebOverviewView } from "./components/WebOverviewView";
 import type { AlertEvent, MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
+
+// 路由级视图按需加载，拆分主包；仅在进入对应视图时才拉取代码
+const LazyNodeWorkspace = lazy(() =>
+  import("./components/NodeWorkspace").then((m) => ({ default: m.NodeWorkspace }))
+);
+const LazyBmcManagerView = lazy(() =>
+  import("./components/BmcManagerView").then((m) => ({ default: m.BmcManagerView }))
+);
+const LazyAlertsCenterView = lazy(() =>
+  import("./components/AlertsCenterView").then((m) => ({ default: m.AlertsCenterView }))
+);
+const LazyAuditLogView = lazy(() =>
+  import("./components/AuditLogView").then((m) => ({ default: m.AuditLogView }))
+);
+const LazyClusterTopologyView = lazy(() =>
+  import("./components/ClusterTopologyView").then((m) => ({ default: m.ClusterTopologyView }))
+);
+const LazyWebOverviewView = lazy(() =>
+  import("./components/WebOverviewView").then((m) => ({ default: m.WebOverviewView }))
+);
+const LazyVersionBaselineView = lazy(() =>
+  import("./components/VersionBaselineView").then((m) => ({ default: m.VersionBaselineView }))
+);
+const LazySettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+
+const ViewSuspenseFallback = (
+  <div className="flex h-[420px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-900/60 text-xs text-zinc-400">
+    <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
+    正在加载视图...
+  </div>
+);
 
 const SIDEBAR_STORAGE_KEY = "backplane.sidebar.collapsed";
 
@@ -482,36 +507,56 @@ function ConsoleApp() {
                 backLabel="返回集群概览"
               >
                 {selectedNode && selectedTopo ? (
-                  <NodeWorkspace
-                    node={selectedNode}
-                    topo={selectedTopo}
-                    onBack={() => selectNode(null)}
-                    onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
-                      setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
-                    }
-                  />
+                  <Suspense fallback={ViewSuspenseFallback}>
+                    <LazyNodeWorkspace
+                      node={selectedNode}
+                      topo={selectedTopo}
+                      onBack={() => selectNode(null)}
+                      onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
+                        setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
+                      }
+                    />
+                  </Suspense>
                 ) : routeView === "bmc" ? (
-                  <BmcManagerView />
+                  <Suspense fallback={ViewSuspenseFallback}>
+                    <LazyBmcManagerView />
+                  </Suspense>
                 ) : routeView === "alerts" ? (
-                  <AlertsCenterView
-                    refreshSignal={alertRefreshSignal}
-                    onFiringCountChange={setFiringAlertCount}
-                  />
+                  <Suspense fallback={ViewSuspenseFallback}>
+                    <LazyAlertsCenterView
+                      refreshSignal={alertRefreshSignal}
+                      onFiringCountChange={setFiringAlertCount}
+                    />
+                  </Suspense>
                 ) : routeView === "audit" ? (
-                  role === "admin" ? <AuditLogView nodes={nodes} /> : <p className="text-sm text-zinc-400">操作审计仅管理员可访问。</p>
+                  role === "admin" ? (
+                    <Suspense fallback={ViewSuspenseFallback}>
+                      <LazyAuditLogView nodes={nodes} />
+                    </Suspense>
+                  ) : (
+                    <p className="text-sm text-zinc-400">操作审计仅管理员可访问。</p>
+                  )
                 ) : routeView === "topology" ? (
-                  <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
+                  <Suspense fallback={ViewSuspenseFallback}>
+                    <LazyClusterTopologyView onSelectNode={(id) => selectNode(id)} />
+                  </Suspense>
                 ) : routeView === "web_overview" ? (
-                  <WebOverviewView onOpenNodeWebServices={(id) => selectNode(id, "webservices")} />
+                  <Suspense fallback={ViewSuspenseFallback}>
+                    <LazyWebOverviewView onOpenNodeWebServices={(id) => selectNode(id, "webservices")} />
+                  </Suspense>
                 ) : routeView === "versions" ? (
-                  <VersionBaselineView />
+                  <Suspense fallback={ViewSuspenseFallback}>
+                    <LazyVersionBaselineView />
+                  </Suspense>
                 ) : routeView === "settings" ? (
                   role === "admin" ? (
-                    <SettingsView
-                      nodes={nodes}
-                      onNodeMetaSaved={handleNodeMetaSaved}
-                      onNodeDeleted={handleNodeDeleted}
-                    />
+                    <Suspense fallback={ViewSuspenseFallback}>
+                      <LazySettingsView
+                        nodes={nodes}
+                        onNodeMetaSaved={handleNodeMetaSaved}
+                        onNodeDeleted={handleNodeDeleted}
+                      />
+                    </Suspense>
                   ) : (
                     <p className="text-sm text-zinc-400">系统设置仅管理员可访问。</p>
                   )
