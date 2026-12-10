@@ -7,6 +7,7 @@ import {
   Clock,
   Database,
   Download,
+  HardDrive,
   Loader2,
   Power,
   Radio,
@@ -20,6 +21,7 @@ import {
 import { toast } from "sonner";
 import type {
   BroadcastNodeOutcome,
+  NodeRecord,
   ProbeIntervalsConfig,
   RetentionConfig,
   SQLConnectionTestResult,
@@ -29,8 +31,9 @@ import type {
   UpdateCheckResult,
 } from "../types/backplane";
 import { formatBytes, formatUptime } from "../utils/thermal";
+import { NodeManagementSection } from "./settings/NodeManagementSection";
 
-type SettingsSection = "intervals" | "updates" | "database" | "system";
+type SettingsSection = "intervals" | "nodes" | "updates" | "database" | "system";
 
 const DEFAULT_INTERVALS: ProbeIntervalsConfig = {
   heartbeat_interval_sec: 5,
@@ -59,7 +62,13 @@ const BTN_PRIMARY =
 const INPUT_CLASS =
   "w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-zinc-600 disabled:opacity-50";
 
-export function SettingsView() {
+interface SettingsViewProps {
+  nodes?: NodeRecord[];
+  onNodeMetaSaved?: (updated: NodeRecord) => void;
+  onNodeDeleted?: (nodeId: string, customToast?: string) => void;
+}
+
+export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("intervals");
   const [loading, setLoading] = useState(true);
   const [settingsView, setSettingsView] = useState<SystemSettingsView | null>(null);
@@ -407,6 +416,7 @@ export function SettingsView() {
 
   const navTabs: Array<{ id: SettingsSection; label: string; icon: typeof Clock }> = [
     { id: "intervals", label: "探测与采集间隔", icon: Clock },
+    { id: "nodes", label: "节点管理", icon: HardDrive },
     { id: "updates", label: "检查更新与升级", icon: ArrowUpCircle },
     { id: "database", label: "数据库连接", icon: Database },
     { id: "system", label: "Master 状态与重启", icon: Server },
@@ -503,6 +513,15 @@ export function SettingsView() {
           </span>
         </div>
       </div>
+
+      {/* SECTION 0: NODE MANAGEMENT */}
+      {section === "nodes" && (
+        <NodeManagementSection
+          nodes={nodes}
+          onNodeMetaSaved={onNodeMetaSaved}
+          onNodeDeleted={onNodeDeleted}
+        />
+      )}
 
       {/* SECTION 1: PROBE & POLLING INTERVALS */}
       {section === "intervals" && (

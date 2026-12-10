@@ -89,7 +89,7 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	_, pattern := s.mux.Handler(r)
 	switch pattern {
-	case "POST /api/v1/enroll", "GET /api/v1/agent/connect", "GET /api/v1/health":
+	case "POST /api/v1/enroll", "GET /api/v1/agent/connect", "POST /api/v1/agent/deregister", "GET /api/v1/health":
 		s.mux.ServeHTTP(w, r)
 		return
 	}

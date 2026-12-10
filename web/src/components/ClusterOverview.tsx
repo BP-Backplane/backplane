@@ -6,19 +6,16 @@ import {
   Cpu,
   HardDrive,
   Network,
-  Pencil,
   Server,
   Sparkles,
   StickyNote,
   Tags,
-  Trash2,
   X,
 } from "lucide-react";
 import type { ClusterSummary, NodeRecord } from "../types/backplane";
 import { computeNodeHeatScore, formatBytes, formatThroughput, formatUptime, heatToColor } from "../utils/thermal";
 import { CustomSelect } from "./CustomSelect";
 import { useConsoleRole } from "./ConsoleAuth";
-import { NodeDeleteConfirmModal, NodeMetaEditModal } from "./overview/NodeModals";
 import { ResourceGauge } from "./overview/ResourceGauge";
 import { InventoryTable } from "./overview/InventoryTable";
 import { GroupInspectionModal } from "./overview/GroupInspectionModal";
@@ -28,21 +25,14 @@ const UNGROUPED = "__ungrouped__";
 interface ClusterOverviewProps {
   nodes: NodeRecord[];
   onSelectNode: (nodeId: string) => void;
-  /** 节点 meta 保存成功后回调（App 乐观更新本地列表 + 延迟重拉） */
-  onNodeMetaSaved?: (updated: NodeRecord) => void;
-  /** 节点删除成功后回调（App 从列表移除 + 重置 selectedNodeId） */
-  onNodeDeleted?: (nodeId: string) => void;
 }
 
-export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDeleted }: ClusterOverviewProps) {
+export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
   const role = useConsoleRole();
   const [summary, setSummary] = useState<ClusterSummary | null>(null);
   // == 分组 / 标签筛选状态（与现有状态筛选、搜索关键词 AND 协同）==
   const [groupFilter, setGroupFilter] = useState<string>(""); // "" 全部；__ungrouped__ 未分组；其余为具体分组名
   const [tagFilters, setTagFilters] = useState<Set<string>>(() => new Set());
-  // == 节点 meta 编辑 / 删除确认弹窗目标 ==
-  const [metaEditNode, setMetaEditNode] = useState<NodeRecord | null>(null);
-  const [deleteConfirmNode, setDeleteConfirmNode] = useState<NodeRecord | null>(null);
   const [inspectionOpen, setInspectionOpen] = useState(false);
 
   const fetchSummary = useCallback(async () => {
@@ -603,40 +593,12 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
                   <span className="truncate text-zinc-500" title={node.host.cpu_model || undefined}>
                     {node.host.cpu_model || node.host.os_pretty || node.host.os}
                   </span>
-                  <span className="flex shrink-0 items-center gap-2">
-                    {role !== "viewer" && <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setMetaEditNode(node);
-                      }}
-                      title="编辑分组 / 标签 / 备注"
-                      className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                    >
-                      <Pencil className="h-3 w-3" />
-                      <span>编辑</span>
-                    </button>}
-                    {role === "admin" && !isOnline && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteConfirmNode(node);
-                        }}
-                        title="删除离线节点"
-                        className="bp-btn inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        <span>删除</span>
-                      </button>
-                    )}
-                    <span className="flex items-center gap-1 tabular-nums text-zinc-500 group-hover:text-zinc-300">
-                      <span
-                        className="inline-block h-1.5 w-1.5 rounded-full"
-                        style={{ backgroundColor: heatColor }}
-                      />
-                      运行 {formatUptime(node.last_heartbeat?.uptime_sec ?? node.host.uptime_sec)}
-                    </span>
+                  <span className="flex shrink-0 items-center gap-1 tabular-nums text-zinc-500 group-hover:text-zinc-300">
+                    <span
+                      className="inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: heatColor }}
+                    />
+                    运行 {formatUptime(node.last_heartbeat?.uptime_sec ?? node.host.uptime_sec)}
                   </span>
                 </div>
               </div>
@@ -646,31 +608,6 @@ export function ClusterOverview({ nodes, onSelectNode, onNodeMetaSaved, onNodeDe
       </div>
 
       {inspectionOpen && <GroupInspectionModal groups={allGroups} initialGroup={groupFilter} onClose={() => setInspectionOpen(false)} />}
-
-      {/* 节点 meta 编辑弹窗 */}
-      {metaEditNode && (
-        <NodeMetaEditModal
-          node={metaEditNode}
-          knownGroups={allGroups}
-          onClose={() => setMetaEditNode(null)}
-          onSaved={(updated) => {
-            onNodeMetaSaved?.(updated);
-            setMetaEditNode(null);
-          }}
-        />
-      )}
-
-      {/* 离线节点删除二次确认弹窗 */}
-      {deleteConfirmNode && (
-        <NodeDeleteConfirmModal
-          node={deleteConfirmNode}
-          onClose={() => setDeleteConfirmNode(null)}
-          onDeleted={(id) => {
-            onNodeDeleted?.(id);
-            setDeleteConfirmNode(null);
-          }}
-        />
-      )}
     </div>
   );
 }

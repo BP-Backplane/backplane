@@ -86,6 +86,26 @@ func (h *Hub) HasSession(nodeID string) bool {
 	return s != nil && !s.IsClosed()
 }
 
+// CloseSession actively closes any open Yamux session for nodeID and marks the node offline.
+func (h *Hub) CloseSession(nodeID string) bool {
+	h.mu.Lock()
+	session, ok := h.sessions[nodeID]
+	if ok {
+		delete(h.sessions, nodeID)
+	}
+	h.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if session != nil {
+		_ = session.Close()
+	}
+	_ = h.store.SetNodeStatus(nodeID, graph.StatusOffline)
+	h.events.Publish("node_offline", nodeID, nil)
+	h.logger.Printf("agent session closed: node_id=%s", nodeID)
+	return true
+}
+
 // ActiveCount returns the number of currently live (non-closed) Yamux agent sessions.
 func (h *Hub) ActiveCount() int {
 	h.mu.RLock()

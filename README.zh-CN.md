@@ -111,7 +111,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/bp-agent-linux-a
 sudo bash backplane.sh
 ```
 
-脚本提供双语引导（`CN`/`EN`，回车默认 `CN`），覆盖：端口与挂载 IP 配置、自定义安装/数据路径、源码构建或拉取 Release、顺便在本机安装 `bp-agent`、易装增强包（`smartmontools` / `ipmitool` / `lldpd`）检测安装与硬件驱动类工具（`*-smi`）手动提醒、上游三种更新模式（`git pull main` / 最新构建 `latest` / 正式发布 `v*` Release），以及带节点残留校验的一键卸载（未删除全部 `bp-agent` 前禁止选中卸载 Master）。
+脚本提供双语引导（`CN`/`EN`，回车默认 `CN`），覆盖：端口与挂载 IP 配置、自定义安装/数据路径、源码构建或拉取 Release、顺便在本机安装 `bp-agent`、可选硬件增强包（`smartmontools` / `ipmitool` / `lldpd`）检测安装与仅在检测到加速卡时提示驱动工具、上游三种更新模式（`git pull main` / 最新构建 `latest` / 正式发布 `v*` Release），以及带节点残留校验的一键卸载（未删除全部 `bp-agent` 前禁止选中卸载 Master）。
 
 #### 手动部署步骤
 

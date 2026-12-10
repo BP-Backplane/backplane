@@ -205,7 +205,7 @@ export function NodeMetaEditModal({
   );
 }
 
-// 离线节点删除二次确认弹窗（防误触，明确显示节点名）
+// 节点删除二次确认弹窗（支持在线节点自动远程卸载 bp-agent 程序/服务，可选是否保留数据；兼容离线节点移除）
 export function NodeDeleteConfirmModal({
   node,
   onClose,
@@ -213,30 +213,56 @@ export function NodeDeleteConfirmModal({
 }: {
   node: NodeRecord;
   onClose: () => void;
-  onDeleted: (nodeId: string) => void;
+  onDeleted: (nodeId: string, customToast?: string) => void;
 }) {
+  const isOnline = node.status === "online";
   const [deleting, setDeleting] = useState(false);
+  const [keepData, setKeepData] = useState(true);
   const [confirmText, setConfirmText] = useState("");
+  const [uninstallFailedMsg, setUninstallFailedMsg] = useState<string | null>(null);
   const nodeLabel = node.meta?.alias?.trim() || node.host.hostname || node.id;
   // 需手动输入节点名确认，防止误点删除
   const canConfirm = confirmText.trim() === nodeLabel && !deleting;
 
-  const submit = async () => {
+  const submit = async (force = false) => {
     if (!canConfirm) return;
     setDeleting(true);
+    if (!force) {
+      setUninstallFailedMsg(null);
+    }
     try {
-      const resp = await fetch(`/api/v1/nodes/${node.id}`, { method: "DELETE" });
-      const json = await resp.json().catch(() => ({}));
-      if (resp.status === 409) {
-        // 后端契约：节点仍在线时返回 409 Conflict
-        toast.error("节点已上线，无法删除");
-        return;
+      const params = new URLSearchParams({
+        uninstall_agent: "1",
+        keep_data: keepData ? "1" : "0",
+      });
+      if (force) {
+        params.set("force", "1");
       }
+      const resp = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}?${params.toString()}`, {
+        method: "DELETE",
+      });
+      const json = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        uninstall_failed?: boolean;
+        agent_uninstalled?: boolean;
+      };
       if (!resp.ok) {
+        if (json.uninstall_failed) {
+          setUninstallFailedMsg(json.error || "远端 bp-agent 自动卸载失败");
+          return;
+        }
         toast.error(json.error || `删除失败 (HTTP ${resp.status})`);
         return;
       }
-      onDeleted(node.id);
+      let msg = `节点 ${nodeLabel} 已删除`;
+      if (json.agent_uninstalled) {
+        msg = keepData
+          ? `已卸载 ${nodeLabel} 上的 bp-agent 服务与程序（数据目录已保留）并注销节点`
+          : `已彻底卸载 ${nodeLabel} 上的 bp-agent 服务、程序及数据并注销节点`;
+      } else if (force) {
+        msg = `已强制从 Master 移除节点 ${nodeLabel} 的注册记录`;
+      }
+      onDeleted(node.id, msg);
     } catch (err) {
       toast.error(`删除异常: ${String(err)}`);
     } finally {
@@ -247,14 +273,67 @@ export function NodeDeleteConfirmModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl">
-        <div className="flex items-center gap-2 text-sm font-semibold text-rose-300">
-          <Trash2 className="h-4 w-4" />
-          <span>删除离线节点</span>
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold text-rose-300">
+            <Trash2 className="h-4 w-4" />
+            <span>{isOnline ? "删除主机并卸载 bp-agent" : "删除离线节点"}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={deleting}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
+
         <p className="mt-2 text-xs leading-relaxed text-zinc-300">
-          确定删除节点 <span className="font-semibold text-zinc-100">{nodeLabel}</span> ？
-          该操作不可恢复，节点历史数据与告警记录将一并移除。仅离线节点允许删除；若节点已重新上线将被拒绝。
+          确定删除主机 <span className="font-semibold text-zinc-100">{nodeLabel}</span> ？
+          {isOnline
+            ? "删除时将自动停止并移除该主机上的 bp-agent 服务与可执行程序，并从 Master 中删除其注册记录与监控历史。"
+            : "该节点当前处于离线状态，无法远程卸载 bp-agent；删除操作将直接清除 Master 中保存的节点注册与历史记录。"}
         </p>
+
+        {isOnline && (
+          <div className="mt-3 space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+            <div className="text-[11px] font-medium text-zinc-400">目标主机数据目录清理选项</div>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2 text-xs hover:border-zinc-700">
+              <input
+                type="radio"
+                name="keep-data-option"
+                checked={keepData}
+                onChange={() => setKeepData(true)}
+                className="mt-0.5 accent-sky-500"
+              />
+              <div>
+                <div className="font-medium text-zinc-200">仅删除服务和程序（保留数据目录）</div>
+                <div className="text-[11px] text-zinc-500">移除 bp-agent 服务、二进制与节点凭证，保留数据目录</div>
+              </div>
+            </label>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2 text-xs hover:border-zinc-700">
+              <input
+                type="radio"
+                name="keep-data-option"
+                checked={!keepData}
+                onChange={() => setKeepData(false)}
+                className="mt-0.5 accent-rose-500"
+              />
+              <div>
+                <div className="font-medium text-zinc-200">彻底删除服务、程序与数据</div>
+                <div className="text-[11px] text-zinc-500">同时清空目标主机上的 bp-agent 状态数据目录（不可恢复）</div>
+              </div>
+            </label>
+          </div>
+        )}
+
+        {uninstallFailedMsg && (
+          <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+            <div className="font-medium">远端自动卸载失败</div>
+            <p className="mt-1 text-[11px] text-rose-300/90">{uninstallFailedMsg}</p>
+          </div>
+        )}
+
         <div className="mt-3">
           <label className="mb-1 block text-xs text-zinc-400">
             请输入节点名 <span className="font-mono text-zinc-200">{nodeLabel}</span> 确认
@@ -268,18 +347,34 @@ export function NodeDeleteConfirmModal({
             className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-rose-500/50"
           />
         </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800">
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={deleting}
+            className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+          >
             取消
           </button>
+          {uninstallFailedMsg && (
+            <button
+              type="button"
+              disabled={!canConfirm}
+              onClick={() => void submit(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+            >
+              {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              仅强制删除 Master 记录
+            </button>
+          )}
           <button
             type="button"
             disabled={!canConfirm}
-            onClick={() => void submit()}
+            onClick={() => void submit(false)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40"
           >
             {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            删除节点
+            {isOnline ? "卸载并删除" : "删除节点"}
           </button>
         </div>
       </div>

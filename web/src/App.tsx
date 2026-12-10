@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Menu } from "lucide-react";
+import { Activity, Menu, Settings } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import { BackplaneMark } from "./components/BackplaneLogo";
 import { AlertsCenterView } from "./components/AlertsCenterView";
@@ -200,7 +200,7 @@ function ConsoleApp() {
   }, []);
 
   // 节点删除成功后：从本地列表移除；若选中节点已删则回到概览
-  const handleNodeDeleted = useCallback((deletedId: string) => {
+  const handleNodeDeleted = useCallback((deletedId: string, customToast?: string) => {
     setNodes((prev) => {
       const next = prev.filter((n) => n.id !== deletedId);
       nodesRef.current = next;
@@ -209,7 +209,7 @@ function ConsoleApp() {
     if (selectedNodeIdRef.current === deletedId) {
       setSelectedNodeId(null);
     }
-    toast.success("节点已删除");
+    toast.success(customToast || "节点已删除");
   }, []);
 
   const fetchNodeTopo = useCallback(async (id: string) => {
@@ -378,8 +378,7 @@ function ConsoleApp() {
 
       <Sidebar
         activeView={routeView}
-        nodes={nodes}
-        selectedNodeId={selectedNodeId}
+        hasSelectedNode={Boolean(selectedNodeId)}
         collapsed={sidebarCollapsed}
         mobileOpen={mobileMenuOpen}
         onlineCount={onlineCount}
@@ -387,7 +386,6 @@ function ConsoleApp() {
         firingAlertCount={firingAlertCount}
         onToggleCollapse={toggleSidebar}
         onNavigate={navigateView}
-        onSelectNode={(id) => selectNode(id)}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
@@ -435,8 +433,24 @@ function ConsoleApp() {
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-3 text-xs text-zinc-400 sm:text-sm">
+              <div className="flex shrink-0 items-center gap-2.5 text-xs text-zinc-400 sm:text-sm">
                 {role === "admin" && <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />}
+                {role === "admin" && (
+                  <button
+                    type="button"
+                    onClick={() => navigateView("settings")}
+                    aria-label="系统设置"
+                    aria-current={!selectedNodeId && routeView === "settings" ? "page" : undefined}
+                    className={
+                      !selectedNodeId && routeView === "settings"
+                        ? "bp-btn inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200"
+                        : "bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+                    }
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">系统设置</span>
+                  </button>
+                )}
                 <ConsoleAccountMenu />
                 <div className="flex items-center gap-2">
                   <span
@@ -492,13 +506,19 @@ function ConsoleApp() {
                 ) : routeView === "versions" ? (
                   <VersionBaselineView />
                 ) : routeView === "settings" ? (
-                  role === "admin" ? <SettingsView /> : <p className="text-sm text-zinc-400">系统设置仅管理员可访问。</p>
+                  role === "admin" ? (
+                    <SettingsView
+                      nodes={nodes}
+                      onNodeMetaSaved={handleNodeMetaSaved}
+                      onNodeDeleted={handleNodeDeleted}
+                    />
+                  ) : (
+                    <p className="text-sm text-zinc-400">系统设置仅管理员可访问。</p>
+                  )
                 ) : (
                   <ClusterOverview
                     nodes={nodes}
                     onSelectNode={(id) => selectNode(id)}
-                    onNodeMetaSaved={handleNodeMetaSaved}
-                    onNodeDeleted={handleNodeDeleted}
                   />
                 )}
               </ErrorBoundary>

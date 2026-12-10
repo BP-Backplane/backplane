@@ -665,6 +665,159 @@ func TestAlertStoreClosedDegradation(t *testing.T) {
 	}
 }
 
+// TestAgentDeregisterWithNodeSecretAndConsoleAuth verifies that POST /api/v1/agent/deregister
+// bypasses console cookie auth cleanly when authenticated with valid node credentials, rejects
+// invalid/missing secrets, and removes online or offline nodes cleanly from Master.
+func TestAgentDeregisterWithNodeSecretAndConsoleAuth(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatalf("NewConsoleAuth: %v", err)
+	}
+	hub := NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := NewServerWithExecutor(Config{ConsoleAuth: auth}, store, hub, nil, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if err := store.SaveNode(&NodeRecord{
+		ID:     "n-self",
+		Secret: "sec-self",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "self-host"},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	if _, err := srv.wsTargets.upsert("n-self", protocol.WebSvcTargetConfig{
+		ID: "wst-self", Kind: protocol.WebSvcKindNginx, Name: "nginx", Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed webservices target: %v", err)
+	}
+
+	dereg := func(id, secret string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/agent/deregister", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if id != "" {
+			req.Header.Set(protocol.HeaderNodeID, id)
+		}
+		if secret != "" {
+			req.Header.Set(protocol.HeaderNodeSecret, secret)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	resp, raw := dereg("n-self", "")
+	alertRequireStatus(t, resp, raw, http.StatusUnauthorized)
+
+	resp, raw = dereg("n-self", "wrong-secret")
+	alertRequireStatus(t, resp, raw, http.StatusUnauthorized)
+
+	resp, raw = dereg("n-self", "sec-self")
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+
+	if _, ok := store.GetNode("n-self"); ok {
+		t.Fatal("expected node n-self to be removed from store after deregister")
+	}
+	if store.VerifyNodeSecret("n-self", "sec-self") {
+		t.Fatal("expected VerifyNodeSecret to return false after deregister")
+	}
+	if got := srv.wsTargets.listByNode("n-self"); len(got) != 0 {
+		t.Fatalf("expected webservices targets purged after deregister, got %+v", got)
+	}
+}
+
+type uninstallCapFakeExec struct {
+	hasSession bool
+	lastAction string
+	lastParams map[string]any
+	ok         bool
+	errMsg     string
+}
+
+func (f *uninstallCapFakeExec) HasSession(string) bool { return f.hasSession }
+func (f *uninstallCapFakeExec) ActiveCount() int       { return 1 }
+func (f *uninstallCapFakeExec) ExecuteCommand(_ context.Context, _ string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	f.lastAction = req.Action
+	f.lastParams = req.Params
+	return &protocol.CommandResponse{OK: f.ok, Error: f.errMsg}, nil
+}
+
+func TestDeleteOnlineNodeWithUninstallAgentAndForceFallback(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub := NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	execFake := &uninstallCapFakeExec{hasSession: true, ok: true}
+	srv := NewServerWithExecutor(Config{}, store, hub, execFake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if err := store.SaveNode(&NodeRecord{
+		ID:     "n-online-1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "online-host-1"},
+	}); err != nil {
+		t.Fatalf("SaveNode 1: %v", err)
+	}
+	if err := store.SaveNode(&NodeRecord{
+		ID:     "n-online-2",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "online-host-2"},
+	}); err != nil {
+		t.Fatalf("SaveNode 2: %v", err)
+	}
+
+	// Uninstall with keep_data=false should dispatch agent_self_uninstall and delete node on success.
+	resp, raw := alertDoJSON(t, ts, http.MethodDelete, "/api/v1/nodes/n-online-1?uninstall_agent=1&keep_data=0", nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	if execFake.lastAction != protocol.ActionAgentSelfUninstall {
+		t.Fatalf("expected action %q, got %q", protocol.ActionAgentSelfUninstall, execFake.lastAction)
+	}
+	if keepVal, ok := execFake.lastParams["keep_data"].(bool); !ok || keepVal {
+		t.Fatalf("expected keep_data=false in params, got %+v", execFake.lastParams)
+	}
+	if _, ok := store.GetNode("n-online-1"); ok {
+		t.Fatal("expected n-online-1 removed after uninstall delete")
+	}
+
+	// If remote uninstall fails without force=1, return 502 with uninstall_failed=true and retain node.
+	execFake.ok = false
+	execFake.errMsg = "permission denied"
+	resp, raw = alertDoJSON(t, ts, http.MethodDelete, "/api/v1/nodes/n-online-2?uninstall_agent=1&keep_data=1", nil)
+	alertRequireStatus(t, resp, raw, http.StatusBadGateway)
+	if !strings.Contains(string(raw), `"uninstall_failed":true`) {
+		t.Fatalf("expected uninstall_failed=true, got %s", string(raw))
+	}
+	if _, ok := store.GetNode("n-online-2"); !ok {
+		t.Fatal("expected n-online-2 retained when uninstall fails without force=1")
+	}
+
+	// With force=1, Master removes registration even if uninstall fails.
+	resp, raw = alertDoJSON(t, ts, http.MethodDelete, "/api/v1/nodes/n-online-2?uninstall_agent=1&keep_data=1&force=1", nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	if _, ok := store.GetNode("n-online-2"); ok {
+		t.Fatal("expected n-online-2 removed with force=1")
+	}
+}
+
 // nodeRecOf 取节点当前记录副本（供 evalNode 参数）。
 func nodeRecOf(t *testing.T, store Store, id string) *NodeRecord {
 	t.Helper()

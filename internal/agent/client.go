@@ -34,6 +34,8 @@ type Config struct {
 	Logger            *log.Logger
 }
 
+var errAgentAuthRejected = errors.New("agent authentication rejected by master")
+
 // Client manages node enrollment, WebSocket/Yamux tunnel lifecycle, and periodic reporting.
 type Client struct {
 	cfg           Config
@@ -145,6 +147,18 @@ func (c *Client) Run(ctx context.Context) error {
 		if backoff > maxBackoff {
 			backoff = maxBackoff
 		}
+		if errors.Is(err, errAgentAuthRejected) && c.cfg.EnrollToken != "" {
+			c.logger.Printf("stored credentials rejected by master (401); clearing and re-enrolling")
+			if clearErr := c.store.Clear(); clearErr != nil {
+				c.logger.Printf("clear rejected credentials failed: %v", clearErr)
+			}
+			if newCreds, enrollErr := c.ensureEnrolled(runCtx); enrollErr != nil {
+				c.logger.Printf("re-enroll failed: %v", enrollErr)
+			} else {
+				creds = newCreds
+				backoff = time.Second
+			}
+		}
 	}
 }
 
@@ -192,6 +206,16 @@ func (c *Client) ensureEnrolled(ctx context.Context) (*Credentials, error) {
 	creds, err := c.store.Load()
 	if err != nil {
 		return nil, err
+	}
+	if creds != nil {
+		storedMaster := strings.TrimRight(strings.TrimSpace(creds.MasterURL), "/")
+		if storedMaster != "" && !strings.EqualFold(storedMaster, c.cfg.MasterURL) && c.cfg.EnrollToken != "" {
+			c.logger.Printf("stored credentials belong to master %s (current: %s); clearing stale credentials to re-enroll", storedMaster, c.cfg.MasterURL)
+			if clearErr := c.store.Clear(); clearErr != nil {
+				return nil, fmt.Errorf("clear stale credentials: %w", clearErr)
+			}
+			creds = nil
+		}
 	}
 	if creds != nil {
 		c.logger.Printf("loaded existing credentials for node_id=%s", creds.NodeID)
@@ -263,6 +287,9 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials, hbInte
 		if resp != nil {
 			if resp.Body != nil {
 				_ = resp.Body.Close()
+			}
+			if resp.StatusCode == http.StatusUnauthorized {
+				return fmt.Errorf("%w: websocket dial failed (status %d): %v", errAgentAuthRejected, resp.StatusCode, err)
 			}
 			return fmt.Errorf("websocket dial failed (status %d): %w", resp.StatusCode, err)
 		}

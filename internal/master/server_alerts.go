@@ -12,14 +12,17 @@ package master
 //   - 写 Webhook 前 URL 先经 webhookTargetAllowed 预校验（SSRF 拦截，生产默认拒绝回环/私网）。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // registerAlertsRoutes 注册告警中心全部 HTTP 路由（由 registerRoutes 统一调用）。
@@ -520,6 +523,17 @@ func sanitizeNodeMetaTags(tags []string) []string {
 //   - 删除成功后级联清理该节点的全部内存态（wsTargets/告警事件/评估状态/性能缓存/
 //     appliance 缓存/BMC 错误状态；PerHostAuth 凭据保留——共享 BMC IP 语义见体内注释），
 //     各锁独立获取，绝不交叉嵌套持锁。
+func parseQueryBoolFlag(raw string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
+}
+
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rec, ok := s.store.GetNode(id)
@@ -527,11 +541,112 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
 		return
 	}
-	bmcIP := strings.TrimSpace(rec.Host.BMC.IP)
-	if rec.Status == graph.StatusOnline || (s.executor != nil && s.executor.HasSession(id)) {
+	q := r.URL.Query()
+	uninstallAgent := parseQueryBoolFlag(q.Get("uninstall_agent"), false)
+	keepData := parseQueryBoolFlag(q.Get("keep_data"), true)
+	force := parseQueryBoolFlag(q.Get("force"), false)
+
+	hasSession := s.executor != nil && s.executor.HasSession(id)
+	isOnline := rec.Status == graph.StatusOnline || hasSession
+	preHost := rec.Host.Hostname
+
+	if !isOnline {
+		s.deleteNodeWithCascade(w, r, id, rec, "node_delete", fmt.Sprintf("删除离线节点: %s", preHost), map[string]any{
+			"agent_uninstalled": false,
+			"keep_data":         keepData,
+		})
+		return
+	}
+
+	if !uninstallAgent && !force {
 		writeJSONError(w, http.StatusConflict, ErrNodeOnlineDeleteForbidden.Error()+"：请先下线节点或删除其会话")
 		return
 	}
+
+	agentUninstalled := false
+	uninstallErrMsg := ""
+	if uninstallAgent {
+		if !hasSession || s.executor == nil {
+			uninstallErrMsg = "节点虽标记在线但当前无活跃代理会话，无法远程卸载 bp-agent"
+		} else {
+			cmdCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			resp, err := s.executor.ExecuteCommand(cmdCtx, id, protocol.CommandRequest{
+				Action: protocol.ActionAgentSelfUninstall,
+				Params: map[string]any{"keep_data": keepData},
+			})
+			cancel()
+			if err != nil {
+				uninstallErrMsg = fmt.Sprintf("下发远端 bp-agent 卸载指令失败: %v", err)
+			} else if resp == nil || !resp.OK {
+				reason := "远端节点返回失败"
+				if resp != nil && strings.TrimSpace(resp.Error) != "" {
+					reason = resp.Error
+				}
+				uninstallErrMsg = "远端卸载 bp-agent 失败: " + reason
+			} else {
+				agentUninstalled = true
+			}
+		}
+		if !agentUninstalled && !force {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":            uninstallErrMsg,
+				"uninstall_failed": true,
+			})
+			return
+		}
+	}
+
+	if s.hub != nil {
+		s.hub.CloseSession(id)
+	}
+	if rec.Status == graph.StatusOnline {
+		_ = s.store.SetNodeStatus(id, graph.StatusOffline)
+	}
+
+	auditSummary := fmt.Sprintf("删除节点: %s", preHost)
+	if agentUninstalled {
+		if keepData {
+			auditSummary = fmt.Sprintf("删除节点并自动卸载 bp-agent（保留数据）: %s", preHost)
+		} else {
+			auditSummary = fmt.Sprintf("删除节点并自动卸载 bp-agent（清空数据）: %s", preHost)
+		}
+	} else if force {
+		auditSummary = fmt.Sprintf("强制移除节点注册: %s", preHost)
+	}
+	s.deleteNodeWithCascade(w, r, id, rec, "node_delete", auditSummary, map[string]any{
+		"agent_uninstalled": agentUninstalled,
+		"keep_data":         keepData,
+		"forced":            force && !agentUninstalled,
+	})
+}
+
+// handleAgentDeregister POST /api/v1/agent/deregister：
+// 允许已持有合法 (X-Backplane-Node-ID, X-Backplane-Node-Secret) 的机器（如卸载脚本）
+// 主动向 Master 注销并级联删除本机节点注册信息。
+func (s *Server) handleAgentDeregister(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.Header.Get(protocol.HeaderNodeID))
+	nodeSecret := r.Header.Get(protocol.HeaderNodeSecret)
+	if nodeID == "" || !s.store.VerifyNodeSecret(nodeID, nodeSecret) {
+		writeJSONError(w, http.StatusUnauthorized, "invalid node credentials")
+		return
+	}
+	rec, ok := s.store.GetNode(nodeID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+		return
+	}
+	if s.hub != nil {
+		s.hub.CloseSession(nodeID)
+	}
+	if rec.Status == graph.StatusOnline {
+		_ = s.store.SetNodeStatus(nodeID, graph.StatusOffline)
+	}
+	preHost := rec.Host.Hostname
+	s.deleteNodeWithCascade(w, r, nodeID, rec, "agent_deregister", fmt.Sprintf("节点代理注销并删除注册: %s", preHost), nil)
+}
+
+func (s *Server) deleteNodeWithCascade(w http.ResponseWriter, r *http.Request, id string, rec *NodeRecord, auditAction, auditSummary string, extra map[string]any) {
+	bmcIP := strings.TrimSpace(rec.Host.BMC.IP)
 	// 删节点前先取 hostname 快照：删后 GetNode 失败，auditRecord 无法再补 Hostname，
 	// 必须提前把 hostname 放入 detail 自带。
 	preHost := rec.Host.Hostname
@@ -587,11 +702,15 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 审计埋点（node_meta 分类）：节点已删，GetNode 必失败——hostname 从删前快照 detail 自带。
-	s.auditRecord(r, AuditCategoryNodeMeta, "node_delete", "", preHost, AuditStatusSuccess,
-		fmt.Sprintf("删除节点: %s", preHost), map[string]string{
+	s.auditRecord(r, AuditCategoryNodeMeta, auditAction, "", preHost, AuditStatusSuccess,
+		auditSummary, map[string]string{
 			"node_id":  id,
 			"hostname": preHost,
 		})
-	s.logger.Printf("deleted node: id=%s hostname=%s", id, rec.Host.Hostname)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.logger.Printf("deleted node: id=%s hostname=%s action=%s", id, rec.Host.Hostname, auditAction)
+	out := map[string]any{"ok": true, "node_id": id}
+	for k, v := range extra {
+		out[k] = v
+	}
+	writeJSON(w, http.StatusOK, out)
 }
