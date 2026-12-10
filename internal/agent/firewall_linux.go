@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BP-Backplane/backplane/internal/topology"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/internal/topology"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // firewallEngineTimeout bounds each engine probe so one hung tool can't eat

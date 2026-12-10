@@ -15,9 +15,9 @@ import (
 
 	"github.com/hashicorp/yamux"
 
-	"github.com/BP-Backplane/backplane/internal/hostinfo"
-	"github.com/BP-Backplane/backplane/internal/topology"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/internal/hostinfo"
+	"git.itouc.cn/Backplane/backplane/internal/topology"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func (c *Client) acceptMasterCommands(ctx context.Context, session *yamux.Session, creds *Credentials, controlStream io.Writer, sendMu *sync.Mutex) {

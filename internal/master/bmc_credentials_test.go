@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/BP-Backplane/backplane/internal/master"
+	"git.itouc.cn/Backplane/backplane/internal/master"
 )
 
 func TestBMCCredentialsPersistenceAndMasking(t *testing.T) {

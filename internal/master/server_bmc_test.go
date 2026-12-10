@@ -12,9 +12,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/BP-Backplane/backplane/internal/master"
-	"github.com/BP-Backplane/backplane/pkg/graph"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/internal/master"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // bmcPowerFakeExecutor 记录 bmc_power 指令下发参数，用于断言代理转发链路的

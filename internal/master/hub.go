@@ -13,8 +13,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
-	"github.com/BP-Backplane/backplane/pkg/graph"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // Hub tracks active Yamux agent sessions and processes control stream messages.

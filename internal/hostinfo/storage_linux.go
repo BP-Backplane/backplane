@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func collectStorageUsage() (totalBytes, usedBytes uint64, partitions []protocol.StoragePartition) {

@@ -15,7 +15,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // svcUnsupported builds the standard "platform not supported" error response

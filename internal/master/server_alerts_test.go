@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/graph"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // alertTestServer 构造带独立 AlertStore/Hub/日志的测试 Server（不启动评估循环）。

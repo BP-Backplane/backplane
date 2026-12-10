@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // runtimeGOOS returns the runtime's target OS name (used in unsupported-platform errors).

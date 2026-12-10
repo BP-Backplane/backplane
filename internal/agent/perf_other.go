@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // Compile-time signature assertion.

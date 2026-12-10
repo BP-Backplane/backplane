@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // CollectAIServicesSnapshot probes common local AI inference ports (Ollama, LM Studio, llama.cpp, vLLM)

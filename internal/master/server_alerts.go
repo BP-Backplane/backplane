@@ -19,7 +19,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/BP-Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
 )
 
 // registerAlertsRoutes 注册告警中心全部 HTTP 路由（由 registerRoutes 统一调用）。

@@ -6,7 +6,7 @@ package agent
 // OS 字段由 handler 侧统一回填 runtime.GOOS。
 
 import (
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func init() {

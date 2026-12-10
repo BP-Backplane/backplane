@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 const sampleProcStat = `cpu  1000 50 300 8000 400 10 120 30

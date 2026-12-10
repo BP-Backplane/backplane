@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // ProbeIntervalsConfig controls sampling, polling, timeout, and cache TTL durations.

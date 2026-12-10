@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/graph"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 const (

@@ -6,7 +6,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func resolveContainerFSPath(_ context.Context, targetType protocol.ExecTargetType, _ string, _ string) (string, string, error) {

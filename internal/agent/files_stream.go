@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func (c *Client) handleFileDownloadStream(ctx context.Context, stream io.ReadWriteCloser, initial *protocol.Frame) {

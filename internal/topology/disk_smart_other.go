@@ -5,7 +5,7 @@ package topology
 import (
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // CollectDiskManagement is only implemented on Linux amd64/arm64 hosts.

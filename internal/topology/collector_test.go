@@ -3,8 +3,8 @@ package topology
 import (
 	"testing"
 
-	"github.com/BP-Backplane/backplane/pkg/graph"
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func TestParseDMISlotsAndBridgeMatching(t *testing.T) {

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // perfSnapshotTimeout 放宽到 30s：深度快照需要 /proc 采样与进程扫描，耗时可能较长。

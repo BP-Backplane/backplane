@@ -1,4 +1,4 @@
-module github.com/BP-Backplane/backplane
+module git.itouc.cn/Backplane/backplane
 
 go 1.24
 

@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/BP-Backplane/backplane/pkg/protocol"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 type consoleUserKey struct{}
