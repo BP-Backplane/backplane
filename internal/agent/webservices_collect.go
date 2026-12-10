@@ -33,10 +33,10 @@ const (
 	webSvcReasonCredentialsRequired    = "credentials_required"
 	webSvcReasonAuthFailed             = "authentication_failed"
 	webSvcReasonServiceUnreachable     = "service_unreachable"
-	webSvcReasonClientUnavailable     = "mysql_client_unavailable"
-	webSvcReasonProcessProbeFailed    = "process_probe_unavailable"
-	webSvcReasonFastCGIUnavailable    = "fastcgi_status_unavailable"
-	webSvcReasonMySQLPartial         = "mysql_status_partial"
+	webSvcReasonClientUnavailable      = "mysql_client_unavailable"
+	webSvcReasonProcessProbeFailed     = "process_probe_unavailable"
+	webSvcReasonFastCGIUnavailable     = "fastcgi_status_unavailable"
+	webSvcReasonMySQLPartial           = "mysql_status_partial"
 )
 
 // CollectWebSvcMetrics probes each configured target and returns one metric
@@ -65,11 +65,11 @@ func CollectWebSvcMetrics(ctx context.Context, targets []webSvcTarget, discoveri
 	out := make([]protocol.WebSvcMetric, 0, len(effective))
 	for _, t := range effective {
 		m := protocol.WebSvcMetric{
-			ID:             t.ID,
-			Kind:           t.Kind,
-			Name:           t.displayName(),
-			Status:         "down",
-			StatusSource:   "unavailable",
+			ID:              t.ID,
+			Kind:            t.Kind,
+			Name:            t.displayName(),
+			Status:          "down",
+			StatusSource:    "unavailable",
 			CollectedAtUnix: now,
 		}
 		if !webSvcIsKnownKind(t.Kind) {
@@ -335,12 +335,12 @@ func applyPHPFPM(m *protocol.WebSvcMetric, st phpFPMStatus) protocol.WebSvcMetri
 	m.WorkerCount = st.ActiveProcesses + st.IdleProcesses
 	m.SlowQueries = st.SlowRequests
 	m.RawDetails = map[string]string{
-		"accepted_conn":       strconv.FormatUint(st.AcceptedConn, 10),
-		"listen_queue":        strconv.Itoa(st.ListenQueue),
-		"idle_processes":     strconv.Itoa(st.IdleProcesses),
-		"active_processes":   strconv.Itoa(st.ActiveProcesses),
-		"slow_requests":     strconv.FormatUint(st.SlowRequests, 10),
-		"total_forked":        strconv.FormatUint(st.TotalProcessesFork, 10),
+		"accepted_conn":    strconv.FormatUint(st.AcceptedConn, 10),
+		"listen_queue":     strconv.Itoa(st.ListenQueue),
+		"idle_processes":   strconv.Itoa(st.IdleProcesses),
+		"active_processes": strconv.Itoa(st.ActiveProcesses),
+		"slow_requests":    strconv.FormatUint(st.SlowRequests, 10),
+		"total_forked":     strconv.FormatUint(st.TotalProcessesFork, 10),
 	}
 	return *m
 }
@@ -693,6 +693,7 @@ func webSvcProbeTomcat(ctx context.Context, t webSvcTarget, m protocol.WebSvcMet
 //   - HTTP 404/other non-200 / transport errors -> status_endpoint_not_accessible
 //   - HTTP 200 but body is not a status page (parse failure) or no endpoint
 //     configured -> status_endpoint_not_enabled
+//
 // All kinds sharing this classifier (nginx/apache/tomcat) report the same
 // reason for the same scenario.
 func classifyHTTPErr(err error) string {
@@ -734,14 +735,14 @@ func webSvcHTTPStatusCode(msg string) int {
 
 // FastCGI record types.
 const (
-	webSvcFCGIBeginReq    = 1
-	webSvcFCGIAbortReq    = 2
-	webSvcFCGIParams     = 4
+	webSvcFCGIBeginReq  = 1
+	webSvcFCGIAbortReq  = 2
+	webSvcFCGIParams    = 4
 	webSvcFCGIStdin     = 5
 	webSvcFCGIStdout    = 6
-	webSvcFCGIEndReq     = 3
-	webSvcFCGIGetValues  = 10 // FCGI_GET_VALUES
-	webSvcFCGIRespOK     = 11 // FCGI_RESPONDER status is not used; keep readable names
+	webSvcFCGIEndReq    = 3
+	webSvcFCGIGetValues = 10 // FCGI_GET_VALUES
+	webSvcFCGIRespOK    = 11 // FCGI_RESPONDER status is not used; keep readable names
 )
 
 // webSvcFCGIRequest builds a FCGI_BEGIN_REQUEST + PARAMS(known=) request for
@@ -764,7 +765,7 @@ func writeFCGIRecord(buf *bytes.Buffer, rtype byte, reqID uint16, content []byte
 		byte(reqID >> 8), byte(reqID),
 		byte(len(content) >> 8), byte(len(content)),
 		byte(padLen),
-		0, 0, // reserved
+		0, // reserved
 	}
 	buf.Write(hdr)
 	buf.Write(content)
@@ -782,12 +783,12 @@ func writeFCGIParams(buf *bytes.Buffer, reqID uint16, name, value string) {
 	if nameLen < 128 {
 		content.WriteByte(byte(nameLen))
 	} else {
-		content.Write([]byte{byte(nameLen>>24) | 0x80, byte(nameLen>>16), byte(nameLen>>8), byte(nameLen)})
+		content.Write([]byte{byte(nameLen>>24) | 0x80, byte(nameLen >> 16), byte(nameLen >> 8), byte(nameLen)})
 	}
 	if valLen < 128 {
 		content.WriteByte(byte(valLen))
 	} else {
-		content.Write([]byte{byte(valLen>>24) | 0x80, byte(valLen>>16), byte(valLen>>8), byte(valLen)})
+		content.Write([]byte{byte(valLen>>24) | 0x80, byte(valLen >> 16), byte(valLen >> 8), byte(valLen)})
 	}
 	content.WriteString(name)
 	content.WriteString(value)
@@ -808,8 +809,8 @@ func webSvcFCGIReadStdout(conn net.Conn, maxBytes int) []byte {
 			break
 		}
 		rtype := hdr[1]
-		contentLen := int(hdr[6])<<8 | int(hdr[7])
-		padLen := int(hdr[5])
+		contentLen := int(hdr[4])<<8 | int(hdr[5])
+		padLen := int(hdr[6])
 		content := make([]byte, contentLen+padLen)
 		if contentLen > 0 || padLen > 0 {
 			if _, err := io.ReadFull(br, content); err != nil {
