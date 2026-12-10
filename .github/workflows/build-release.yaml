@@ -184,6 +184,19 @@ jobs:
           )
           ls -lh dist
 
+      - name: Release self-verification (checksums / ELF / size)
+        run: |
+          set -euo pipefail
+          bash .github/scripts/verify-dist.sh
+
+      - name: Upload dist as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backplane-dist-${{ github.sha }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Publish rolling 'latest' or tagged release
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
