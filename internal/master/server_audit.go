@@ -28,7 +28,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // auditProtocolActionAnchor 契约锚：net_firewall_status 与 net_probe 同属网络诊断 action，

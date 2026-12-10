@@ -1,7 +1,7 @@
 BINARY_MASTER := backplaned
 BINARY_AGENT  := bp-agent
 BIN_DIR       := bin
-PKG_MOD       := git.itouc.cn/Backplane/backplane
+PKG_MOD       := github.com/BP-Backplane/backplane
 
 # Full cross-compile matrix: {linux,darwin,windows} x {amd64,arm64} agent probes.
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64

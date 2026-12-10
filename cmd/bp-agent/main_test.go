@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/internal/agent"
+	"github.com/BP-Backplane/backplane/internal/agent"
 )
 
 func TestGetStateDirDefaultNonWindows(t *testing.T) {

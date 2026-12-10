@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 var macAddressPattern = regexp.MustCompile(`(?i)[0-9a-f]{2}(?::[0-9a-f]{2}){5}`)

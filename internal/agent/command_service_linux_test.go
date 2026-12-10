@@ -6,7 +6,7 @@ import (
 	"context"
 	"testing"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func TestServiceControlSystemdUnsupportedOpDirect(t *testing.T) {

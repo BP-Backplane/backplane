@@ -3,8 +3,8 @@ package topology
 import (
 	"testing"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // Captured from Inspur NF5468M6 (c500) with 5x MetaX C500, mx-smi 3.100.1.

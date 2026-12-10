@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"syscall"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func enrichFileEntry(_ string, info os.FileInfo, entry *protocol.FileEntry) {

@@ -10,12 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // ---------------------------------------------------------------------------
@@ -477,22 +478,26 @@ Reading: 0 Writing: 1 Waiting: 2
 // lookup precedes credential checks); credentials supplied but client missing
 // => same client_unavailable (never credentials_required).
 func TestCollectWebSvcMetricsMySQLNoCredentials(t *testing.T) {
+	origClientFn := webSvcMySQLClientFn
+	webSvcMySQLClientFn = func() (string, bool) { return "", false }
+	t.Cleanup(func() { webSvcMySQLClientFn = origClientFn })
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	targets := []webSvcTarget{
-		{ID: "m1", Kind: protocol.WebSvcKindMySQL, Name: "mysql", Host: "127.0.0.1"},
-		{ID: "m2", Kind: protocol.WebSvcKindMySQL, Name: "mysql-cred", Host: "127.0.0.1", Username: "root", Password: "pw"},
+		{ID: "m1", Kind: protocol.WebSvcKindMySQL, Name: "mysql", Host: "127.0.0.1", Port: 1},
+		{ID: "m2", Kind: protocol.WebSvcKindMySQL, Name: "mysql-cred", Host: "127.0.0.1", Port: 1, Username: "root", Password: "pw"},
 	}
 	metrics := CollectWebSvcMetrics(ctx, targets, nil)
 	if len(metrics) != 2 {
 		t.Fatalf("collected %d metrics, want 2", len(metrics))
 	}
 	for _, m := range metrics {
-		if !strings.Contains(m.UnavailableReason, "mysql_client_unavailable") && !strings.Contains(m.UnavailableReason, "credentials_required") {
+		if !strings.Contains(m.UnavailableReason, "mysql_client_unavailable") {
 			t.Errorf("mysql degradation reason unexpected: %q", m.UnavailableReason)
 		}
-		if strings.Contains(m.UnavailableReason, "credentials_required") && m.ID == "m2" {
-			t.Errorf("credentials were supplied; must not blame credentials_required: %+v", m)
+		if strings.Contains(m.UnavailableReason, "credentials_required") {
+			t.Errorf("client lookup precedes credentials; must not blame credentials_required: %+v", m)
 		}
 		if m.RequestsTotal != 0 || m.SlowQueries != 0 || m.ConnectionUsagePct != 0 {
 			t.Errorf("mysql degradation fabricated metrics: %+v", m)
@@ -793,10 +798,18 @@ func TestWebSvcNonStatusBodyReasonConsistency(t *testing.T) {
 		t.Fatalf("collected %d metrics, want %d", len(metrics), len(kinds))
 	}
 	for _, m := range metrics {
-		if m.StatusSource != "unavailable" {
-			t.Errorf("%s: expected unavailable source, got %q", m.ID, m.StatusSource)
-		}
-		if m.Status != "down" && m.Status != "partial" {
+		switch m.Status {
+		case "down":
+			if m.StatusSource != "unavailable" {
+				t.Errorf("%s: down status expected unavailable source, got %q", m.ID, m.StatusSource)
+			}
+		case "partial":
+			// A test runner host (e.g. GitHub Actions ubuntu-latest) may already
+			// have a matching process such as php-fpm visible in /proc.
+			if m.StatusSource != "process_probe" {
+				t.Errorf("%s: partial status expected process_probe source, got %q", m.ID, m.StatusSource)
+			}
+		default:
 			t.Errorf("%s: status = %q, want down/partial", m.ID, m.Status)
 		}
 		if !strings.Contains(m.UnavailableReason, webSvcReasonStatusEndpointDisabled) {
@@ -961,6 +974,46 @@ func TestWebSvcEnrichMySQLExtendedPartialReasons(t *testing.T) {
 	// etc.) are owned by the caller of webSvcEnrichMySQLExtended, so only the
 	// partial-degradation contract is asserted here.
 	_ = base
+}
+
+// TestWebSvcProbeMySQLPreservesUnreachableOverFallback verifies that when
+// `mysqladmin status` fails with ERROR 2002 (unreachable), webSvcProbeMySQL
+// returns service_unreachable directly instead of masking it with a generic
+// failure from the `-e` fallback.
+func TestWebSvcProbeMySQLPreservesUnreachableOverFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script injection requires POSIX /bin/sh")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "mysqladmin")
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"-e\" ]; then\n" +
+		"    echo \"mysqladmin: unknown option '-e'\" >&2\n" +
+		"    exit 2\n" +
+		"  fi\n" +
+		"done\n" +
+		"echo \"mysqladmin: connect to server at '127.0.0.1' failed\" >&2\n" +
+		"echo \"error: 'Can't connect to MySQL server on '127.0.0.1:1' (111)'\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origClientFn := webSvcMySQLClientFn
+	webSvcMySQLClientFn = func() (string, bool) { return bin, true }
+	t.Cleanup(func() { webSvcMySQLClientFn = origClientFn })
+
+	m := protocol.WebSvcMetric{ID: "my-unreach", Kind: protocol.WebSvcKindMySQL, Name: "mysql", Status: "down", StatusSource: "unavailable"}
+	base := webSvcProcessBaseResult{OpenFds: -1, ActiveConns: -1}
+	got := webSvcProbeMySQL(context.Background(), webSvcTarget{
+		ID: "my-unreach", Kind: protocol.WebSvcKindMySQL, Host: "127.0.0.1", Port: 1, Username: "root", Password: "pw",
+	}, m, base)
+	if !strings.Contains(got.UnavailableReason, webSvcReasonServiceUnreachable) {
+		t.Errorf("expected %s, got %q", webSvcReasonServiceUnreachable, got.UnavailableReason)
+	}
+	if strings.Contains(got.UnavailableReason, "mysql_status_probe_failed") {
+		t.Errorf("fallback masked real unreachable error: %q", got.UnavailableReason)
+	}
 }
 
 // TestParseApacheModStatusSSCombined covers the "SS=busy|idle" combined branch.

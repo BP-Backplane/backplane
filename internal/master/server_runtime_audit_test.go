@@ -19,7 +19,7 @@ import (
 	"strings"
 	"testing"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // ---------------- 测试夹具（不复用 server_audit_test.go 的 auditFakeExec，自备独立假执行器） ----------------

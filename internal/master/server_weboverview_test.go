@@ -26,9 +26,9 @@ import (
 	"testing"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/internal/master"
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/internal/master"
+	"github.com/BP-Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // wovFakeExecutor 按 (action,nodeID) 维护可编程响应/错误表；

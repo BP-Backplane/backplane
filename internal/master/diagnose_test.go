@@ -5,7 +5,7 @@ import (
 
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func findingByID(fs []protocol.DiagFinding, id string) *protocol.DiagFinding {

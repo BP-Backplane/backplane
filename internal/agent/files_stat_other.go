@@ -5,7 +5,7 @@ package agent
 import (
 	"os"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func enrichFileEntry(_ string, _ os.FileInfo, _ *protocol.FileEntry) {}

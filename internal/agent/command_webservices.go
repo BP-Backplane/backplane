@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func init() {

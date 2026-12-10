@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // webSvcKindMatch is one per-kind cmdline matcher, evaluated in order.

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // DiskDevice describes a physical block device and its parent PCIe controller BDF.

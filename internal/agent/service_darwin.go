@@ -20,7 +20,7 @@ import (
 	"strings"
 	"syscall"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // launchdPlistDirs lists the standard daemon/agent plist locations scanned for

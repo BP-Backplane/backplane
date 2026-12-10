@@ -21,10 +21,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"git.itouc.cn/Backplane/backplane/internal/agent"
-	"git.itouc.cn/Backplane/backplane/internal/master"
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/internal/agent"
+	"github.com/BP-Backplane/backplane/internal/master"
+	"github.com/BP-Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 type syncLogBuffer struct {

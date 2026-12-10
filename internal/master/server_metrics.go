@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/graph"
 )
 
 func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {

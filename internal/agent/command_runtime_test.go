@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // fakeRunner 按 argv[0]（工具名）分发假输出，每个工具维护输出队列：

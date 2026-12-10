@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/internal/topology"
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/internal/topology"
+	"github.com/BP-Backplane/backplane/pkg/graph"
 )
 
 type versionObservation struct {

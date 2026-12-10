@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/internal/agent"
-	"git.itouc.cn/Backplane/backplane/internal/master"
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/internal/agent"
+	"github.com/BP-Backplane/backplane/internal/master"
+	"github.com/BP-Backplane/backplane/pkg/graph"
 )
 
 func TestNodeFilesStreamingUploadDownloadAndFSCommands(t *testing.T) {

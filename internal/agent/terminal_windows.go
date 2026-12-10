@@ -13,7 +13,7 @@ import (
 
 	"github.com/UserExistsError/conpty"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func buildWindowsCommandLine(req protocol.TerminalOpenRequest) (string, error) {

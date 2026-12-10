@@ -17,7 +17,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // webservicesTargetStore 管理各节点的 Web 服务目标配置及其凭据（凭据只写不回显）。

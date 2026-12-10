@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // firewallStatusCollector 单个平台的采集入口签名。

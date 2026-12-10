@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // Unavailable reasons surfaced in WebSvcMetric.UnavailableReason.
@@ -441,7 +441,7 @@ func webSvcUnserializePHPString(b []byte) (string, int, bool) {
 // ---------------------------------------------------------------------------
 
 func webSvcProbeMySQL(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetric, base webSvcProcessBaseResult) protocol.WebSvcMetric {
-	bin, ok := webSvcMySQLClient()
+	bin, ok := webSvcMySQLClientFn()
 	if !ok {
 		return *markUnavailable(&m, webSvcReasonClientUnavailable, base)
 	}
@@ -461,6 +461,7 @@ func webSvcProbeMySQL(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetr
 
 	// 1. mysqladmin status (uptime/questions/slow/threads).
 	out, err := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "status")
+	var statusErrReason string
 	if err == nil {
 		st := ParseMysqladminStatus(out)
 		if st.Found {
@@ -481,12 +482,24 @@ func webSvcProbeMySQL(ctx context.Context, t webSvcTarget, m protocol.WebSvcMetr
 			m = webSvcEnrichMySQLExtended(ctx, env, bin, host, port, t, m, credsProvided)
 			return m
 		}
+	} else {
+		statusErrReason = webSvcMySQLErrReason(err, credsProvided)
+		// Auth failure or unreachable server is already definitive; avoid running
+		// a fallback invocation that may mask ERROR 1045 / ERROR 2002 with a
+		// generic CLI error (e.g. mysqladmin rejecting -e).
+		if statusErrReason == webSvcReasonAuthFailed || statusErrReason == webSvcReasonServiceUnreachable {
+			return *markUnavailable(&m, statusErrReason, base)
+		}
 	}
 
 	// 2. Fallback: mysqladmin -e "SHOW GLOBAL STATUS" (mysqladmin supports -e).
 	out2, err2 := webSvcRunMySQLAdmin(ctx, env, bin, host, port, t, "-e", "SHOW GLOBAL STATUS;")
 	if err2 != nil {
-		return *markUnavailable(&m, webSvcMySQLErrReason(err2, credsProvided), base)
+		reason := webSvcMySQLErrReason(err2, credsProvided)
+		if reason == "mysql_status_probe_failed" && statusErrReason != "" {
+			reason = statusErrReason
+		}
+		return *markUnavailable(&m, reason, base)
 	}
 	ext := ParseMySQLExtendedStatus(out2)
 	varsReason := ""
@@ -566,8 +579,10 @@ func webSvcEnrichMySQLExtended(ctx context.Context, env []string, bin, host stri
 	return m
 }
 
-// webSvcMySQLClient locates mysqladmin; falls back to mysql -e. Returns ok=false
-// when no client exists (graceful degradation, never fabricates).
+// webSvcMySQLClientFn is a package hook so unit tests can deterministically
+// exercise missing-client degradation even on CI hosts with mysqladmin installed.
+var webSvcMySQLClientFn = webSvcMySQLClient
+
 // webSvcMySQLClient locates mysqladmin (both subcommands and the SHOW fallback
 // go through mysqladmin, which supports `-e "..."`). Returns ok=false when no
 // client exists (graceful degradation, never fabricates).

@@ -5,7 +5,7 @@ package hostinfo
 import (
 	"log"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // Non-Linux stubs: local IPMI discovery is Linux-only in this release.

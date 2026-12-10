@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/internal/topology"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/internal/topology"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // bmc_power 电源控制指令由独立的 BMC 模块注册，不修改 commands.go 注册表：

@@ -15,7 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func (s *Server) handleNodeTerminalWS(w http.ResponseWriter, r *http.Request) {

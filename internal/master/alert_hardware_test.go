@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"git.itouc.cn/Backplane/backplane/internal/topology"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/internal/topology"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func TestHardwareAlertRulesMigrationPreservesEdits(t *testing.T) {
