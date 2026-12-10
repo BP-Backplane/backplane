@@ -31,7 +31,9 @@ REPO_DIR=""
 detect_repo_dir() {
   local script_dir=""
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-  if [ -n "$script_dir" ] && [ -f "${script_dir}/../go.mod" ] && [ -d "${script_dir}/../cmd/backplaned" ]; then
+  if [ -n "$script_dir" ] && [ -f "${script_dir}/go.mod" ] && [ -d "${script_dir}/cmd/backplaned" ]; then
+    REPO_DIR="$script_dir"
+  elif [ -n "$script_dir" ] && [ -f "${script_dir}/../go.mod" ] && [ -d "${script_dir}/../cmd/backplaned" ]; then
     REPO_DIR="$(cd "${script_dir}/.." && pwd)"
   elif [ -f "$(pwd)/go.mod" ] && [ -d "$(pwd)/cmd/backplaned" ]; then
     REPO_DIR="$(pwd)"
@@ -2019,7 +2021,7 @@ show_help() {
 Backplane Master & Agent Management Script
 
 Usage:
-  sudo bash scripts/backplane.sh [--lang cn|en] [-h|--help]
+  sudo bash backplane.sh [--lang cn|en] [-h|--help]
 
 Options:
   --lang cn|en   Pre-select interface language (defaults to bilingual prompt, Enter=CN)
