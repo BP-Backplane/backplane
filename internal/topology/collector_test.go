@@ -70,14 +70,14 @@ Memory Device
 }
 
 func TestParseNvidiaSMIAndTopo(t *testing.T) {
-	queryOut := `0, 00000000:1C:00.0, Tesla V100-SXM2-32GB, 88.00.80.00.01, 42, 15, 32470, 32768, 36, 56.99, 300.00, 0, 0
-1, 00000000:1D:00.0, Tesla V100-SXM2-32GB, 88.00.80.00.01, 0, 0, 100, 32768, 34, 53.56, 300.00, 2, 0`
+	queryOut := `0, 00000000:1C:00.0, Tesla V100-SXM2-32GB, 88.00.80.00.01, 42, 15, 32470, 32768, 36, 56.99, 300.00, 0, 0, 550.90
+1, 00000000:1D:00.0, Tesla V100-SXM2-32GB, 88.00.80.00.01, 0, 0, 100, 32768, 34, 53.56, 300.00, 2, 0, 550.90`
 
 	gpus := ParseNvidiaSMIQuery(queryOut)
 	if len(gpus) != 2 {
 		t.Fatalf("expected 2 GPUs, got %d", len(gpus))
 	}
-	if gpus[0].BDF != "0000:1c:00.0" || gpus[0].UtilGPU != 42 || gpus[1].ECCCorrected != 2 {
+	if gpus[0].BDF != "0000:1c:00.0" || gpus[0].UtilGPU != 42 || gpus[1].ECCCorrected != 2 || gpus[0].DriverVersion != "550.90" {
 		t.Fatalf("unexpected parsed GPUs: %+v", gpus)
 	}
 

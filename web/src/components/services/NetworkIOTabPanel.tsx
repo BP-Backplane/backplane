@@ -67,6 +67,7 @@ export function NetworkIOTabPanel({
   return (
     <div className="space-y-4">
       <MultiLineChart
+        showWeek
         title="整机网络上下行总吞吐趋势"
         subtitle="近 24 小时历史 · 支持时间段切换与滚轮缩放"
         series={[

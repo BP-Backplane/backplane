@@ -107,6 +107,7 @@ func collectLinuxDMI() protocol.DMIInfo {
 		SysVendor:   readTrimmed("/sys/class/dmi/id/sys_vendor"),
 		ProductName: readTrimmed("/sys/class/dmi/id/product_name"),
 		BoardName:   readTrimmed("/sys/class/dmi/id/board_name"),
+		BIOSVersion: readTrimmed("/sys/class/dmi/id/bios_version"),
 	}
 }
 

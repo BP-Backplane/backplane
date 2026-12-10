@@ -57,22 +57,22 @@ func runCmdWithTimeout(timeout time.Duration, name string, args ...string) ([]by
 
 // HardwareSnapshot aggregates raw discovered subsystems before graph projection.
 type HardwareSnapshot struct {
-	Host         protocol.HostSummary
-	CPUSockets   []int
-	NUMAToSocket map[int]int
-	PCIDevices   []PCIDevice
-	PCIeSlots    []PCIeSlot
-	DIMMSlots    []DIMMSlot
-	GPUMetrics   []protocol.GPUDynamicMetric
-	GPULinks     []GPUTopoLink
-	Disks        []DiskDevice
-	NICs         []PhysicalNIC
-	Ports        []protocol.PortBinding
-	Guests       []GuestInstance
-	Sensors       []protocol.SensorReading
-	KernelAlert   []string
-	LLDPNeighbors []LLDPNeighbor
-	IBPorts       []IBPort
+	Host                protocol.HostSummary
+	CPUSockets          []int
+	NUMAToSocket        map[int]int
+	PCIDevices          []PCIDevice
+	PCIeSlots           []PCIeSlot
+	DIMMSlots           []DIMMSlot
+	GPUMetrics          []protocol.GPUDynamicMetric
+	GPULinks            []GPUTopoLink
+	Disks               []DiskDevice
+	NICs                []PhysicalNIC
+	Ports               []protocol.PortBinding
+	Guests              []GuestInstance
+	Sensors             []protocol.SensorReading
+	KernelAlert         []string
+	LLDPNeighbors       []LLDPNeighbor
+	IBPorts             []IBPort
 	ARPNeighbors        []ARPNeighbor
 	RAIDArrays          []protocol.RAIDArray
 	SystemdServiceCount int
@@ -467,8 +467,16 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 				"max_speed":     dev.MaxSpeed,
 				"max_width":     dev.MaxWidth,
 			}
+			if dev.Driver != "" {
+				meta["driver_version"] = readTrimmed("/sys/module/" + dev.Driver + "/version")
+			}
 			if gm, ok := nvByBDF[dev.BDF]; ok {
-				name = gm.Name
+				if gm.Name != "" {
+					name = gm.Name
+				}
+				if gm.DriverVersion != "" {
+					meta["driver_version"] = gm.DriverVersion
+				}
 				meta["vendor"] = gm.Vendor
 				meta["gpu_index"] = gm.Index
 				meta["vbios"] = gm.VBIOS

@@ -35,7 +35,7 @@ func CollectGPUInfo() (metrics []protocol.GPUDynamicMetric, links []GPUTopoLink,
 		out, err := runCmdWithTimeout(
 			8*time.Second,
 			"nvidia-smi",
-			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
+			"--query-gpu=index,pci.bus_id,name,vbios_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,driver_version,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
 			"--format=csv,noheader,nounits",
 		)
 		var nvMetrics []protocol.GPUDynamicMetric
@@ -191,7 +191,12 @@ func ParseNvidiaSMIQuery(output string) []protocol.GPUDynamicMetric {
 		if err != nil {
 			continue
 		}
+		var driverVersion string
+		if len(cols) > 13 {
+			driverVersion = cleanNA(cols[13])
+		}
 		m := protocol.GPUDynamicMetric{
+			DriverVersion:  driverVersion,
 			Index:          idx,
 			BDF:            graph.NormalizeBDF(cols[1]),
 			Name:           cols[2],
@@ -206,11 +211,11 @@ func ParseNvidiaSMIQuery(output string) []protocol.GPUDynamicMetric {
 			ECCCorrected:   parseUintSafe(cols[11]),
 			ECCUncorrected: parseUintSafe(cols[12]),
 		}
-		if len(cols) >= 17 {
-			curGen := int(parseUintSafe(cols[13]))
-			maxGen := int(parseUintSafe(cols[14]))
-			curWidth := int(parseUintSafe(cols[15]))
-			maxWidth := int(parseUintSafe(cols[16]))
+		if len(cols) >= 18 {
+			curGen := int(parseUintSafe(cols[14]))
+			maxGen := int(parseUintSafe(cols[15]))
+			curWidth := int(parseUintSafe(cols[16]))
+			maxWidth := int(parseUintSafe(cols[17]))
 			if curGen > 0 && curWidth > 0 {
 				uniGBs := pcieEffectiveGBsPerLane(curGen) * float64(curWidth)
 				health := "OK"

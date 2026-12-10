@@ -100,6 +100,16 @@ func handleAgentSelfUpdate(ctx context.Context, req protocol.CommandRequest, cct
 		}
 	}
 
+	if len(expectedSHA) != sha256.Size*2 {
+		if expectedSHA == "" {
+			return protocol.CommandResponse{OK: false, Error: "Agent 自更新必须提供有效 SHA-256 校验值"}
+		}
+		return protocol.CommandResponse{OK: false, Error: "Agent 自更新 SHA-256 格式无效"}
+	}
+	if _, err := hex.DecodeString(expectedSHA); err != nil {
+		return protocol.CommandResponse{OK: false, Error: "Agent 自更新 SHA-256 格式无效"}
+	}
+
 	tmpPath, actualSHA, err := downloadAgentBinaryToTemp(ctx, dlClient, dlURL)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}

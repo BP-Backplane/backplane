@@ -1,4 +1,4 @@
-export type ChartRangePreset = "15m" | "1h" | "6h" | "24h";
+export type ChartRangePreset = "15m" | "1h" | "6h" | "24h" | "7d";
 
 export const CHART_RANGE_PRESETS: Array<{ id: ChartRangePreset; label: string; sec: number }> = [
   { id: "15m", label: "15m", sec: 15 * 60 },
@@ -6,6 +6,9 @@ export const CHART_RANGE_PRESETS: Array<{ id: ChartRangePreset; label: string; s
   { id: "6h", label: "6h", sec: 6 * 3600 },
   { id: "24h", label: "24h", sec: 24 * 3600 },
 ];
+
+export const HOST_METRIC_SPAN_SEC = 7 * 24 * 3600;
+export const HOST_METRIC_PRESETS = [...CHART_RANGE_PRESETS, { id: "7d" as const, label: "7d", sec: HOST_METRIC_SPAN_SEC }];
 
 export const DEFAULT_CHART_PRESET: ChartRangePreset = "15m";
 
@@ -36,11 +39,12 @@ export function formatCollectedSpan(spanSec: number): string {
 export function computeTimeDomain(
   latestTS: number,
   preset: ChartRangePreset | null,
-  customRange: [number, number] | null
+  customRange: [number, number] | null,
+  maxSpan = MAX_CHART_SPAN_SEC
 ): [number, number] {
   if (latestTS <= 0) return [0, 60];
   if (preset) {
-    const sec = CHART_RANGE_PRESETS.find((r) => r.id === preset)?.sec ?? MAX_CHART_SPAN_SEC;
+    const sec = Math.min(maxSpan, HOST_METRIC_PRESETS.find((r) => r.id === preset)?.sec ?? maxSpan);
     return [latestTS - sec, latestTS];
   }
   if (customRange) {
@@ -48,7 +52,7 @@ export function computeTimeDomain(
     if (e - s < MIN_CHART_SPAN_SEC) {
       e = s + MIN_CHART_SPAN_SEC;
     }
-    const minAllowed = latestTS - MAX_CHART_SPAN_SEC;
+    const minAllowed = latestTS - maxSpan;
     if (e > latestTS) {
       s -= e - latestTS;
       e = latestTS;
@@ -60,7 +64,7 @@ export function computeTimeDomain(
     e = Math.min(latestTS, e);
     return [s, Math.max(s + MIN_CHART_SPAN_SEC, e)];
   }
-  return [latestTS - MAX_CHART_SPAN_SEC, latestTS];
+  return [latestTS - maxSpan, latestTS];
 }
 
 export function findNearestIndexByTS<T extends { ts: number }>(items: T[], targetTS: number): number {

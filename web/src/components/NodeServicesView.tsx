@@ -2,6 +2,7 @@
  * NodeServicesView 协调者：负责数据拉取（服务快照 / 指标历史 / 日志）、跨面板状态编排与
  * 服务控制/确认/编辑弹窗调度；四大子页签的展示分别委托给 services/ 下单一职责子组件。
  */
+import { HOST_METRIC_SPAN_SEC } from "../utils/chartTime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
@@ -166,32 +167,28 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     [node.id, node.status]
   );
 
-  // Hydrate full 24h node CPU/mem/disk/net metrics history centrally from Master (works even if offline)
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setMetricHistory([]);
-    fetch(`/api/v1/nodes/${node.id}/metrics/history`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled || !data || !Array.isArray(data.history)) return;
-        const list = data.history as HostMetricSample[];
-        const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600;
-        setMetricHistory((prev) => {
-          const byTs = new Map<number, HostMetricSample>();
-          for (const s of list) {
-            if (s.ts >= cutoff) byTs.set(s.ts, s);
-          }
-          for (const s of prev) {
-            if (s.ts >= cutoff) byTs.set(s.ts, s);
-          }
-          return Array.from(byTs.values())
-            .sort((a, b) => a.ts - b.ts)
-            .slice(-1700);
-        });
-      })
-      .catch(() => {});
+    const refresh = async () => {
+      try {
+        const response = await fetch(`/api/v1/nodes/${node.id}/metrics/history`, { signal: controller.signal });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (controller.signal.aborted || !Array.isArray(data.history)) return;
+        const history = data.history as HostMetricSample[];
+        const cutoff = Math.floor(Date.now() / 1000) - HOST_METRIC_SPAN_SEC;
+        const latest = history[history.length - 1]?.ts ?? cutoff;
+        setMetricHistory((prev) => [...history, ...prev.filter((sample) => sample.ts > latest)]);
+      } catch {
+        // Leave the last loaded history visible while the connection is unavailable.
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 5 * 60 * 1000);
     return () => {
-      cancelled = true;
+      controller.abort();
+      window.clearInterval(timer);
     };
   }, [node.id]);
 
@@ -215,11 +212,11 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
       disk_write_bps: hb.disk_write_bps ?? 0,
       disk_iops: Math.round((hb.disk_iops ?? 0) * 10) / 10,
     };
-    const cutoff = ts - 24 * 3600;
+    const cutoff = ts - HOST_METRIC_SPAN_SEC;
     setMetricHistory((prev) => {
       const last = prev[prev.length - 1];
       if (last && last.ts >= ts) return prev;
-      return [...prev.filter((p) => p.ts >= cutoff), sample].slice(-1700);
+      return [...prev.filter((p) => p.ts >= cutoff), sample];
     });
   }, [node.last_heartbeat, node.host.mem_total_bytes]);
 

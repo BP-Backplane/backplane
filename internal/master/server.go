@@ -41,6 +41,7 @@ type Config struct {
 	WebServicesStore  *webservicesTargetStore
 	AlertSMTP         AlertSMTPConfig
 	ConsoleAuth       *ConsoleAuth
+	MetricsToken      string
 }
 
 // CommandExecutor 抽象 Master 通过在线节点 Agent 下发指令的能力，便于批量探测注入假实现做单测。
@@ -88,10 +89,11 @@ type Server struct {
 	// 由 perfMu 保护读写。
 	perfCacheTTL time.Duration
 
-	settingsMu    sync.RWMutex
-	settingsStore *SettingsStore
-	blueprintOnce sync.Once
-	blueprintMgr  *blueprintManager
+	settingsMu        sync.RWMutex
+	settingsStore     *SettingsStore
+	blueprintOnce     sync.Once
+	blueprintMgr      *blueprintManager
+	versionBaselineMu sync.Mutex
 }
 
 // BmcCredential stores Redfish/BMC access credentials on Master.
@@ -227,6 +229,7 @@ func (s *Server) registerRoutes() {
 		s.registerConsoleAuthRoutes()
 	}
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /metrics", s.handlePrometheusMetrics)
 	s.mux.HandleFunc("GET /api/v1/cluster/summary", s.handleClusterSummary)
 	s.mux.HandleFunc("POST /api/v1/enroll", s.handleEnroll)
 	s.mux.HandleFunc("GET /api/v1/agent/connect", s.handleAgentConnect)
@@ -239,6 +242,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/blueprints/item/{path...}", s.handleGetBlueprintItem)
 	s.mux.HandleFunc("POST /api/v1/blueprints/sync", s.handleSyncBlueprints)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/metrics/history", s.handleGetNodeMetricsHistory)
+	s.mux.HandleFunc("GET /api/v1/versions/inventory", s.handleVersionInventory)
+	s.mux.HandleFunc("PUT /api/v1/versions/baseline", s.handleSetVersionBaseline)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/kernel-logs", s.handleGetNodeKernelLogs)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/ai", s.handleNodeAI)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/terminal", s.handleNodeTerminalWS)

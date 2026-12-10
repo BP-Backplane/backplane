@@ -148,7 +148,7 @@ func DefaultSystemSettings(hbInterval, hbTimeout time.Duration) SystemSettings {
 			ConnMaxLifetimeSec: 300,
 		},
 		Retention: RetentionConfig{
-			MetricsHours: 24,
+			MetricsHours: 168,
 			SensorHours:  24,
 			KernelLines:  100000,
 			AuditMaxRows: 2000,
@@ -255,7 +255,7 @@ func normalizeAndValidateSettings(in SystemSettings, prev SystemSettings) (Syste
 
 	// Retention
 	if out.Retention.MetricsHours < 1 {
-		out.Retention.MetricsHours = 24
+		out.Retention.MetricsHours = 168
 	}
 	if out.Retention.SensorHours < 1 {
 		out.Retention.SensorHours = 24

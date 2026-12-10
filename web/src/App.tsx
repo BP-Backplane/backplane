@@ -12,6 +12,7 @@ import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPane
 import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
 import { SettingsView } from "./components/SettingsView";
+import { VersionBaselineView } from "./components/VersionBaselineView";
 import { WebOverviewView } from "./components/WebOverviewView";
 import type { AlertEvent, MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
 
@@ -55,6 +56,7 @@ function ConsoleApp() {
     }
     if (p === "/web-overview") return "web_overview";
     if (p === "/settings") return "settings";
+    if (p === "/versions") return "versions";
     return "overview";
   });
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
@@ -92,6 +94,8 @@ function ConsoleApp() {
       url.pathname = "/web-overview";
     } else if (view === "settings") {
       url.pathname = "/settings";
+    } else if (view === "versions") {
+      url.pathname = "/versions";
     } else {
       url.pathname = "/";
     }
@@ -134,6 +138,8 @@ function ConsoleApp() {
         setRouteView("web_overview");
       } else if (p === "/settings") {
         setRouteView("settings");
+      } else if (p === "/versions") {
+        setRouteView("versions");
       } else {
         setRouteView("overview");
       }
@@ -476,6 +482,8 @@ function ConsoleApp() {
                 <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
               ) : routeView === "web_overview" ? (
                 <WebOverviewView onOpenNodeWebServices={(id) => selectNode(id, "webservices")} />
+              ) : routeView === "versions" ? (
+                <VersionBaselineView />
               ) : routeView === "settings" ? (
                 role === "admin" ? <SettingsView /> : <p className="text-sm text-zinc-400">系统设置仅管理员可访问。</p>
               ) : (

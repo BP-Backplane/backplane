@@ -429,6 +429,7 @@ func (c *Client) collectHeartbeatPayload(nodeID string) protocol.HeartbeatPayloa
 	diskReadBps, diskWriteBps, diskIOPS := CollectDiskThroughputDelta()
 	return protocol.HeartbeatPayload{
 		NodeID:            nodeID,
+		AgentVersion:      c.cfg.AgentVersion,
 		TimestampUnix:     time.Now().UTC().Unix(),
 		UptimeSec:         stats.UptimeSec,
 		MemUsedBytes:      stats.MemUsedBytes,

@@ -24,8 +24,10 @@ const (
 	sensorRetentionSec      = 24 * 3600
 	sensorBucketIntervalSec = 120 // 2-min buckets -> max 720 points per 24h
 	maxSensorBuckets24h     = 720
-	maxRecentMetricSamples  = 180  // 15 min @ 5s
-	maxArchiveMetricBuckets = 1440 // 24h @ 1 min
+	maxRecentMetricSamples  = 180 // 15 min @ 5s
+	metricRetentionSec      = 7 * 24 * 3600
+	metricFineRetentionSec  = 24 * 3600
+	metricRollupSec         = 15 * 60
 	maxStoredKernelLogLines = 100000
 )
 
@@ -43,7 +45,7 @@ type HostMetricSample struct {
 	DiskIOPS      float64 `json:"disk_iops"`
 }
 
-type metricMinuteAcc struct {
+type metricAccumulator struct {
 	bucketTS     int64
 	count        uint64
 	cpuSum       float64
@@ -171,12 +173,13 @@ type FileStore struct {
 	lastStatePersist   time.Time
 	lastSensorPersist  time.Time
 	lastMetricsPersist time.Time
+	metricRetention    int64
 	state              persistedState
 	sensorHistory      map[string][]SensorSnapshot
 	sensorArchive      map[string][]SensorSnapshot
 	metricHistory      map[string][]HostMetricSample
 	metricArchive      map[string][]HostMetricSample
-	metricAcc          map[string]*metricMinuteAcc
+	metricAcc          map[string]*metricAccumulator
 	kernelLogs         map[string][]protocol.DmesgEntry
 }
 
@@ -189,12 +192,13 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 			Topologies: make(map[string]*protocol.NodeTopologyReport),
 			Layouts:    make(map[string]map[string]NodeLayoutOverride),
 		},
-		sensorHistory: make(map[string][]SensorSnapshot),
-		sensorArchive: make(map[string][]SensorSnapshot),
-		metricHistory: make(map[string][]HostMetricSample),
-		metricArchive: make(map[string][]HostMetricSample),
-		metricAcc:     make(map[string]*metricMinuteAcc),
-		kernelLogs:    make(map[string][]protocol.DmesgEntry),
+		sensorHistory:   make(map[string][]SensorSnapshot),
+		sensorArchive:   make(map[string][]SensorSnapshot),
+		metricHistory:   make(map[string][]HostMetricSample),
+		metricArchive:   make(map[string][]HostMetricSample),
+		metricAcc:       make(map[string]*metricAccumulator),
+		metricRetention: metricRetentionSec,
+		kernelLogs:      make(map[string][]protocol.DmesgEntry),
 	}
 	if dataDir == "" {
 		return fs, nil
@@ -397,6 +401,9 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	now := time.Now().UTC()
 	rec.Status = graph.StatusOnline
 	rec.LastHeartbeat = hb
+	if hb.AgentVersion != "" {
+		rec.AgentVersion = hb.AgentVersion
+	}
 	rec.LastSeen = now
 	rec.Host.UptimeSec = hb.UptimeSec
 	rec.Host.MemUsedBytes = hb.MemUsedBytes
@@ -411,14 +418,21 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	s.recordNodeMetricLocked(nodeID, rec, hb, now.Unix())
 
 	stateData := s.maybeMarshalStateLocked(60 * time.Second)
-	metricsData := s.maybeMarshalMetricsLocked()
+	persistMetrics := s.metricsPath != "" && time.Since(s.lastMetricsPersist) >= time.Minute
+	if persistMetrics {
+		s.lastMetricsPersist = now
+	}
 	s.mu.Unlock()
 
 	if len(stateData) > 0 {
 		_ = s.writeBytesAtomic(s.filePath, stateData)
 	}
-	if len(metricsData) > 0 {
-		_ = s.writeBytesAtomic(s.metricsPath, metricsData)
+	if persistMetrics {
+		if err := s.persistMetrics(); err != nil {
+			s.mu.Lock()
+			s.lastMetricsPersist = time.Time{}
+			s.mu.Unlock()
+		}
 	}
 	return nil
 }
@@ -526,12 +540,9 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 	delete(s.kernelLogs, nodeID)
 	logPath := s.kernelLogFilePath(nodeID)
 	data, err := s.marshalStateLocked()
-	var sensorData, metricsData []byte
+	var sensorData []byte
 	if hadSensor || hadSensorRecent {
 		sensorData, _ = json.Marshal(s.sensorArchive)
-	}
-	if hadMetric || hadMetricRecent {
-		metricsData, _ = json.Marshal(s.metricArchive)
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -550,7 +561,10 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 	if err := s.writeBytesAtomic(s.sensorPath, sensorData); err != nil {
 		return err
 	}
-	return s.writeBytesAtomic(s.metricsPath, metricsData)
+	if hadMetric || hadMetricRecent {
+		return s.persistMetrics()
+	}
+	return nil
 }
 
 func (s *FileStore) recordSensorSampleLocked(nodeID string, report protocol.NodeTopologyReport) {
@@ -712,8 +726,14 @@ func (s *FileStore) maybeMarshalSensorLocked() []byte {
 
 func (s *FileStore) recordNodeMetricLocked(nodeID string, rec *NodeRecord, hb protocol.HeartbeatPayload, nowUnix int64) {
 	ts := hb.TimestampUnix
-	if ts <= 0 {
+	if ts < nowUnix-300 || ts > nowUnix+300 {
 		ts = nowUnix
+	}
+	if recent := s.metricHistory[nodeID]; len(recent) > 0 && ts <= recent[len(recent)-1].TS {
+		return
+	}
+	if archive := s.metricArchive[nodeID]; len(archive) > 0 && ts < archive[len(archive)-1].TS {
+		return
 	}
 	var memPct float64
 	if rec.Host.MemTotalBytes > 0 {
@@ -739,7 +759,7 @@ func (s *FileStore) recordNodeMetricLocked(nodeID string, rec *NodeRecord, hb pr
 		DiskIOPS:      hb.DiskIOPS,
 	}
 
-	cutoff := ts - sensorRetentionSec
+	cutoff := ts - metricFineRetentionSec
 	hist := append(s.metricHistory[nodeID], sample)
 	var prunedRecent []HostMetricSample
 	for _, item := range hist {
@@ -755,52 +775,25 @@ func (s *FileStore) recordNodeMetricLocked(nodeID string, rec *NodeRecord, hb pr
 	bucketTS := ts - (ts % 60)
 	acc := s.metricAcc[nodeID]
 	if acc == nil || acc.bucketTS != bucketTS {
-		acc = &metricMinuteAcc{bucketTS: bucketTS}
+		acc = &metricAccumulator{bucketTS: bucketTS}
 		s.metricAcc[nodeID] = acc
 	}
-	acc.count++
-	acc.cpuSum += sample.CPUPct
-	acc.memPctSum += sample.MemUsedPct
-	acc.memUsedLast = sample.MemUsedBytes
-	acc.memTotalLast = sample.MemTotalBytes
-	acc.netRxSum += sample.NetRxBps
-	acc.netTxSum += sample.NetTxBps
-	acc.diskReadSum += sample.DiskReadBps
-	acc.diskWriteSum += sample.DiskWriteBps
-	acc.diskIOPSSum += sample.DiskIOPS
-
-	rolled := HostMetricSample{
-		TS:            bucketTS,
-		CPUPct:        float64(int((acc.cpuSum/float64(acc.count))*10+0.5)) / 10,
-		MemUsedPct:    float64(int((acc.memPctSum/float64(acc.count))*10+0.5)) / 10,
-		MemUsedBytes:  acc.memUsedLast,
-		MemTotalBytes: acc.memTotalLast,
-		NetRxBps:      acc.netRxSum / acc.count,
-		NetTxBps:      acc.netTxSum / acc.count,
-		DiskReadBps:   acc.diskReadSum / acc.count,
-		DiskWriteBps:  acc.diskWriteSum / acc.count,
-		DiskIOPS:      float64(int((acc.diskIOPSSum/float64(acc.count))*10+0.5)) / 10,
-	}
+	acc.add(sample)
+	rolled := acc.sample()
 	arch := s.metricArchive[nodeID]
-	if n := len(arch); n > 0 && arch[n-1].TS == bucketTS {
+	n := len(arch)
+	if n > 0 && arch[n-1].TS == bucketTS {
 		arch[n-1] = rolled
 	} else {
 		arch = append(arch, rolled)
-	}
-	drop := 0
-	for drop < len(arch) && arch[drop].TS < cutoff {
-		drop++
-	}
-	if len(arch)-drop > maxArchiveMetricBuckets {
-		drop = len(arch) - maxArchiveMetricBuckets
-	}
-	if drop > 0 {
-		arch = append([]HostMetricSample(nil), arch[drop:]...)
+		if n > 0 && arch[n-1].TS/metricRollupSec != bucketTS/metricRollupSec {
+			arch = compactMetricsArchive(arch, ts, s.metricRetention)
+		}
 	}
 	s.metricArchive[nodeID] = arch
 }
 
-// GetNodeMetricsHistory returns merged 24-hour CPU/mem/net/disk history for nodeID after sinceTS.
+// GetNodeMetricsHistory returns retained CPU, memory, network, and disk history.
 func (s *FileStore) GetNodeMetricsHistory(nodeID string, sinceTS int64) []HostMetricSample {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -818,7 +811,7 @@ func (s *FileStore) GetNodeMetricsHistory(nodeID string, sinceTS int64) []HostMe
 	if len(arch) > 0 && arch[len(arch)-1].TS > latestTS {
 		latestTS = arch[len(arch)-1].TS
 	}
-	cutoff := latestTS - sensorRetentionSec
+	cutoff := time.Now().Unix() - s.metricRetention
 	oldestRecent := latestTS + 1
 	if len(recent) > 0 {
 		ts0 := recent[0].TS
@@ -851,58 +844,44 @@ func (s *FileStore) loadMetricsArchive() {
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return
 	}
-	cutoff := time.Now().UTC().Unix() - sensorRetentionSec
+	now := time.Now().Unix()
 	for nid, list := range saved {
-		var valid []HostMetricSample
-		for _, item := range list {
-			if item.TS >= cutoff {
-				valid = append(valid, item)
-			}
-		}
-		if len(valid) > maxArchiveMetricBuckets {
-			valid = valid[len(valid)-maxArchiveMetricBuckets:]
-		}
-		if len(valid) > 0 {
+		if valid := compactMetricsArchive(list, now, s.metricRetention); len(valid) > 0 {
 			s.metricArchive[nid] = valid
 		}
 	}
 }
 
-func (s *FileStore) maybeMarshalMetricsLocked() []byte {
-	if s.metricsPath == "" || time.Since(s.lastMetricsPersist) < 60*time.Second {
+// persistMetrics locks the file before capturing a snapshot so an older flush
+// cannot restore metrics for a node removed by a more recent write.
+func (s *FileStore) persistMetrics() error {
+	if s.metricsPath == "" {
 		return nil
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.RLock()
 	data, err := json.Marshal(s.metricArchive)
+	s.mu.RUnlock()
 	if err != nil {
-		return nil
+		return err
 	}
-	s.lastMetricsPersist = time.Now()
-	return data
+	return writeStoreFile(s.metricsPath, data)
 }
 
-// Close flushes state and 24-hour sensor/metrics archives synchronously on graceful shutdown.
+// Close flushes state and sensor and metric archives synchronously.
 func (s *FileStore) Close() error {
 	s.mu.Lock()
 	stateData, err := s.marshalStateLocked()
-	var sensorData, metricsData []byte
+	var sensorData []byte
 	if s.sensorPath != "" {
 		sensorData, _ = json.Marshal(s.sensorArchive)
 	}
-	if s.metricsPath != "" {
-		metricsData, _ = json.Marshal(s.metricArchive)
-	}
 	s.mu.Unlock()
-
 	if err == nil && len(stateData) > 0 {
 		err = s.writeBytesAtomic(s.filePath, stateData)
 	}
-	if len(sensorData) > 0 {
-		_ = s.writeBytesAtomic(s.sensorPath, sensorData)
-	}
-	if len(metricsData) > 0 {
-		_ = s.writeBytesAtomic(s.metricsPath, metricsData)
-	}
-	return err
+	return errors.Join(err, s.writeBytesAtomic(s.sensorPath, sensorData), s.persistMetrics())
 }
 
 func (s *FileStore) writeBytesAtomic(path string, data []byte) error {
@@ -911,7 +890,10 @@ func (s *FileStore) writeBytesAtomic(path string, data []byte) error {
 	}
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	return writeStoreFile(path, data)
+}
 
+func writeStoreFile(path string, data []byte) error {
 	tmpPath := path + ".tmp"
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return fmt.Errorf("write temp file %s: %w", path, err)

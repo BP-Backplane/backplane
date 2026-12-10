@@ -5,7 +5,7 @@ import type { NodeRecord } from "../types/backplane";
 import { BackplaneLockup } from "./BackplaneLogo";
 import { useConsoleRole } from "./ConsoleAuth";
 
-export type RouteView = "overview" | "topology" | "bmc" | "alerts" | "audit" | "web_overview" | "settings";
+export type RouteView = "overview" | "topology" | "bmc" | "alerts" | "audit" | "web_overview" | "settings" | "versions";
 
 interface NavItem {
   id: RouteView;
@@ -21,6 +21,7 @@ export const VIEW_TITLES: Record<RouteView, string> = {
   audit: "操作审计",
   web_overview: "Web 服务总览",
   settings: "系统设置",
+  versions: "固件与驱动",
 };
 
 const NAV_ITEMS: NavItem[] = [
@@ -31,6 +32,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "audit", label: "操作审计", icon: ScrollText },
   { id: "web_overview", label: "Web 服务总览", icon: Globe },
   { id: "settings", label: "系统设置", icon: Settings },
+  { id: "versions", label: "固件与驱动", icon: Cpu },
 ];
 
 interface SidebarProps {
