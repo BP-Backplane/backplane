@@ -1,0 +1,12 @@
+# golangci-lint 配置（v2 格式）。
+# 使用默认启用的 linter 集合（errcheck/govet/ineffassign/staticcheck/unused），
+# 不额外启用激进规则，保证存量代码可稳定通过。
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
