@@ -1,0 +1,59 @@
+name: 🐛 Bug 报告 / Bug Report
+description: 报告 Backplane 的缺陷 / Report a defect in Backplane
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索已有 issue，避免重复。涉及安全漏洞请勿公开提交，改为私密渠道联系维护者。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 简明描述发生了什么、期望行为是什么。
+      placeholder: |
+        现象：...
+        期望：...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 执行 ...
+        2. 观察 ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Backplane 版本 / Version
+      description: Master 与 Agent 版本（控制台「系统设置」或 `-version` 参数）。
+      placeholder: "e.g. v0.1.0 / latest-abc1234"
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境 / Environment
+      placeholder: |
+        OS: Debian 13
+        架构: amd64
+        部署方式: systemd / backplane.sh / 源码
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志 / Logs
+      description: Master 或 Agent 日志、前端控制台报错（请脱敏 token、密码等敏感信息）。
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认 / Pre-submission Checks
+      options:
+        - label: 已搜索现有 issue，未找到重复项
+          required: true
+        - label: 日志与截图中已移除 token、密码等敏感信息
+          required: true
