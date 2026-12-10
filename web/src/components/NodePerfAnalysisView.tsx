@@ -157,20 +157,20 @@ function ProcessTable({
   showWchan,
   sortKey,
 }: {
-  rows: ProcessPerfItem[];
+  rows: ProcessPerfItem[] | null | undefined;
   emptyText: string;
   showWchan?: boolean;
   sortKey: "io" | "cpu" | "mem" | "none";
 }) {
   const sorted = useMemo(() => {
-    const list = rows.slice();
+    const list = Array.isArray(rows) ? rows.slice() : [];
     switch (sortKey) {
       case "io":
-        return list.sort((a, b) => (b.read_bps + b.write_bps) - (a.read_bps + a.write_bps));
+        return list.sort((a, b) => ((b.read_bps ?? 0) + (b.write_bps ?? 0)) - ((a.read_bps ?? 0) + (a.write_bps ?? 0)));
       case "cpu":
-        return list.sort((a, b) => b.cpu_pct - a.cpu_pct);
+        return list.sort((a, b) => (b.cpu_pct ?? 0) - (a.cpu_pct ?? 0));
       case "mem":
-        return list.sort((a, b) => b.rss_bytes - a.rss_bytes);
+        return list.sort((a, b) => (b.rss_bytes ?? 0) - (a.rss_bytes ?? 0));
       default:
         return list;
     }
@@ -202,16 +202,16 @@ function ProcessTable({
                 {p.unit && <div className="truncate text-[10px] text-zinc-500">{p.unit}</div>}
               </td>
               <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[11px]">
-                <span className={clsx(p.cpu_pct >= 80 ? "text-red-300" : "text-zinc-300")}>
-                  {p.cpu_pct.toFixed(1)}%
+                <span className={clsx((p.cpu_pct ?? 0) >= 80 ? "text-red-300" : "text-zinc-300")}>
+                  {(p.cpu_pct ?? 0).toFixed(1)}%
                 </span>
-                <span className="ml-2 text-zinc-500">{formatBytes(p.rss_bytes)}</span>
+                <span className="ml-2 text-zinc-500">{formatBytes(p.rss_bytes ?? 0)}</span>
               </td>
               <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[11px] text-zinc-300">
-                {p.read_bps + p.write_bps > 0 ? (
+                {(p.read_bps ?? 0) + (p.write_bps ?? 0) > 0 ? (
                   <>
-                    <span className="text-sky-300">R {formatThroughput(p.read_bps)}</span>
-                    <span className="ml-1.5 text-amber-300">W {formatThroughput(p.write_bps)}</span>
+                    <span className="text-sky-300">R {formatThroughput(p.read_bps ?? 0)}</span>
+                    <span className="ml-1.5 text-amber-300">W {formatThroughput(p.write_bps ?? 0)}</span>
                   </>
                 ) : (
                   <span className="text-zinc-600">-</span>
@@ -301,11 +301,28 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
     [snapshot]
   );
 
-  // 综合诊断 findings：过滤 + 排序 + 计数
-  const findings = report?.findings ?? [];
+  // 综合诊断 findings：过滤 + 排序 + 计数（兼容后端 nil 切片序列化为 null）
+  const perCoreCPU = useMemo(
+    () => (Array.isArray(snapshot?.per_core_cpu) ? snapshot.per_core_cpu : []),
+    [snapshot]
+  );
+  const dStateProcesses = useMemo(
+    () => (Array.isArray(snapshot?.d_state_processes) ? snapshot.d_state_processes : []),
+    [snapshot]
+  );
+  const topIOProcesses = useMemo(
+    () => (Array.isArray(snapshot?.top_io_processes) ? snapshot.top_io_processes : []),
+    [snapshot]
+  );
+  const findings = useMemo(
+    () => (Array.isArray(report?.findings) ? report.findings : []),
+    [report]
+  );
   const severityCounts = useMemo(() => {
     const counts = { critical: 0, warning: 0, info: 0 };
-    for (const f of findings) counts[f.severity]++;
+    for (const f of findings) {
+      if (f.severity in counts) counts[f.severity]++;
+    }
     return counts;
   }, [findings]);
   const filteredFindings = useMemo(() => {
@@ -428,7 +445,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                         <span className={clsx("rounded border px-1.5 py-0.5 text-[10px]", badge.cls)}>
                           {badge.label}
                         </span>
-                        {s.reasons.length > 0 && (
+                        {Array.isArray(s.reasons) && s.reasons.length > 0 && (
                           <span className="text-[10px] text-red-300/90">{s.reasons.join(" · ")}</span>
                         )}
                       </div>
@@ -448,12 +465,12 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                           IOPS {(s.disk.read_iops ?? 0).toFixed(0)}/{(s.disk.write_iops ?? 0).toFixed(0)}
                         </span>
                       </div>
-                      {s.top_io.length > 0 && (
+                      {Array.isArray(s.top_io) && s.top_io.length > 0 && (
                         <div className="mt-1.5 border-t border-red-500/20 pt-1.5 text-[11px]">
                           <span className="text-zinc-400">Top IO 归因：</span>
                           {s.top_io.map((p) => (
                             <span key={p.pid} className="mr-2 font-mono text-zinc-300">
-                              [{p.pid}] {p.command.slice(0, 40)} ({formatThroughput(p.total_bps)})
+                              [{p.pid}] {(p.command ?? "").slice(0, 40)} ({formatThroughput(p.total_bps ?? 0)})
                             </span>
                           ))}
                         </div>
@@ -476,11 +493,11 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
           <Card
             title="CPU 每核热力图"
             icon={<Cpu className="h-3.5 w-3.5 text-sky-400" />}
-            right={snapshot.aggregate_cpu ? `${snapshot.per_core_cpu.length} 核 · Busy ${formatTimeSlicePct(snapshot.aggregate_cpu.busy_pct)}` : undefined}
+            right={snapshot.aggregate_cpu ? `${perCoreCPU.length} 核 · Busy ${formatTimeSlicePct(snapshot.aggregate_cpu.busy_pct)}` : undefined}
           >
             <CpuCoreHeatmap
               aggregate={snapshot.aggregate_cpu}
-              perCore={snapshot.per_core_cpu}
+              perCore={perCoreCPU}
               softirqByCore={softirqByCore}
             />
           </Card>
@@ -510,7 +527,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
                     </thead>
                     <tbody className="divide-y divide-zinc-800/70">
                       {softirqRows.map((row) => {
-                        const coreStat = snapshot.per_core_cpu.find((c: CoreCPUStat) => c.core_id === row.core_id);
+                        const coreStat = perCoreCPU.find((c: CoreCPUStat) => c.core_id === row.core_id);
                         return (
                           <tr key={row.core_id} className="hover:bg-zinc-900/80">
                             <td className="px-2.5 py-1.5 font-mono text-[11px] text-zinc-200">{row.core_id}</td>
@@ -643,13 +660,13 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
             <Card
               title="D 状态阻塞进程"
               icon={<UserRoundX className="h-3.5 w-3.5 text-red-400" />}
-              right={`${snapshot.d_state_processes.length} 个 · wchan 为内核阻塞点`}
+              right={`${dStateProcesses.length} 个 · wchan 为内核阻塞点`}
             >
-              <ProcessTable rows={snapshot.d_state_processes} emptyText="当前无 D (Uninterruptible Sleep) 状态进程" showWchan sortKey="none" />
+              <ProcessTable rows={dStateProcesses} emptyText="当前无 D (Uninterruptible Sleep) 状态进程" showWchan sortKey="none" />
             </Card>
 
             <Card title="Top IO 进程" icon={<HardDrive className="h-3.5 w-3.5 text-amber-400" />} right="按 read+write 吞吐降序">
-              <ProcessTable rows={snapshot.top_io_processes} emptyText="当前未检测到活跃磁盘 IO 进程" sortKey="io" />
+              <ProcessTable rows={topIOProcesses} emptyText="当前未检测到活跃磁盘 IO 进程" sortKey="io" />
             </Card>
           </div>
 
@@ -724,8 +741,11 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
   );
 }
 
-function FindingRow({ finding, expanded, onToggle }: { finding: DiagFinding; expanded: boolean; onToggle: () => void }) {
+export function FindingRow({ finding, expanded, onToggle }: { finding: DiagFinding; expanded: boolean; onToggle: () => void }) {
   const badge = severityBadge(finding.severity);
+  const evidence = Array.isArray(finding.evidence) ? finding.evidence : [];
+  const culprits = Array.isArray(finding.culprits) ? finding.culprits : [];
+  const suggestions = Array.isArray(finding.suggestions) ? finding.suggestions : [];
   return (
     <div className={clsx("rounded-lg border bg-zinc-950/60", finding.severity === "critical" ? "border-red-500/35" : finding.severity === "warning" ? "border-amber-500/30" : "border-zinc-800")}>
       <button type="button" onClick={onToggle} className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left">
@@ -742,20 +762,20 @@ function FindingRow({ finding, expanded, onToggle }: { finding: DiagFinding; exp
           <span className="block truncate text-xs font-medium text-zinc-100">{finding.title}</span>
           <span className="mt-0.5 line-clamp-2 block text-[11px] leading-relaxed text-zinc-400">{finding.summary}</span>
         </span>
-        {(finding.culprits.length > 0) && (
-          <span className="hidden max-w-[220px] shrink-0 truncate text-[10px] text-zinc-500 sm:block" title={finding.culprits.join("、")}>
-            关联：{finding.culprits.join("、")}
+        {culprits.length > 0 && (
+          <span className="hidden max-w-[220px] shrink-0 truncate text-[10px] text-zinc-500 sm:block" title={culprits.join("、")}>
+            关联：{culprits.join("、")}
           </span>
         )}
       </button>
 
       {expanded && (
         <div className="space-y-3 border-t border-zinc-800/70 px-3.5 py-3">
-          {finding.evidence.length > 0 && (
+          {evidence.length > 0 && (
             <div>
               <div className="mb-1 text-[11px] font-medium text-zinc-300">证据</div>
               <ul className="space-y-1">
-                {finding.evidence.map((e, i) => (
+                {evidence.map((e, i) => (
                   <li key={i} className="flex gap-1.5 font-mono text-[11px] leading-relaxed text-zinc-400">
                     <span className="shrink-0 text-zinc-600">›</span>
                     <span className="break-all">{e}</span>
@@ -764,11 +784,11 @@ function FindingRow({ finding, expanded, onToggle }: { finding: DiagFinding; exp
               </ul>
             </div>
           )}
-          {finding.culprits.length > 0 && (
+          {culprits.length > 0 && (
             <div>
               <div className="mb-1 text-[11px] font-medium text-zinc-300">关联主体</div>
               <div className="flex flex-wrap gap-1.5">
-                {finding.culprits.map((c) => (
+                {culprits.map((c) => (
                   <span key={c} className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
                     {c}
                   </span>
@@ -776,11 +796,11 @@ function FindingRow({ finding, expanded, onToggle }: { finding: DiagFinding; exp
               </div>
             </div>
           )}
-          {finding.suggestions.length > 0 && (
+          {suggestions.length > 0 && (
             <div>
               <div className="mb-1 text-[11px] font-medium text-zinc-300">排查建议</div>
               <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-zinc-400">
-                {finding.suggestions.map((s, i) => (
+                {suggestions.map((s, i) => (
                   <li key={i}>{s}</li>
                 ))}
               </ol>

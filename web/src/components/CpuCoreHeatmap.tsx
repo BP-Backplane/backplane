@@ -28,23 +28,24 @@ interface CpuCoreHeatmapProps {
 }
 
 export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHeatmapProps) {
+  const safePerCore = Array.isArray(perCore) ? perCore : [];
   const [mode, setMode] = useState<CoreHeatmapMode>("busy");
   // "cpu" 表示整机组件行（aggregate）
   const [selectedCoreId, setSelectedCoreId] = useState<string | null>(null);
   const [hoveredCoreId, setHoveredCoreId] = useState<string | null>(null);
 
   const selectedCore = useMemo(
-    () => perCore.find((c) => c.core_id === selectedCoreId) ?? null,
-    [perCore, selectedCoreId]
+    () => safePerCore.find((c) => c.core_id === selectedCoreId) ?? null,
+    [safePerCore, selectedCoreId]
   );
   // 详情面板展示优先级：已锁定核心 > 悬停核心；锁定后悬停其他格子不覆盖
   const hoveredCore = useMemo(
-    () => perCore.find((c) => c.core_id === hoveredCoreId) ?? null,
-    [perCore, hoveredCoreId]
+    () => safePerCore.find((c) => c.core_id === hoveredCoreId) ?? null,
+    [safePerCore, hoveredCoreId]
   );
   const detailCore = selectedCore ?? hoveredCore;
 
-  if (perCore.length === 0) {
+  if (safePerCore.length === 0) {
     return (
       <div className="py-10 text-center text-xs text-zinc-500">
         未采集到每核 CPU 时间片数据
@@ -55,7 +56,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
   const modeMeta = CORE_HEATMAP_MODES.find((m) => m.id === mode) ?? CORE_HEATMAP_MODES[0];
   // 热力标尺：异常类模式阈值更低（软中断/IO 占比通常远高于 steal）
   const scaleMax = mode === "busy" ? 100 : mode === "iowait" ? 60 : 40;
-  const totalSoftirqRate = perCore.reduce(
+  const totalSoftirqRate = safePerCore.reduce(
     (sum, c) => sum + (softirqByCore?.[c.core_id]?.total_per_sec ?? 0),
     0
   );
@@ -81,7 +82,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
           <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
             <span className="inline-flex items-center gap-1.5">
               <Cpu className="h-3 w-3 text-sky-400" />
-              <span>整机 CPU（{perCore.length} 核）</span>
+              <span>整机 CPU（{safePerCore.length} 核）</span>
             </span>
             <span className="tabular-nums text-zinc-300">
               Busy {formatTimeSlicePct(aggregate.busy_pct)} · IO-Wait {formatTimeSlicePct(aggregate.iowait_pct)}
@@ -130,7 +131,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
       </div>
 
       <div className="grid grid-cols-[repeat(auto-fill,minmax(64px,1fr))] gap-1.5">
-        {perCore.map((c) => {
+        {safePerCore.map((c) => {
           const pct = coreModePct(c, mode);
           const anomalous = (c.anomalies?.length ?? 0) > 0;
           const selected = c.core_id === selectedCoreId;
@@ -242,7 +243,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
         </div>
       )}
 
-      {perCore.length > 0 && (
+      {safePerCore.length > 0 && (
         <div className="text-right text-[10px] tabular-nums text-zinc-500">
           全部核心 SoftIRQ 合计 {formatSoftirqRate(totalSoftirqRate)}
         </div>

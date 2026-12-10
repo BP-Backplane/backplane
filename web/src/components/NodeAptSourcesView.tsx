@@ -97,7 +97,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
     }
     const target =
       (preferredPath && files.find((f) => f.path === preferredPath)) ||
-      files.find((f) => f.exists && f.entries.length > 0) ||
+      files.find((f) => f.exists && (f.entries?.length ?? 0) > 0) ||
       files.find((f) => f.exists) ||
       files[0];
     setSelectedPath(target.path);
@@ -209,7 +209,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
         return;
       }
       setPreviewPlan(plan);
-      if (plan.changes.length === 0) {
+      if ((plan.changes?.length ?? 0) === 0) {
         toast.info("当前源配置已与所选镜像一致，无需修改");
       }
     } catch (err) {
@@ -752,7 +752,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
                     <Eye className="h-3.5 w-3.5" />
-                    <span>变更预览（共 {previewPlan.changes.length} 个文件）</span>
+                    <span>变更预览（共 {previewPlan.changes?.length ?? 0} 个文件）</span>
                   </div>
                   <button
                     type="button"
@@ -775,11 +775,11 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                   </div>
                 )}
 
-                {previewPlan.changes.length === 0 ? (
+                {(previewPlan.changes?.length ?? 0) === 0 ? (
                   <p className="text-xs text-zinc-400">当前配置无需变更。</p>
                 ) : (
                   <div className="space-y-3">
-                    {previewPlan.changes.map((ch) => (
+                    {(previewPlan.changes ?? []).map((ch) => (
                       <div key={ch.path} className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/70">
                         <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2 text-xs">
                           <div className="flex items-center gap-2">
@@ -822,7 +822,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
             <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3 lg:col-span-4 space-y-2.5">
               <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2">
                 <span className="text-xs font-semibold text-zinc-200">
-                  配置文件 ({snapshot.files.length})
+                  配置文件 ({snapshot?.files?.length ?? 0})
                 </span>
                 <button
                   type="button"
@@ -901,9 +901,10 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
               )}
 
               <div className="space-y-1.5">
-                {snapshot.files.map((f) => {
+                {(snapshot?.files ?? []).map((f) => {
                   const selected = activeFile?.path === f.path;
-                  const enabledCount = f.entries.filter((e) => e.enabled).length;
+                  const entries = f.entries ?? [];
+                  const enabledCount = entries.filter((e) => e.enabled).length;
                   return (
                     <button
                       key={f.path}
@@ -930,7 +931,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                             {f.format === "sources" ? "DEB822" : "LIST"}
                           </span>
                           <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] tabular-nums text-zinc-300">
-                            {enabledCount}/{f.entries.length}
+                            {enabledCount}/{entries.length}
                           </span>
                         </div>
                       </div>
@@ -1028,7 +1029,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                   </div>
 
                   {viewMode === "structured" ? (
-                    activeFile.entries.length === 0 ? (
+                    (activeFile.entries?.length ?? 0) === 0 ? (
                       <div className="rounded-lg border border-dashed border-zinc-800 py-8 text-center text-xs text-zinc-500">
                         此文件暂无有效仓库条目（可切换至「文本编辑」查看或添加）
                       </div>
@@ -1045,7 +1046,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-zinc-800/70">
-                            {activeFile.entries.map((entry, idx) => (
+                            {(activeFile.entries ?? []).map((entry, idx) => (
                               <tr
                                 key={`${entry.line}-${idx}`}
                                 className={clsx(
@@ -1065,10 +1066,10 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                                   )}
                                 </td>
                                 <td className="px-3 py-2 font-mono text-[11px] text-sky-300 whitespace-nowrap">
-                                  {entry.types.join(" ")}
+                                  {(entry.types ?? []).join(" ")}
                                 </td>
                                 <td className="px-3 py-2 font-mono text-[11px] text-zinc-200 break-all">
-                                  {entry.uris.join(", ")}
+                                  {(entry.uris ?? []).join(", ")}
                                   {entry.signed_by && (
                                     <div className="mt-0.5 text-[10px] text-zinc-500">
                                       signed-by: {entry.signed_by}
@@ -1076,7 +1077,7 @@ export function NodeAptSourcesView({ node }: NodeAptSourcesViewProps) {
                                   )}
                                 </td>
                                 <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
-                                  {entry.suites.join(" ")}
+                                  {(entry.suites ?? []).join(" ")}
                                 </td>
                                 <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
                                   {entry.components?.join(" ") || "-"}

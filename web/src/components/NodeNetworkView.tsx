@@ -407,10 +407,10 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
 
             {/* 引擎卡片 */}
             <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
-              {fwStatus.engines.map((engine) => (
+              {(fwStatus.engines ?? []).map((engine) => (
                 <EngineCard key={engine.name} engine={engine} />
               ))}
-              {fwStatus.engines.length === 0 && (
+              {(fwStatus.engines?.length ?? 0) === 0 && (
                 <div className="col-span-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-4 text-center text-xs text-zinc-500">
                   未识别到任何防火墙引擎（可能是精简容器/系统）
                 </div>

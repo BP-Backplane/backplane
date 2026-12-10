@@ -25,6 +25,7 @@ import { formatBytes } from "../utils/thermal";
 import { AIServicesView } from "./AIServicesView";
 import { useConsoleRole } from "./ConsoleAuth";
 import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { NodePkgSourcesView } from "./NodePkgSourcesView";
 import { NodeDisksView } from "./NodeDisksView";
 import { NodeFilesView } from "./NodeFilesView";
@@ -355,60 +356,67 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
       </div>
 
       {/* Active sub-view */}
-      {effectiveTab === "ai" ? (
-        <AIServicesView
-          nodes={[node]}
-          nodeId={node.id}
-          onDetailChange={(detail) =>
-            setAiOverride({
-              nodeId: node.id,
-              presence: {
-                hasAI: detailHasAIServices(detail),
-                serviceCount: detail.services?.length ?? 0,
-              },
-            })
-          }
-        />
-      ) : effectiveTab === "terminal" ? (
-        <Suspense
-          fallback={
-            <div className="flex h-[560px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-900/60 text-xs text-zinc-400">
-              <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
-              正在加载运维终端...
-            </div>
-          }
-        >
-          <LazyNodeTerminalView node={node} />
-        </Suspense>
-      ) : effectiveTab === "files" ? (
-        <NodeFilesView node={node} />
-      ) : effectiveTab === "sensors" ? (
-        <NodeSensorsView topo={topo} />
-      ) : effectiveTab === "disks" ? (
-        <NodeDisksView node={node} topo={topo} />
-      ) : effectiveTab === "services" ? (
-        <NodeServicesView node={node} topo={topo} onOpenPerf={() => switchTab("perf")} />
-      ) : effectiveTab === "webservices" ? (
-        <NodeWebServicesView node={node} topo={topo} />
-      ) : effectiveTab === "perf" ? (
-        <NodePerfAnalysisView node={node} topo={topo} />
-      ) : effectiveTab === "kernel" ? (
-        <NodeKernelLogsView node={node} topo={topo} />
-      ) : effectiveTab === "network" ? (
-        <NodeNetworkView node={node} topo={topo} />
-      ) : effectiveTab === "runtime" ? (
-        <NodeRuntimeView node={node} topo={topo} />
-      ) : effectiveTab === "pkg" ? (
-        <NodePkgSourcesView node={node} />
-      ) : (
-        <HardwareTwinCanvas
-          node={node}
-          topo={topo}
-          embedded
-          onBack={onBack}
-          onSavedLayout={onSavedLayout}
-        />
-      )}
+      <ErrorBoundary
+        key={`${node.id}:${effectiveTab}`}
+        title="当前主机子页面渲染异常"
+        onBack={() => switchTab("topology")}
+        backLabel="切回硬件拓扑"
+      >
+        {effectiveTab === "ai" ? (
+          <AIServicesView
+            nodes={[node]}
+            nodeId={node.id}
+            onDetailChange={(detail) =>
+              setAiOverride({
+                nodeId: node.id,
+                presence: {
+                  hasAI: detailHasAIServices(detail),
+                  serviceCount: detail.services?.length ?? 0,
+                },
+              })
+            }
+          />
+        ) : effectiveTab === "terminal" ? (
+          <Suspense
+            fallback={
+              <div className="flex h-[560px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-900/60 text-xs text-zinc-400">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
+                正在加载运维终端...
+              </div>
+            }
+          >
+            <LazyNodeTerminalView node={node} />
+          </Suspense>
+        ) : effectiveTab === "files" ? (
+          <NodeFilesView node={node} />
+        ) : effectiveTab === "sensors" ? (
+          <NodeSensorsView topo={topo} />
+        ) : effectiveTab === "disks" ? (
+          <NodeDisksView node={node} topo={topo} />
+        ) : effectiveTab === "services" ? (
+          <NodeServicesView node={node} topo={topo} onOpenPerf={() => switchTab("perf")} />
+        ) : effectiveTab === "webservices" ? (
+          <NodeWebServicesView node={node} topo={topo} />
+        ) : effectiveTab === "perf" ? (
+          <NodePerfAnalysisView node={node} topo={topo} />
+        ) : effectiveTab === "kernel" ? (
+          <NodeKernelLogsView node={node} topo={topo} />
+        ) : effectiveTab === "network" ? (
+          <NodeNetworkView node={node} topo={topo} />
+        ) : effectiveTab === "runtime" ? (
+          <NodeRuntimeView node={node} topo={topo} />
+        ) : effectiveTab === "pkg" ? (
+          <NodePkgSourcesView node={node} />
+        ) : (
+          <HardwareTwinCanvas
+            node={node}
+            topo={topo}
+            embedded
+            onBack={onBack}
+            onSavedLayout={onSavedLayout}
+          />
+        )}
+      </ErrorBoundary>
     </div>
   );
 }

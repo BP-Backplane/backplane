@@ -407,7 +407,7 @@ function WebSvcInstanceCard({
           {row.discovery.unit_name && (
             <span className="font-mono text-zinc-300">{row.discovery.unit_name}</span>
           )}
-          {row.discovery.pids.length > 0 && <span>PID {row.discovery.pids.join(", ")}</span>}
+          {(row.discovery.pids?.length ?? 0) > 0 && <span>PID {row.discovery.pids!.join(", ")}</span>}
           {portsFromTopo.length > 0 && <span>端口 {portsFromTopo.join(", ")}</span>}
           {row.discovery.config_path && (
             <span className="max-w-[260px] truncate font-mono" title={row.discovery.config_path}>

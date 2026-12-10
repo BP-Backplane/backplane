@@ -9,6 +9,7 @@ import { ClusterOverview } from "./components/ClusterOverview";
 import { ConsoleAccountMenu, ConsoleGate, useConsoleRole } from "./components/ConsoleAuth";
 import { ClusterTopologyView } from "./components/ClusterTopologyView";
 import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NodeWorkspace } from "./components/NodeWorkspace";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
 import { SettingsView } from "./components/SettingsView";
@@ -460,40 +461,47 @@ function ConsoleApp() {
 
           <main className="min-w-0 flex-1">
             <div className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
-              {selectedNode && selectedTopo ? (
-                <NodeWorkspace
-                  node={selectedNode}
-                  topo={selectedTopo}
-                  onBack={() => selectNode(null)}
-                  onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
-                    setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
-                  }
-                />
-              ) : routeView === "bmc" ? (
-                <BmcManagerView />
-              ) : routeView === "alerts" ? (
-                <AlertsCenterView
-                  refreshSignal={alertRefreshSignal}
-                  onFiringCountChange={setFiringAlertCount}
-                />
-              ) : routeView === "audit" ? (
-                role === "admin" ? <AuditLogView nodes={nodes} /> : <p className="text-sm text-zinc-400">操作审计仅管理员可访问。</p>
-              ) : routeView === "topology" ? (
-                <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
-              ) : routeView === "web_overview" ? (
-                <WebOverviewView onOpenNodeWebServices={(id) => selectNode(id, "webservices")} />
-              ) : routeView === "versions" ? (
-                <VersionBaselineView />
-              ) : routeView === "settings" ? (
-                role === "admin" ? <SettingsView /> : <p className="text-sm text-zinc-400">系统设置仅管理员可访问。</p>
-              ) : (
-                <ClusterOverview
-                  nodes={nodes}
-                  onSelectNode={(id) => selectNode(id)}
-                  onNodeMetaSaved={handleNodeMetaSaved}
-                  onNodeDeleted={handleNodeDeleted}
-                />
-              )}
+              <ErrorBoundary
+                key={`${routeView}:${selectedNodeId ?? ""}`}
+                title="页面渲染遇到意外错误"
+                onBack={() => navigateView("overview")}
+                backLabel="返回集群概览"
+              >
+                {selectedNode && selectedTopo ? (
+                  <NodeWorkspace
+                    node={selectedNode}
+                    topo={selectedTopo}
+                    onBack={() => selectNode(null)}
+                    onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
+                      setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
+                    }
+                  />
+                ) : routeView === "bmc" ? (
+                  <BmcManagerView />
+                ) : routeView === "alerts" ? (
+                  <AlertsCenterView
+                    refreshSignal={alertRefreshSignal}
+                    onFiringCountChange={setFiringAlertCount}
+                  />
+                ) : routeView === "audit" ? (
+                  role === "admin" ? <AuditLogView nodes={nodes} /> : <p className="text-sm text-zinc-400">操作审计仅管理员可访问。</p>
+                ) : routeView === "topology" ? (
+                  <ClusterTopologyView onSelectNode={(id) => selectNode(id)} />
+                ) : routeView === "web_overview" ? (
+                  <WebOverviewView onOpenNodeWebServices={(id) => selectNode(id, "webservices")} />
+                ) : routeView === "versions" ? (
+                  <VersionBaselineView />
+                ) : routeView === "settings" ? (
+                  role === "admin" ? <SettingsView /> : <p className="text-sm text-zinc-400">系统设置仅管理员可访问。</p>
+                ) : (
+                  <ClusterOverview
+                    nodes={nodes}
+                    onSelectNode={(id) => selectNode(id)}
+                    onNodeMetaSaved={handleNodeMetaSaved}
+                    onNodeDeleted={handleNodeDeleted}
+                  />
+                )}
+              </ErrorBoundary>
             </div>
           </main>
         </div>

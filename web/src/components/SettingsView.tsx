@@ -836,15 +836,15 @@ export function SettingsView() {
                           <input
                             type="checkbox"
                             checked={
-                              updateCheck.agents.filter((a) => a.status === "online").length > 0 &&
-                              updateCheck.agents
+                              (updateCheck.agents ?? []).filter((a) => a.status === "online").length > 0 &&
+                              (updateCheck.agents ?? [])
                                 .filter((a) => a.status === "online")
                                 .every((a) => selectedNodeIDs.includes(a.node_id))
                             }
                             onChange={(e) => {
                               if (e.target.checked) {
                                 setSelectedNodeIDs(
-                                  updateCheck.agents
+                                  (updateCheck.agents ?? [])
                                     .filter((a) => a.status === "online")
                                     .map((a) => a.node_id)
                                 );
@@ -862,7 +862,7 @@ export function SettingsView() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-800/60">
-                      {updateCheck.agents.map((ag) => {
+                      {(updateCheck.agents ?? []).map((ag) => {
                         const online = ag.status === "online";
                         const checked = selectedNodeIDs.includes(ag.node_id);
                         return (
@@ -1220,7 +1220,7 @@ export function SettingsView() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/60 font-mono text-[11px]">
-                    {sysInfo.hosted_agents.map((bin) => (
+                    {(sysInfo.hosted_agents ?? []).map((bin) => (
                       <tr key={bin.filename} className="hover:bg-white/[0.02]">
                         <td className="py-2 pl-3 pr-3 text-zinc-200">{bin.filename}</td>
                         <td className="py-2 pr-3 text-zinc-400">

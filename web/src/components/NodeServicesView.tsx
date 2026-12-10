@@ -310,7 +310,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
           prev
             ? {
                 ...prev,
-                services: prev.services.map((s) => (s.name === updated.name ? updated : s)),
+                services: (prev.services ?? []).map((s) => (s.name === updated.name ? updated : s)),
               }
             : prev
         );
