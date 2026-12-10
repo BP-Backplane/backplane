@@ -376,11 +376,10 @@ func applyMembersToVolume(arr *protocol.RAIDArray, physDisks []smartPQIPhysDisk,
 }
 
 type pdGroup struct {
-	capGiB   uint64
-	devType  uint8
-	isSSD    bool
-	avgBytes uint64
-	indices  []int
+	capGiB  uint64
+	devType uint8
+	isSSD   bool
+	indices []int
 }
 
 func matchUnassignedDisksByGeometry(level string, volBytes uint64, physDisks []smartPQIPhysDisk, used []bool) []int {
@@ -629,7 +628,7 @@ func execSGRead(sgPath string, cdb []byte, bufSize int) ([]byte, bool) {
 			return nil, false
 		}
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	buf := make([]byte, bufSize)
 	sense := make([]byte, 64)

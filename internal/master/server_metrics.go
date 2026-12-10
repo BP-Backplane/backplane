@@ -55,12 +55,12 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 	}
 	for _, metric := range metrics {
 		name := "backplane_node_" + metric.name
-		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, metric.help, name)
+		_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, metric.help, name)
 		for _, n := range nodes {
 			if metric.live && (n.Status != graph.StatusOnline || n.LastHeartbeat.TimestampUnix <= 0 || now.Sub(n.LastSeen) > s.cfg.HeartbeatTimeout && s.cfg.HeartbeatTimeout > 0) {
 				continue
 			}
-			fmt.Fprintf(w, "%s{node_id=\"%s\"} %g\n", name, prometheusLabel.Replace(n.ID), metric.value(n))
+			_, _ = fmt.Fprintf(w, "%s{node_id=\"%s\"} %g\n", name, prometheusLabel.Replace(n.ID), metric.value(n))
 		}
 	}
 }

@@ -28,7 +28,7 @@ func readPasswdOrGroup(filePath string) []identityEntry {
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var list []identityEntry
 	seen := make(map[string]bool)
@@ -242,7 +242,7 @@ func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetTy
 
 func applyUnixChmod(p string, mode os.FileMode) error {
 	// Include setuid/setgid/sticky bits in syscall.Chmod alongside standard 0777 bits.
-	var sysMode uint32 = uint32(mode & 0o7777)
+	sysMode := uint32(mode & 0o7777)
 	if sysMode == 0 && mode != 0 {
 		sysMode = uint32(mode.Perm())
 	}

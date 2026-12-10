@@ -173,7 +173,7 @@ func onlineNode(id string) NodeRecord {
 func TestEvaluatorAllRulesFire(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, now)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	// 节点 n1 在线：cpu/mem/temp/raid/kernel/disk 全部超阈。
 	ms.addNode(onlineNode("n1"))
@@ -234,7 +234,7 @@ func TestEvaluatorAllRulesFire(t *testing.T) {
 func TestEvaluatorDurationDelay(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, _ := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	rule := onlyRule(ev.alerts, AlertTypeCPUHigh)
@@ -320,7 +320,7 @@ func TestEvaluatorDurationDelay(t *testing.T) {
 func TestEvaluatorAutoResolve(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
@@ -379,7 +379,7 @@ func evalOnce2(t *testing.T, ev *AlertEvaluator, ms *mockStore, base time.Time, 
 func TestEvaluatorOfflineResolveOnOnline(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	offline := onlineNode("n1")
 	offline.Status = graph.StatusOffline
@@ -410,7 +410,7 @@ func TestEvaluatorOfflineResolveOnOnline(t *testing.T) {
 func TestEvaluatorCooldown(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
@@ -459,7 +459,7 @@ func TestEvaluatorCooldown(t *testing.T) {
 func TestEvaluatorDisabledRuleSkipped(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, _, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 99}}
@@ -480,7 +480,7 @@ func TestEvaluatorDisabledRuleSkipped(t *testing.T) {
 func TestEvaluatorRemoveNodeState(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, _, _ := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
@@ -587,7 +587,7 @@ func TestEvaluatorConcurrentRace(t *testing.T) {
 		evalOnce(ev)
 		time.Sleep(time.Millisecond)
 	}
-	ev.Close()
+	_ = ev.Close()
 	wg.Wait()
 }
 
@@ -596,7 +596,7 @@ func TestEvaluatorConcurrentRace(t *testing.T) {
 func TestEvaluatorRaidKernelEdgeCases(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, _, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	// 健康节点（均为采集端真实产出）：mdadm 健康 "clean"；btrfs/lvm-raid 健康 "active"；
 	// zfs 健康 "ONLINE"；hwraid(storcli) "Optl"。盘数字段置 0 = 不启用盘数兜底，

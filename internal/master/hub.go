@@ -165,7 +165,7 @@ func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
 }
 
 func (h *Hub) handleControlStream(nodeID string, stream io.ReadWriteCloser) {
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	for {
 		frame, err := protocol.ReadFrame(stream)
@@ -265,7 +265,7 @@ func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.Co
 	if err != nil {
 		return nil, fmt.Errorf("打开与节点 Agent 的指令通道失败: %w", err)
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = stream.SetDeadline(deadline)

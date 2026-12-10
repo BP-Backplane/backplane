@@ -139,7 +139,7 @@ func TestNetProbeDNSFailure(t *testing.T) {
 
 func TestNetProbeTCPConnectOK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer srv.Close()
 	port := httptestPortForTest(t, srv.URL)
@@ -161,7 +161,7 @@ func TestNetProbeTCPRefused(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
+	_ = ln.Close()
 
 	resp := netProbeHandlerForTest(t, protocol.NetProbeRequest{Host: "127.0.0.1", Port: port, Mode: string(protocol.NetProbeModeTCP), TimeoutMs: 1000})
 	if !resp.OK {
@@ -221,7 +221,7 @@ func TestNetProbeTimeoutDeterministic(t *testing.T) {
 func TestNetProbeHTTPOK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "hello")
+		_, _ = fmt.Fprint(w, "hello")
 	}))
 	defer srv.Close()
 	port := httptestPortForTest(t, srv.URL)
@@ -252,7 +252,7 @@ func TestNetProbeHTTP404(t *testing.T) {
 
 func TestNetProbeHTTPSTSelfSignedTLSFailure(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "secure")
+		_, _ = fmt.Fprint(w, "secure")
 	}))
 	defer srv.Close()
 	port := httptestPortForTest(t, srv.URL)
@@ -270,7 +270,7 @@ func TestNetProbeHTTPSTSelfSignedTLSFailure(t *testing.T) {
 
 func TestNetProbeHTTPSTTrustedCertificateSuccess(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "secure")
+		_, _ = fmt.Fprint(w, "secure")
 	}))
 	defer srv.Close()
 	port := httptestPortForTest(t, srv.URL)

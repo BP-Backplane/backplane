@@ -560,14 +560,7 @@ func convertAptSnapshot(s AptSourcesSnapshot) PkgSourcesSnapshot {
 	}
 	presets := make([]PkgMirrorPreset, 0, len(s.Presets))
 	for _, p := range s.Presets {
-		presets = append(presets, PkgMirrorPreset{
-			ID:              p.ID,
-			Name:            p.Name,
-			Host:            p.Host,
-			Description:     p.Description,
-			SupportsTLS:     p.SupportsTLS,
-			SupportsProxmox: p.SupportsProxmox,
-		})
+		presets = append(presets, PkgMirrorPreset(p))
 	}
 	return PkgSourcesSnapshot{
 		Manager:        "apt",
@@ -624,14 +617,7 @@ func (a *aptPkgBackend) PreviewMirror(ctx context.Context, req PkgMirrorRequest)
 	}
 	changes := make([]PkgPlannedFileChange, 0, len(plan.Changes))
 	for _, ch := range plan.Changes {
-		changes = append(changes, PkgPlannedFileChange{
-			Path:          ch.Path,
-			Action:        ch.Action,
-			BeforeContent: ch.BeforeContent,
-			AfterContent:  ch.AfterContent,
-			Changed:       ch.Changed,
-			Summary:       ch.Summary,
-		})
+		changes = append(changes, PkgPlannedFileChange(ch))
 	}
 	return &PkgMirrorPlan{Changes: changes, Warnings: plan.Warnings}, nil
 }

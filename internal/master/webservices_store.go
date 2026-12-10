@@ -132,7 +132,7 @@ func (st *webservicesTargetStore) upsert(nodeID string, cfg protocol.WebSvcTarge
 		existingList[idx] = cfg
 	}
 
-	// 持锁落盘：persist 失败则回滚内存到变更前状态。
+	// 持锁落盘：persistLocked 失败则回滚内存到变更前状态。
 	if err := st.persistLocked(); err != nil {
 		if hadNode || len(snapshotList) > 0 {
 			st.targets[nodeID] = snapshotList
@@ -198,15 +198,7 @@ func (st *webservicesTargetStore) deleteNode(nodeID string) (bool, error) {
 	return true, nil
 }
 
-// persist 将当前全部目标配置以 0600 临时文件 + 原子 rename 落盘。
-// 调用方若已持有 st.mu（如 upsert/deleteTarget 的锁内落盘），必须使用 persistLocked 避免死锁。
-func (st *webservicesTargetStore) persist() error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.persistLocked()
-}
-
-// persistLocked 是 persist 的无锁版本：调用方必须已持有 st.mu（序列化依赖锁内读取 targets）。
+// persistLocked 将当前全部目标配置落盘：调用方必须已持有 st.mu（序列化依赖锁内读取 targets）。
 // 序列化在锁内完成，写盘 IO 仍在锁内执行以保证「先落盘成功、内存变更才对外可见」的原子语义。
 func (st *webservicesTargetStore) persistLocked() error {
 	if st.persistTargetsFn != nil {

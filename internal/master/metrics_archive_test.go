@@ -62,7 +62,7 @@ func TestPrometheusMetricsBearerAndLiveTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := NewServer(Config{MetricsToken: "metrics-secret"}, store, nil, nil)
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	request := func(token string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 		req.Header.Set("Authorization", "Bearer "+token)

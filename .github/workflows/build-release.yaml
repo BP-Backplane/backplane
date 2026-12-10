@@ -78,9 +78,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          # 需要完整历史 + origin/main 以便计算与 main 的 merge-base（只 lint 新增/改动代码）
-          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -94,15 +91,7 @@ jobs:
       - name: Run golangci-lint
         run: |
           set -euo pipefail
-          GCL="$(go env GOPATH)/bin/golangci-lint"
-          # 存量代码尚未全部满足默认 linter 集合，先只 gate 相对 main 新增/改动的代码；
-          # 后续逐步清理存量后可切回全量 lint。
-          BASE="$(git merge-base origin/main HEAD 2>/dev/null || true)"
-          if [ -n "${BASE}" ]; then
-            "${GCL}" run --new-from-rev="${BASE}" ./...
-          else
-            "${GCL}" run ./...
-          fi
+          "$(go env GOPATH)/bin/golangci-lint" run ./...
 
       - name: Run shellcheck on backplane.sh
         run: |

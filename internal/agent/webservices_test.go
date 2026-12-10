@@ -512,9 +512,9 @@ func TestCollectWebSvcMetricsMySQLNoCredentials(t *testing.T) {
 func TestWebSvcMySQLErrReason(t *testing.T) {
 	err := func(s string) error { return errors.New(s) }
 	cases := []struct {
-		err    error
-		creds  bool
-		want   string
+		err   error
+		creds bool
+		want  string
 	}{
 		{err("ERROR 1045 (28000): Access denied for user 'root'@'localhost'"), true, webSvcReasonAuthFailed},
 		{err("ERROR 2002 (HY000): Can't connect to server on '127.0.0.1'"), true, webSvcReasonServiceUnreachable},
@@ -671,7 +671,7 @@ func newWebSvcTestServer(t *testing.T, path, contentType, body string) *httptest
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", contentType)
-		io.WriteString(w, body)
+		_, _ = io.WriteString(w, body)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -783,7 +783,7 @@ func TestWebSvcNonStatusBodyReasonConsistency(t *testing.T) {
 	kinds := []string{protocol.WebSvcKindNginx, protocol.WebSvcKindApache, protocol.WebSvcKindPHPFPM, protocol.WebSvcKindTomcat}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		io.WriteString(w, "<html><body>It works! not a status page</body></html>")
+		_, _ = io.WriteString(w, "<html><body>It works! not a status page</body></html>")
 	}))
 	t.Cleanup(srv.Close)
 	targets := make([]webSvcTarget, 0, len(kinds))
@@ -825,11 +825,11 @@ func TestWebSvcNonStatusBodyReasonConsistency(t *testing.T) {
 // -> not_enabled.
 func TestWebSvcTomcatReasonClassification(t *testing.T) {
 	cases := []struct {
-		name     string
-		status   int
-		body     string
-		creds    bool
-		want     string
+		name      string
+		status    int
+		body      string
+		creds     bool
+		want      string
 		notWanted string
 	}{
 		{"401-no-creds", 401, "", false, webSvcReasonCredentialsRequired, ""},
@@ -847,7 +847,7 @@ func TestWebSvcTomcatReasonClassification(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "text/html")
-				io.WriteString(w, body)
+				_, _ = io.WriteString(w, body)
 			}))
 			defer srv.Close()
 			tgt := webSvcTarget{ID: "tc-" + c.name, Kind: protocol.WebSvcKindTomcat, Name: "tomcat", StatusURL: srv.URL + "/manager/status"}

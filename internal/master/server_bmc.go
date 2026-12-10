@@ -660,18 +660,16 @@ func (s *Server) handleListBMCs(w http.ResponseWriter, r *http.Request) {
 				if ip == "" {
 					continue
 				}
-				rec, exists := byIP[ip]
-				if !exists {
+				if _, exists := byIP[ip]; !exists {
 					mac := fmt.Sprint(m["mac"])
 					vendor, _ := m["vendor"].(string)
 					ports, _ := m["open_ports"].([]any)
-					rec = &BmcDeviceRecord{
+					byIP[ip] = &BmcDeviceRecord{
 						IP:        ip,
 						MAC:       mac,
 						Vendor:    vendor,
 						OpenPorts: ports,
 					}
-					byIP[ip] = rec
 					seenMap[ip] = make(map[string]struct{})
 				}
 				seenMap[ip][n.Host.Hostname] = struct{}{}

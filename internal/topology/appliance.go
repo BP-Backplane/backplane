@@ -80,10 +80,10 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 
 	rootDoc, code, err := getJSON("/redfish/v1")
 	if err != nil {
-		return nil, fmt.Errorf("Redfish HTTPS 连接失败: %w", err)
+		return nil, fmt.Errorf("Redfish HTTPS 连接失败: %w", err) //nolint:staticcheck // ST1005: 以专有名词 Redfish 开头
 	}
 	if code >= 400 {
-		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code)
+		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code) //nolint:staticcheck // ST1005: 以专有名词 Redfish 开头
 	}
 
 	// Attempt Redfish Session Login when credentials are provided (required by Inspur/Huawei/Enginetech when BasicAuth is disabled)
@@ -121,7 +121,7 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 			sysDoc, sc2, err2 := getJSON(sysLink)
 			if err2 == nil && (sc2 == 401 || sc2 == 403) {
 				if idx == 0 {
-					return nil, fmt.Errorf("Redfish 读取系统详情被拒绝 (HTTP %d)：请检查 BMC 凭证", sc2)
+					return nil, fmt.Errorf("Redfish 读取系统详情被拒绝 (HTTP %d)：请检查 BMC 凭证", sc2) //nolint:staticcheck // ST1005: 以专有名词 Redfish 开头
 				}
 				continue
 			}
@@ -328,9 +328,9 @@ func ProbeRedfish(ctx context.Context, targetIP, username, password string) (*Re
 
 	if res.Model == "" && res.SerialNumber == "" && res.PowerState == "" && res.BiosVersion == "" && res.BMCFirmwareVersion == "" {
 		if sessionAuthCode != 0 {
-			return nil, fmt.Errorf("Redfish 会话认证失败 (HTTP %d)：请检查 BMC 用户名/密码", cli.sessionAuthCode)
+			return nil, fmt.Errorf("Redfish 会话认证失败 (HTTP %d)：请检查 BMC 用户名/密码", cli.sessionAuthCode) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 		}
-		return nil, errors.New("Redfish 未返回整机资产或电源数据，请检查该 BMC 账号密码及只读权限")
+		return nil, errors.New("Redfish 未返回整机资产或电源数据，请检查该 BMC 账号密码及只读权限") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	return res, nil
 }
@@ -374,10 +374,10 @@ func ResetRedfishPower(ctx context.Context, targetIP, username, password, operat
 
 	rootDoc, code, err := cli.getJSON(ctx, username, password, "/redfish/v1", 15*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("Redfish HTTPS 连接失败: %w", err)
+		return nil, fmt.Errorf("Redfish HTTPS 连接失败: %w", err) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	if code >= 400 {
-		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code)
+		return nil, fmt.Errorf("Redfish /redfish/v1 返回异常状态 (HTTP %d)", code) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	cli.loginSession(ctx, username, password, "/redfish/v1", rootDoc)
 	defer cli.release()
@@ -389,18 +389,18 @@ func ResetRedfishPower(ctx context.Context, targetIP, username, password, operat
 	}
 	sysCol, sc, err := cli.getJSON(ctx, username, password, systemsPath, 15*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("Redfish 读取 Systems 集合失败: %w", err)
+		return nil, fmt.Errorf("Redfish 读取 Systems 集合失败: %w", err) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	if sc == 401 || sc == 403 || (sc >= 500 && cli.sessionAuthCode != 0) {
 		return nil, errors.New(cli.authFailureMessage(sc))
 	}
 	if sc != 200 {
-		return nil, fmt.Errorf("Redfish Systems 集合返回异常状态 (HTTP %d)", sc)
+		return nil, fmt.Errorf("Redfish Systems 集合返回异常状态 (HTTP %d)", sc) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 
 	memberLinks := allMemberODataIDs(sysCol, 8)
 	if len(memberLinks) == 0 {
-		return nil, errors.New("Redfish Systems 集合未返回任何成员，无法下发电源指令")
+		return nil, errors.New("Redfish Systems 集合未返回任何成员，无法下发电源指令") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 
 	var (
@@ -439,22 +439,22 @@ func ResetRedfishPower(ctx context.Context, targetIP, username, password, operat
 		return nil, authErr
 	}
 	if bestLink == "" {
-		return nil, errors.New("Redfish Systems 资源未暴露 #ComputerSystem.Reset 电源操作，无法下发该指令")
+		return nil, errors.New("Redfish Systems 资源未暴露 #ComputerSystem.Reset 电源操作，无法下发该指令") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 
 	// Dispatch the Reset action with the chosen ResetType.
 	bodyBytes, _ := json.Marshal(map[string]any{"ResetType": bestResetType})
 	resp, err := cli.post(ctx, username, password, bestLink+"/Actions/ComputerSystem.Reset", bodyBytes, 15*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("Redfish 下发电源指令失败: %w", err)
+		return nil, fmt.Errorf("Redfish 下发电源指令失败: %w", err) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode >= 500 && cli.sessionAuthCode != 0) {
 		return nil, errors.New(cli.authFailureMessage(resp.StatusCode))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Redfish 电源指令被拒绝 (HTTP %d)：ResetType=%s", resp.StatusCode, bestResetType)
+		return nil, fmt.Errorf("Redfish 电源指令被拒绝 (HTTP %d)：ResetType=%s", resp.StatusCode, bestResetType) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 
 	return &BMCResetResult{
@@ -700,7 +700,7 @@ func ProbeSNMPv2c(ctx context.Context, targetIP, community string) (*SNMPTelemet
 	if err != nil {
 		return nil, fmt.Errorf("SNMP UDP 连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	res := &SNMPTelemetry{
 		TargetIP:    targetIP,

@@ -777,6 +777,7 @@ func classifyDnfURL(rawURL string) (dnfRepoClass, string) {
 	lowPath := strings.ToLower(origPath)
 	lowQuery := strings.ToLower(origQuery)
 
+	//nolint:staticcheck // QF1002: case 含 || 复合条件，tagged switch 需重复分支体，保持可读性
 	switch {
 	case host == "dl.rockylinux.org":
 		if sub, ok := extractSubpathAfterPrefix(origPath, "/pub/rocky/", "/rocky/", "/$contentdir/"); ok && sub != "" {

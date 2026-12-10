@@ -320,9 +320,7 @@ func ParseZypperRepoContent(content string) []PkgSourceEntry {
 				cur.Types = []string{val}
 			}
 		case "baseurl":
-			for _, tok := range strings.Fields(val) {
-				cur.URIs = append(cur.URIs, tok)
-			}
+			cur.URIs = append(cur.URIs, strings.Fields(val)...)
 		case "gpgkey":
 			cur.SignedBy = val
 		}
@@ -673,7 +671,7 @@ func buildZypperMirrorPlan(snap PkgSourcesSnapshot, req PkgMirrorRequest) (*PkgM
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode != "" && mode != "rewrite" {
-		return nil, fmt.Errorf("Zypper 仅支持智能替换模式，不支持 %s 模式", req.Mode)
+		return nil, fmt.Errorf("Zypper 仅支持智能替换模式，不支持 %s 模式", req.Mode) //nolint:staticcheck // ST1005: 以专有名词 Zypper 开头
 	}
 
 	target, err := resolveZypperMirrorTarget(req)
