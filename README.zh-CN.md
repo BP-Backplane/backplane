@@ -249,6 +249,20 @@ cd web && npm install && npm run dev
 go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
 ```
 
+### 方式六：Docker / Docker Compose 容器化部署
+
+仓库提供多架构 `Dockerfile`（`linux/amd64` + `linux/arm64`，两阶段构建：`node:22` 编译内嵌前端、`golang:1.24` 编译 Master，Alpine 运行时以非 root 用户运行）与开箱即用的 `docker-compose.yml`：
+
+```bash
+# 使用 Docker Compose 构建并启动（状态持久化到 backplane-data 卷）
+docker compose up -d
+
+# 或手动构建镜像
+docker buildx build --platform linux/amd64,linux/arm64 -t backplane:latest .
+```
+
+Master 监听 `:8080`，全部状态持久化在 `/var/lib/backplane/master`。通过环境变量（或 `.env` 文件）设置 `BACKPLANE_ADMIN_PASSWORD` 可指定初始 `admin` 密码；未设置时生成随机密码并写入数据卷内的 `console-initial-password` 文件。
+
 ### 控制台角色
 
 | 角色 | 权限 |
@@ -291,9 +305,9 @@ scrape_configs:
 - [x] **AI 推理与训练服务监控**：自动探测主流推理/训练框架，关联 GPU/NPU 显存、吞吐与近 30 分钟趋势，并支持节点导航按需自动显隐。
 - [x] **全厂商卡间互联矩阵与 3D 硬件蓝图**：统一呈现昇腾 HCCS / NVIDIA NVLink / MetaX / xGMI 互联矩阵与链路健康；上线 Three.js PBR 3D 服务器数字孪生与 [Backplane-Blueprint](https://git.itouc.cn/Backplane/Backplane-Blueprint) 远端同步。
 - [x] **跨平台终端与可视化文件管理**：支持 Linux / Windows（CMD & PowerShell、NTFS ACL）/ macOS 与 LXC / Docker / Podman 文件浏览、CodeMirror 6（常规/Vim）编辑及流式传输。
+- [x] **容器化部署**：提供支持多架构的 `Dockerfile` 和 `docker-compose.yml`。
 
 ### 规划中
-- [ ] **容器化部署**：提供支持多架构的 `Dockerfile` 和 `docker-compose.yml`。
 - [ ] **扩展 3D 蓝图库覆盖**：持续补充更多 OEM 服务器、交换机与存储阵列机型蓝图及 `.glb` 精模资源。
 - [ ] **KVM 虚拟机控制台扩展**：以独立扩展模块形式提供轻量 VNC / 串口控制台接入。
 

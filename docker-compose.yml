@@ -1,0 +1,25 @@
+services:
+  backplaned:
+    build: .
+    image: backplane:latest
+    container_name: backplaned
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Optional: fixed initial admin password. When unset, Master generates a
+      # random password and writes it to console-initial-password in the data dir.
+      BACKPLANE_ADMIN_PASSWORD: ${BACKPLANE_ADMIN_PASSWORD:-}
+      # Optional: enable authenticated Prometheus scraping at /metrics.
+      BACKPLANE_METRICS_TOKEN: ${BACKPLANE_METRICS_TOKEN:-}
+    volumes:
+      - backplane-data:/var/lib/backplane/master
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  backplane-data:
