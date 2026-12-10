@@ -34,7 +34,7 @@ func (c *Client) acceptMasterCommands(ctx context.Context, session *yamux.Sessio
 }
 
 func (c *Client) handleMasterCommandStream(ctx context.Context, stream io.ReadWriteCloser, creds *Credentials, controlStream io.Writer, sendMu *sync.Mutex) {
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	if dl, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
 		_ = dl.SetDeadline(time.Now().Add(15 * time.Second))

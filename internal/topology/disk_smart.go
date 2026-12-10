@@ -70,18 +70,18 @@ type DiskManagementReport struct {
 
 // NVMeHealthLog holds decoded fields from NVMe Get Log Page (LID 0x02 - SMART / Health Information).
 type NVMeHealthLog struct {
-	CriticalWarning       uint8
-	TempC                 int
-	AvailableSpare        int
-	AvailableSpareThresh  int
-	PercentageUsed        int
-	DataUnitsRead         uint64
-	DataUnitsWritten      uint64
-	PowerCycles           uint64
-	PowerOnHours          uint64
-	UnsafeShutdowns       uint64
-	MediaErrors           uint64
-	NumErrLogEntries      uint64
+	CriticalWarning      uint8
+	TempC                int
+	AvailableSpare       int
+	AvailableSpareThresh int
+	PercentageUsed       int
+	DataUnitsRead        uint64
+	DataUnitsWritten     uint64
+	PowerCycles          uint64
+	PowerOnHours         uint64
+	UnsafeShutdowns      uint64
+	MediaErrors          uint64
+	NumErrLogEntries     uint64
 }
 
 // ParseNVMeHealthLog decodes the standard 512-byte NVMe SMART / Health Information log page (LID 0x02).
@@ -241,13 +241,13 @@ func ParseSmartctlJSON(raw []byte, protoHint string) (PhysicalDiskDetail, bool) 
 			Name     string `json:"name"`
 			Protocol string `json:"protocol"`
 		} `json:"device"`
-		ModelName             string `json:"model_name"`
-		SCSIModelName         string `json:"scsi_model_name"`
-		SerialNumber          string `json:"serial_number"`
-		FirmwareVersion       string `json:"firmware_version"`
-		SCSIRevision          string `json:"scsi_revision"`
-		RotationRate          int    `json:"rotation_rate"`
-		UserCapacity          *struct {
+		ModelName       string `json:"model_name"`
+		SCSIModelName   string `json:"scsi_model_name"`
+		SerialNumber    string `json:"serial_number"`
+		FirmwareVersion string `json:"firmware_version"`
+		SCSIRevision    string `json:"scsi_revision"`
+		RotationRate    int    `json:"rotation_rate"`
+		UserCapacity    *struct {
 			Bytes uint64 `json:"bytes"`
 		} `json:"user_capacity"`
 		SmartSupport *struct {
@@ -344,10 +344,10 @@ func ParseSmartctlJSON(raw []byte, protoHint string) (PhysicalDiskDetail, bool) 
 
 	proto := protoHint
 	devProto := strings.ToUpper(doc.Device.Protocol)
-	switch {
-	case devProto == "NVME":
+	switch devProto {
+	case "NVME":
 		proto = "NVMe SSD"
-	case devProto == "ATA":
+	case "ATA":
 		if doc.RotationRate > 1 {
 			proto = fmt.Sprintf("SATA HDD · %d RPM", doc.RotationRate)
 		} else if doc.RotationRate == 1 {
@@ -355,7 +355,7 @@ func ParseSmartctlJSON(raw []byte, protoHint string) (PhysicalDiskDetail, bool) 
 		} else if proto == "" {
 			proto = "SATA"
 		}
-	case devProto == "SCSI":
+	case "SCSI":
 		if doc.RotationRate > 1 {
 			proto = fmt.Sprintf("SAS HDD · %d RPM", doc.RotationRate)
 		} else if doc.RotationRate == 1 {
@@ -538,11 +538,11 @@ type scsiErrBlock struct {
 }
 
 type scsiSASPhy struct {
-	NegotiatedLogicalLinkRate      string `json:"negotiated_logical_link_rate"`
-	InvalidDwordCount              int64  `json:"invalid_dword_count"`
-	RunningDisparityErrorCount     int64  `json:"running_disparity_error_count"`
-	LossOfDwordSynchronizationCnt  int64  `json:"loss_of_dword_synchronization_count"`
-	PhyResetProblemCount           int64  `json:"phy_reset_problem_count"`
+	NegotiatedLogicalLinkRate     string `json:"negotiated_logical_link_rate"`
+	InvalidDwordCount             int64  `json:"invalid_dword_count"`
+	RunningDisparityErrorCount    int64  `json:"running_disparity_error_count"`
+	LossOfDwordSynchronizationCnt int64  `json:"loss_of_dword_synchronization_count"`
+	PhyResetProblemCount          int64  `json:"phy_reset_problem_count"`
 }
 
 type scsiSASPort struct {

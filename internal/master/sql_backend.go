@@ -318,7 +318,7 @@ func TestSQLConnection(ctx context.Context, cfg DatabaseSettingsConfig) (*SQLCon
 	if err != nil {
 		return nil, err
 	}
-	defer repo.db.Close()
+	defer func() { _ = repo.db.Close() }()
 
 	var ver string
 	_ = repo.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&ver)
@@ -406,12 +406,12 @@ func (r *sqlRepo) upsertMetricsSamples(ctx context.Context, nodeID, tier string,
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.PrepareContext(ctx, q)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 	for _, s := range samples {
 		raw, _ := json.Marshal(s)
 		if _, err := stmt.ExecContext(ctx, nodeID, tier, s.TS, string(raw)); err != nil {
@@ -430,12 +430,12 @@ func (r *sqlRepo) upsertSensorSamples(ctx context.Context, nodeID, tier string, 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.PrepareContext(ctx, q)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 	for _, s := range snaps {
 		raw, _ := json.Marshal(s)
 		if _, err := stmt.ExecContext(ctx, nodeID, tier, s.TimestampUnix, string(raw)); err != nil {
@@ -459,12 +459,12 @@ func (r *sqlRepo) appendKernelLogs(ctx context.Context, nodeID string, entries [
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.PrepareContext(ctx, q)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 	for _, e := range entries {
 		raw, _ := json.Marshal(e)
 		if _, err := stmt.ExecContext(ctx, nodeID, hashKernelLogEntry(e), string(raw)); err != nil {
@@ -490,7 +490,7 @@ func (r *sqlRepo) replaceAlertRules(ctx context.Context, rules []AlertRule) erro
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	tbl := r.qid(r.tbl("alert_rules"))
 	if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 		return err
@@ -510,7 +510,7 @@ func (r *sqlRepo) replaceAlertEvents(ctx context.Context, events []AlertEvent) e
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	tbl := r.qid(r.tbl("alert_events"))
 	if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 		return err
@@ -530,7 +530,7 @@ func (r *sqlRepo) replaceAlertWebhooks(ctx context.Context, hooks []WebhookTarge
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	tbl := r.qid(r.tbl("alert_webhooks"))
 	if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 		return err
@@ -550,7 +550,7 @@ func (r *sqlRepo) replaceAuditEvents(ctx context.Context, events []AuditEvent) e
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	tbl := r.qid(r.tbl("audit_events"))
 	if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 		return err
@@ -570,7 +570,7 @@ func (r *sqlRepo) replaceWebserviceTargets(ctx context.Context, all map[string][
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	tbl := r.qid(r.tbl("webservices_targets"))
 	if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 		return err
@@ -637,7 +637,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("加载 SQL nodes 失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id, nodeSecret, recRaw, topoRaw, layoutRaw string
 		if err := rows.Scan(&id, &nodeSecret, &recRaw, &topoRaw, &layoutRaw); err != nil {
@@ -669,7 +669,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("加载 SQL tokens 失败: %w", err)
 	}
-	defer tRows.Close()
+	defer func() { _ = tRows.Close() }()
 	for tRows.Next() {
 		var raw string
 		if err := tRows.Scan(&raw); err != nil {
@@ -686,7 +686,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("加载 SQL ai_endpoints 失败: %w", err)
 	}
-	defer aiRows.Close()
+	defer func() { _ = aiRows.Close() }()
 	for aiRows.Next() {
 		var raw string
 		if err := aiRows.Scan(&raw); err != nil {
@@ -703,7 +703,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	since := now - s.mem.metricRetention
 	mRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, sample_json FROM "+s.repo.qid(s.repo.tbl("metrics_samples"))+" WHERE ts >= ? AND (tier = ? OR ts >= ?) ORDER BY ts ASC"), since, "archive", now-metricFineRetentionSec)
 	if err == nil {
-		defer mRows.Close()
+		defer func() { _ = mRows.Close() }()
 		for mRows.Next() {
 			var nid, tier, raw string
 			if mRows.Scan(&nid, &tier, &raw) == nil {
@@ -731,7 +731,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	sSince := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.SensorHours, 24)) * time.Hour).Unix()
 	sRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, snapshot_json FROM "+s.repo.qid(s.repo.tbl("sensor_samples"))+" WHERE ts >= ? ORDER BY ts ASC"), sSince)
 	if err == nil {
-		defer sRows.Close()
+		defer func() { _ = sRows.Close() }()
 		for sRows.Next() {
 			var nid, tier, raw string
 			if sRows.Scan(&nid, &tier, &raw) == nil {
@@ -750,7 +750,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	// 5. Kernel logs
 	kRows, err := s.repo.db.QueryContext(ctx, "SELECT node_id, entry_json FROM "+s.repo.qid(s.repo.tbl("kernel_logs"))+" ORDER BY seq_id ASC")
 	if err == nil {
-		defer kRows.Close()
+		defer func() { _ = kRows.Close() }()
 		for kRows.Next() {
 			var nid, raw string
 			if kRows.Scan(&nid, &raw) == nil {
@@ -1114,7 +1114,7 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 	// Rules
 	rRows, err := repo.db.QueryContext(ctx, "SELECT rule_json FROM "+repo.qid(repo.tbl("alert_rules")))
 	if err == nil {
-		defer rRows.Close()
+		defer func() { _ = rRows.Close() }()
 		for rRows.Next() {
 			var raw string
 			if rRows.Scan(&raw) == nil {
@@ -1135,7 +1135,7 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 	// Events
 	eRows, err := repo.db.QueryContext(ctx, "SELECT event_json FROM "+repo.qid(repo.tbl("alert_events"))+" ORDER BY fired_at_unix ASC")
 	if err == nil {
-		defer eRows.Close()
+		defer func() { _ = eRows.Close() }()
 		for eRows.Next() {
 			var raw string
 			if eRows.Scan(&raw) == nil {
@@ -1150,7 +1150,7 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 	// Webhooks
 	wRows, err := repo.db.QueryContext(ctx, "SELECT webhook_json FROM "+repo.qid(repo.tbl("alert_webhooks")))
 	if err == nil {
-		defer wRows.Close()
+		defer func() { _ = wRows.Close() }()
 		for wRows.Next() {
 			var raw string
 			if wRows.Scan(&raw) == nil {
@@ -1178,7 +1178,7 @@ func newSQLAuditStore(repo *sqlRepo) (*AuditStore, error) {
 	defer cancel()
 	rows, err := repo.db.QueryContext(ctx, "SELECT audit_json FROM "+repo.qid(repo.tbl("audit_events"))+" ORDER BY ts_unix ASC")
 	if err == nil {
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var raw string
 			if rows.Scan(&raw) == nil {
@@ -1205,7 +1205,7 @@ func newSQLWebservicesStore(repo *sqlRepo) (*webservicesTargetStore, error) {
 	defer cancel()
 	rows, err := repo.db.QueryContext(ctx, "SELECT node_id, target_json FROM "+repo.qid(repo.tbl("webservices_targets")))
 	if err == nil {
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var nid, raw string
 			if rows.Scan(&nid, &raw) == nil {
@@ -1268,7 +1268,7 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 	if err != nil {
 		return nil, err
 	}
-	defer repo.db.Close()
+	defer func() { _ = repo.db.Close() }()
 
 	if err := repo.ensureSchema(ctx); err != nil {
 		return nil, err

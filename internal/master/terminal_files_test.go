@@ -79,7 +79,7 @@ func TestNodeFilesStreamingUploadDownloadAndFSCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST upload: %v", err)
 	}
-	defer upResp.Body.Close()
+	defer func() { _ = upResp.Body.Close() }()
 	if upResp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(upResp.Body)
 		t.Fatalf("upload status=%d body=%s", upResp.StatusCode, string(b))
@@ -99,7 +99,7 @@ func TestNodeFilesStreamingUploadDownloadAndFSCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET download: %v", err)
 	}
-	defer dlResp.Body.Close()
+	defer func() { _ = dlResp.Body.Close() }()
 	if dlResp.StatusCode != http.StatusOK {
 		t.Fatalf("download status=%d", dlResp.StatusCode)
 	}
@@ -117,7 +117,7 @@ func TestNodeFilesStreamingUploadDownloadAndFSCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST exec_targets_list: %v", err)
 	}
-	defer cmdResp.Body.Close()
+	defer func() { _ = cmdResp.Body.Close() }()
 	var parsedCmd struct {
 		OK   bool           `json:"ok"`
 		Data map[string]any `json:"data"`

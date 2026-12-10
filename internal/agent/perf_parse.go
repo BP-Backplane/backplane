@@ -16,11 +16,6 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
-// procUserHz is the kernel USER_HZ tick rate: on all mainstream Linux
-// architectures (x86_64, arm64, ...) /proc/stat and /proc/<pid>/stat report
-// time in ticks at 100 Hz.
-const procUserHz = 100
-
 // Anomaly tag values agreed with the master (frozen contract).
 const (
 	perfAnomalyHighIOWait  = "high_iowait"
@@ -248,10 +243,6 @@ func coreCPUAnomalies(coreID string, st *protocol.CoreCPUStat) []string {
 // perfRawSoftirqs maps softirq kind -> per-core cumulative counts, keyed
 // "cpu0".."cpuN" exactly like /proc/softirqs column headers.
 type perfRawSoftirqs map[string]map[string]uint64
-
-// softirqKindNames lists the /proc/softirqs rows surfaced in SoftirqCoreStat,
-// in protocol field order.
-var softirqKindNames = []string{"NET_RX", "NET_TX", "BLOCK", "TIMER", "TASKLET", "RCU", "SCHED"}
 
 // ParseProcSoftirqs parses /proc/softirqs content. The first line names the
 // columns ("CPU0 CPU1 ..." on some kernels, lowercase on others); the

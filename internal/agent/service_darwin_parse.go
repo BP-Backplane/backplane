@@ -39,13 +39,13 @@ type LaunchdJobDetail struct {
 }
 
 // coreLaunchdLabels lists the labels Backplane itself must never stop/disable.
-var coreLaunchdLabels = map[string]bool{
+var coreLaunchdLabels = map[string]bool{ //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	"cn.itouc.backplane.bp-agent": true,
 	"bp-agent":                    true,
 }
 
 // isCoreBackplaneLabel reports whether label runs Backplane itself.
-func isCoreBackplaneLabel(label string) bool {
+func isCoreBackplaneLabel(label string) bool { //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	return coreLaunchdLabels[strings.TrimSpace(label)]
 }
 
@@ -53,7 +53,7 @@ func isCoreBackplaneLabel(label string) bool {
 // labels: the core agent label may be restarted (kickstart -k) but never
 // stopped (bootout) or disabled. Returns asyncRestart so the caller can answer
 // before the agent process itself is restarted.
-func checkLaunchdControlPolicy(label, op string) (asyncRestart bool, errMsg string) {
+func checkLaunchdControlPolicy(label, op string) (asyncRestart bool, errMsg string) { //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	if !isCoreBackplaneLabel(label) {
 		return false, ""
 	}
@@ -70,7 +70,7 @@ func checkLaunchdControlPolicy(label, op string) (asyncRestart bool, errMsg stri
 // isSystemLibraryPath reports whether path lives under a SIP-protected area
 // (read-only on any modern macOS), so launchd plists there must never be
 // rewritten.
-func isSystemLibraryPath(path string) bool {
+func isSystemLibraryPath(path string) bool { //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	p := path
 	if i := strings.Index(p, "?in="); i >= 0 {
 		// plutil may emit `?in=` paths for universal binaries; strip the suffix.
@@ -81,7 +81,7 @@ func isSystemLibraryPath(path string) bool {
 
 // checkLaunchdPlistPathPolicy rejects writes targeting SIP-protected locations
 // (/System/...) or read-only LaunchServices databases.
-func checkLaunchdPlistPathPolicy(path string) error {
+func checkLaunchdPlistPathPolicy(path string) error { //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	p := strings.TrimSpace(path)
 	if p == "" {
 		return fmt.Errorf("请指定 plist 文件路径")
@@ -93,7 +93,7 @@ func checkLaunchdPlistPathPolicy(path string) error {
 		return fmt.Errorf("SIP 保护路径禁止改写: %s", p)
 	}
 	if strings.HasPrefix(p, "/Library/Preferences/com.apple.LaunchServices/") {
-		return fmt.Errorf("LaunchServices 数据库禁止直接改写: %s", p)
+		return fmt.Errorf("LaunchServices 数据库禁止直接改写: %s", p) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	if strings.HasSuffix(p, ".plist") {
 		return nil
@@ -134,7 +134,7 @@ func ParseLaunchctlList(output string) map[string]LaunchdInfo {
 // called by the snapshot path (service_darwin.go) for jobs whose `launchctl
 // list` second column is a signal number: the authoritative LastExitStatus
 // then comes from `launchctl print` instead of the signal column.
-func mergeLaunchctlStatus(infos map[string]LaunchdInfo, printOut string) {
+func mergeLaunchctlStatus(infos map[string]LaunchdInfo, printOut string) { //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	for _, block := range strings.Split(strings.ReplaceAll(printOut, "\r\n", "\n"), "\n\n") {
 		label := ""
 		state := ""
@@ -174,7 +174,7 @@ func mergeLaunchctlStatus(infos map[string]LaunchdInfo, printOut string) {
 	}
 }
 
-func lastPathSegment(v string) (string, bool) {
+func lastPathSegment(v string) (string, bool) { //nolint:unused // 仅 darwin 构建（service_darwin.go / service_darwin_test.go）使用
 	i := strings.LastIndexByte(v, '/')
 	if i < 0 || i+1 >= len(v) {
 		return "", false

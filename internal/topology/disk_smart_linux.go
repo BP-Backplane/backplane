@@ -293,12 +293,12 @@ func readNVMeSmartIoctl(devName string) (NVMeHealthLog, bool) {
 	if err != nil {
 		return NVMeHealthLog{}, false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var cmd [72]byte
 	buf := make([]byte, 512)
-	cmd[0] = 0x02                                         // NVMe Admin Get Log Page
-	binary.LittleEndian.PutUint32(cmd[4:8], 0xFFFFFFFF)   // NSID = controller global
+	cmd[0] = 0x02                                       // NVMe Admin Get Log Page
+	binary.LittleEndian.PutUint32(cmd[4:8], 0xFFFFFFFF) // NSID = controller global
 	binary.LittleEndian.PutUint64(cmd[24:32], uint64(uintptr(unsafe.Pointer(&buf[0]))))
 	binary.LittleEndian.PutUint32(cmd[36:40], 512)        // data_len
 	binary.LittleEndian.PutUint32(cmd[40:44], 0x007F0002) // LID=0x02 (SMART), NUMDL=127 (128 dwords = 512B)
@@ -377,9 +377,9 @@ type lsblkNode struct {
 }
 
 type lsblkTree struct {
-	parentsByKName   map[string][]string
-	knameByMount     map[string]string
-	typeByKName      map[string]string
+	parentsByKName map[string][]string
+	knameByMount   map[string]string
+	typeByKName    map[string]string
 }
 
 func readLSBLKTree() lsblkTree {
@@ -436,9 +436,7 @@ func resolveRootDisks(kname string, tree lsblkTree) []string {
 			}
 			continue
 		}
-		for _, p := range parents {
-			queue = append(queue, p)
-		}
+		queue = append(queue, parents...)
 	}
 	sort.Strings(roots)
 	return roots
@@ -680,22 +678,6 @@ func listHWRaidSCSIHosts() map[string]string {
 		}
 	}
 	return out
-}
-
-func scsiBlockHWHostProc(devName string, hwHosts map[string]string) string {
-	resolved, err := filepath.EvalSymlinks(filepath.Join("/sys/block", devName, "device"))
-	if err != nil {
-		return ""
-	}
-	// Walk path components for ".../hostN/targetN:B:T/N:B:T:L"
-	for _, part := range strings.Split(resolved, string(filepath.Separator)) {
-		if strings.HasPrefix(part, "host") {
-			if proc, ok := hwHosts[strings.TrimPrefix(part, "host")]; ok {
-				return proc
-			}
-		}
-	}
-	return ""
 }
 
 func findSCSIHostBlockDev() map[string]string {

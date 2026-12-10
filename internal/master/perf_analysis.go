@@ -173,12 +173,8 @@ func (s *Server) redactCredentials(nodeID, str string, redacted bool) string {
 	return str
 }
 
-// redactStr / redactErr 是 redactCredentials 的便捷包装（error 自动转字符串），
+// redactErr 是 redactCredentials 的便捷包装（error 自动转字符串），
 // 始终脱敏（用于所有对外回显路径）。redactErrRedacted 供 runPerfAnalysis 内部按开关使用。
-func (s *Server) redactStr(nodeID, str string) string {
-	return s.redactCredentials(nodeID, str, true)
-}
-
 func (s *Server) redactErr(nodeID string, err error) string {
 	if err == nil {
 		return ""

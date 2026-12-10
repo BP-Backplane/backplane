@@ -119,7 +119,7 @@ fi
 			cmd.Stdin = devNull
 			cmd.Stdout = devNull
 			cmd.Stderr = devNull
-			defer devNull.Close()
+			defer func() { _ = devNull.Close() }()
 		}
 		if err := cmd.Start(); err != nil {
 			_ = os.Remove(scriptPath)
