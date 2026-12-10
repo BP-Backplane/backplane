@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 使用问题 / Usage Questions
+    url: https://git.itouc.cn/Backplane/backplane/wiki
+    about: 部署与使用疑问请先查看文档或 wiki。

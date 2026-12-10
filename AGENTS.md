@@ -92,6 +92,12 @@ race 测试（`go test -race ./internal/master`）耗时较长（约 90s+），�
 - 涉及 Agent 升级、自卸载、终端、审计等敏感路径时，保守校验输入（长度限制、显式目标、校验和）。
 - 不触碰仓库外的运行中服务；测试环境操作前先确认隔离（临时端口/临时 data-dir）。
 
+## Issue 与 PR 模板
+
+- Issue 模板位于 `.gitea/ISSUE_TEMPLATE/` 与 `.github/ISSUE_TEMPLATE/`（bug 报告、功能建议），创建 issue 时选择对应模板填写。
+- PR 模板位于 `.gitea/PULL_REQUEST_TEMPLATE.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`；新建 PR 时按模板勾选变更类型、验证项并填写兼容性说明。
+- 模板内容变更需两个平台目录同步修改。
+
 ## 文档
 
 - 用户文档：`README.md`（英文）与 `README.zh-CN.md`（简体中文），修改用户可见行为时两份同步更新。
