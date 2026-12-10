@@ -282,6 +282,20 @@ cd web && npm install && npm run dev
 go run ./cmd/bp-agent -master http://127.0.0.1:8080 -token <ENROLL_TOKEN> -state-dir ./data/agent
 ```
 
+### Option 6: Docker / Docker Compose
+
+The repository ships a multi-arch `Dockerfile` (`linux/amd64` + `linux/arm64`, two-stage: `node:22` builds the embedded web frontend, `golang:1.24` builds Master, Alpine runtime runs as a non-root user) and a ready-to-use `docker-compose.yml`:
+
+```bash
+# Build and start with Docker Compose (state persisted in the backplane-data volume)
+docker compose up -d
+
+# Or build the image manually
+docker buildx build --platform linux/amd64,linux/arm64 -t backplane:latest .
+```
+
+Master listens on `:8080` and persists everything under `/var/lib/backplane/master`. Set `BACKPLANE_ADMIN_PASSWORD` (e.g. via a `.env` file or shell environment) to fix the initial `admin` password; when unset, a random password is generated and written to `console-initial-password` inside the data volume.
+
 ### Console Roles
 
 | Role | Permissions |
@@ -326,9 +340,9 @@ scrape_configs:
 - [x] **AI Workload & Compute Monitoring**: Auto-discovery for vLLM/SGLang/Ollama/llama.cpp/ComfyUI/Triton/training jobs, custom endpoints, 30m trends, and automatic tab hiding when unused.
 - [x] **Multi-Vendor GPU Interconnect Matrix & 3D Blueprint Twin**: Unified HCCS / NVLink / MetaX / xGMI matrix + Three.js PBR 3D servers synced from [Backplane-Blueprint](https://git.itouc.cn/Backplane/Backplane-Blueprint).
 - [x] **Cross-Platform Terminal & File Manager**: Linux / Windows (CMD & PowerShell, NTFS ACLs) / macOS, LXC / Docker / Podman, CodeMirror 6 (Standard/Vim), and streaming file transfer.
+- [x] **Containerized Deployment**: Multi-arch `Dockerfile` and `docker-compose.yml`.
 
 ### Planned
-- [ ] **Containerized Deployment**: Multi-arch `Dockerfile` and `docker-compose.yml`.
 - [ ] **Expanded 3D Blueprint Catalog**: Additional OEM servers, switches, storage shelves, and optional `.glb` detailed meshes.
 - [ ] **KVM Console Plugin**: Lightweight VNC / serial console add-on module.
 
