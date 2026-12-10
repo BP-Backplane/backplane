@@ -140,6 +140,16 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/bp-agent-linux-a
 
 ### Option 2: Production Master Deployment (`systemd`)
 
+#### Recommended: Interactive Setup, Update & Uninstall Script
+
+```bash
+sudo bash scripts/backplane.sh
+```
+
+Supports bilingual (`CN`/`EN`, default `CN`) guided installation (source build or release download, listen IP/port, install/data paths, optional local `bp-agent`, easy package detection for `smartmontools`/`ipmitool`/`lldpd` + manual reminder for GPU/NPU SMI tools), upstream updates (`git pull` main / rolling `latest` / stable `v*` release), and guarded uninstall.
+
+#### Manual `systemd` Steps
+
 1. **Install `backplaned` and stage hosted agent binaries**:
 
 ```bash
