@@ -351,6 +351,24 @@ func isUbuntuOS(osInfo AptOSInfo) bool {
 	return false
 }
 
+// isDebianOS reports whether the target OS is Debian or a Debian derivative
+// (raspbian, ID-LIKE=debian, Proxmox VE) but not Ubuntu. Used by template
+// generation to select Debian-style mirror layout.
+func isDebianOS(osInfo AptOSInfo) bool {
+	if osInfo.ID == "debian" || osInfo.ID == "raspbian" {
+		return true
+	}
+	if isUbuntuOS(osInfo) {
+		return false
+	}
+	for _, token := range strings.Fields(osInfo.IDLike) {
+		if token == "debian" {
+			return true
+		}
+	}
+	return osInfo.IsPVE
+}
+
 // CollectAptSourcesSnapshot reads /etc/apt/sources.list and /etc/apt/sources.list.d/*.{list,sources}.
 func CollectAptSourcesSnapshot(ctx context.Context) AptSourcesSnapshot {
 	return collectAptSourcesSnapshotWithEnv(ctx, defaultAptEnv())
