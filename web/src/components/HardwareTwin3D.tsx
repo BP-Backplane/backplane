@@ -1011,7 +1011,7 @@ export function HardwareTwin3D({
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={clsx(
-              "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium",
+              "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[13px] font-medium",
               isMatched
                 ? "border-sky-500/35 bg-sky-500/10 text-sky-300"
                 : "border-zinc-700 bg-zinc-800/80 text-zinc-300"
@@ -1026,12 +1026,12 @@ export function HardwareTwin3D({
           </span>
 
           {blueprint.subtitle && (
-            <span className="hidden text-[11px] text-zinc-400 xl:inline">{blueprint.subtitle}</span>
+            <span className="hidden text-[13px] text-zinc-400 xl:inline">{blueprint.subtitle}</span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+          <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[13px]">
             {(
               [
                 { id: "xray", label: "透视机壳", icon: Layers },
@@ -1061,7 +1061,7 @@ export function HardwareTwin3D({
             type="button"
             onClick={() => setShowSilkscreen((v) => !v)}
             className={clsx(
-              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]",
+              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[13px]",
               showSilkscreen
                 ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
                 : "border-zinc-800 bg-zinc-950 text-zinc-400"
@@ -1075,7 +1075,7 @@ export function HardwareTwin3D({
             type="button"
             onClick={onToggleHeatmap}
             className={clsx(
-              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]",
+              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[13px]",
               showHeatmap
                 ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
                 : "border-zinc-800 bg-zinc-950 text-zinc-400"
@@ -1089,7 +1089,7 @@ export function HardwareTwin3D({
             type="button"
             onClick={onTogglePeerLinks}
             className={clsx(
-              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]",
+              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[13px]",
               showPeerLinks
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                 : "border-zinc-800 bg-zinc-950 text-zinc-400"
@@ -1105,7 +1105,7 @@ export function HardwareTwin3D({
               disabled={syncing}
               onClick={() => void handleSyncBlueprints()}
               title="从 Backplane-Blueprint Git 仓库拉取最新 3D 蓝图定义"
-              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 disabled:opacity-50"
+              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700 disabled:opacity-50"
             >
               <RefreshCw className={clsx("h-3 w-3", syncing && "animate-spin")} />
               {syncing ? "同步中..." : "同步蓝图库"}
@@ -1116,7 +1116,7 @@ export function HardwareTwin3D({
             <button
               type="button"
               onClick={onOpenIssueModal}
-              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-sky-300 hover:border-sky-500/40"
+              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-sky-300 hover:border-sky-500/40"
             >
               <Sparkles className="h-3 w-3" />
               导出蓝图适配模板
@@ -1146,7 +1146,7 @@ export function HardwareTwin3D({
               type="button"
               onClick={() => applyCameraPreset(p.id)}
               className={clsx(
-                "bp-btn rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                "bp-btn rounded px-2 py-1 text-[13px] font-medium transition-colors",
                 activePreset === p.id
                   ? "bg-sky-500/20 text-sky-300"
                   : "text-zinc-400 hover:bg-zinc-800/80 hover:text-zinc-200"
@@ -1159,18 +1159,18 @@ export function HardwareTwin3D({
             type="button"
             onClick={() => applyCameraPreset("iso")}
             title="重置默认 3D 视角"
-            className="bp-btn inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800/80 hover:text-zinc-200"
+            className="bp-btn inline-flex items-center gap-1 rounded px-1.5 py-1 text-[13px] text-zinc-400 hover:bg-zinc-800/80 hover:text-zinc-200"
           >
             <RotateCcw className="h-3 w-3" />
           </button>
         </div>
 
-        <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg border border-zinc-800/80 bg-zinc-950/80 px-2.5 py-1 text-[11px] text-zinc-400 backdrop-blur-sm">
+        <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg border border-zinc-800/80 bg-zinc-950/80 px-2.5 py-1 text-[13px] text-zinc-400 backdrop-blur-sm">
           左键拖拽 360° 旋转翻看 · 滚轮缩放查看主板丝印 · 右键拖拽平移 · 点击硬件查看详情
         </div>
 
         {loadingBP && (
-          <div className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/85 px-2.5 py-1 text-[11px] text-zinc-300">
+          <div className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/85 px-2.5 py-1 text-[13px] text-zinc-300">
             <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
             载入蓝图...
           </div>
@@ -1184,10 +1184,10 @@ export function HardwareTwin3D({
               top: Math.max(12, hoverInfo.y - 12),
             }}
           >
-            <div className="text-[10px] font-medium text-sky-400">{hoverInfo.payload.kind}</div>
+            <div className="text-xs font-medium text-sky-400">{hoverInfo.payload.kind}</div>
             <div className="truncate text-xs font-semibold text-zinc-100">{hoverInfo.payload.title}</div>
             {hoverInfo.payload.subtitle && (
-              <div className="truncate text-[11px] text-zinc-400">{hoverInfo.payload.subtitle}</div>
+              <div className="truncate text-[13px] text-zinc-400">{hoverInfo.payload.subtitle}</div>
             )}
           </div>
         )}
@@ -1196,7 +1196,7 @@ export function HardwareTwin3D({
           <div className="absolute right-3 top-12 z-20 max-h-[500px] w-80 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/95 p-4 shadow-2xl backdrop-blur">
             <div className="flex items-start justify-between gap-2 border-b border-zinc-800 pb-2.5">
               <div className="min-w-0">
-                <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-xs font-medium text-sky-300">
                   <Cpu className="h-3 w-3" />
                   {selectedItem.kind}
                 </span>
@@ -1256,11 +1256,11 @@ export function HardwareTwin3D({
 
             {selectedItem.graphNode?.metadata && (
               <div className="mt-3 space-y-1">
-                <div className="text-[11px] font-medium text-zinc-400">硬件元数据</div>
+                <div className="text-[13px] font-medium text-zinc-400">硬件元数据</div>
                 {Object.entries(selectedItem.graphNode.metadata).map(([k, v]) => (
                   <div
                     key={k}
-                    className="flex items-baseline justify-between gap-4 border-b border-zinc-800/50 py-1 text-[11px]"
+                    className="flex items-baseline justify-between gap-4 border-b border-zinc-800/50 py-1 text-[13px]"
                   >
                     <span className="shrink-0 text-zinc-500">{k}</span>
                     <span className="break-all text-right font-mono text-zinc-300">

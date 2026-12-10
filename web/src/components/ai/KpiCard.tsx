@@ -28,7 +28,7 @@ export function KpiCard({
         {badge && (
           <span
             className={clsx(
-              "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+              "rounded-full px-1.5 py-0.5 text-xs font-medium",
               badge.tone === "emerald"
                 ? "bg-emerald-500/15 text-emerald-300"
                 : "bg-rose-500/15 text-rose-300"
@@ -47,7 +47,7 @@ export function KpiCard({
           />
         </div>
       )}
-      <div className="mt-1.5 truncate text-[11px] tabular-nums text-zinc-400">{sub}</div>
+      <div className="mt-1.5 truncate text-[13px] tabular-nums text-zinc-400">{sub}</div>
     </div>
   );
 }

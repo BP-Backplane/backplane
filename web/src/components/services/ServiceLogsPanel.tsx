@@ -95,13 +95,13 @@ export function ServiceLogsPanel({
           </div>
           {selectedServiceObj &&
             serviceDisplayTitle(managerKind, selectedServiceObj).secondary && (
-              <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-400">
+              <div className="mt-0.5 truncate font-mono text-[13px] text-zinc-400">
                 {serviceDisplayTitle(managerKind, selectedServiceObj).secondary}
               </div>
             )}
-          <div className="mt-1 text-[10px] text-zinc-500">{logSourceHint(managerKind)}</div>
+          <div className="mt-1 text-xs text-zinc-500">{logSourceHint(managerKind)}</div>
           {selectedServiceObj && (
-            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-400 tabular-nums">
+            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[13px] text-zinc-400 tabular-nums">
               <span>CPU 累计：{formatCPUTime(selectedServiceObj.cpu_usage_nsec)}</span>
               <span>内存：{selectedServiceObj.memory_bytes ? formatBytes(selectedServiceObj.memory_bytes) : "-"}</span>
               <span>
@@ -132,7 +132,7 @@ export function ServiceLogsPanel({
               type="button"
               onClick={() => setLogLevel(f.id)}
               className={clsx(
-                "bp-btn rounded border px-2 py-0.5 text-[11px]",
+                "bp-btn rounded border px-2 py-0.5 text-[13px]",
                 logLevel === f.id
                   ? "border-blue-500/50 bg-blue-500/15 text-blue-200"
                   : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
@@ -144,7 +144,7 @@ export function ServiceLogsPanel({
           <select
             value={logLines}
             onChange={(e) => setLogLines(Number(e.target.value) as 100 | 200 | 500)}
-            className="ml-auto rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-300 focus:border-blue-500 focus:outline-none"
+            className="ml-auto rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[13px] text-zinc-300 focus:border-blue-500 focus:outline-none"
             title="拉取日志行数"
           >
             <option value={100}>100 行</option>
@@ -169,7 +169,7 @@ export function ServiceLogsPanel({
             type="button"
             onClick={() => setLogLiveRefresh((v) => !v)}
             className={clsx(
-              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]",
+              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[13px]",
               logLiveRefresh
                 ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                 : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
@@ -184,7 +184,7 @@ export function ServiceLogsPanel({
             type="button"
             onClick={() => setLogAutoScroll((v) => !v)}
             className={clsx(
-              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]",
+              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[13px]",
               logAutoScroll
                 ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
                 : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
@@ -199,7 +199,7 @@ export function ServiceLogsPanel({
             type="button"
             disabled={logsLoading}
             onClick={() => fetchServiceLogs(selectedUnit, false)}
-            className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+            className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
             title="手动刷新日志"
           >
             <RefreshCw className={clsx("h-3 w-3", logsLoading && "animate-spin")} />
@@ -209,7 +209,7 @@ export function ServiceLogsPanel({
             type="button"
             disabled={filteredLogs.length === 0}
             onClick={copySelectedLogs}
-            className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
+            className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-700 disabled:opacity-40"
             title="复制当前日志"
           >
             <Copy className="h-3 w-3" />
@@ -218,14 +218,14 @@ export function ServiceLogsPanel({
       </div>
 
       {logsError && (
-        <div className="mb-2 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-300">
+        <div className="mb-2 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[13px] text-red-300">
           {logsError}
         </div>
       )}
 
       <div
         ref={logContainerRef}
-        className="h-[510px] overflow-y-auto rounded-lg border border-zinc-800/90 bg-zinc-950/95 p-2 font-mono text-[11px]"
+        className="h-[510px] overflow-y-auto rounded-lg border border-zinc-800/90 bg-zinc-950/95 p-2 font-mono text-[13px]"
       >
         {logsLoading && logEntries.length === 0 ? (
           <div className="py-12 text-center text-zinc-500">
@@ -246,7 +246,7 @@ export function ServiceLogsPanel({
               >
                 <span
                   className={clsx(
-                    "mt-0.5 shrink-0 rounded border px-1 py-0.2 text-center text-[10px] uppercase",
+                    "mt-0.5 shrink-0 rounded border px-1 py-0.2 text-center text-xs uppercase",
                     entry.level.length > 6 ? "min-w-[52px]" : "w-12",
                     logLevelBadgeTone(entry.level)
                   )}

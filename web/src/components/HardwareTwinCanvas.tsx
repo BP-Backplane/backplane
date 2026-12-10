@@ -374,20 +374,20 @@ export function HardwareTwinCanvas({
             <div>
               <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                 <span>{node.host.hostname}</span>
-                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300">
                   {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
                 </span>
                 {node.host.bmc?.ip && (
                   <a
                     href={`/bmc?node=${encodeURIComponent(node.id)}&ip=${encodeURIComponent(node.host.bmc.ip)}`}
-                    className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300 hover:bg-rose-500/20"
+                    className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-xs text-rose-300 hover:bg-rose-500/20"
                     title={`本机带外 BMC (${node.host.bmc.mac || "ipmitool"})，点击跳转 BMC 管理页并自动定位`}
                   >
                     BMC {node.host.bmc.ip}
                   </a>
                 )}
               </div>
-              <p className="text-[11px] text-zinc-400 tabular-nums">
+              <p className="text-[13px] text-zinc-400 tabular-nums">
                 {node.host.cpu_model} · {node.host.cpu_cores}C ·{" "}
                 {formatBytes(node.last_heartbeat?.mem_used_bytes ?? node.host.mem_used_bytes)}/
                 {formatBytes(node.host.mem_total_bytes)}
@@ -581,7 +581,7 @@ export function HardwareTwinCanvas({
       ) : (
         <>
       {/* Legend strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-zinc-400">
         <div className="flex flex-wrap items-center gap-4">
           <LegendItem color="#38bdf8" label="PCIe 总线" />
           {layout.links.some((l) => l.kind === "upi") && (
@@ -722,7 +722,7 @@ export function HardwareTwinCanvas({
                   transform: "translate(-50%, -50%)",
                 }}
                 className={clsx(
-                  "pointer-events-none absolute z-10 flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium shadow-lg backdrop-blur-sm transition-opacity",
+                  "pointer-events-none absolute z-10 flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-xs font-medium shadow-lg backdrop-blur-sm transition-opacity",
                   selectedId ? "opacity-35" : "opacity-100",
                   layout.hccsFabricBus.healthy
                     ? "border-emerald-500/45 bg-zinc-950/95 text-emerald-300"
@@ -775,7 +775,7 @@ export function HardwareTwinCanvas({
             >
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs font-medium text-zinc-300">
                     {selectedItem.node.kind}
                   </span>
                   {selectedItem.node.kind === "DIMM_SLOT" &&
@@ -785,7 +785,7 @@ export function HardwareTwinCanvas({
                           " " +
                           String(selectedItem.node.metadata?.memory_technology ?? "")
                       )) && (
-                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-300">
                         {/optane/i.test(
                           String(selectedItem.node.metadata?.manufacturer ?? "") +
                             " " +
@@ -813,7 +813,7 @@ export function HardwareTwinCanvas({
 
             {editMode && (
               <div className="mt-3 space-y-1.5 border-b border-zinc-800 pb-3">
-                <label className="block text-[11px] text-zinc-400">自定义丝印 / 显示名称</label>
+                <label className="block text-[13px] text-zinc-400">自定义丝印 / 显示名称</label>
                 <input
                   type="text"
                   value={draftOverrides[selectedItem.node.id]?.label ?? selectedItem.displayLabel}
@@ -884,7 +884,7 @@ export function HardwareTwinCanvas({
                     <span className="font-medium text-emerald-300">
                       {selectedItem.gpuMetric.interconnect.protocol} 链路状态
                     </span>
-                    <span className="font-mono text-[11px] text-zinc-300">
+                    <span className="font-mono text-[13px] text-zinc-300">
                       {selectedItem.gpuMetric.interconnect.health_status || "OK"}
                     </span>
                   </div>
@@ -919,11 +919,11 @@ export function HardwareTwinCanvas({
 
               {selectedItem.attachedChildren.length > 0 && (
                 <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-zinc-400">挂载物理磁盘</div>
+                  <div className="text-[13px] font-medium text-zinc-400">挂载物理磁盘</div>
                   {selectedItem.attachedChildren.map((d) => (
                     <div
                       key={d.id}
-                      className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-[11px]"
+                      className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-[13px]"
                     >
                       <span className="font-mono text-zinc-200">{d.name}</span>
                       <span className="text-zinc-400">{String(d.metadata?.size ?? "")}</span>
@@ -933,11 +933,11 @@ export function HardwareTwinCanvas({
               )}
 
               <div className="space-y-1 pt-1">
-                <div className="text-[11px] font-medium text-zinc-400">硬件元数据</div>
+                <div className="text-[13px] font-medium text-zinc-400">硬件元数据</div>
                 {Object.entries(selectedItem.node.metadata ?? {}).map(([k, v]) => {
                   const text = typeof v === "object" ? JSON.stringify(v) : String(v);
                   return (
-                    <div key={k} className="flex items-baseline justify-between gap-5 border-b border-zinc-800/50 py-1 text-[11px]">
+                    <div key={k} className="flex items-baseline justify-between gap-5 border-b border-zinc-800/50 py-1 text-[13px]">
                       <span className="shrink-0 text-zinc-500">{k}</span>
                       <span title={text} className="max-w-[230px] truncate font-mono text-zinc-200">
                         {text}
@@ -994,7 +994,7 @@ export function HardwareTwinCanvas({
                     <span className="shrink-0 font-mono text-zinc-300">
                       {p.proto}:{p.port}
                     </span>
-                    <span className="truncate font-mono text-[11px] text-zinc-500" title={p.addresses.join(", ")}>
+                    <span className="truncate font-mono text-[13px] text-zinc-500" title={p.addresses.join(", ")}>
                       {p.addresses.join(", ")}
                     </span>
                   </div>
@@ -1011,7 +1011,7 @@ export function HardwareTwinCanvas({
             {(topo.kernel_alerts?.length ?? 0) === 0 ? (
               <p className="text-xs text-emerald-400/90">未检测到 Xid / PCIe 硬件告警日志</p>
             ) : (
-              <div className="max-h-48 space-y-1 overflow-y-auto font-mono text-[11px] text-amber-300">
+              <div className="max-h-48 space-y-1 overflow-y-auto font-mono text-[13px] text-amber-300">
                 {topo.kernel_alerts!.map((line, i) => (
                   <div key={i} className="border-b border-zinc-800/40 py-1">
                     {line}
@@ -1045,7 +1045,7 @@ export function HardwareTwinCanvas({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <pre className="mt-3 max-h-96 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-amber-200/90">
+            <pre className="mt-3 max-h-96 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[13px] text-amber-200/90">
               {diagLog || "无异常日志"}
             </pre>
           </div>
@@ -1193,13 +1193,13 @@ function HardwareCard({
         {/* Vertical PCB silkscreen label */}
         <div
           style={{ writingMode: "vertical-rl" }}
-          className="flex rotate-180 items-center gap-1 overflow-hidden font-mono text-[9px] leading-none tracking-tight whitespace-nowrap"
+          className="flex rotate-180 items-center gap-1 overflow-hidden font-mono text-xs leading-none tracking-tight whitespace-nowrap"
         >
           <span className="truncate max-h-[54px]">{compactLabel}</span>
           {populated && compactSize && (
             <span
               className={clsx(
-                "text-[8px] font-semibold",
+                "text-xs font-semibold",
                 isPMem ? "text-amber-300" : "text-sky-300"
               )}
             >
@@ -1253,11 +1253,11 @@ function HardwareCard({
           </div>
         </div>
         <div className="rounded border border-zinc-800/90 bg-zinc-950/60 px-1.5 py-1 text-center">
-          <div className="truncate font-mono text-[9px] text-zinc-300">
+          <div className="truncate font-mono text-xs text-zinc-300">
             {modelText || "CPU SOCKET"}
           </div>
           {cores !== undefined && (
-            <div className="mt-0.5 font-mono text-[9px] text-zinc-500 tabular-nums">
+            <div className="mt-0.5 font-mono text-xs text-zinc-500 tabular-nums">
               {String(cores)} Cores
             </div>
           )}
@@ -1298,7 +1298,7 @@ function HardwareCard({
           {iconForKind(node)}
           <span className="truncate text-xs font-medium">{item.displayLabel}</span>
         </div>
-        <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+        <span className="shrink-0 font-mono text-xs text-zinc-400">
           {item.gpuMetric
             ? `${item.gpuMetric.util_gpu_pct}%`
             : String(node.metadata?.bdf ?? node.metadata?.vmid ?? node.kind)}
@@ -1306,7 +1306,7 @@ function HardwareCard({
       </div>
 
       {!isEmptySlot && (
-        <div className="flex items-center justify-between text-[10px] text-zinc-400 tabular-nums">
+        <div className="flex items-center justify-between text-xs text-zinc-400 tabular-nums">
           <span className="truncate">
             {item.gpuMetric
               ? `${item.gpuMetric.temp_c}°C · ${item.gpuMetric.power_w}W`
@@ -1323,7 +1323,7 @@ function HardwareCard({
           {item.gpuMetric?.hccs && (
             <span
               className={clsx(
-                "shrink-0 rounded border px-1 font-mono text-[9px] font-medium",
+                "shrink-0 rounded border px-1 font-mono text-xs font-medium",
                 (!item.gpuMetric.hccs.health_status ||
                   item.gpuMetric.hccs.health_status.toUpperCase() === "OK") &&
                   (item.gpuMetric.hccs.total_errors ?? 0) === 0 &&
@@ -1397,7 +1397,7 @@ function ZoneBadge({ zone }: { zone: PCBZone }) {
     <div
       style={{ left: zone.x + 12, top: zone.y - 9 }}
       className={clsx(
-        "pointer-events-none absolute rounded border px-2 py-0.5 text-[10px] font-medium tracking-wide",
+        "pointer-events-none absolute rounded border px-2 py-0.5 text-xs font-medium tracking-wide",
         badgeClass
       )}
     >
@@ -1470,10 +1470,10 @@ function HCCSInspectorSection({
   return (
     <div className="space-y-2 rounded-lg border border-emerald-500/25 bg-zinc-950/75 p-2.5 tabular-nums">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold text-emerald-300">HCCS 卡间互联</span>
+        <span className="text-[13px] font-semibold text-emerald-300">HCCS 卡间互联</span>
         <span
           className={clsx(
-            "rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+            "rounded-full border px-1.5 py-0.5 text-xs font-medium",
             isHealthy
               ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
               : "border-amber-500/45 bg-amber-500/15 text-amber-300"
@@ -1483,7 +1483,7 @@ function HCCSInspectorSection({
         </span>
       </div>
 
-      <div className="space-y-1 text-[11px]">
+      <div className="space-y-1 text-[13px]">
         <div className="flex justify-between gap-2">
           <span className="text-zinc-400">活跃链路 / 通道</span>
           <span className="font-mono text-zinc-100">
@@ -1525,12 +1525,12 @@ function HCCSInspectorSection({
 
       {peerLabels.length > 0 && (
         <div className="pt-0.5">
-          <div className="mb-1 text-[10px] text-zinc-400">HCCS 直连对端 ({peerLabels.length})</div>
+          <div className="mb-1 text-xs text-zinc-400">HCCS 直连对端 ({peerLabels.length})</div>
           <div className="flex flex-wrap gap-1">
             {peerLabels.map((p) => (
               <span
                 key={p}
-                className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200"
+                className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-xs text-emerald-200"
               >
                 {p}
               </span>
@@ -1541,9 +1541,9 @@ function HCCSInspectorSection({
 
       {hccs.links && hccs.links.length > 0 && (
         <div className="pt-1">
-          <div className="mb-1 text-[10px] text-zinc-400">端口明细</div>
+          <div className="mb-1 text-xs text-zinc-400">端口明细</div>
           <div className="max-h-40 overflow-y-auto rounded border border-zinc-800/80 bg-zinc-900/60">
-            <table className="w-full text-left font-mono text-[10px]">
+            <table className="w-full text-left font-mono text-xs">
               <thead className="border-b border-zinc-800 text-zinc-500">
                 <tr>
                   <th className="px-1.5 py-1 font-normal">口</th>
@@ -1683,11 +1683,11 @@ function GPUInterconnectPanel({
         <div className="flex items-center gap-2">
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
           <h3 className="text-sm font-semibold text-zinc-100">{fabricTitle}</h3>
-          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-xs text-emerald-300">
             {gpuNodes.length} {unitLabel} · {peerEdges.length} 条 {linkUnitName} 链路
           </span>
         </div>
-        <span className="text-[11px] text-zinc-500">
+        <span className="text-[13px] text-zinc-500">
           点击任意 {unitLabel} 行可高亮画布中该卡的全部互联通路
         </span>
       </div>
@@ -1695,7 +1695,7 @@ function GPUInterconnectPanel({
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* N×N Interconnect Matrix */}
         <div className="overflow-x-auto xl:col-span-5">
-          <table className="w-full border-collapse text-center font-mono text-[11px]">
+          <table className="w-full border-collapse text-center font-mono text-[13px]">
             <thead>
               <tr>
                 <th className="p-1 text-left text-zinc-500">{unitLabel}</th>
@@ -1750,7 +1750,7 @@ function GPUInterconnectPanel({
                           {lk ? (
                             <span
                               className={clsx(
-                                "inline-block w-full rounded px-1 py-0.5 text-[10px]",
+                                "inline-block w-full rounded px-1 py-0.5 text-xs",
                                 isDirectFabric
                                   ? "border border-emerald-500/25 bg-emerald-500/15 text-emerald-300"
                                   : "border border-purple-500/25 bg-purple-500/15 text-purple-300"
@@ -1761,7 +1761,7 @@ function GPUInterconnectPanel({
                             </span>
                           ) : (
                             <span
-                              className="inline-block w-full rounded border border-zinc-800/80 bg-zinc-950/60 px-1 py-0.5 text-[10px] text-zinc-600"
+                              className="inline-block w-full rounded border border-zinc-800/80 bg-zinc-950/60 px-1 py-0.5 text-xs text-zinc-600"
                               title="跨 NUMA / SYS PCIe 通路"
                             >
                               SYS
@@ -1780,7 +1780,7 @@ function GPUInterconnectPanel({
         {/* Per-Card Link Health & Bandwidth Table */}
         <div className="overflow-x-auto xl:col-span-7">
           <table className="w-full text-left text-xs tabular-nums">
-            <thead className="border-b border-zinc-800 text-[11px] text-zinc-400">
+            <thead className="border-b border-zinc-800 text-[13px] text-zinc-400">
               <tr>
                 <th className="py-1.5 pr-3 font-medium">{unitLabel}</th>
                 <th className="py-1.5 pr-3 font-medium">健康状态</th>
@@ -1823,14 +1823,14 @@ function GPUInterconnectPanel({
                   >
                     <td className="py-1.5 pr-3 font-mono font-medium text-zinc-100">
                       {unitLabel}#{String(idx)}{" "}
-                      <span className="text-[10px] text-zinc-500">
+                      <span className="text-xs text-zinc-500">
                         {String(it.gpuMetric?.bdf || it.node.metadata?.bdf || "")}
                       </span>
                     </td>
                     <td className="py-1.5 pr-3">
                       <span
                         className={clsx(
-                          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px]",
+                          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs",
                           ok
                             ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                             : "border-amber-500/40 bg-amber-500/10 text-amber-300"
@@ -1853,7 +1853,7 @@ function GPUInterconnectPanel({
                         ? `${speedGbps > 0 ? `${speedGbps}G ` : ""}(${Number.isInteger(uniGBs) ? uniGBs : uniGBs.toFixed(1)}/${Number.isInteger(bidiGBs) ? bidiGBs : bidiGBs.toFixed(1)} GB/s)`
                         : "-"}
                     </td>
-                    <td className="py-1.5 pr-3 font-mono text-[11px] text-zinc-300">
+                    <td className="py-1.5 pr-3 font-mono text-[13px] text-zinc-300">
                       {h
                         ? `${formatBytes(h.total_tx_bytes ?? 0)} / ${formatBytes(h.total_rx_bytes ?? 0)}`
                         : showLiveTraffic && ic

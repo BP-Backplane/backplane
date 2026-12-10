@@ -76,7 +76,7 @@ export function ProcessListPanel({
               >
                 <div className="min-w-0 pr-2">
                   <div className="truncate font-mono font-medium text-zinc-200">{s.name}</div>
-                  <div className="mt-0.5 text-[11px] text-zinc-500">
+                  <div className="mt-0.5 text-[13px] text-zinc-500">
                     CPU 累计：{formatCPUTime(s.cpu_usage_nsec)} · PID {s.main_pid || "-"}
                   </div>
                 </div>
@@ -137,7 +137,7 @@ export function ProcessListPanel({
             </div>
           ) : (
             <table className="w-full border-collapse text-left text-xs">
-              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+              <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
                 <tr>
                   <SortableTh label="PID / PPID" sortKey="pid" sort={procSort} defaultDir="asc" onSort={(k, d) => onSort((p) => toggleSortState(p, k, d))} className="px-3" />
                   <SortableTh label="进程命令" sortKey="command" sort={procSort} defaultDir="asc" onSort={(k, d) => onSort((p) => toggleSortState(p, k, d))} className="px-3" />
@@ -154,7 +154,7 @@ export function ProcessListPanel({
                   <tr key={p.pid} className="hover:bg-zinc-900/70">
                     <td className="px-3 py-2 font-mono text-zinc-300">
                       {p.pid}
-                      <span className="ml-1 text-[10px] text-zinc-500">/ {p.ppid}</span>
+                      <span className="ml-1 text-xs text-zinc-500">/ {p.ppid}</span>
                     </td>
                     <td className="px-3 py-2 font-mono font-medium text-zinc-100">
                       {p.command}
@@ -164,7 +164,7 @@ export function ProcessListPanel({
                         <button
                           type="button"
                           onClick={() => onOpenService(p.unit!)}
-                          className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[11px] text-sky-300 hover:bg-sky-500/20"
+                          className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[13px] text-sky-300 hover:bg-sky-500/20"
                         >
                           {p.unit}
                         </button>
@@ -177,17 +177,17 @@ export function ProcessListPanel({
                     </td>
                     <td className="px-3 py-2 font-mono text-zinc-200 whitespace-nowrap">
                       {formatBytes(p.rss_bytes)}
-                      <span className="ml-1.5 text-[11px] text-zinc-500">
+                      <span className="ml-1.5 text-[13px] text-zinc-500">
                         ({p.mem_pct.toFixed(1)}%)
                       </span>
                     </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-zinc-300 whitespace-nowrap">
+                    <td className="px-3 py-2 font-mono text-[13px] text-zinc-300 whitespace-nowrap">
                       {formatRate(p.disk_read_bps)} / {formatRate(p.disk_write_bps)}
                     </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-zinc-300 whitespace-nowrap">
+                    <td className="px-3 py-2 font-mono text-[13px] text-zinc-300 whitespace-nowrap">
                       {formatRate(p.net_rx_bps)} / {formatRate(p.net_tx_bps)}
                     </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">{p.stat}</td>
+                    <td className="px-3 py-2 font-mono text-[13px] text-zinc-400">{p.stat}</td>
                   </tr>
                 ))}
               </tbody>

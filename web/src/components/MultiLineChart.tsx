@@ -239,7 +239,7 @@ export function MultiLineChart({
             {subtitle && <span className="font-normal text-zinc-500">· {subtitle}</span>}
           </div>
           {hoveredSnap && (
-            <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] tabular-nums">
+            <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] tabular-nums">
               <span className="text-zinc-500">
                 {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
               </span>
@@ -264,7 +264,7 @@ export function MultiLineChart({
                 type="button"
                 onClick={() => setHidden((prev) => ({ ...prev, [s.key]: !prev[s.key] }))}
                 className={clsx(
-                  "bp-btn inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px]",
+                  "bp-btn inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[13px]",
                   isHidden
                     ? "border-zinc-800 bg-zinc-950 text-zinc-500"
                     : "border-zinc-700 bg-zinc-950 text-zinc-200"
@@ -289,7 +289,7 @@ export function MultiLineChart({
                   setCustomRange(null);
                 }}
                 className={clsx(
-                  "rounded px-1.5 py-0.5 text-[10px] transition-colors",
+                  "rounded px-1.5 py-0.5 text-xs transition-colors",
                   preset === r.id
                     ? "bg-blue-500/20 text-blue-200"
                     : "text-zinc-400 hover:text-zinc-200"

@@ -215,7 +215,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
               <Layers className="h-4 w-4 text-sky-400" />
               节点健康矩阵
             </span>
-            <span className="text-[11px] tabular-nums text-zinc-500">{visibleNodes.length} 个节点</span>
+            <span className="text-[13px] tabular-nums text-zinc-500">{visibleNodes.length} 个节点</span>
           </div>
           <div className="grid grid-cols-1 gap-2 p-3 md:grid-cols-2 xl:grid-cols-3">
             {visibleNodes.map((n) => {
@@ -246,11 +246,11 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
                         {n.hostname || n.node_id}
                       </span>
                     </span>
-                    <span className={clsx("shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium", badge.cls)}>
+                    <span className={clsx("shrink-0 rounded-full border px-1.5 py-0.5 text-xs font-medium", badge.cls)}>
                       {badge.label}
                     </span>
                   </div>
-                  <div className="flex items-center gap-3 text-[11px] tabular-nums text-zinc-400">
+                  <div className="flex items-center gap-3 text-[13px] tabular-nums text-zinc-400">
                     <span>
                       服务 {n.healthy_count}/{n.service_count}
                     </span>
@@ -258,7 +258,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
                   </div>
                   {/* error 已后端脱敏，可直接展示 */}
                   {n.error && (
-                    <div className="flex items-start gap-1 text-[11px] text-red-300">
+                    <div className="flex items-start gap-1 text-[13px] text-red-300">
                       <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
                       <span className="line-clamp-2">{n.error}</span>
                     </div>
@@ -277,7 +277,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
             <span className="inline-flex items-center gap-1.5 text-sm font-medium text-zinc-200">
               <Activity className="h-4 w-4 text-emerald-400" />
               服务清单
-              <span className="text-[11px] tabular-nums text-zinc-500">
+              <span className="text-[13px] tabular-nums text-zinc-500">
                 {visibleServices.length}/{services.length}
               </span>
             </span>
@@ -301,7 +301,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
                     type="button"
                     onClick={() => setStatusFilter(f.id)}
                     className={clsx(
-                      "bp-btn rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      "bp-btn rounded-full border px-2 py-0.5 text-[13px] font-medium transition-colors",
                       statusFilter === f.id
                         ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
                         : "border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
@@ -321,7 +321,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
                 type="button"
                 onClick={() => setKindFilter(f.id)}
                 className={clsx(
-                  "bp-btn rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                  "bp-btn rounded-full border px-2.5 py-0.5 text-[13px] font-medium transition-colors",
                   kindFilter === f.id
                     ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
                     : "border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
@@ -338,7 +338,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
             <div className="overflow-x-auto">
               <table className="w-full min-w-[720px] text-left text-xs">
                 <thead>
-                  <tr className="border-b border-zinc-800/60 text-[11px] text-zinc-500">
+                  <tr className="border-b border-zinc-800/60 text-[13px] text-zinc-500">
                     <th className="px-4 py-2 font-medium">节点</th>
                     <th className="px-3 py-2 font-medium">服务</th>
                     <th className="px-3 py-2 font-medium">类型</th>
@@ -391,16 +391,16 @@ function ServiceRow({ svc, onOpen }: { svc: WebOverviewService; onOpen: (nodeId:
           {svc.name}
         </div>
         <div className="mt-0.5 flex items-center gap-1">
-          <span className={clsx("rounded border px-1 py-px text-[10px]", source.cls)}>{source.label}</span>
+          <span className={clsx("rounded border px-1 py-px text-xs", source.cls)}>{source.label}</span>
         </div>
       </td>
       <td className="px-3 py-2.5">
-        <span className={clsx("inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium", kind.cls)}>
+        <span className={clsx("inline-flex rounded-full border px-2 py-0.5 text-[13px] font-medium", kind.cls)}>
           {kind.label}
         </span>
       </td>
       <td className="px-3 py-2.5">
-        <span className={clsx("inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium", status.cls)}>
+        <span className={clsx("inline-flex rounded-full border px-2 py-0.5 text-[13px] font-medium", status.cls)}>
           {status.label}
         </span>
       </td>
@@ -417,7 +417,7 @@ function ServiceRow({ svc, onOpen }: { svc: WebOverviewService; onOpen: (nodeId:
         <button
           type="button"
           onClick={() => onOpen(svc.node_id)}
-          className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:border-sky-500/50 hover:text-sky-300"
+          className="bp-btn inline-flex items-center gap-1 rounded-md border border-zinc-800 px-2 py-1 text-[13px] font-medium text-zinc-300 hover:border-sky-500/50 hover:text-sky-300"
         >
           <Gauge className="h-3 w-3" />
           查看详情
@@ -450,7 +450,7 @@ function KpiCard({
         {badge && (
           <span
             className={clsx(
-              "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+              "rounded-full px-1.5 py-0.5 text-xs font-medium",
               badge.tone === "emerald" ? "bg-emerald-500/15 text-emerald-300" : "bg-rose-500/15 text-rose-300"
             )}
           >
@@ -459,7 +459,7 @@ function KpiCard({
         )}
       </div>
       <div className="mt-2 text-xl font-semibold tracking-tight text-zinc-100 tabular-nums">{value}</div>
-      <div className="mt-1.5 truncate text-[11px] tabular-nums text-zinc-400">{sub}</div>
+      <div className="mt-1.5 truncate text-[13px] tabular-nums text-zinc-400">{sub}</div>
     </div>
   );
 }

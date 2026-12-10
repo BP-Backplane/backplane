@@ -87,7 +87,7 @@ export function Sidebar({
     <div className="flex min-h-0 flex-1 flex-col">
       <nav className="flex flex-col gap-1" aria-label="主导航">
         {!isCollapsed && (
-          <div className="px-3.5 pb-1.5 text-[12px] font-medium text-zinc-500">
+          <div className="px-3.5 pb-1.5 text-xs font-medium text-zinc-500">
             控制台
           </div>
         )}
@@ -129,12 +129,12 @@ export function Sidebar({
                 </span>
               )}
               {badge > 0 && !isCollapsed && (
-                <span className="ml-auto shrink-0 rounded-full border border-rose-500/40 bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-rose-300">
+                <span className="ml-auto shrink-0 rounded-full border border-rose-500/40 bg-rose-500/20 px-1.5 py-0.5 text-[13px] font-medium tabular-nums text-rose-300">
                   {badge > 99 ? "99+" : badge}
                 </span>
               )}
               {badge > 0 && isCollapsed && (
-                <span className="pointer-events-none absolute right-1.5 top-1.5 rounded-full border border-rose-500/60 bg-rose-500 px-[3px] text-[9px] font-bold leading-[14px] text-white tabular-nums shadow-[0_0_6px_rgba(244,63,94,0.6)]">
+                <span className="pointer-events-none absolute right-1.5 top-1.5 rounded-full border border-rose-500/60 bg-rose-500 px-[3px] text-xs font-bold leading-[14px] text-white tabular-nums shadow-[0_0_6px_rgba(244,63,94,0.6)]">
                   {badge > 99 ? "99+" : badge}
                 </span>
               )}
@@ -158,7 +158,7 @@ export function Sidebar({
         {isCollapsed ? (
           <span
             className={clsx(
-              "rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
+              "rounded-full px-2 py-0.5 text-[13px] font-medium tabular-nums",
               allOnline
                 ? "bg-emerald-500/12 text-emerald-400"
                 : "bg-zinc-800/80 text-zinc-400"
@@ -171,7 +171,7 @@ export function Sidebar({
             <span className="text-zinc-500">集群状态</span>
             <span
               className={clsx(
-                "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
+                "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[13px] font-medium tabular-nums",
                 allOnline
                   ? "bg-emerald-500/12 text-emerald-400 ring-1 ring-emerald-500/20"
                   : "bg-amber-500/12 text-amber-300 ring-1 ring-amber-500/20"

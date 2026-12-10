@@ -95,19 +95,19 @@ export function VersionBaselineView() {
             {rows.length === 0 ? <p className="px-4 py-6 text-center text-xs text-zinc-500">暂无已采集的版本信息</p> : (
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[700px] text-left text-xs">
-                  <thead className="bg-zinc-950/70 text-[11px] text-zinc-500"><tr><th className="px-4 py-2">节点</th><th className="px-4 py-2">硬件型号</th><th className="px-4 py-2">设备</th><th className="px-4 py-2">当前版本</th><th className="px-4 py-2">版本基线</th>{role === "admin" && <th className="px-4 py-2">操作</th>}</tr></thead>
+                  <thead className="bg-zinc-950/70 text-[13px] text-zinc-500"><tr><th className="px-4 py-2">节点</th><th className="px-4 py-2">硬件型号</th><th className="px-4 py-2">设备</th><th className="px-4 py-2">当前版本</th><th className="px-4 py-2">版本基线</th>{role === "admin" && <th className="px-4 py-2">操作</th>}</tr></thead>
                   <tbody className="divide-y divide-zinc-800/70">
                     {rows.map((row, index) => {
                       const canSet = row.online && Boolean(row.version);
                       const canClear = Boolean(row.baseline) && row.version === row.baseline;
                       const drift = Boolean(row.baseline && row.version && row.version !== row.baseline);
                       return <tr key={`${row.node_id}:${row.key}:${row.device}:${index}`}>
-                        <td className="px-4 py-2.5"><span className="flex items-center gap-2 text-zinc-200"><Server className="h-3.5 w-3.5 text-zinc-500" />{row.node_name}<span className={clsx("rounded px-1.5 py-0.5 text-[10px]", row.online ? "bg-emerald-500/10 text-emerald-400" : "bg-zinc-800 text-zinc-500")}>{row.online ? "在线" : "离线"}</span></span></td>
+                        <td className="px-4 py-2.5"><span className="flex items-center gap-2 text-zinc-200"><Server className="h-3.5 w-3.5 text-zinc-500" />{row.node_name}<span className={clsx("rounded px-1.5 py-0.5 text-xs", row.online ? "bg-emerald-500/10 text-emerald-400" : "bg-zinc-800 text-zinc-500")}>{row.online ? "在线" : "离线"}</span></span></td>
                         <td className="px-4 py-2.5 text-zinc-400">{row.model || "型号未上报"}</td>
                         <td className="px-4 py-2.5 font-mono text-zinc-500">{row.device || "-"}</td>
-                        <td className={clsx("px-4 py-2.5 font-mono", drift ? "text-amber-300" : "text-zinc-200")}>{row.version || "未采集"}{row.source && <span className="ml-2 text-[10px] text-zinc-600">{row.source}</span>}</td>
-                        <td className="px-4 py-2.5 font-mono text-zinc-400">{row.baseline || "-"}{drift && <span className="ml-2 text-[10px] text-amber-400">与基线不一致</span>}</td>
-                        {role === "admin" && <td className="px-4 py-2.5">{row.key && (canSet || canClear) && <button type="button" disabled={savingKey !== null} onClick={() => void setBaseline(row)} className="inline-flex items-center gap-1.5 rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-500 disabled:opacity-40"><Check className="h-3 w-3" />{row.version === row.baseline ? "取消基线" : "设为基线"}</button>}</td>}
+                        <td className={clsx("px-4 py-2.5 font-mono", drift ? "text-amber-300" : "text-zinc-200")}>{row.version || "未采集"}{row.source && <span className="ml-2 text-xs text-zinc-600">{row.source}</span>}</td>
+                        <td className="px-4 py-2.5 font-mono text-zinc-400">{row.baseline || "-"}{drift && <span className="ml-2 text-xs text-amber-400">与基线不一致</span>}</td>
+                        {role === "admin" && <td className="px-4 py-2.5">{row.key && (canSet || canClear) && <button type="button" disabled={savingKey !== null} onClick={() => void setBaseline(row)} className="inline-flex items-center gap-1.5 rounded border border-zinc-700 px-2 py-1 text-[13px] text-zinc-300 hover:border-zinc-500 disabled:opacity-40"><Check className="h-3 w-3" />{row.version === row.baseline ? "取消基线" : "设为基线"}</button>}</td>}
                       </tr>;
                     })}
                   </tbody>

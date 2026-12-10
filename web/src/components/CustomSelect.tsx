@@ -139,7 +139,7 @@ export function CustomSelect({
                 <span className="min-w-0 truncate">
                   <span>{opt.label}</span>
                   {opt.sublabel && (
-                    <span className="ml-1.5 text-[10px] text-zinc-500">{opt.sublabel}</span>
+                    <span className="ml-1.5 text-xs text-zinc-500">{opt.sublabel}</span>
                   )}
                 </span>
                 {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />}

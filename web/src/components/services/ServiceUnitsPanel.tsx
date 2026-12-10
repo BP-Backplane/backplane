@@ -112,7 +112,7 @@ export function ServiceUnitsPanel({
               )}
             >
               <span>{item.label}</span>
-              <span className="tabular-nums text-[11px] opacity-75">{item.count}</span>
+              <span className="tabular-nums text-[13px] opacity-75">{item.count}</span>
             </button>
           ))}
         </div>
@@ -140,7 +140,7 @@ export function ServiceUnitsPanel({
           <div className="py-12 text-center text-xs text-zinc-500">没有匹配的系统服务</div>
         ) : (
           <table className="w-full border-collapse text-left text-xs">
-            <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[11px] text-zinc-400">
+            <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900/95 text-[13px] text-zinc-400">
               <tr>
                 <SortableTh
                   label={managerMeta.columnLabel}
@@ -197,23 +197,23 @@ export function ServiceUnitsPanel({
                           {titlePair.primary}
                         </span>
                         {isProtected && (
-                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 text-[10px] text-amber-300">
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 text-xs text-amber-300">
                             核心
                           </span>
                         )}
                       </div>
                       {titlePair.secondary && (
-                        <div className="mt-0.5 line-clamp-1 font-mono text-[11px] text-zinc-400">
+                        <div className="mt-0.5 line-clamp-1 font-mono text-[13px] text-zinc-400">
                           {titlePair.secondary}
                         </div>
                       )}
                       {svc.description && (
-                        <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">
+                        <div className="mt-0.5 line-clamp-1 text-[13px] text-zinc-500">
                           {svc.description}
                         </div>
                       )}
                       {access.protectionNotice && managerKind === "launchd" && (
-                        <div className="mt-0.5 text-[10px] text-amber-400/80" title={access.protectionNotice}>
+                        <div className="mt-0.5 text-xs text-amber-400/80" title={access.protectionNotice}>
                           受保护：仅允许重启
                         </div>
                       )}
@@ -222,7 +222,7 @@ export function ServiceUnitsPanel({
                     <td className="px-2.5 py-2 whitespace-nowrap">
                       <span
                         className={clsx(
-                          "inline-block rounded border px-1.5 py-0.5 text-[11px] font-medium",
+                          "inline-block rounded border px-1.5 py-0.5 text-[13px] font-medium",
                           badge.cls
                         )}
                       >
@@ -251,7 +251,7 @@ export function ServiceUnitsPanel({
                                 : "点击开启开机自启"
                           }
                           className={clsx(
-                            "bp-btn inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-45",
+                            "bp-btn inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[13px] transition-colors disabled:opacity-45",
                             isEnabled
                               ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
                               : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
@@ -262,7 +262,7 @@ export function ServiceUnitsPanel({
                         </button>
                       ) : (
                         <span
-                          className="text-[11px] text-zinc-500"
+                          className="text-[13px] text-zinc-500"
                           title={startModeLabel(managerKind, svc).label}
                         >
                           {startModeLabel(managerKind, svc).label}
@@ -270,14 +270,14 @@ export function ServiceUnitsPanel({
                       )}
                     </td>
 
-                    <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[11px] text-zinc-300">
+                    <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[13px] text-zinc-300">
                       <div>{svc.main_pid ? `PID ${svc.main_pid}` : "-"}</div>
                       <div className="text-zinc-500">
                         {svc.memory_bytes ? formatBytes(svc.memory_bytes) : "-"}
                       </div>
                     </td>
 
-                    <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[11px]">
+                    <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[13px]">
                       <div className={hasIO ? "text-amber-300" : "text-zinc-500"}>
                         IO: {hasIO ? `R ${formatRate(svc.disk_read_bps)} / W ${formatRate(svc.disk_write_bps)}` : "-"}
                       </div>
@@ -302,7 +302,7 @@ export function ServiceUnitsPanel({
                                   ? "启动服务 (launchctl kickstart)"
                                   : "启动服务"
                               }
-                              className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                              className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[13px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
                             >
                               <Play className="h-3 w-3" />
                               启动
@@ -310,7 +310,7 @@ export function ServiceUnitsPanel({
                           ) : access.protectionNotice ? (
                             <span
                               title={access.protectionNotice}
-                            className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-500"
+                            className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[13px] text-zinc-500"
                             >
                               仅可重启
                             </span>
@@ -320,7 +320,7 @@ export function ServiceUnitsPanel({
                               disabled={busy || !online}
                               onClick={() => handleControlClick(svc.name, "start")}
                               title="启动服务"
-                              className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                              className="bp-btn inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[13px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
                             >
                               <Play className="h-3 w-3" />
                               启动
@@ -336,7 +336,7 @@ export function ServiceUnitsPanel({
                                 ? "停止服务 (launchctl bootout)"
                                 : "停止服务"
                             }
-                            className="bp-btn inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-500/10 px-1.5 py-1 text-[11px] text-red-300 hover:bg-red-500/20 disabled:opacity-35"
+                            className="bp-btn inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-500/10 px-1.5 py-1 text-[13px] text-red-300 hover:bg-red-500/20 disabled:opacity-35"
                           >
                             <Square className="h-3 w-3" />
                             停止
@@ -344,7 +344,7 @@ export function ServiceUnitsPanel({
                         ) : (
                           <span
                             title={access.protectionNotice ?? `禁止从控制台停止 ${svc.name}，仅允许重启`}
-                            className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-500"
+                            className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[13px] text-zinc-500"
                           >
                             禁止关闭
                           </span>
@@ -359,7 +359,7 @@ export function ServiceUnitsPanel({
                                 ? "重启服务 (launchctl kickstart -k)"
                                 : "重启服务"
                             }
-                            className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-200 hover:border-zinc-600 disabled:opacity-40"
+                            className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[13px] text-zinc-200 hover:border-zinc-600 disabled:opacity-40"
                           >
                             <RotateCw className={clsx("h-3 w-3", busy && "animate-spin")} />
                             重启
@@ -371,7 +371,7 @@ export function ServiceUnitsPanel({
                             disabled={busy || !online}
                             onClick={() => handleControlClick(svc.name, "reload")}
                             title="重载服务配置 (systemctl reload)"
-                            className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-400 hover:border-zinc-600 disabled:opacity-40"
+                            className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[13px] text-zinc-400 hover:border-zinc-600 disabled:opacity-40"
                           >
                             <RefreshCw className="h-3 w-3" />
                             reload
@@ -382,7 +382,7 @@ export function ServiceUnitsPanel({
                           onClick={() => setSelectedUnit(svc.name)}
                           title="查看服务详情与日志"
                           className={clsx(
-                            "bp-btn inline-flex items-center gap-1 rounded border px-1.5 py-1 text-[11px]",
+                            "bp-btn inline-flex items-center gap-1 rounded border px-1.5 py-1 text-[13px]",
                             selected
                               ? "border-blue-500/50 bg-blue-500/20 text-blue-200"
                               : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
@@ -397,7 +397,7 @@ export function ServiceUnitsPanel({
                             disabled={!online}
                             onClick={() => setEditingUnit(svc.name)}
                             title="编辑 systemd 服务文件"
-                            className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-600 disabled:opacity-40"
+                            className="bp-btn inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-1 text-[13px] text-zinc-300 hover:border-zinc-600 disabled:opacity-40"
                           >
                             <FileCode2 className="h-3 w-3" />
                             编辑

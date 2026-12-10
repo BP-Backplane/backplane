@@ -45,7 +45,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <div className="text-sm font-semibold text-red-200">
               {this.props.title || "当前面板渲染异常"}
             </div>
-            <p className="break-all font-mono text-[11px] text-zinc-400">{msg}</p>
+            <p className="break-all font-mono text-[13px] text-zinc-400">{msg}</p>
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
