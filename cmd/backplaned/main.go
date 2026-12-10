@@ -13,9 +13,9 @@ import (
 	"syscall"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/internal/master"
-	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
-	"git.itouc.cn/Backplane/backplane/web"
+	"github.com/BP-Backplane/backplane/internal/master"
+	"github.com/BP-Backplane/backplane/pkg/buildinfo"
+	"github.com/BP-Backplane/backplane/web"
 )
 
 func main() {

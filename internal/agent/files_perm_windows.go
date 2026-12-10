@@ -17,7 +17,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 var (

@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // Default per-kind status endpoints probed when the target config provides no

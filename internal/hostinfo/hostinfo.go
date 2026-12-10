@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // RuntimeStats holds periodic dynamic host resource metrics for heartbeats.

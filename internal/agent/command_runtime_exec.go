@@ -17,7 +17,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // runtimeEngines 是 5 引擎白名单的有序列表（探测/枚举顺序即展示顺序）。

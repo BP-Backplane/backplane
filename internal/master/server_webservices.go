@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // webSvcCollectTimeout 放宽到 30s：自动发现 + 多目标状态探测可能整体耗时较长。

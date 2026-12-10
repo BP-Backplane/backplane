@@ -14,7 +14,7 @@ import (
 
 	"github.com/creack/pty"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func buildUnixTerminalCmd(req protocol.TerminalOpenRequest) (*exec.Cmd, error) {

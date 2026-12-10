@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // WindowsService is one SCM service mapped onto the cross-platform ServiceUnit

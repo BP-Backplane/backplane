@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // netProbeHandlerForTest 经 lookupCommand 调用注册的 net_probe handler（params 走

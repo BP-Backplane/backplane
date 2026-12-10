@@ -71,7 +71,8 @@ jobs:
 
           # Master binaries (web/dist embedded via go:embed)
           BUILD_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LD_FLAGS="-s -w -X main.version=${BUILD_VERSION} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.Version=${BUILD_VERSION} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.Commit=${SHORT_SHA} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.BuildTime=${BUILD_TS}"
+          GO_MODULE="$(go list -m)"
+          LD_FLAGS="-s -w -X main.version=${BUILD_VERSION} -X ${GO_MODULE}/pkg/buildinfo.Version=${BUILD_VERSION} -X ${GO_MODULE}/pkg/buildinfo.Commit=${SHORT_SHA} -X ${GO_MODULE}/pkg/buildinfo.BuildTime=${BUILD_TS}"
           for arch in amd64 arm64; do
             echo "Building backplaned-linux-${arch}"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \

@@ -42,19 +42,19 @@ jobs:
           cache: true
 
       - name: Install web dependencies & run frontend tests + build
+        env:
+          npm_config_registry: https://registry.npmmirror.com
         run: |
           cd web
           npm --version
-          npm ci
+          npm ci --no-audit --no-fund
           npm test
           npm run build
 
       - name: Run Go vet and unit tests
         env:
-          http_proxy: http://100.68.147.94:10000
-          https_proxy: http://100.68.147.94:10000
-          HTTP_PROXY: http://100.68.147.94:10000
-          HTTPS_PROXY: http://100.68.147.94:10000
+          GOPROXY: https://goproxy.cn,direct
+          GOSUMDB: sum.golang.google.cn
         run: |
           go vet ./...
           if command -v gcc >/dev/null 2>&1; then
@@ -65,10 +65,8 @@ jobs:
 
       - name: Build cross-platform release binaries
         env:
-          http_proxy: http://100.68.147.94:10000
-          https_proxy: http://100.68.147.94:10000
-          HTTP_PROXY: http://100.68.147.94:10000
-          HTTPS_PROXY: http://100.68.147.94:10000
+          GOPROXY: https://goproxy.cn,direct
+          GOSUMDB: sum.golang.google.cn
         run: |
           set -euo pipefail
           rm -rf dist
@@ -84,7 +82,8 @@ jobs:
 
           # Master binaries (web/dist embedded via go:embed)
           BUILD_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LD_FLAGS="-s -w -X main.version=${BUILD_VERSION} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.Version=${BUILD_VERSION} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.Commit=${SHORT_SHA} -X git.itouc.cn/Backplane/backplane/pkg/buildinfo.BuildTime=${BUILD_TS}"
+          GO_MODULE="$(go list -m)"
+          LD_FLAGS="-s -w -X main.version=${BUILD_VERSION} -X ${GO_MODULE}/pkg/buildinfo.Version=${BUILD_VERSION} -X ${GO_MODULE}/pkg/buildinfo.Commit=${SHORT_SHA} -X ${GO_MODULE}/pkg/buildinfo.BuildTime=${BUILD_TS}"
           for arch in amd64 arm64; do
             echo "Building backplaned-linux-${arch}"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \

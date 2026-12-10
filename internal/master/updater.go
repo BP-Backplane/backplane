@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/buildinfo"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 type giteaReleaseAsset struct {

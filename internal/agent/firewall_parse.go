@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // 输出截断上限：StateText <=2KB、RulesText <=16KB（协议层约定 Agent 侧负责收敛）。

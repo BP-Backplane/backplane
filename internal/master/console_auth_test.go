@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/graph"
 )
 
 func TestConsoleAuthRolesAndAuditActor(t *testing.T) {

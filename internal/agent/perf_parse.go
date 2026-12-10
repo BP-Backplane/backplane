@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // procUserHz is the kernel USER_HZ tick rate: on all mainstream Linux

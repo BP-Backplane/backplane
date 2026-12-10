@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // enrichRAIDMemberFromSysfs fills model, serial, size, protocol, and temperature for Linux mdadm/block RAID members.

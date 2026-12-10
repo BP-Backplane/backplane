@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/graph"
 )
 
 const (

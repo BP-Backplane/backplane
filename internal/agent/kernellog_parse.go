@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 // Source values agreed with the master (frozen contract): Linux "dmesg"/"journal-k",

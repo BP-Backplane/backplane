@@ -8,8 +8,8 @@ import (
 	"log"
 	"os"
 
-	"git.itouc.cn/Backplane/backplane/internal/agent"
-	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
+	"github.com/BP-Backplane/backplane/internal/agent"
+	"github.com/BP-Backplane/backplane/pkg/buildinfo"
 )
 
 var version = buildinfo.Version

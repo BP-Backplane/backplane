@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/buildinfo"
+	"github.com/BP-Backplane/backplane/pkg/buildinfo"
 )
 
 func (s *Server) handleGetSystemInfo(w http.ResponseWriter, _ *http.Request) {

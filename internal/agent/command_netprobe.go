@@ -22,7 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+	"github.com/BP-Backplane/backplane/pkg/protocol"
 )
 
 func init() {

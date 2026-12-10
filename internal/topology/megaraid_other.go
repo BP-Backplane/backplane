@@ -2,7 +2,7 @@
 
 package topology
 
-import "git.itouc.cn/Backplane/backplane/pkg/protocol"
+import "github.com/BP-Backplane/backplane/pkg/protocol"
 
 func collectMegaRAIDIoctl() []protocol.RAIDArray {
 	return nil

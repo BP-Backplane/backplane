@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"github.com/BP-Backplane/backplane/pkg/graph"
 )
 
 // PCIDevice describes a single PCIe function discovered via sysfs and lspci.
