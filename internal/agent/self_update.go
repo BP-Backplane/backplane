@@ -150,7 +150,7 @@ func downloadAgentBinaryToTemp(ctx context.Context, client *http.Client, downloa
 	if err != nil {
 		return "", "", fmt.Errorf("下载更新包失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return "", "", fmt.Errorf("下载更新包失败: HTTP %d", resp.StatusCode)
 	}

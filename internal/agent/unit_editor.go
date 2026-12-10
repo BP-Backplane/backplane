@@ -210,7 +210,7 @@ func verifyServiceUnitDraft(ctx context.Context, unit, content string) ([]UnitDi
 	if err != nil {
 		return nil, "", fmt.Errorf("创建临时校验目录失败: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	var verifyTarget string
 	var targetFile string
@@ -482,12 +482,12 @@ func writeFileAtomicPerm(path string, data []byte, perm os.FileMode) error {
 	tmpPath := f.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
 	if _, err := f.Write(data); err != nil {
-		f.Close()
+		_ = f.Close()
 		cleanup()
 		return fmt.Errorf("写入临时单元文件失败: %w", err)
 	}
 	if err := f.Chmod(perm); err != nil {
-		f.Close()
+		_ = f.Close()
 		cleanup()
 		return fmt.Errorf("设置单元文件权限失败: %w", err)
 	}

@@ -53,9 +53,10 @@ func enrichRAIDMemberFromSysfs(m *protocol.RAIDMember) {
 		if vendor == "ATA" {
 			bus = "SATA "
 		}
-		if rot == "0" {
+		switch rot {
+		case "0":
 			m.Protocol = bus + "SSD"
-		} else if rot == "1" {
+		case "1":
 			m.Protocol = bus + "HDD"
 		}
 	}

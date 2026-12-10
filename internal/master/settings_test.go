@@ -23,8 +23,8 @@ import (
 func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
 
 type fakeSettingsExecutor struct {
-	mu       sync.Mutex
-	calls    []protocol.CommandRequest
+	mu        sync.Mutex
+	calls     []protocol.CommandRequest
 	nodeCalls map[string]protocol.CommandRequest
 }
 
@@ -134,7 +134,7 @@ func TestUpdateCheckLatestAndStableChannels(t *testing.T) {
 	defer hub.CloseAll()
 
 	srv := NewServer(Config{DataDir: dir}, store, hub, log.New(io.Discard, "", 0))
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cfg := srv.settingsStore.Get()
 	cfg.Updates.RepoBaseURL = ts.URL
@@ -187,7 +187,7 @@ func TestBatchUpdateAgentsAndSQLHelpers(t *testing.T) {
 	defer hub.CloseAll()
 	exec := &fakeSettingsExecutor{}
 	srv := NewServerWithExecutor(Config{DataDir: dir, AgentBinDir: agentDir}, store, hub, exec, log.New(io.Discard, "", 0))
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	// Note: hub.HasSession returns false in unit test without live yamux session; verify graceful offline handling when targeted.
 	outcomes := srv.BatchUpdateAgents(context.Background(), []string{"n-upd"}, "v1.0.0")
@@ -221,7 +221,7 @@ func TestPutSettingsAutoMigrateFailureRollsBackSave(t *testing.T) {
 	defer hub.CloseAll()
 
 	srv := NewServer(Config{DataDir: dir}, store, hub, log.New(io.Discard, "", 0))
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	// Switching driver to an unreachable PostgreSQL port must trigger auto-migration and fail cleanly without saving broken DB driver.
 	payload := srv.settingsStore.Get()

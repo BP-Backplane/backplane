@@ -95,7 +95,7 @@ func aiHTTPGet(ctx context.Context, url, apiKey string, timeout time.Duration) (
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	return body, resp.StatusCode, err
 }
@@ -297,7 +297,7 @@ func runOpenAIBenchmark(ctx context.Context, base, model, prompt string, maxToke
 		res.Error = err.Error()
 		return res
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	res.HTTPStatus = resp.StatusCode
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -415,7 +415,7 @@ func runOllamaBenchmark(ctx context.Context, base, model, prompt string, maxToke
 		res.Error = err.Error()
 		return res
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	res.HTTPStatus = resp.StatusCode
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -533,10 +533,10 @@ func runOllamaModelAction(ctx context.Context, endpoint, action, model string) (
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Ollama 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return "", fmt.Errorf("Ollama 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody))) //nolint:staticcheck // ST1005: 以专有名词 Ollama 开头
 	}
 	return fmt.Sprintf("Ollama 模型 %s 执行 %s 成功", model, action), nil
 }

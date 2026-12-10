@@ -700,16 +700,16 @@ func TestAlertStoreConcurrent(t *testing.T) {
 				switch (g + i) % 5 {
 				case 0:
 					nodeID := fmt.Sprintf("cn-%d-%d", g, i%7)
-					st.TriggerEvent(rules[0], nodeID, nodeID, "离线", "d", int64(i))
+					_, _, _ = st.TriggerEvent(rules[0], nodeID, nodeID, "离线", "d", int64(i))
 				case 1:
-					st.TriggerEvent(rules[1], fmt.Sprintf("cp-%d-%d", g, i), "h", "cpu", "d", int64(i))
+					_, _, _ = st.TriggerEvent(rules[1], fmt.Sprintf("cp-%d-%d", g, i), "h", "cpu", "d", int64(i))
 				case 2:
 					st.ListEvents("")
 				case 3:
 					st.ListRules()
 					st.ListWebhookViews()
 				case 4:
-					st.UpsertRule(AlertRule{Name: fmt.Sprintf("并发规则-%d-%d", g, i), Type: rules[2].Type, Severity: SeverityWarning})
+					_, _ = st.UpsertRule(AlertRule{Name: fmt.Sprintf("并发规则-%d-%d", g, i), Type: rules[2].Type, Severity: SeverityWarning})
 				}
 			}
 		}(g)

@@ -83,7 +83,7 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer ws.Close()
+	defer func() { _ = ws.Close() }()
 	ws.SetReadLimit(64 * 1024)
 
 	ch := s.events.subscribe()

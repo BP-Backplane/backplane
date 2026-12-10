@@ -40,7 +40,7 @@ func TestVersionInventoryAndPersistentModelBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := NewServer(Config{DataDir: dir}, store, nil, nil)
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	request := func(method, path string, body any) *httptest.ResponseRecorder {
 		var input bytes.Buffer
 		if body != nil {
@@ -79,9 +79,9 @@ func TestVersionInventoryAndPersistentModelBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer restarted.Close()
+	defer func() { _ = restarted.Close() }()
 	api := NewServer(Config{DataDir: dir}, restarted, nil, nil)
-	defer api.Close()
+	defer func() { _ = api.Close() }()
 	res = httptest.NewRecorder()
 	api.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/versions/inventory", nil))
 	if !bytes.Contains(res.Body.Bytes(), []byte(`"baseline":"1.2"`)) {
@@ -98,7 +98,7 @@ func TestSetVersionBaselineRequiresReportedVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := NewServer(Config{DataDir: t.TempDir()}, store, nil, nil)
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/versions/baseline", bytes.NewBufferString(`{"key":"bios/acme x","version":"1"}`))
 	res := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(res, req)

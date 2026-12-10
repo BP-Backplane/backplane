@@ -206,8 +206,8 @@ func TestResetRedfishPowerDispatch(t *testing.T) {
 func TestResetRedfishPowerAuthAndMissingAction(t *testing.T) {
 	t.Run("systems collection rejects with 401", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.URL.Path == "/redfish/v1":
+			switch r.URL.Path {
+			case "/redfish/v1":
 				_, _ = w.Write([]byte(`{"RedfishVersion":"1.11.0"}`))
 			default:
 				w.WriteHeader(http.StatusUnauthorized)
@@ -222,12 +222,12 @@ func TestResetRedfishPowerAuthAndMissingAction(t *testing.T) {
 
 	t.Run("system without reset action reports unsupported", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.URL.Path == "/redfish/v1":
+			switch r.URL.Path {
+			case "/redfish/v1":
 				_, _ = w.Write([]byte(`{"RedfishVersion":"1.11.0"}`))
-			case r.URL.Path == "/redfish/v1/Systems":
+			case "/redfish/v1/Systems":
 				_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`))
-			case r.URL.Path == "/redfish/v1/Systems/1":
+			case "/redfish/v1/Systems/1":
 				_, _ = w.Write([]byte(`{"Id":"1","PowerState":"On"}`))
 			default:
 				w.WriteHeader(http.StatusNotFound)

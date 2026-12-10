@@ -38,7 +38,7 @@ func TestBMCCredentialsPersistenceAndMasking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PUT default credentials: %v", err)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK, got %d", res.StatusCode)
 	}
@@ -62,7 +62,7 @@ func TestBMCCredentialsPersistenceAndMasking(t *testing.T) {
 		t.Fatalf("GET /api/v1/bmc: %v", err)
 	}
 	raw, _ := io.ReadAll(getRes.Body)
-	getRes.Body.Close()
+	_ = getRes.Body.Close()
 	if getRes.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK, got %d: %s", getRes.StatusCode, string(raw))
 	}

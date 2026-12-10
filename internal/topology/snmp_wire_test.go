@@ -120,8 +120,8 @@ func TestParseSNMPResponseAllCounters(t *testing.T) {
 
 func TestSNMPExchangeOverPipe(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
 
 	resp := buildGetResponse(t, 0, 0, []struct {
 		oid []int
@@ -148,8 +148,8 @@ func TestSNMPExchangeOverPipe(t *testing.T) {
 
 	// Single-shot Get helper reuses the same exchange path.
 	client2, server2 := net.Pipe()
-	defer client2.Close()
-	defer server2.Close()
+	defer func() { _ = client2.Close() }()
+	defer func() { _ = server2.Close() }()
 	go func() {
 		buf := make([]byte, 4096)
 		if n, err := server2.Read(buf); err == nil && n > 0 {
@@ -165,7 +165,7 @@ func TestSNMPExchangeOverPipe(t *testing.T) {
 
 func TestSNMPWalkSubtreeOverPipe(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	base := []int{1, 3, 6, 1, 2, 1, 2, 2, 1}
 	mkResp := func(oids ...[]int) []byte {

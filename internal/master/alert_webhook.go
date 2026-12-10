@@ -74,22 +74,6 @@ func alertIPBlocked(ip net.IP) bool {
 	return false
 }
 
-// alertResolveIPs 解析 host 为全部 IP；host 为字面量 IP 时直接返回单元素。
-// 解析失败或无结果返回错误。
-func alertResolveIPs(host string) ([]net.IP, error) {
-	if ip := net.ParseIP(host); ip != nil {
-		return []net.IP{ip}, nil
-	}
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return nil, fmt.Errorf("Webhook 目标域名解析失败: %w", err)
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("Webhook 目标域名 %q 无解析结果", host)
-	}
-	return ips, nil
-}
-
 // alertBlockedIP 返回 ips 中首个命中黑名单的 IP 描述；全部放行返回空串。
 func alertBlockedIP(ips []net.IP) string {
 	for _, ip := range ips {
@@ -146,13 +130,13 @@ func newWebhookDispatcher(store *AlertStore) *WebhookDispatcher {
 func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, []net.IP, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("Webhook URL 解析失败: %w", err)
+		return nil, nil, fmt.Errorf("Webhook URL 解析失败: %w", err) //nolint:staticcheck // ST1005: 以专有名词 Webhook 开头
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, nil, fmt.Errorf("Webhook URL scheme %q 仅支持 http/https", u.Scheme)
+		return nil, nil, fmt.Errorf("Webhook URL scheme %q 仅支持 http/https", u.Scheme) //nolint:staticcheck // ST1005: 以专有名词 Webhook 开头
 	}
 	if u.Hostname() == "" {
-		return nil, nil, fmt.Errorf("Webhook URL 缺少主机名")
+		return nil, nil, fmt.Errorf("Webhook URL 缺少主机名") //nolint:staticcheck // ST1005: 以专有名词 Webhook 开头
 	}
 	ips, err := d.lookupFn(u.Hostname())
 	if err != nil {
@@ -161,7 +145,7 @@ func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, []net
 	// allowPrivateForTest 全跳过黑名单；否则命中 allowedCIDRs 白名单也跳过。
 	if !d.allowPrivateForTest && !d.ipsInAllowedCIDRs(ips) {
 		if blocked := alertBlockedIP(ips); blocked != "" {
-			return nil, nil, fmt.Errorf("Webhook URL 目标 %s 命中内网/保留地址（%s），拒绝投递", u.Hostname(), blocked)
+			return nil, nil, fmt.Errorf("Webhook URL 目标 %s 命中内网/保留地址（%s），拒绝投递", u.Hostname(), blocked) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 		}
 	}
 	return u, ips, nil
@@ -349,7 +333,7 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 
 	raw, err := json.Marshal(msg.Payload)
 	if err != nil {
-		return 0, fmt.Errorf("Webhook 请求体序列化失败: %w", err)
+		return 0, fmt.Errorf("Webhook 请求体序列化失败: %w", err) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	if secret, ok := msg.headers[alertWebhookSignatureHeaderKey]; ok && secret != "" {
 		// generic 渠道：对序列化后的 body 字节做 HMAC-SHA256，hex 放签名头。
@@ -413,7 +397,7 @@ func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, ve
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("Webhook 目标返回非 2xx 状态码: %d", resp.StatusCode)
+		return resp.StatusCode, fmt.Errorf("Webhook 目标返回非 2xx 状态码: %d", resp.StatusCode) //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	body := io.LimitReader(resp.Body, 4096)
 	if wecom {
@@ -491,7 +475,7 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 // SSRF/scheme 拒绝时返回 err（statusCode 为 0）。ctx 超时透传给 HTTP 请求。
 func (d *WebhookDispatcher) TestWebhook(ctx context.Context, target WebhookTarget) (statusCode int, elapsedMs int64, err error) {
 	if d == nil {
-		return 0, 0, fmt.Errorf("WebhookDispatcher 未初始化")
+		return 0, 0, fmt.Errorf("WebhookDispatcher 未初始化") //nolint:staticcheck // ST1005: 错误串以专有名词开头（有意保留大写）
 	}
 	start := time.Now()
 	probe := AlertEvent{

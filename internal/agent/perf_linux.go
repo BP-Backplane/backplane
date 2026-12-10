@@ -69,15 +69,6 @@ func readPerfFile(path string) (content string, ok bool) {
 	return string(data), true
 }
 
-// minU64 returns the smaller of two values (used to bound counter deltas
-// against wraps before dividing by the interval).
-func minU64(a, b uint64) uint64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // hasPhysicalNetDevice reports whether /sys/class/net contains at least one
 // device with a backing driver directory (the same criterion sumNetRateDelta
 // uses to decide which interfaces are physical).

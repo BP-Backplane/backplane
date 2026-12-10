@@ -201,7 +201,7 @@ func (e *wovEnv) seedMetrics(t *testing.T, withSecretTarget bool) {
 			t.Fatalf("PUT n1 targets: %v", err)
 		}
 		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("PUT n1 targets: status=%d body=%s", resp.StatusCode, string(raw))
 		}
@@ -228,7 +228,7 @@ func (e *wovEnv) seedMetrics(t *testing.T, withSecretTarget bool) {
 			t.Fatalf("PUT n4 targets: %v", err)
 		}
 		raw4, _ := io.ReadAll(resp4.Body)
-		resp4.Body.Close()
+		_ = resp4.Body.Close()
 		if resp4.StatusCode != http.StatusOK {
 			t.Fatalf("PUT n4 targets: status=%d body=%s", resp4.StatusCode, string(raw4))
 		}
@@ -257,7 +257,7 @@ func (e *wovEnv) overviewGet(t *testing.T, path string) *master.WebOverviewRespo
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on %s, got %d body=%s", path, resp.StatusCode, string(body))
@@ -276,7 +276,7 @@ func (e *wovEnv) overviewRawGet(t *testing.T, path string) []byte {
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on %s, got %d body=%s", path, resp.StatusCode, string(body))
@@ -515,7 +515,7 @@ func TestWebOverviewConcurrentNoRace(t *testing.T) {
 				errs <- fmt.Sprintf("goroutine %d: %v", i, err)
 				return
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			body, _ := io.ReadAll(resp.Body)
 			if resp.StatusCode != http.StatusOK {
 				errs <- fmt.Sprintf("goroutine %d: status %d body=%s", i, resp.StatusCode, string(body))
@@ -550,7 +550,7 @@ func TestWebOverviewEmptyClusterNonNull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET overview: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on empty cluster, got %d body=%s", resp.StatusCode, string(body))
@@ -630,7 +630,7 @@ func TestWebOverviewMultiServerIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET overview: %v", err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("expected 200, got %d body=%s", resp.StatusCode, string(body))

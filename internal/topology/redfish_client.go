@@ -99,7 +99,7 @@ func (c *redfishClient) getJSON(ctx context.Context, username, password, path st
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	var out map[string]any
 	_ = json.Unmarshal(body, &out)
