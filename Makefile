@@ -13,8 +13,8 @@ all: build
 build: build-web build-master build-agent
 
 build-web:
-	cd web && pnpm install --frozen-lockfile || pnpm install
-	cd web && pnpm build
+	cd web && (npm ci || npm install)
+	cd web && npm run build
 
 build-master: build-web
 	@mkdir -p $(BIN_DIR)
@@ -46,7 +46,7 @@ build-all-platforms:
 
 test:
 	go test -count=1 -race ./...
-	cd web && pnpm test
+	cd web && npm test
 
 vet:
 	go vet ./...
