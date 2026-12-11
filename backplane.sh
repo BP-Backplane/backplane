@@ -27,6 +27,9 @@ DEFAULT_REPO_NAME="backplane"
 SCRIPT_LANG=""
 REPO_DIR=""
 
+# Temp dirs/files created by this script; removed on EXIT via cleanup trap.
+TMP_CLEANUP_PATHS=()
+
 # Detect repo root if invoked inside a git checkout
 detect_repo_dir() {
   local script_dir=""
@@ -143,6 +146,99 @@ pause_enter() {
   echo ""
   printf "%b%s%b" "$C_DIM" "$(t '按回车键继续...' 'Press Enter to continue...')" "$C_RESET"
   IFS= read -r _ || true
+}
+
+# Read a secret (token/password) from stdin without echoing it to the terminal.
+prompt_secret_line() {
+  local prompt="$1"
+  local reply=""
+  printf "%b?%b %b%s%b: " "$C_CYAN" "$C_RESET" "$C_BOLD" "$prompt" "$C_RESET" >&2
+  if ! IFS= read -r -s reply 2>/dev/null; then
+    reply=""
+  fi
+  printf '\n' >&2
+  printf '%s' "$reply"
+}
+
+# ==============================================================================
+# Safety Helpers (guarded recursive delete, checksums, temp files)
+# ==============================================================================
+
+# Validate that a path is safe as a recursive-delete target:
+#   - non-empty, absolute, not "/" or "."
+#   - at least one path component below root (rejects /usr, /var, /opt, ...)
+#   - not a well-known critical system directory
+# Usage: is_safe_delete_target "$path"; returns 0 when safe.
+is_safe_delete_target() {
+  local p="${1:-}"
+  p="${p%/}"
+  case "$p" in
+    ""|"/"|".") return 1 ;;
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$p" in
+    /*/*) ;;
+    *) return 1 ;;
+  esac
+  case "$p" in
+    /bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/libx32|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var)
+      return 1 ;;
+  esac
+  return 0
+}
+
+# Guarded recursive delete: refuses empty or dangerous paths, then rm -rf --.
+safe_rm_rf() {
+  local p="${1:-}"
+  if ! is_safe_delete_target "$p"; then
+    err "$(t "拒绝执行递归删除：路径不安全 '${p}'。" "Refusing recursive delete: unsafe path '${p}'.")"
+    return 1
+  fi
+  rm -rf -- "$p"
+}
+
+# Compute lowercase SHA-256 of a file via sha256sum or shasum fallback.
+sha256_of_file() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print tolower($1)}'
+  else
+    return 1
+  fi
+}
+
+register_tmp_path() {
+  local p="${1:-}"
+  [ -n "$p" ] || return 0
+  TMP_CLEANUP_PATHS+=("$p")
+}
+
+cleanup_tmp_paths() {
+  local p
+  for p in "${TMP_CLEANUP_PATHS[@]:-}"; do
+    [ -n "$p" ] || continue
+    rm -rf -- "$p" 2>/dev/null || true
+  done
+}
+trap cleanup_tmp_paths EXIT
+
+# Create a temp dir under ${TMPDIR:-/tmp} and register it for exit cleanup.
+make_tmp_dir() {
+  local dir
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/${1:-backplane.XXXXXX}")"
+  register_tmp_path "$dir"
+  printf '%s' "$dir"
+}
+
+# Create a temp file under ${TMPDIR:-/tmp} and register it for exit cleanup.
+make_tmp_file() {
+  local f
+  f="$(mktemp "${TMPDIR:-/tmp}/${1:-backplane.XXXXXX}")"
+  register_tmp_path "$f"
+  printf '%s' "$f"
 }
 
 # ==============================================================================
@@ -377,7 +473,10 @@ load_kv_file() {
 
 save_master_meta() {
   mkdir -p "$BACKPLANE_CONFIG_DIR"
-  cat > "${BACKPLANE_CONFIG_DIR}/master.conf" <<EOF
+  chmod 0700 "$BACKPLANE_CONFIG_DIR" 2>/dev/null || true
+  (
+    umask 077
+    cat > "${BACKPLANE_CONFIG_DIR}/master.conf" <<EOF
 MASTER_BIN="${MASTER_BIN}"
 MASTER_LISTEN="${MASTER_LISTEN}"
 MASTER_IP="${MASTER_IP}"
@@ -387,16 +486,21 @@ MASTER_SRC_DIR="${MASTER_SRC_DIR:-}"
 MASTER_REPO_URL="${MASTER_REPO_URL:-}"
 MASTER_VERSION="${MASTER_VERSION:-}"
 EOF
+  )
   chmod 0600 "${BACKPLANE_CONFIG_DIR}/master.conf" 2>/dev/null || true
 }
 
 save_agent_meta() {
   mkdir -p "$BACKPLANE_CONFIG_DIR"
-  cat > "${BACKPLANE_CONFIG_DIR}/agent.conf" <<EOF
+  chmod 0700 "$BACKPLANE_CONFIG_DIR" 2>/dev/null || true
+  (
+    umask 077
+    cat > "${BACKPLANE_CONFIG_DIR}/agent.conf" <<EOF
 AGENT_BIN="${AGENT_BIN}"
 AGENT_STATE_DIR="${AGENT_STATE_DIR}"
 AGENT_MASTER_URL="${AGENT_MASTER_URL:-}"
 EOF
+  )
   chmod 0600 "${BACKPLANE_CONFIG_DIR}/agent.conf" 2>/dev/null || true
 }
 
@@ -1083,7 +1187,7 @@ download_release_artifacts() {
     return 1
   fi
 
-  rm -rf "$out_dir"
+  safe_rm_rf "$out_dir" || return 1
   mkdir -p "$out_dir"
 
   local asset_lines=""
@@ -1104,12 +1208,22 @@ for a in d.get('assets') or []:
 
   local need_master="backplaned-linux-${arch}"
   local downloaded_master=0
+  local -a downloaded=()
   local name url
   while IFS='|' read -r name url; do
     case "$name" in
       "$need_master"|bp-agent-*|SHA256SUMS.txt)
+        # Only accept HTTPS download URLs to prevent MITM/tampered assets.
+        case "$url" in
+          https://*) ;;
+          *)
+            warn "$(t "跳过非 HTTPS 资产 URL: ${name}" "Skipping non-HTTPS asset URL: ${name}")"
+            continue
+            ;;
+        esac
         info "$(t "下载 ${name} ..." "Downloading ${name} ...")"
-        curl -fL --retry 3 -o "${out_dir}/${name}" "$url"
+        curl -fL --retry 3 --proto '=https' --proto-redir '=https' -o "${out_dir}/${name}" "$url"
+        downloaded+=("$name")
         [ "$name" = "$need_master" ] && downloaded_master=1
         ;;
     esac
@@ -1120,27 +1234,34 @@ for a in d.get('assets') or []:
     return 1
   fi
 
-  # Verify SHA256 if SHA256SUMS.txt is present
-  if [ -f "${out_dir}/SHA256SUMS.txt" ] && command -v sha256sum >/dev/null 2>&1; then
-    info "$(t '校验 SHA-256...' 'Verifying SHA-256 checksums...')"
-    (
-      cd "$out_dir"
-      local f expected actual
-      for f in backplaned-* bp-agent-*; do
-        [ -f "$f" ] || continue
-        case "$f" in *.sha256) continue ;; esac
-        expected="$(awk -v fn="$f" '{b=$2; sub(/.*\//,"",b); if (b==fn || $2==fn) print tolower($1)}' SHA256SUMS.txt | head -n 1)"
-        if [ -n "$expected" ]; then
-          actual="$(sha256sum "$f" | awk '{print tolower($1)}')"
-          if [ "$actual" != "$expected" ]; then
-            err "SHA-256 mismatch for $f (expected=$expected got=$actual)"
-            exit 1
-          fi
-        fi
-      done
-    )
-    ok "$(t 'SHA-256 校验通过。' 'SHA-256 verification passed.')"
+  # Mandatory SHA-256 verification: releases always publish SHA256SUMS.txt and
+  # every downloaded binary must have a matching entry, otherwise we refuse.
+  local sum_file="${out_dir}/SHA256SUMS.txt"
+  if [ ! -s "$sum_file" ]; then
+    err "$(t 'Release 未提供 SHA256SUMS.txt，拒绝安装未校验的二进制。' 'Release does not provide SHA256SUMS.txt; refusing unverified binaries.')"
+    return 1
   fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    err "$(t '需要 sha256sum 或 shasum 校验二进制完整性，请先安装其一。' 'sha256sum or shasum is required to verify binaries; please install one.')"
+    return 1
+  fi
+
+  info "$(t '校验 SHA-256...' 'Verifying SHA-256 checksums...')"
+  local f expected actual
+  for f in "${downloaded[@]}"; do
+    [ "$f" = "SHA256SUMS.txt" ] && continue
+    expected="$(awk -v fn="$f" '{b=$2; sub(/.*\//,"",b); if (b==fn || $2==fn) print tolower($1)}' "$sum_file" | head -n 1)"
+    if [ -z "$expected" ]; then
+      err "$(t "SHA256SUMS.txt 缺少 ${f} 的校验条目。" "SHA256SUMS.txt has no checksum entry for ${f}.")"
+      return 1
+    fi
+    actual="$(sha256_of_file "${out_dir}/${f}")"
+    if [ "$actual" != "$expected" ]; then
+      err "SHA-256 mismatch for $f (expected=$expected got=$actual)"
+      return 1
+    fi
+  done
+  ok "$(t 'SHA-256 校验通过。' 'SHA-256 verification passed.')"
 }
 
 # ==============================================================================
@@ -1215,7 +1336,8 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
       } > "${BACKPLANE_SYSTEMD_DIR}/backplaned.service"
-      chmod 0644 "${BACKPLANE_SYSTEMD_DIR}/backplaned.service"
+      # Unit file embeds token/admin password; restrict to root only.
+      chmod 0600 "${BACKPLANE_SYSTEMD_DIR}/backplaned.service"
       systemctl daemon-reload
       systemctl enable backplaned >/dev/null 2>&1 || true
       systemctl restart backplaned
@@ -1233,7 +1355,8 @@ command_args="${openrc_args}"
 command_background=true
 pidfile="/run/backplaned.pid"
 EOF
-      chmod 0755 "${BACKPLANE_INITD_DIR}/backplaned"
+      # Init script embeds enrollment token; restrict to root only.
+      chmod 0700 "${BACKPLANE_INITD_DIR}/backplaned"
       rc-update add backplaned default >/dev/null 2>&1 || true
       rc-service backplaned restart
       ;;
@@ -1252,7 +1375,7 @@ case "\$1" in
   restart) "\$0" stop; sleep 1; "\$0" start ;;
 esac
 EOF
-      chmod 0755 "${BACKPLANE_INITD_DIR}/backplaned"
+      chmod 0700 "${BACKPLANE_INITD_DIR}/backplaned"
       "${BACKPLANE_INITD_DIR}/backplaned" restart
       ;;
   esac
@@ -1318,7 +1441,8 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
-      chmod 0644 "${BACKPLANE_SYSTEMD_DIR}/bp-agent.service"
+      # Unit file embeds enrollment token; restrict to root only.
+      chmod 0600 "${BACKPLANE_SYSTEMD_DIR}/bp-agent.service"
       systemctl daemon-reload
       systemctl enable bp-agent >/dev/null 2>&1 || true
       systemctl restart bp-agent
@@ -1334,7 +1458,7 @@ command_args="-master ${master_url} -token ${token} -state-dir ${state_dir}"
 command_background=true
 pidfile="/run/bp-agent.pid"
 EOF
-      chmod 0755 "${BACKPLANE_INITD_DIR}/bp-agent"
+      chmod 0700 "${BACKPLANE_INITD_DIR}/bp-agent"
       rc-update add bp-agent default >/dev/null 2>&1 || true
       rc-service bp-agent restart
       ;;
@@ -1351,7 +1475,7 @@ case "\$1" in
   restart) "\$0" stop; sleep 1; "\$0" start ;;
 esac
 EOF
-      chmod 0755 "${BACKPLANE_INITD_DIR}/bp-agent"
+      chmod 0700 "${BACKPLANE_INITD_DIR}/bp-agent"
       "${BACKPLANE_INITD_DIR}/bp-agent" restart
       ;;
   esac
@@ -1498,11 +1622,11 @@ run_master_install_wizard() {
 
   # 5. Optional fixed token & admin password
   local fixed_token=""
-  fixed_token="$(prompt_line "$(t '初始节点注册 Token (留空由 Master 自动生成)' 'Initial enrollment token (leave blank to auto-generate)')" "")"
+  fixed_token="$(prompt_secret_line "$(t '初始节点注册 Token (留空由 Master 自动生成，输入不回显)' 'Initial enrollment token (blank = auto-generate; input hidden)')")"
 
   local admin_pass=""
   if [ ! -f "${target_data_dir}/console-users.json" ]; then
-    admin_pass="$(prompt_line "$(t '初始管理员 admin 密码 (留空则随机生成至 console-initial-password，自设需>=12字节)' 'Initial admin password (optional, >=12 bytes; leave blank for random)')" "")"
+    admin_pass="$(prompt_secret_line "$(t '初始管理员 admin 密码 (留空则随机生成至 console-initial-password，自设需>=12字节，输入不回显)' 'Initial admin password (optional, >=12 bytes; blank = random; input hidden)')")"
     if [ -n "$admin_pass" ] && [ "${#admin_pass}" -lt 12 ]; then
       warn "$(t '密码不足 12 位，已忽略自定义密码，将由 Master 自动生成随机密码。' 'Password < 12 chars; ignoring so Master will auto-generate one.')"
       admin_pass=""
@@ -1542,7 +1666,6 @@ run_master_install_wizard() {
 
   # Execute build or download
   local artifact_dir=""
-  local cleanup_tmp=0
   if [ "$install_mode" = "1" ]; then
     if [ ! -d "${src_dir}/.git" ] && [ ! -f "${src_dir}/go.mod" ]; then
       info "$(t "正在克隆源码 ${repo_url} -> ${src_dir} ..." "Cloning ${repo_url} -> ${src_dir} ...")"
@@ -1553,8 +1676,8 @@ run_master_install_wizard() {
     artifact_dir="${src_dir}/bin"
     MASTER_SRC_DIR="$src_dir"
   else
-    artifact_dir="$(mktemp -d /tmp/backplane-rel.XXXXXX)"
-    cleanup_tmp=1
+    artifact_dir="$(make_tmp_dir backplane-rel.XXXXXX)"
+    register_tmp_path "$artifact_dir"
     info "$(t "正在从 ${repo_url} 获取 ${release_channel} Release 信息..." "Fetching ${release_channel} release from ${repo_url}...")"
     local rel_json=""
     rel_json="$(fetch_release_metadata "$repo_url" "$release_channel")"
@@ -1595,7 +1718,7 @@ run_master_install_wizard() {
     fi
     if [ -z "$agent_token" ]; then
       warn "$(t '未能自动读取到初始 Token，请手动输入节点注册 Token。' 'Could not read initial token automatically; please enter enrollment token.')"
-      agent_token="$(prompt_line "$(t '节点注册 Token' 'Enrollment token')" "")"
+      agent_token="$(prompt_secret_line "$(t '节点注册 Token (输入不回显)' 'Enrollment token (input hidden)')")"
     fi
     if [ -n "$agent_token" ]; then
       local connect_ip="$listen_ip"
@@ -1609,10 +1732,6 @@ run_master_install_wizard() {
     else
       warn "$(t '未提供 Token，已跳过本机 bp-agent 安装。' 'No token provided; skipped local bp-agent setup.')"
     fi
-  fi
-
-  if [ "$cleanup_tmp" -eq 1 ]; then
-    rm -rf "$artifact_dir"
   fi
 
   echo ""
@@ -1686,7 +1805,8 @@ run_local_agent_wizard() {
     fi
   fi
   local token=""
-  token="$(prompt_line "$(t '请输入节点注册 Token' 'Enrollment token')" "$default_tok")"
+  token="$(prompt_secret_line "$(t '请输入节点注册 Token (留空则使用检测到的本机默认 Token，输入不回显)' 'Enter enrollment token (blank = detected local default; input hidden)')")"
+  [ -z "$token" ] && token="$default_tok"
   if [ -z "$token" ]; then
     err "$(t 'Token 不能为空。' 'Token cannot be empty.')"
     return 1
@@ -1699,12 +1819,31 @@ run_local_agent_wizard() {
   elif [ -n "$REPO_DIR" ] && [ -f "${REPO_DIR}/bin/bp-agent-linux-${arch}" ]; then
     src_bin="${REPO_DIR}/bin/bp-agent-linux-${arch}"
   else
-    tmp_bin="$(mktemp /tmp/bp-agent.XXXXXX)"
+    tmp_bin="$(make_tmp_file bp-agent.XXXXXX)"
+    register_tmp_path "$tmp_bin"
     info "$(t "正在从 ${master_url}/downloads/bp-agent-linux-${arch} 下载..." "Downloading from ${master_url}/downloads/bp-agent-linux-${arch}...")"
     if ! curl -fL --retry 3 -o "$tmp_bin" "${master_url}/downloads/bp-agent-linux-${arch}"; then
       rm -f "$tmp_bin"
       err "$(t '从 Master 下载 bp-agent 失败。' 'Failed to download bp-agent from Master.')"
       return 1
+    fi
+    # Verify SHA-256 against Master-provided checksum when available.
+    local bin_sha="" sum_sha=""
+    bin_sha="$(sha256_of_file "$tmp_bin" 2>/dev/null || true)"
+    sum_sha="$(curl -fsSL --retry 3 "${master_url}/downloads/bp-agent-linux-${arch}.sha256" 2>/dev/null | awk '{print tolower($1)}' | head -n 1 || true)"
+    if [ -n "$sum_sha" ] && [ -n "$bin_sha" ]; then
+      if [ "$bin_sha" != "$sum_sha" ]; then
+        rm -f "$tmp_bin"
+        err "SHA-256 mismatch for bp-agent-linux-${arch} (expected=$sum_sha got=$bin_sha)"
+        return 1
+      fi
+      ok "$(t 'bp-agent 下载 SHA-256 校验通过。' 'bp-agent download SHA-256 verification passed.')"
+    elif [ -z "$bin_sha" ]; then
+      rm -f "$tmp_bin"
+      err "$(t '需要 sha256sum 或 shasum 校验下载完整性，请先安装其一。' 'sha256sum or shasum is required to verify the download; please install one.')"
+      return 1
+    else
+      warn "$(t 'Master 未提供 .sha256 校验文件，已跳过下载校验。' 'Master did not provide a .sha256 checksum; skipping download verification.')"
     fi
     src_bin="$tmp_bin"
   fi
@@ -1823,12 +1962,13 @@ run_update_wizard() {
         return 0
       fi
       local tmp_rel=""
-      tmp_rel="$(mktemp -d /tmp/backplane-upd.XXXXXX)"
+      tmp_rel="$(make_tmp_dir backplane-upd.XXXXXX)"
+      register_tmp_path "$tmp_rel"
       download_release_artifacts "$rel_json" "$tmp_rel" "$arch"
       MASTER_VERSION="${r_tag}"
       MASTER_REPO_URL="$repo_url"
       apply_built_or_downloaded_update "$tmp_rel" "$arch"
-      rm -rf "$tmp_rel"
+      safe_rm_rf "$tmp_rel" || true
       ;;
     *)
       err "$(t '无效选项。' 'Invalid choice.')"
@@ -1981,7 +2121,8 @@ deregister_agent_from_master() {
   local endpoint="${master_url%/}/api/v1/agent/deregister"
   local body_file=""
   local http_code=""
-  body_file="$(mktemp /tmp/backplane-dereg.XXXXXX)"
+  body_file="$(make_tmp_file backplane-dereg.XXXXXX)"
+  register_tmp_path "$body_file"
 
   if command -v curl >/dev/null 2>&1; then
     http_code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time 5 \
@@ -2075,8 +2216,8 @@ perform_uninstall_agent() {
   fi
 
   if [ "$scope" = "all" ]; then
-    if [ -n "$AGENT_STATE_DIR" ] && [ "$AGENT_STATE_DIR" != "/" ] && [ -d "$AGENT_STATE_DIR" ]; then
-      rm -rf "$AGENT_STATE_DIR"
+    if [ -n "$AGENT_STATE_DIR" ] && [ -d "$AGENT_STATE_DIR" ]; then
+      safe_rm_rf "$AGENT_STATE_DIR" || warn "$(t "数据目录删除失败，请手动清理: ${AGENT_STATE_DIR}" "Failed to remove data dir; clean up manually: ${AGENT_STATE_DIR}")"
     fi
     ok "$(t '已卸载本机 bp-agent（已删除：服务、程序与状态数据）。' 'Uninstalled local bp-agent (removed service, binary, and state/data).')"
   else
@@ -2105,8 +2246,8 @@ perform_uninstall_master() {
   rmdir "$BACKPLANE_CONFIG_DIR" 2>/dev/null || true
 
   if [ "$scope" = "all" ]; then
-    if [ -n "$MASTER_DATA_DIR" ] && [ "$MASTER_DATA_DIR" != "/" ] && [ -d "$MASTER_DATA_DIR" ]; then
-      rm -rf "$MASTER_DATA_DIR"
+    if [ -n "$MASTER_DATA_DIR" ] && [ -d "$MASTER_DATA_DIR" ]; then
+      safe_rm_rf "$MASTER_DATA_DIR" || warn "$(t "数据目录删除失败，请手动清理: ${MASTER_DATA_DIR}" "Failed to remove data dir; clean up manually: ${MASTER_DATA_DIR}")"
     fi
     ok "$(t '已卸载 Master（已删除：服务、数据与程序）。' 'Uninstalled Master (removed service, data, and binary).')"
   else
