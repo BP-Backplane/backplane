@@ -135,6 +135,8 @@ export interface BlueprintAcceleratorsSpec {
   width_mm: number;
   depth_mm: number;
   interconnect?: "nvlink" | "hccs" | "pcie-switch" | string;
+  model_glb?: string;
+  heatsink_glb?: string;
   baseboard_silkscreen?: string;
   slots: BlueprintAcceleratorSlot[];
 }
