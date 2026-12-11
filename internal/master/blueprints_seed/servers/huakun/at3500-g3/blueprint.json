@@ -58,8 +58,6 @@
     "width_mm": 414,
     "depth_mm": 286,
     "interconnect": "hccs",
-    "model_glb": "components/accelerators/nvidia/tesla-v100-sxm2/model.glb",
-    "heatsink_glb": "components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb",
     "baseboard_silkscreen": "ASCEND 910B4 NPU CARRIER BOARD · HCCS FULL-MESH (NPU0-NPU7)",
     "slots": [
       { "index": 0, "label": "NPU0 (910B4)", "x_mm": -146, "y_mm": 42, "z_mm": 140, "width_mm": 84, "height_mm": 36, "depth_mm": 110, "orientation": "horizontal" },

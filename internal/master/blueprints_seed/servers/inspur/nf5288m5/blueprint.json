@@ -57,8 +57,6 @@
     "width_mm": 412,
     "depth_mm": 270,
     "interconnect": "nvlink",
-    "model_glb": "components/accelerators/nvidia/tesla-v100-sxm2/model.glb",
-    "heatsink_glb": "components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb",
     "baseboard_silkscreen": "HGX-1 / 8x SXM2 NVLINK BASEBOARD · GPU0-GPU7",
     "slots": [
       { "index": 0, "label": "GPU0 (SXM2)", "x_mm": -146, "y_mm": -6, "z_mm": 168, "width_mm": 82, "height_mm": 28, "depth_mm": 106, "orientation": "horizontal" },

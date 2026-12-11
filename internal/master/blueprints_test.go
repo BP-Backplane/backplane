@@ -1,9 +1,13 @@
 package master_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"git.itouc.cn/Backplane/backplane/internal/master"
@@ -104,19 +108,81 @@ func TestBlueprintCatalogAndNodeMatching(t *testing.T) {
 		}
 	}
 
-	// 3. Built-in shared non-PCIe SXM2 accelerator & heatsink GLBs should be served with glTF binary MIME type.
+	// 3. Built-in seed does not bundle heavy GLBs; syncing from remote archive populates them.
+	for _, asset := range []string{
+		"components/accelerators/nvidia/tesla-v100-sxm2/model.glb",
+		"components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb",
+	} {
+		missReq := httptest.NewRequest(http.MethodGet, "/api/v1/blueprints/item/"+asset, nil)
+		missRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(missRec, missReq)
+		if missRec.Code != http.StatusNotFound {
+			t.Fatalf("expected unsynced %s to return 404, got %d", asset, missRec.Code)
+		}
+	}
+
+	var archiveBuf bytes.Buffer
+	gz := gzip.NewWriter(&archiveBuf)
+	tw := tar.NewWriter(gz)
+	fakeGLB := append([]byte("glTF\x02\x00\x00\x00"), make([]byte, 16)...)
+	for name, data := range map[string][]byte{
+		"Backplane-Blueprint-main/catalog.json":                                                []byte(`{"version":"1.2","entries":[]}`),
+		"Backplane-Blueprint-main/components/accelerators/nvidia/tesla-v100-sxm2/model.glb":    fakeGLB,
+		"Backplane-Blueprint-main/components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb": fakeGLB,
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data))}); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	repoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/archive/main.tar.gz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(archiveBuf.Bytes())
+	}))
+	defer repoSrv.Close()
+
+	dataDir := t.TempDir()
+	syncStore, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore sync: %v", err)
+	}
+	syncSrv := master.NewServerWithExecutor(master.Config{DataDir: dataDir}, syncStore, master.NewHub(syncStore, nil), nil, nil)
+	syncReq := httptest.NewRequest(http.MethodPost, "/api/v1/blueprints/sync", strings.NewReader(`{"repo_url":"`+repoSrv.URL+`"}`))
+	syncReq.Header.Set("Content-Type", "application/json")
+	syncRec := httptest.NewRecorder()
+	syncSrv.Handler().ServeHTTP(syncRec, syncReq)
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("sync status=%d body=%s", syncRec.Code, syncRec.Body.String())
+	}
+
 	for _, asset := range []string{
 		"components/accelerators/nvidia/tesla-v100-sxm2/model.glb",
 		"components/accelerators/nvidia/tesla-v100-sxm2/heatsink.glb",
 	} {
 		glbReq := httptest.NewRequest(http.MethodGet, "/api/v1/blueprints/item/"+asset, nil)
 		glbRec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(glbRec, glbReq)
+		syncSrv.Handler().ServeHTTP(glbRec, glbReq)
 		if glbRec.Code != http.StatusOK {
 			t.Fatalf("%s status=%d body=%s", asset, glbRec.Code, glbRec.Body.String())
 		}
 		if ct := glbRec.Header().Get("Content-Type"); ct != "model/gltf-binary" {
 			t.Fatalf("%s Content-Type=%q, want model/gltf-binary", asset, ct)
+		}
+		if src := glbRec.Header().Get("X-Blueprint-Source"); src != "synced" {
+			t.Fatalf("%s X-Blueprint-Source=%q, want synced", asset, src)
 		}
 		if raw := glbRec.Body.Bytes(); len(raw) < 12 || string(raw[:4]) != "glTF" {
 			t.Fatalf("%s invalid header: len=%d", asset, len(raw))

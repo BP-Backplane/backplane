@@ -223,6 +223,7 @@ export function HardwareTwin3D({
         return;
       }
       toast.success(`已同步蓝图库（共 ${data.entry_count ?? 0} 款机型）`);
+      glbBufferCache.clear();
       await fetchBlueprint();
     } catch (err) {
       toast.error(`蓝图库同步异常: ${String(err)}`);
