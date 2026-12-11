@@ -22,7 +22,12 @@ import {
 import { toast } from "sonner";
 import type { GPUDynamicMetric, GraphNode, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import type { BlueprintMatchResponse, HardwareBlueprint3D } from "../types/blueprint";
-import { buildParametricFallbackBlueprint, mapGPUsToBlueprintSlots } from "../utils/blueprintFallback";
+import {
+  buildParametricFallbackBlueprint,
+  mapGPUsToBlueprintSlots,
+  resolveAcceleratorGlbAssetPath,
+  resolveAcceleratorHeatsinkGlbAssetPath,
+} from "../utils/blueprintFallback";
 import {
   MM_TO_UNIT,
   buildBoardFeature,
@@ -69,6 +74,41 @@ interface HardwareTwin3DProps {
   onToggleHeatmap: () => void;
   onTogglePeerLinks: () => void;
   onOpenIssueModal?: () => void;
+}
+
+// Vertical offset (scene units) between an SXM2 card model and its heatsink model.
+const ACC_HEATSINK_LIFT = 3.15;
+
+const glbBufferCache = new Map<string, Promise<ArrayBuffer>>();
+
+function fetchGlbArrayBuffer(url: string): Promise<ArrayBuffer> {
+  const cached = glbBufferCache.get(url);
+  if (cached) return cached;
+  const pending = fetch(url).then((res) => {
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return res.arrayBuffer();
+  });
+  pending.catch(() => {
+    glbBufferCache.delete(url);
+  });
+  glbBufferCache.set(url, pending);
+  return pending;
+}
+
+function collectObjectTextures(root: THREE.Object3D, out: Set<THREE.Texture>) {
+  root.traverse((obj) => {
+    const mat = (obj as THREE.Mesh).material;
+    const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
+    for (const m of mats) {
+      for (const val of Object.values(m)) {
+        if (val && typeof val === "object" && (val as THREE.Texture).isTexture) {
+          out.add(val as THREE.Texture);
+        }
+      }
+    }
+  });
 }
 
 function disposeObject3D(root: THREE.Object3D) {
@@ -124,6 +164,7 @@ export function HardwareTwin3D({
   const [syncing, setSyncing] = useState(false);
   const [lidMode, setLidMode] = useState<LidMode>("xray");
   const [showSilkscreen, setShowSilkscreen] = useState(true);
+  const [showAccHeatsink, setShowAccHeatsink] = useState(true);
   const [activePreset, setActivePreset] = useState<CameraPreset>("iso");
   const [selectedItem, setSelectedItem] = useState<InspectablePayload | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{
@@ -269,6 +310,8 @@ export function HardwareTwin3D({
     const serverRoot = new THREE.Group();
     scene.add(serverRoot);
 
+    let disposed = false;
+    const glbTextures = new Set<THREE.Texture>();
     const interactiveMeshes: THREE.Object3D[] = [];
     const spinningFans: THREE.Object3D[] = [];
     const uidLeds: THREE.MeshStandardMaterial[] = [];
@@ -287,15 +330,28 @@ export function HardwareTwin3D({
     if (blueprint.optional_glb) {
       const loader = new GLTFLoader();
       const assetPath = `${blueprint.id.replace(/\/+$/, "")}/${blueprint.optional_glb.replace(/^\/+/, "")}`;
-      loader.load(
-        `/api/v1/blueprints/item/${assetPath}`,
-        (gltf) => {
-          gltf.scene.scale.setScalar(MM_TO_UNIT);
-          serverRoot.add(gltf.scene);
-        },
-        undefined,
-        () => {}
-      );
+      fetchGlbArrayBuffer(`/api/v1/blueprints/item/${assetPath}`)
+        .then((buf) => {
+          if (disposed) return;
+          loader.parse(
+            buf.slice(0),
+            "",
+            (gltf) => {
+              if (disposed) {
+                const tmp = new Set<THREE.Texture>();
+                collectObjectTextures(gltf.scene, tmp);
+                tmp.forEach((t) => t.dispose());
+                disposeObject3D(gltf.scene);
+                return;
+              }
+              collectObjectTextures(gltf.scene, glbTextures);
+              gltf.scene.scale.setScalar(MM_TO_UNIT);
+              serverRoot.add(gltf.scene);
+            },
+            () => {}
+          );
+        })
+        .catch(() => {});
     }
 
     // 2. Chassis Tray, Side Rails, Detailed Front Rack Ears (LCD/Power/USB/VGA) & Lid Modes
@@ -717,6 +773,18 @@ export function HardwareTwin3D({
 
       const mappedSlots = mapGPUsToBlueprintSlots(acc.slots.length, gpuNodes, gpuMetrics);
       const populatedCardCenters: THREE.Vector3[] = [];
+      const accGlbAssetPath = resolveAcceleratorGlbAssetPath(acc);
+      const glbSlotTargets: Array<{
+        card: THREE.Mesh;
+        trim?: THREE.Mesh;
+        gx: number;
+        gy: number;
+        gz: number;
+        gw: number;
+        gh: number;
+        gd: number;
+        heatAccent: string;
+      }> = [];
 
       acc.slots.forEach((slot, i) => {
         const mapped = mappedSlots[i];
@@ -771,15 +839,20 @@ export function HardwareTwin3D({
         card.position.set(gx, gy, gz);
         serverRoot.add(card);
 
+        let trim: THREE.Mesh | undefined;
         if (populated) {
           // Gold PCIe/OAM edge + copper accent strip
-          const trim = new THREE.Mesh(
+          trim = new THREE.Mesh(
             new THREE.BoxGeometry(gw * 0.88, 0.025, gd * 0.92),
             new THREE.MeshStandardMaterial({ color: 0xd4af37, metalness: 0.92, roughness: 0.22 })
           );
           trim.position.set(gx, gy - gh / 2 + 0.015, gz);
           serverRoot.add(trim);
           populatedCardCenters.push(new THREE.Vector3(gx, gy + gh / 2 + 0.06, gz));
+
+          if (accGlbAssetPath && slot.orientation === "horizontal") {
+            glbSlotTargets.push({ card, trim, gx, gy, gz, gw, gh, gd, heatAccent });
+          }
         }
 
         registerInspectable(card, {
@@ -796,6 +869,125 @@ export function HardwareTwin3D({
           gpuMetric: mapped?.metric,
         });
       });
+
+      if (accGlbAssetPath && glbSlotTargets.length > 0) {
+        const accHeatsinkAssetPath = showAccHeatsink
+          ? resolveAcceleratorHeatsinkGlbAssetPath(acc)
+          : null;
+        const loader = new GLTFLoader();
+        const parseGlb = (url: string) =>
+          fetchGlbArrayBuffer(url).then(
+            (buf) =>
+              new Promise<THREE.Group>((resolve, reject) => {
+                loader.parse(
+                  buf.slice(0),
+                  "",
+                  (gltf) => resolve(gltf.scene),
+                  (err) => reject(err)
+                );
+              })
+          );
+
+        const cardPromise = parseGlb(`/api/v1/blueprints/item/${accGlbAssetPath}`);
+        const heatsinkPromise = accHeatsinkAssetPath
+          ? parseGlb(`/api/v1/blueprints/item/${accHeatsinkAssetPath}`).catch(() => null)
+          : Promise.resolve(null);
+
+        Promise.all([cardPromise, heatsinkPromise])
+          .then(([cardTemplate, heatsinkTemplate]) => {
+            if (disposed) {
+              const tmp = new Set<THREE.Texture>();
+              collectObjectTextures(cardTemplate, tmp);
+              if (heatsinkTemplate) collectObjectTextures(heatsinkTemplate, tmp);
+              tmp.forEach((t) => t.dispose());
+              disposeObject3D(cardTemplate);
+              if (heatsinkTemplate) disposeObject3D(heatsinkTemplate);
+              return;
+            }
+            collectObjectTextures(cardTemplate, glbTextures);
+            if (heatsinkTemplate) {
+              collectObjectTextures(heatsinkTemplate, glbTextures);
+            }
+
+            const cardBox = new THREE.Box3().setFromObject(cardTemplate);
+            const cardSize = cardBox.getSize(new THREE.Vector3());
+            const cardCenter = cardBox.getCenter(new THREE.Vector3());
+            const assembledMaxY = heatsinkTemplate
+              ? Math.max(cardBox.max.y, new THREE.Box3().setFromObject(heatsinkTemplate).max.y + ACC_HEATSINK_LIFT)
+              : cardBox.max.y;
+            const assembledHeight = assembledMaxY - cardBox.min.y;
+
+            const hitboxMat = new THREE.MeshBasicMaterial({
+              transparent: true,
+              opacity: 0,
+              depthWrite: false,
+              colorWrite: false,
+            });
+
+            for (const target of glbSlotTargets) {
+              const oldMat = target.card.material;
+              if (Array.isArray(oldMat)) {
+                new Set(oldMat).forEach((m) => m.dispose());
+              } else if (oldMat) {
+                oldMat.dispose();
+              }
+              target.card.material = hitboxMat;
+              if (target.trim) {
+                target.trim.visible = false;
+              }
+
+              const rotate90 = target.gd > target.gw !== cardSize.z > cardSize.x;
+              const effW = rotate90 ? cardSize.z : cardSize.x;
+              const effD = rotate90 ? cardSize.x : cardSize.z;
+              const uniformScale = Math.min(
+                (target.gw * 0.96) / Math.max(effW, 1e-4),
+                (target.gd * 0.98) / Math.max(effD, 1e-4)
+              );
+
+              const slotBottomY = target.gy - target.gh / 2;
+              const scaledTotalH = Math.max(target.gh, assembledHeight * uniformScale);
+              target.card.geometry.dispose();
+              target.card.geometry = new THREE.BoxGeometry(target.gw, scaledTotalH, target.gd);
+              target.card.position.set(target.gx, slotBottomY + scaledTotalH / 2, target.gz);
+
+              const slotPivot = new THREE.Group();
+              const cardClone = cardTemplate.clone(true);
+              cardClone.position.set(-cardCenter.x, -cardBox.min.y, -cardCenter.z);
+              slotPivot.add(cardClone);
+
+              if (heatsinkTemplate) {
+                const hsClone = heatsinkTemplate.clone(true);
+                hsClone.position.set(-cardCenter.x, -cardBox.min.y + ACC_HEATSINK_LIFT, -cardCenter.z);
+                slotPivot.add(hsClone);
+              }
+
+              if (rotate90) {
+                slotPivot.rotation.y = Math.PI / 2;
+              }
+              slotPivot.scale.setScalar(uniformScale);
+              slotPivot.position.set(target.gx, slotBottomY, target.gz);
+              serverRoot.add(slotPivot);
+
+              if (showHeatmap) {
+                const heatPad = new THREE.Mesh(
+                  new THREE.BoxGeometry(target.gw * 0.98, 0.016, target.gd * 0.98),
+                  new THREE.MeshStandardMaterial({
+                    color: target.heatAccent,
+                    emissive: new THREE.Color(target.heatAccent),
+                    emissiveIntensity: 0.72,
+                    roughness: 0.35,
+                    metalness: 0.2,
+                    transparent: true,
+                    opacity: 0.78,
+                  })
+                );
+                heatPad.position.set(target.gx, slotBottomY + 0.008, target.gz);
+                serverRoot.add(heatPad);
+              }
+            }
+          })
+          .catch(() => {});
+      }
 
       if (showPeerLinks && populatedCardCenters.length >= 2) {
         const icKind = acc.interconnect || "pcie-switch";
@@ -976,6 +1168,7 @@ export function HardwareTwin3D({
     rafId = requestAnimationFrame(animate);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
       ro.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
@@ -983,6 +1176,8 @@ export function HardwareTwin3D({
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       controls.dispose();
       texPool.disposeAll();
+      glbTextures.forEach((t) => t.dispose());
+      glbTextures.clear();
       envRT.dispose();
       pmrem.dispose();
       disposeObject3D(scene);
@@ -997,6 +1192,7 @@ export function HardwareTwin3D({
     node.host.bmc?.ip,
     lidMode,
     showSilkscreen,
+    showAccHeatsink,
     showHeatmap,
     showPeerLinks,
     uidActive,
@@ -1070,6 +1266,23 @@ export function HardwareTwin3D({
             <Tag className="h-3 w-3" />
             丝印标注
           </button>
+
+          {resolveAcceleratorHeatsinkGlbAssetPath(blueprint.accelerators) && (
+            <button
+              type="button"
+              onClick={() => setShowAccHeatsink((v) => !v)}
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[13px]",
+                showAccHeatsink
+                  ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400"
+              )}
+              title="切换显示/隐藏非 PCIe 加速卡散热器，查看裸卡核心与供电"
+            >
+              <Cpu className="h-3 w-3" />
+              {showAccHeatsink ? "散热器: 开" : "散热器: 关"}
+            </button>
+          )}
 
           <button
             type="button"
