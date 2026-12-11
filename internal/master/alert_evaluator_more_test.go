@@ -41,7 +41,7 @@ func (hwNoopExecutor) ActiveCount() int       { return 0 }
 func TestEvaluatorRefreshActiveDetail(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	rule := onlyRule(st, AlertTypeCPUHigh)
@@ -78,7 +78,7 @@ func TestEvaluatorRefreshActiveDetail(t *testing.T) {
 func TestEvaluatorStaleSampleDoesNotFire(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	rule := onlyRule(st, AlertTypeCPUHigh)
@@ -101,7 +101,7 @@ func TestEvaluatorStaleSampleDoesNotFire(t *testing.T) {
 func TestEvaluatorOfflineByStaleLastSeen(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	node := onlineNode("n1")
 	node.LastSeen = base.Add(-120 * time.Second) // 状态 online 但心跳过期
@@ -137,7 +137,7 @@ func TestEvaluatorOfflineByStaleLastSeen(t *testing.T) {
 func TestEvaluatorTempHighTopologyFallback(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	ms.addNode(onlineNode("n1"))
 	// 无传感器历史，仅拓扑报告含 temp 读数。
@@ -167,7 +167,7 @@ func TestEvaluatorTempHighTopologyFallback(t *testing.T) {
 func TestEvaluatorHardwareRulesGuardedByOnline(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	offline := onlineNode("n1")
 	offline.Status = graph.StatusOffline
@@ -205,7 +205,7 @@ func TestEvaluatorHardwareRulesGuardedByOnline(t *testing.T) {
 func TestCheckRuleUnknownTypeIsNoop(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, _, _, _ := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	res := ev.checkRule(AlertRule{Type: "weird_type"}, onlineNode("n1"), base.Unix())
 	if res.dataOK || res.breach || res.recoverWithoutData {
@@ -239,7 +239,7 @@ func TestEvaluatorSetIntervalAndLifecycle(t *testing.T) {
 
 	// RemoveNodeState 同时清理 hardware 采样缓存。
 	ev3, ms3, _, _ := newTestEvaluator(t, base)
-	defer ev3.Close()
+	defer func() { _ = ev3.Close() }()
 	ms3.addNode(onlineNode("n1"))
 	ev3.mu.Lock()
 	if ev3.hardware == nil {

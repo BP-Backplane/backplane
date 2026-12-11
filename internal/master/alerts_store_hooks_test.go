@@ -13,7 +13,7 @@ func TestAlertStorePersistHookFailuresRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	// 规则持久化失败：UpsertRule 报错且内存回滚。
 	st.persistRulesFn = func([]AlertRule) error { return errors.New("disk full") }

@@ -22,7 +22,7 @@ func newWSPair(t *testing.T) (*websocket.Conn, *WSNetConn, func()) {
 		if err != nil {
 			return
 		}
-		defer ws.Close()
+		defer func() { _ = ws.Close() }()
 		for {
 			msgType, msg, err := ws.ReadMessage()
 			if err != nil {
@@ -39,7 +39,7 @@ func newWSPair(t *testing.T) (*websocket.Conn, *WSNetConn, func()) {
 		t.Fatalf("dial: %v", err)
 	}
 	cleanup := func() {
-		ws.Close()
+		_ = ws.Close()
 		serverSrv.Close()
 	}
 	return ws, NewWSNetConn(ws), cleanup

@@ -90,7 +90,7 @@ func TestRunHardwareAlertCommandShapes(t *testing.T) {
 func TestPollHardwareSelectsOnlineLinuxNodes(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, _, st := newTestEvaluator(t, base)
-	defer ev.Close()
+	defer func() { _ = ev.Close() }()
 
 	linux := onlineNode("n1")
 	linux.Host.OS = "linux"
