@@ -275,7 +275,7 @@ func TestDownloadAgentBinaryToTemp(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer os.Remove(tmpPath)
+		defer func() { _ = os.Remove(tmpPath) }()
 		if gotSHA != wantSHA {
 			t.Errorf("sha = %s, want %s", gotSHA, wantSHA)
 		}
