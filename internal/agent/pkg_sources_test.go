@@ -28,7 +28,7 @@ func TestPkgCommandRegistryAndTimeouts(t *testing.T) {
 		}
 	}
 
-	for _, id := range []string{"apt", "dnf", "pacman", "apk", "zypper"} {
+	for _, id := range []string{"apt", "dnf", "pacman", "apk", "zypper", "brew"} {
 		if b, ok := getPkgManager(id); !ok || b.ID() != id {
 			t.Errorf("package manager %q not registered", id)
 		}
