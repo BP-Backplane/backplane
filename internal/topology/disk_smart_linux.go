@@ -719,31 +719,3 @@ func findArrayDisplay(arrays []protocol.RAIDArray, devID string) string {
 	}
 	return devID
 }
-
-func summarizeTempSlice(temps []int) (int, string) {
-	if len(temps) == 0 {
-		return 0, ""
-	}
-	minT, maxT := temps[0], temps[0]
-	for _, t := range temps[1:] {
-		if t < minT {
-			minT = t
-		}
-		if t > maxT {
-			maxT = t
-		}
-	}
-	if minT == maxT {
-		return maxT, fmt.Sprintf("%d°C", maxT)
-	}
-	return maxT, fmt.Sprintf("%d–%d°C", minT, maxT)
-}
-
-func containsStr(slice []string, target string) bool {
-	for _, s := range slice {
-		if s == target {
-			return true
-		}
-	}
-	return false
-}
