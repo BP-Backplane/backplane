@@ -12,6 +12,8 @@ type darwinDiskByteCounter struct {
 	bytesWrite uint64
 	opsRead    uint64
 	opsWrite   uint64
+	nsRead     uint64
+	nsWrite    uint64
 }
 
 var (
@@ -77,6 +79,10 @@ func ParseDarwinIORegDiskStats(content string) map[string]darwinDiskByteCounter 
 					cur.opsRead = v
 				case "Operations (Write)":
 					cur.opsWrite = v
+				case "Total Time (Read)":
+					cur.nsRead = v
+				case "Total Time (Write)":
+					cur.nsWrite = v
 				}
 			}
 			continue

@@ -19,11 +19,6 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
-// perfInitInterval is the short sampling gap used on the first deep-snapshot
-// call so rates are real from the very first response instead of all-zero.
-// 200ms is comfortably inside the 20s action timeout.
-const perfInitInterval = 200 * time.Millisecond
-
 // perfRawSample bundles one full raw reading of every procfs source used by
 // the deep-snapshot module. prev/cur pairs of these structs drive all rate
 // computation; a source that could not be read stays zero/nil inside the
