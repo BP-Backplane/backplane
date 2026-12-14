@@ -45,7 +45,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
   );
   const detailCore = selectedCore ?? hoveredCore;
 
-  if (safePerCore.length === 0) {
+  if (safePerCore.length === 0 && !aggregate) {
     return (
       <div className="py-10 text-center text-xs text-zinc-500">
         未采集到每核 CPU 时间片数据
@@ -82,7 +82,7 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
           <div className="mb-1 flex items-center justify-between text-[13px] text-zinc-400">
             <span className="inline-flex items-center gap-1.5">
               <Cpu className="h-3 w-3 text-sky-400" />
-              <span>整机 CPU（{safePerCore.length} 核）</span>
+              <span>{safePerCore.length > 0 ? `整机 CPU（${safePerCore.length} 核）` : "整机 CPU"}</span>
             </span>
             <span className="tabular-nums text-zinc-300">
               Busy {formatTimeSlicePct(aggregate.busy_pct)} · IO-Wait {formatTimeSlicePct(aggregate.iowait_pct)}
@@ -106,6 +106,12 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
         </div>
       )}
 
+      {safePerCore.length === 0 ? (
+        <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-3 text-center text-[13px] text-zinc-500">
+          当前平台未提供每核细分时间片采样，以上为整机 CPU 实时分布
+        </div>
+      ) : (
+        <>
       {/* 模式切换 + 每核热力格子 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -170,6 +176,8 @@ export function CpuCoreHeatmap({ aggregate, perCore, softirqByCore }: CpuCoreHea
           );
         })}
       </div>
+        </>
+      )}
 
       {/* 核心详情：8 维占比 + softirqs 速率 + 异常原因（锁定时悬停不覆盖） */}
       {detailCore && (
