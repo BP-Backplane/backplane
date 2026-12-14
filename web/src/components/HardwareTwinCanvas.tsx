@@ -33,6 +33,7 @@ import type {
 import { computeHardwareTwinLayout, type PCBZone, type PositionedNode, type SemanticLinkKind } from "../utils/layout";
 import { copyTextToClipboard, formatBytes, generateBlueprintIssueMarkdown, heatToColor } from "../utils/thermal";
 import { useDragScroll } from "../utils/useDragScroll";
+import { GpuMetricsInspectorCard } from "./GpuMetricsInspectorCard";
 
 const LazyHardwareTwin3D = lazy(() =>
   import("./HardwareTwin3D").then((m) => ({ default: m.HardwareTwin3D }))
@@ -854,32 +855,7 @@ export function HardwareTwinCanvas({
                   />
                 )}
               {selectedItem.gpuMetric && (
-                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 tabular-nums">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-400">算力 / 显存占用</span>
-                    <span className="text-zinc-100">
-                      {selectedItem.gpuMetric.util_gpu_pct}% ·{" "}
-                      {selectedItem.gpuMetric.mem_used_mb}/{selectedItem.gpuMetric.mem_total_mb} MiB
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-zinc-400">温度 / 功耗</span>
-                    <span className="text-zinc-100">
-                      {selectedItem.gpuMetric.temp_c}°C · {selectedItem.gpuMetric.power_w}W /{" "}
-                      {selectedItem.gpuMetric.power_limit_w || "-"}W
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-zinc-400">ECC 错误 (Corr / Uncorr)</span>
-                    <span
-                      className={
-                        selectedItem.gpuMetric.ecc_uncorrected > 0 ? "text-red-400" : "text-emerald-400"
-                      }
-                    >
-                      {selectedItem.gpuMetric.ecc_corrected} / {selectedItem.gpuMetric.ecc_uncorrected}
-                    </span>
-                  </div>
-                </div>
+                <GpuMetricsInspectorCard metric={selectedItem.gpuMetric} />
               )}
 
               {selectedItem.gpuMetric?.hccs ? (
@@ -899,7 +875,7 @@ export function HardwareTwinCanvas({
                 />
               ) : selectedItem.gpuMetric?.interconnect ? (
                 <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs tabular-nums">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-3">
                     <span className="font-medium text-emerald-300">
                       {selectedItem.gpuMetric.interconnect.protocol} 链路状态
                     </span>
@@ -907,29 +883,53 @@ export function HardwareTwinCanvas({
                       {selectedItem.gpuMetric.interconnect.health_status || "OK"}
                     </span>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-zinc-400">活跃链路 / 规格</span>
-                    <span className="text-zinc-100">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-zinc-400">活跃链路</span>
+                    <span className="font-mono text-zinc-100">
                       {selectedItem.gpuMetric.interconnect.active_links}/
                       {selectedItem.gpuMetric.interconnect.total_links}
-                      {selectedItem.gpuMetric.interconnect.link_detail
-                        ? ` (${selectedItem.gpuMetric.interconnect.link_detail})`
-                        : ""}
                     </span>
                   </div>
+                  {selectedItem.gpuMetric.interconnect.link_detail && (
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-zinc-400">链路规格</span>
+                      <span className="font-mono text-zinc-100">
+                        {selectedItem.gpuMetric.interconnect.link_detail}
+                      </span>
+                    </div>
+                  )}
                   {(selectedItem.gpuMetric.interconnect.bandwidth_uni_gbs ?? 0) > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-zinc-400">理论带宽 (单/双)</span>
-                      <span className="text-zinc-100">
-                        {selectedItem.gpuMetric.interconnect.bandwidth_uni_gbs} /{" "}
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-zinc-400">理论单向带宽</span>
+                      <span className="font-mono text-zinc-100">
+                        {selectedItem.gpuMetric.interconnect.bandwidth_uni_gbs} GB/s
+                      </span>
+                    </div>
+                  )}
+                  {(selectedItem.gpuMetric.interconnect.bandwidth_bidi_gbs ?? 0) > 0 && (
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-zinc-400">理论双向带宽</span>
+                      <span className="font-mono text-zinc-100">
                         {selectedItem.gpuMetric.interconnect.bandwidth_bidi_gbs} GB/s
                       </span>
                     </div>
                   )}
-                  <div className="flex justify-between">
-                    <span className="text-zinc-400">重试 / 错误</span>
-                    <span className="text-emerald-400">
-                      {selectedItem.gpuMetric.interconnect.total_retries ?? 0} /{" "}
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-zinc-400">传输重试</span>
+                    <span className="font-mono text-emerald-400">
+                      {selectedItem.gpuMetric.interconnect.total_retries ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-zinc-400">链路错误</span>
+                    <span
+                      className={clsx(
+                        "font-mono",
+                        (selectedItem.gpuMetric.interconnect.total_errors ?? 0) > 0
+                          ? "text-rose-400"
+                          : "text-emerald-400"
+                      )}
+                    >
                       {selectedItem.gpuMetric.interconnect.total_errors ?? 0}
                     </span>
                   </div>
@@ -1377,6 +1377,43 @@ function HardwareCard({
     );
   }
 
+  if (node.kind === "PCIE_SWITCH") {
+    return (
+      <div
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!editMode) onSelect();
+        }}
+        onPointerDown={onPointerDown}
+        style={{
+          left: item.x,
+          top: item.y,
+          width: item.w,
+          height: item.h,
+          borderColor: selected ? "#60a5fa" : "",
+        }}
+        className={clsx(
+          "bp-btn absolute flex flex-col justify-between rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-zinc-100 select-none hover:border-zinc-600",
+          editMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer",
+          selected && "ring-2 ring-blue-400/80 shadow-[0_0_16px_rgba(96,165,250,0.28)]"
+        )}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5" title={item.displayLabel}>
+            {iconForKind(node)}
+            <span className="truncate text-xs font-medium">{item.displayLabel}</span>
+          </div>
+          <span className="shrink-0 font-mono text-xs text-zinc-400">
+            {String(node.metadata?.bdf ?? node.kind)}
+          </span>
+        </div>
+        <div className="truncate rounded border border-zinc-800/80 bg-zinc-950/60 px-2 py-0.5 text-center font-mono text-[11px] leading-4 text-zinc-300 tabular-nums">
+          PCIe x{String(node.metadata?.current_width ?? "?")} · {String(node.metadata?.max_gbps ?? 0)} GB/s
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       onClick={(e) => {
@@ -1421,11 +1458,9 @@ function HardwareCard({
           <span className="truncate">
             {item.gpuMetric
               ? `${item.gpuMetric.temp_c}°C · ${item.gpuMetric.power_w}W`
-              : node.kind === "PCIE_SWITCH"
-                ? `PCIe x${String(node.metadata?.current_width ?? "?")} · ${String(node.metadata?.max_gbps ?? 0)} GB/s`
-                : node.kind === "NVSWITCH"
-                  ? "NVSwitch Fabric"
-                  : node.kind === "NIC"
+              : node.kind === "NVSWITCH"
+                ? "NVSwitch Fabric"
+                : node.kind === "NIC"
                   ? node.metadata?.speed_mbps && Number(node.metadata.speed_mbps) > 0
                     ? `${String(node.metadata.speed_mbps)} Mbps`
                     : String(node.metadata?.bridge || node.metadata?.oper_state || "NIC")
