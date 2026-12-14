@@ -51,6 +51,8 @@ type DarwinVMStat struct {
 	Wired              uint64
 	Purgeable          uint64
 	CompressorOccupied uint64
+	Swapins            uint64
+	Swapouts           uint64
 }
 
 // UsedBytes returns macOS active+wired+compressed memory consumption in bytes,
@@ -124,6 +126,10 @@ func ParseDarwinVMStat(content string, fallbackPageSize uint64) (DarwinVMStat, b
 			out.Purgeable = val
 		case "Pages occupied by compressor":
 			out.CompressorOccupied = val
+		case "Swapins":
+			out.Swapins = val
+		case "Swapouts":
+			out.Swapouts = val
 		}
 	}
 	return out, out.PageSize > 0 && seen >= 2
@@ -132,17 +138,20 @@ func ParseDarwinVMStat(content string, fallbackPageSize uint64) (DarwinVMStat, b
 // ParseDarwinTopCPU extracts aggregate busy CPU% from the last `CPU usage:` line
 // emitted by `LC_ALL=C top -l 2 -n 0 -s 1`.
 func ParseDarwinTopCPU(content string) (float64, bool) {
-	var (
-		busy float64
-		ok   bool
-	)
+	_, _, _, busyPct, ok := ParseDarwinTopCPUBreakdown(content)
+	return busyPct, ok
+}
+
+// ParseDarwinTopCPUBreakdown extracts user/sys/idle/busy CPU percentages from the last
+// `CPU usage:` line emitted by `LC_ALL=C top -l 2 -n 0 -s 1`.
+func ParseDarwinTopCPUBreakdown(content string) (userPct, sysPct, idlePct, busyPct float64, ok bool) {
 	for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if !strings.HasPrefix(line, "CPU usage:") {
 			continue
 		}
 		rest := strings.TrimPrefix(line, "CPU usage:")
-		var userPct, sysPct, idlePct float64
+		var u, s, idle float64
 		var hasUser, hasSys, hasIdle bool
 		for _, part := range strings.Split(rest, ",") {
 			fields := strings.Fields(strings.TrimSpace(part))
@@ -155,28 +164,31 @@ func ParseDarwinTopCPU(content string) (float64, bool) {
 			}
 			switch fields[1] {
 			case "user":
-				userPct = pctVal
+				u = pctVal
 				hasUser = true
 			case "sys":
-				sysPct = pctVal
+				s = pctVal
 				hasSys = true
 			case "idle":
-				idlePct = pctVal
+				idle = pctVal
 				hasIdle = true
 			}
 		}
 		if hasIdle {
-			busy = math.Max(0, math.Min(100, 100.0-idlePct))
+			userPct = math.Round(u*10) / 10
+			sysPct = math.Round(s*10) / 10
+			idlePct = math.Round(idle*10) / 10
+			busyPct = math.Round(math.Max(0, math.Min(100, 100.0-idle))*10) / 10
 			ok = true
 		} else if hasUser && hasSys {
-			busy = math.Max(0, math.Min(100, userPct+sysPct))
+			userPct = math.Round(u*10) / 10
+			sysPct = math.Round(s*10) / 10
+			busyPct = math.Round(math.Max(0, math.Min(100, u+s))*10) / 10
+			idlePct = math.Round(math.Max(0, 100.0-busyPct)*10) / 10
 			ok = true
 		}
 	}
-	if !ok {
-		return 0, false
-	}
-	return math.Round(busy*10) / 10, true
+	return userPct, sysPct, idlePct, busyPct, ok
 }
 
 // IsCountedDarwinNetInterface filters loopback, Apple P2P/internal, bridge, and VPN tunnel interfaces.
