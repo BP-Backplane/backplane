@@ -304,3 +304,19 @@ func TestParseJournalKernelOutputNoHost(t *testing.T) {
 		t.Fatalf("unexpected second hostless entry: %+v", entries[1])
 	}
 }
+
+func TestReadLastLines(t *testing.T) {
+	raw := "line1\n\nline2\nline3\nline4\nline5\n"
+	lines, err := readLastLines(strings.NewReader(raw), 3)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(lines) != 3 || lines[0] != "line3" || lines[1] != "line4" || lines[2] != "line5" {
+		t.Fatalf("unexpected tail ring lines: %+v", lines)
+	}
+
+	all, err := readLastLines(strings.NewReader("a\nb\n"), 5)
+	if err != nil || len(all) != 2 || all[0] != "a" || all[1] != "b" {
+		t.Fatalf("unexpected short input lines: %+v (err=%v)", all, err)
+	}
+}

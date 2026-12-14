@@ -5,7 +5,9 @@ package agent
 // payloads can be unit-tested on any GOOS (CI runs on Linux).
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -312,4 +314,47 @@ func lastPathElem(s string) string {
 		return s[i+1:]
 	}
 	return s
+}
+
+// readLastLines streams lines from r and returns at most maxLines trailing lines
+// without buffering unbounded output in memory (returns all non-empty lines if maxLines <= 0).
+func readLastLines(r io.Reader, maxLines int) ([]string, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	if maxLines <= 0 {
+		var all []string
+		for scanner.Scan() {
+			if line := strings.TrimSpace(scanner.Text()); line != "" {
+				all = append(all, line)
+			}
+		}
+		return all, scanner.Err()
+	}
+
+	ring := make([]string, maxLines)
+	count := 0
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		ring[count%maxLines] = line
+		count++
+	}
+	if err := scanner.Err(); err != nil && count == 0 {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	if count <= maxLines {
+		out := make([]string, count)
+		copy(out, ring[:count])
+		return out, scanner.Err()
+	}
+	start := count % maxLines
+	out := make([]string, 0, maxLines)
+	out = append(out, ring[start:]...)
+	out = append(out, ring[:start]...)
+	return out, scanner.Err()
 }
