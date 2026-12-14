@@ -23,6 +23,7 @@ import { toast } from "sonner";
 import type { GPUDynamicMetric, GraphNode, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import type { BlueprintMatchResponse, HardwareBlueprint3D } from "../types/blueprint";
 import { isAppleSocTopology } from "../utils/layout";
+import { GpuMetricsInspectorCard } from "./GpuMetricsInspectorCard";
 import {
   buildParametricFallbackBlueprint,
   mapGPUsToBlueprintSlots,
@@ -1458,43 +1459,11 @@ export function HardwareTwin3D({
             </div>
 
             {selectedItem.gpuMetric && (
-              <div className="mt-3 space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 text-xs tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">算力 / 显存</span>
-                  <span className="text-zinc-100">
-                    {selectedItem.gpuMetric.util_gpu_pct}% · {selectedItem.gpuMetric.mem_used_mb}/
-                    {selectedItem.gpuMetric.mem_total_mb} MiB
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">温度 / 功耗</span>
-                  <span className="text-zinc-100">
-                    {selectedItem.gpuMetric.temp_c}°C · {selectedItem.gpuMetric.power_w}W
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">ECC 错误</span>
-                  <span
-                    className={
-                      selectedItem.gpuMetric.ecc_uncorrected > 0 ? "text-rose-400" : "text-emerald-400"
-                    }
-                  >
-                    {selectedItem.gpuMetric.ecc_corrected} / {selectedItem.gpuMetric.ecc_uncorrected}
-                  </span>
-                </div>
-                {selectedItem.gpuMetric.interconnect && (
-                  <div className="flex justify-between border-t border-zinc-800/70 pt-1.5">
-                    <span className="text-zinc-400">
-                      {selectedItem.gpuMetric.interconnect.protocol} 互联
-                    </span>
-                    <span className="text-emerald-300">
-                      {selectedItem.gpuMetric.interconnect.active_links}/
-                      {selectedItem.gpuMetric.interconnect.total_links} ·{" "}
-                      {selectedItem.gpuMetric.interconnect.bandwidth_uni_gbs ?? "-"} GB/s
-                    </span>
-                  </div>
-                )}
-              </div>
+              <GpuMetricsInspectorCard
+                metric={selectedItem.gpuMetric}
+                showInterconnectSummary
+                className="mt-3 bg-zinc-900/70"
+              />
             )}
 
             {selectedItem.graphNode?.metadata && (

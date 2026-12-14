@@ -390,9 +390,9 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   let curY = cpuZoneBottom + 56;
   const switchItems: PositionedNode[] = [];
   if (pcieSwitches.length > 0) {
-    const swW = 186;
-    const swH = 44;
-    const swGap = 36;
+    const swW = 220;
+    const swH = 62;
+    const swGap = 28;
     // Sort switches by owning CPU index, then BDF
     const sortedSwitches = [...pcieSwitches].sort((a, b) => {
       const ca = cpuSockets.findIndex((c) => c.id === cpuParentByNode[a.id]);
