@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,9 +54,26 @@ func runCmdWithTimeout(timeout time.Duration, name string, args ...string) ([]by
 	return cmd.Output()
 }
 
+// AppleSoCProfile captures unified SoC packaging details for integrated platforms such as Apple Silicon.
+type AppleSoCProfile struct {
+	ChipName            string `json:"chip_name"`
+	Architecture        string `json:"architecture"`
+	TotalCores          int    `json:"total_cores,omitempty"`
+	PerformanceCores    int    `json:"performance_cores,omitempty"`
+	EfficiencyCores     int    `json:"efficiency_cores,omitempty"`
+	GPUName             string `json:"gpu_name,omitempty"`
+	GPUCores            int    `json:"gpu_cores,omitempty"`
+	MetalVersion        string `json:"metal_version,omitempty"`
+	UnifiedMemorySize   string `json:"unified_memory_size,omitempty"`
+	UnifiedMemoryType   string `json:"unified_memory_type,omitempty"`
+	UnifiedMemoryVendor string `json:"unified_memory_vendor,omitempty"`
+	StorageController   string `json:"storage_controller,omitempty"`
+}
+
 // HardwareSnapshot aggregates raw discovered subsystems before graph projection.
 type HardwareSnapshot struct {
 	Host                protocol.HostSummary
+	SoC                 *AppleSoCProfile
 	CPUSockets          []int
 	NUMAToSocket        map[int]int
 	PCIDevices          []PCIDevice
@@ -85,47 +101,7 @@ func CollectNodeSnapshot(nodeID string, host protocol.HostSummary) protocol.Node
 		CPUSockets: []int{0},
 	}
 
-	if runtime.GOOS == "linux" {
-		slowTopoMu.Lock()
-		stale := slowTopoCache.collectedAt.IsZero() || time.Since(slowTopoCache.collectedAt) >= slowTopologyCacheTTL
-		cached := slowTopoCache
-		slowTopoMu.Unlock()
-
-		if stale {
-			cached.cpuSockets, cached.numaToSocket = CollectCPUTopology()
-			cached.pciDevices = CollectPCIDevices()
-			cached.pcieSlots = CollectDMISlots()
-			cached.dimmSlots = CollectDMIDIMMs()
-			cached.disks = CollectDisks()
-			cached.lldpNeighbors = CollectLLDPNeighbors()
-			cached.ibPorts = CollectIBDevices()
-			cached.arpNeighbors = CollectARPNeighbors()
-			cached.raidArrays = CollectRAIDArrays()
-			cached.collectedAt = time.Now()
-
-			slowTopoMu.Lock()
-			slowTopoCache = cached
-			slowTopoMu.Unlock()
-		}
-
-		snap.CPUSockets = cached.cpuSockets
-		snap.NUMAToSocket = cached.numaToSocket
-		snap.PCIDevices = cached.pciDevices
-		snap.PCIeSlots = cached.pcieSlots
-		snap.DIMMSlots = cached.dimmSlots
-		snap.Disks = cached.disks
-		snap.LLDPNeighbors = cached.lldpNeighbors
-		snap.IBPorts = cached.ibPorts
-		snap.ARPNeighbors = cached.arpNeighbors
-		snap.RAIDArrays = cached.raidArrays
-
-		snap.GPUMetrics, snap.GPULinks, snap.KernelAlert = CollectGPUInfo()
-		snap.NICs = CollectPhysicalNICs()
-		snap.Ports = CollectListeningPorts()
-		snap.Guests = CollectPVEGuests()
-		snap.Sensors = CollectHwmonSensors()
-		snap.SystemdServiceCount = CollectSystemdServiceCount()
-	}
+	populateSnapshotPlatform(&snap)
 
 	g := BuildNodeGraph(nodeID, snap)
 	return protocol.NodeTopologyReport{
@@ -169,6 +145,10 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 	if snap.Host.BMC.IP != "" || snap.Host.BMC.MAC != "" {
 		hostMeta["bmc"] = snap.Host.BMC
 	}
+	if snap.SoC != nil {
+		hostMeta["architecture_mode"] = snap.SoC.Architecture
+		hostMeta["soc"] = snap.SoC
+	}
 
 	g := graph.TopologyGraph{
 		Nodes: []graph.Node{{
@@ -185,16 +165,27 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 	for idx, sockID := range snap.CPUSockets {
 		id := fmt.Sprintf("%s:cpu:%d", nodeID, idx)
 		socketNodeID[sockID] = id
+		sockName := fmt.Sprintf("CPU%d", idx)
+		sockMeta := map[string]any{
+			"socket_index":        idx,
+			"physical_package_id": sockID,
+			"model":               snap.Host.CPUModel,
+			"cores":               snap.Host.CPUCores,
+		}
+		if snap.SoC != nil && idx == 0 {
+			if snap.SoC.ChipName != "" {
+				sockName = snap.SoC.ChipName
+			}
+			sockMeta["is_soc"] = true
+			sockMeta["architecture_mode"] = snap.SoC.Architecture
+			sockMeta["soc"] = snap.SoC
+		}
 		g.Nodes = append(g.Nodes, graph.Node{
-			ID:     id,
-			Kind:   graph.KindCPUSocket,
-			Name:   fmt.Sprintf("CPU%d", idx),
-			Status: graph.StatusOnline,
-			Metadata: map[string]any{
-				"socket_index":        idx,
-				"physical_package_id": sockID,
-				"model":               snap.Host.CPUModel,
-			},
+			ID:       id,
+			Kind:     graph.KindCPUSocket,
+			Name:     sockName,
+			Status:   graph.StatusOnline,
+			Metadata: sockMeta,
 		})
 		g.Edges = append(g.Edges, graph.Edge{
 			ID:       fmt.Sprintf("e:%s->%s", nodeID, id),
@@ -590,9 +581,15 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		if dev, ok := pciByBDF[nic.PCIBDF]; ok {
 			attachToSlotOrCPU(dev, nicID)
 		} else {
+			nicParent := nodeID
+			if snap.SoC != nil && len(snap.CPUSockets) == 1 {
+				if socID, ok := socketNodeID[snap.CPUSockets[0]]; ok {
+					nicParent = socID
+				}
+			}
 			g.Edges = append(g.Edges, graph.Edge{
-				ID:       fmt.Sprintf("e:%s->%s", nodeID, nicID),
-				From:     nodeID,
+				ID:       fmt.Sprintf("e:%s->%s", nicParent, nicID),
+				From:     nicParent,
 				To:       nicID,
 				Relation: graph.RelContains,
 			})
@@ -676,12 +673,16 @@ func BuildNodeGraph(nodeID string, snap HardwareSnapshot) graph.TopologyGraph {
 		})
 	}
 
-	// Add physical disks linked under their PCIe storage controller.
+	// Add physical disks linked under their PCIe storage controller (or SoC fabric on unified chips).
 	for _, disk := range snap.Disks {
 		diskID := fmt.Sprintf("%s:drive:%s", nodeID, disk.Name)
 		parentID := nodeID
 		if ctrlID, ok := storageCtrlNodeByBDF[disk.ControllerBDF]; ok {
 			parentID = ctrlID
+		} else if snap.SoC != nil && len(snap.CPUSockets) == 1 {
+			if socID, ok := socketNodeID[snap.CPUSockets[0]]; ok {
+				parentID = socID
+			}
 		}
 		g.Nodes = append(g.Nodes, graph.Node{
 			ID:     diskID,
