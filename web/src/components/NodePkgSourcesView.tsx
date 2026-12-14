@@ -54,6 +54,8 @@ function formatManagerBadge(manager: string): string {
       return "APK";
     case "zypper":
       return "Zypper";
+    case "brew":
+      return "Homebrew";
     default:
       return manager ? manager.toUpperCase() : "PKG";
   }
@@ -74,6 +76,8 @@ function formatBadgeInfo(format: string): { label: string; className: string } {
     case "apk":
     case "repositories":
       return { label: "APK", className: "bg-emerald-500/15 text-emerald-300" };
+    case "env":
+      return { label: "BREW.ENV", className: "bg-amber-500/15 text-amber-300" };
     default:
       return {
         label: format ? format.toUpperCase() : "TEXT",
@@ -95,6 +99,8 @@ function mirrorSwitcherHint(manager: string): string {
       return "更新 /etc/apk/repositories 主仓库镜像源地址";
     case "zypper":
       return "更新 /etc/zypp/repos.d/*.repo 仓库镜像地址";
+    case "brew":
+      return "更新 Homebrew brew.env 中的 API / Bottle / Git 镜像变量，保留其他自定义环境变量";
     default:
       return "自动识别仓库配置格式并替换主镜像源，保留第三方源不被误改";
   }
@@ -135,6 +141,89 @@ function buildDefaultDropInTemplate(format: string, codename?: string): string {
   }
 }
 
+export function detectActiveMirrorBaseline(snap: PkgSourcesSnapshot): {
+  presetId: string;
+  protocol: "https" | "http";
+} {
+  const presets = snap.presets ?? [];
+  const activeHosts = (snap.active_mirrors ?? [])
+    .map((raw) => raw.trim().split(/\s+/)[0]?.toLowerCase() ?? "")
+    .filter(Boolean);
+
+  let matchedId = "";
+  if (activeHosts.length > 0) {
+    const uniqueHosts = Array.from(new Set(activeHosts));
+    // Match preset when active hosts align cleanly with one curated preset host.
+    for (const p of presets) {
+      const pHost = p.host.toLowerCase();
+      if (uniqueHosts.every((h) => h === pHost)) {
+        matchedId = p.id;
+        break;
+      }
+    }
+    if (!matchedId) {
+      const hit = presets.find((p) => uniqueHosts.includes(p.host.toLowerCase()));
+      if (hit && uniqueHosts.length <= 2) {
+        matchedId = hit.id;
+      }
+    }
+  }
+
+  let hasHTTP = false;
+  let hasHTTPS = false;
+  for (const f of snap.files ?? []) {
+    for (const e of f.entries ?? []) {
+      if (!e.enabled) continue;
+      for (const u of e.uris ?? []) {
+        const low = u.trim().toLowerCase();
+        if (low.startsWith("http://")) hasHTTP = true;
+        if (low.startsWith("https://")) hasHTTPS = true;
+      }
+    }
+  }
+  const protocol: "https" | "http" = hasHTTP && !hasHTTPS ? "http" : "https";
+  return { presetId: matchedId, protocol };
+}
+
+export function computeHasPendingMirrorChange(params: {
+  selectedPreset: string;
+  baselinePreset: string;
+  customBaseUrl: string;
+  protocol: "https" | "http";
+  baselineProtocol: "https" | "http";
+  supportsProtocol: boolean;
+  supportsSecurityOpt: boolean;
+  includeSecurity: boolean;
+  baselineIncludeSecurity: boolean;
+  supportsDebSrc: boolean;
+  includeDebSrc: boolean;
+  baselineIncludeDebSrc: boolean;
+  supportsEnterprise: boolean;
+  disableEnterprise: boolean;
+  baselineDisableEnterprise: boolean;
+  supportsTemplate: boolean;
+  switchMode: "rewrite" | "template";
+  previewPlan: PkgMirrorPlan | null;
+}): boolean {
+  if (params.previewPlan) {
+    return (params.previewPlan.changes ?? []).some((c) => c.changed);
+  }
+  if (!params.selectedPreset) {
+    return false;
+  }
+  if (params.selectedPreset === "custom") {
+    return params.customBaseUrl.trim().length > 0;
+  }
+  return (
+    params.selectedPreset !== params.baselinePreset ||
+    (params.supportsProtocol && params.protocol !== params.baselineProtocol) ||
+    (params.supportsSecurityOpt && params.includeSecurity !== params.baselineIncludeSecurity) ||
+    (params.supportsDebSrc && params.includeDebSrc !== params.baselineIncludeDebSrc) ||
+    (params.supportsEnterprise && params.disableEnterprise !== params.baselineDisableEnterprise) ||
+    (params.supportsTemplate && params.switchMode !== "rewrite")
+  );
+}
+
 export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
   const [snapshot, setSnapshot] = useState<PkgSourcesSnapshot | null>(null);
   const [selectedManager, setSelectedManager] = useState<string>("");
@@ -142,9 +231,11 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Mirror switcher state
-  const [selectedPreset, setSelectedPreset] = useState("tuna");
+  const [selectedPreset, setSelectedPreset] = useState("");
+  const [baselinePreset, setBaselinePreset] = useState("");
   const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [protocol, setProtocol] = useState<"https" | "http">("https");
+  const [baselineProtocol, setBaselineProtocol] = useState<"https" | "http">("https");
   const [includeSecurity, setIncludeSecurity] = useState(true);
   const [includeDebSrc, setIncludeDebSrc] = useState(false);
   const [disableEnterprise, setDisableEnterprise] = useState(true);
@@ -192,12 +283,11 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
         setServerDiags(null);
       }
 
-      const presets = snap.presets ?? [];
-      setSelectedPreset((prev) => {
-        if (prev === "custom") return prev;
-        if (presets.some((p) => p.id === prev)) return prev;
-        return presets[0]?.id ?? "custom";
-      });
+      const baseline = detectActiveMirrorBaseline(snap);
+      setBaselinePreset(baseline.presetId);
+      setSelectedPreset(baseline.presetId);
+      setBaselineProtocol(baseline.protocol);
+      setProtocol(baseline.protocol);
 
       if (!snap.capabilities?.supports_template) {
         setSwitchMode("rewrite");
@@ -343,7 +433,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
         return;
       }
       setPreviewPlan(plan);
-      if ((plan.changes?.length ?? 0) === 0) {
+      if (!(plan.changes ?? []).some((c) => c.changed)) {
         toast.info("当前源配置已与所选镜像一致，无需修改");
       }
     } catch (err) {
@@ -582,12 +672,48 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
   const presets = snapshot?.presets ?? [];
   const busy = loading || previewing || applying || savingFile || deletingFile || updatingIndex;
   const availableManagers = snapshot?.available_managers ?? [];
+  const hasPendingMirrorChange = useMemo(
+    () =>
+      computeHasPendingMirrorChange({
+        selectedPreset,
+        baselinePreset,
+        customBaseUrl,
+        protocol,
+        baselineProtocol,
+        supportsProtocol: Boolean(caps?.supports_protocol),
+        supportsSecurityOpt: Boolean(caps?.supports_security_opt),
+        includeSecurity,
+        baselineIncludeSecurity: true,
+        supportsDebSrc: Boolean(caps?.supports_deb_src),
+        includeDebSrc,
+        baselineIncludeDebSrc: false,
+        supportsEnterprise: Boolean(caps?.supports_enterprise),
+        disableEnterprise,
+        baselineDisableEnterprise: true,
+        supportsTemplate: Boolean(caps?.supports_template),
+        switchMode,
+        previewPlan,
+      }),
+    [
+      selectedPreset,
+      baselinePreset,
+      customBaseUrl,
+      protocol,
+      baselineProtocol,
+      caps,
+      includeSecurity,
+      includeDebSrc,
+      disableEnterprise,
+      switchMode,
+      previewPlan,
+    ]
+  );
   const hasSectionOrName = useMemo(() => {
     if (!activeFile) return false;
     return (
       activeFile.format === "repo" ||
       activeFile.format === "ini" ||
-      activeFile.entries.some((e) => Boolean(e.section || e.name))
+      (activeFile.entries ?? []).some((e) => Boolean(e.section || e.name))
     );
   }, [activeFile]);
 
@@ -937,7 +1063,7 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!isOnline || busy}
+                  disabled={!isOnline || busy || !selectedPreset}
                   onClick={handlePreviewMirror}
                   className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-40"
                 >
@@ -945,25 +1071,29 @@ export function NodePkgSourcesView({ node }: NodePkgSourcesViewProps) {
                   {previewing ? "生成预览..." : "预览变更"}
                 </button>
 
-                <button
-                  type="button"
-                  disabled={!isOnline || busy}
-                  onClick={() => void handleApplyMirror(false)}
-                  className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  仅应用配置
-                </button>
+                {hasPendingMirrorChange && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!isOnline || busy}
+                      onClick={() => void handleApplyMirror(false)}
+                      className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      仅应用配置
+                    </button>
 
-                <button
-                  type="button"
-                  disabled={!isOnline || busy}
-                  onClick={() => void handleApplyMirror(true)}
-                  className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  {applying ? "应用中..." : `应用并运行 ${updateCmd}`}
-                </button>
+                    <button
+                      type="button"
+                      disabled={!isOnline || busy}
+                      onClick={() => void handleApplyMirror(true)}
+                      className="bp-btn inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      {applying ? "应用中..." : `应用并运行 ${updateCmd}`}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
