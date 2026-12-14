@@ -117,8 +117,10 @@ func TestProcHelpersNonLinuxGuard(t *testing.T) {
 		if procMetricsSupported() {
 			t.Fatalf("procMetricsSupported must be false on %s", runtime.GOOS)
 		}
-		if rb, wb, io := CollectDiskThroughputDelta(); rb != 0 || wb != 0 || io != 0 {
-			t.Fatalf("non-linux CollectDiskThroughputDelta must be zero: %d %d %v", rb, wb, io)
+		if runtime.GOOS != "darwin" {
+			if rb, wb, io := CollectDiskThroughputDelta(); rb != 0 || wb != 0 || io != 0 {
+				t.Fatalf("unsupported CollectDiskThroughputDelta must be zero: %d %d %v", rb, wb, io)
+			}
 		}
 		if _, ok := readProcCPUStat(); ok {
 			t.Fatalf("non-linux readProcCPUStat must fail")
@@ -139,5 +141,45 @@ func TestProcHelpersNonLinuxGuard(t *testing.T) {
 			snap["platform_supported"] != false {
 			t.Fatalf("non-linux snapshot must report unsupported: %+v", snap)
 		}
+	}
+}
+
+func TestParseDarwinIORegDiskStatsAndDelta(t *testing.T) {
+	raw0 := `+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x100000412>
+    | {
+    |   "Statistics" = {"Bytes (Write)"=1000000,"Bytes (Read)"=2000000,"Operations (Write)"=100,"Operations (Read)"=200}
+    | }
+    +-o APPLE SSD AP0512Q Media  <class IOMedia, id 0x100000413>
+      | {
+      |   "BSD Name" = "disk0"
+      | }
++-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x100000999>
+    | {
+    |   "Statistics" = {"Bytes (Write)"=0,"Bytes (Read)"=500000,"Operations (Write)"=0,"Operations (Read)"=10}
+    |   "Physical Interconnect" = "Virtual Interface"
+    | }
+    +-o Apple Disk Image Media  <class IOMedia, id 0x10000099a>
+      | {
+      |   "BSD Name" = "disk5"
+      | }
+`
+	raw1 := `+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x100000412>
+    | {
+    |   "Statistics" = {"Bytes (Write)"=3097152,"Bytes (Read)"=6194304,"Operations (Write)"=160,"Operations (Read)"=240}
+    | }
+    +-o APPLE SSD AP0512Q Media  <class IOMedia, id 0x100000413>
+      | {
+      |   "BSD Name" = "disk0"
+      | }
+`
+	d0 := ParseDarwinIORegDiskStats(raw0)
+	if len(d0) != 1 {
+		t.Fatalf("expected 1 physical disk (virtual DMG filtered), got %d (%+v)", len(d0), d0)
+	}
+	d1 := ParseDarwinIORegDiskStats(raw1)
+	rb, wb, iops := sumDarwinDiskRateDelta(d0, d1, 2.0)
+	// Read delta = (6194304 - 2000000)/2 = 2097152; Write delta = (3097152 - 1000000)/2 = 1048576; IOPS = (40+60)/2 = 50
+	if rb != 2097152 || wb != 1048576 || iops != 50 {
+		t.Fatalf("unexpected darwin disk delta: read=%d write=%d iops=%v", rb, wb, iops)
 	}
 }

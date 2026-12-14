@@ -81,12 +81,10 @@ type sysMetricsTracker struct {
 
 var defaultMetricsTracker = &sysMetricsTracker{}
 
-// CollectDiskThroughputDelta samples /proc/diskstats and computes physical read/write B/s and IOPS since last heartbeat.
+// CollectDiskThroughputDelta samples OS block-device counters and computes physical read/write B/s and IOPS since last heartbeat.
 func CollectDiskThroughputDelta() (readBps, writeBps uint64, iops float64) {
 	if !procMetricsSupported() {
-		// Non-Linux GOOS has no /proc/diskstats; report zero instead of reading
-		// (or fabricating) nonexistent procfs data.
-		return 0, 0, 0
+		return collectDiskThroughputDeltaNonLinux()
 	}
 	now := time.Now()
 	diskRaw, _ := os.ReadFile("/proc/diskstats")
