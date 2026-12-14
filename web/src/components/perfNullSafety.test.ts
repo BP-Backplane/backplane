@@ -41,6 +41,29 @@ describe("null-array safety against Go nil slices", () => {
     expect(html).toContain("未采集到每核 CPU 时间片数据");
   });
 
+  it("renders CpuCoreHeatmap aggregate bar safely when aggregate exists and perCore is empty", () => {
+    const agg: CoreCPUStat = {
+      core_id: "cpu",
+      user_pct: 12.5,
+      nice_pct: 0,
+      system_pct: 4.5,
+      idle_pct: 83.0,
+      iowait_pct: 0,
+      irq_pct: 0,
+      softirq_pct: 0,
+      steal_pct: 0,
+      busy_pct: 17.0,
+    };
+    const html = renderToStaticMarkup(
+      createElement(CpuCoreHeatmap, {
+        aggregate: agg,
+        perCore: [],
+      })
+    );
+    expect(html).toContain("整机 CPU");
+    expect(html).toContain("Busy 17.0%");
+  });
+
   it("computes firewallEngineSummary safely when engines is null", () => {
     const status = {
       os: "linux",
