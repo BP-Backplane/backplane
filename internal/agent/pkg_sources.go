@@ -146,7 +146,7 @@ type PkgManagerBackend interface {
 var (
 	pkgManagersMu sync.RWMutex
 	pkgManagers   = map[string]PkgManagerBackend{}
-	pkgOrder      = []string{"apt", "dnf", "pacman", "apk", "zypper"}
+	pkgOrder      = []string{"apt", "dnf", "pacman", "apk", "zypper", "brew"}
 )
 
 func registerPkgManager(b PkgManagerBackend) {
@@ -214,6 +214,10 @@ func preferredManagerForOS(osInfo PkgOSInfo, available []string) string {
 			if availSet["zypper"] {
 				return "zypper"
 			}
+		case "macos", "darwin":
+			if availSet["brew"] {
+				return "brew"
+			}
 		}
 	}
 	return available[0]
@@ -259,9 +263,11 @@ func CollectUnifiedPkgSnapshot(ctx context.Context, requested string) PkgSources
 		}
 	}
 	if b == nil {
-		msg := "未检测到受支持的包管理器（当前支持 APT / DNF / YUM / Pacman / APK / Zypper）"
-		if runtime.GOOS != "linux" {
-			msg = fmt.Sprintf("当前节点操作系统为 %s，软件源管理目前仅支持 Linux 发行版（APT / DNF / YUM / Pacman / APK / Zypper）", runtime.GOOS)
+		msg := "未检测到受支持的包管理器（当前支持 APT / DNF / YUM / Pacman / APK / Zypper / Homebrew）"
+		if runtime.GOOS == "darwin" {
+			msg = "当前 macOS 节点未检测到 Homebrew (brew)，安装 Homebrew 后即可在此管理镜像源"
+		} else if runtime.GOOS != "linux" {
+			msg = fmt.Sprintf("当前节点操作系统为 %s，软件源管理支持 Linux 与 macOS (Homebrew)", runtime.GOOS)
 		}
 		return PkgSourcesSnapshot{
 			AvailableManagers: available,
