@@ -1,6 +1,6 @@
-//go:build !linux
+//go:build !linux && !darwin
 
-// Non-Linux deep-perf stub (P2 task 2). The perf_deep_snapshot contract is
+// Non-Linux/non-Darwin deep-perf stub.
 // procfs-based (/proc/stat, /proc/pressure, /proc/diskstats, ...), so on
 // macOS/Windows we answer with PlatformSupported=false and a clear reason —
 // metric fields stay nil and we never fabricate values.
