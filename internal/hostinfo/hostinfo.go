@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -153,6 +154,53 @@ func collectNetworkAddrs() (primaryIPs, primaryCIDRs, tunnelIPs []string) {
 		}
 	}
 	return primaryIPs, primaryCIDRs, tunnelIPs
+}
+
+func collectIfaceIPv4Map() (map[string][]string, map[string]bool) {
+	ips := make(map[string][]string)
+	up := make(map[string]bool)
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ips, up
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if iface.Flags&net.FlagUp != 0 {
+			up[iface.Name] = true
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || isBenchmarkNet(v4) {
+				continue
+			}
+			ips[iface.Name] = append(ips[iface.Name], v4.String())
+		}
+	}
+	return ips, up
+}
+
+func sortInterfaceThroughput(perIface []protocol.InterfaceThroughput) {
+	sort.Slice(perIface, func(i, j int) bool {
+		hasIPi := len(perIface[i].IPs) > 0
+		hasIPj := len(perIface[j].IPs) > 0
+		if hasIPi != hasIPj {
+			return hasIPi
+		}
+		if hasIPi && perIface[i].IPs[0] != perIface[j].IPs[0] {
+			return perIface[i].IPs[0] < perIface[j].IPs[0]
+		}
+		return perIface[i].Name < perIface[j].Name
+	})
 }
 
 // ParseOSReleasePretty extracts PRETTY_NAME from /etc/os-release content.
