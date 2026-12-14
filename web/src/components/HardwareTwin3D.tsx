@@ -22,6 +22,7 @@ import {
 import { toast } from "sonner";
 import type { GPUDynamicMetric, GraphNode, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import type { BlueprintMatchResponse, HardwareBlueprint3D } from "../types/blueprint";
+import { isAppleSocTopology } from "../utils/layout";
 import {
   buildParametricFallbackBlueprint,
   mapGPUsToBlueprintSlots,
@@ -74,6 +75,7 @@ interface HardwareTwin3DProps {
   onToggleHeatmap: () => void;
   onTogglePeerLinks: () => void;
   onOpenIssueModal?: () => void;
+  onSwitchTo2D?: () => void;
 }
 
 // Vertical offset (scene units) between an SXM2 card model and its heatsink model.
@@ -155,6 +157,7 @@ export function HardwareTwin3D({
   onToggleHeatmap,
   onTogglePeerLinks,
   onOpenIssueModal,
+  onSwitchTo2D,
 }: HardwareTwin3DProps) {
   const role = useConsoleRole();
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -245,8 +248,12 @@ export function HardwareTwin3D({
     [blueprint]
   );
 
+  const isMatched = Boolean(matchResp?.matched);
+  const isAppleSocFallback = isAppleSocTopology(topo) && !loadingBP && !isMatched;
+
   // Build Three.js PBR studio scene + assemble refined CAD-grade server components
   useEffect(() => {
+    if (isAppleSocFallback) return;
     const container = mountRef.current;
     if (!container) return;
 
@@ -1197,9 +1204,31 @@ export function HardwareTwin3D({
     showHeatmap,
     showPeerLinks,
     uidActive,
+    isAppleSocFallback,
   ]);
 
-  const isMatched = Boolean(matchResp?.matched);
+  if (isAppleSocFallback) {
+    return (
+      <div className="flex h-[560px] flex-col items-center justify-center gap-3 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-6 text-center">
+        <Cpu className="h-9 w-9 text-sky-400" />
+        <h3 className="text-sm font-semibold text-zinc-100">
+          Apple Silicon 统一芯片架构暂不套用通用机架服务器 3D 兜底模型
+        </h3>
+        <p className="max-w-lg text-xs leading-relaxed text-zinc-400">
+          当前节点（{node.host.cpu_model || node.host.hostname}）将 CPU、GPU 与统一内存集成于单芯片封装内，无服务器热插拔盘位、内存插槽与 PCIe 加速卡槽位。请在平面 SoC 拓扑视图查看芯片与外设结构，或在 Backplane-Blueprint 仓库为对应 Mac 机型补充专属 3D 蓝图。
+        </p>
+        {onSwitchTo2D && (
+          <button
+            type="button"
+            onClick={onSwitchTo2D}
+            className="bp-btn mt-1 inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+          >
+            切换到平面 SoC 拓扑
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-3">

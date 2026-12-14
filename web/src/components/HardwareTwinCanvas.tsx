@@ -576,21 +576,32 @@ export function HardwareTwinCanvas({
             onToggleHeatmap={() => setShowHeatmap((v) => !v)}
             onTogglePeerLinks={() => setShowPeerLinks((v) => !v)}
             onOpenIssueModal={() => setShowIssueModal(true)}
+            onSwitchTo2D={() => switchTopoMode("2d")}
           />
         </Suspense>
       ) : (
         <>
       {/* Legend strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-zinc-400">
-        <div className="flex flex-wrap items-center gap-4">
-          <LegendItem color="#38bdf8" label="PCIe 总线" />
-          {layout.links.some((l) => l.kind === "upi") && (
-            <LegendItem color="#64748b" label="CPU 互联" />
-          )}
-          <LegendItem color="#10b981" label="卡间直连 (NVLink / HCCS / MetaXLink / xGMI)" />
-          <LegendItem color="#a855f7" label="PCIe P2P (PIX/PXB)" />
-          <LegendItem color="#14b8a6" dashed label="虚拟化 (VM/LXC)" />
-        </div>
+        {layout.architectureMode === "apple_soc" ? (
+          <div className="flex flex-wrap items-center gap-4">
+            <LegendItem color="#f59e0b" label="Apple Fabric NVMe / 外部存储" />
+            <LegendItem color="#38bdf8" label="网络 / 雷雳 / 无线接口" />
+            {layout.links.some((l) => l.kind === "virt") && (
+              <LegendItem color="#14b8a6" dashed label="虚拟化 (VM/LXC)" />
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-4">
+            <LegendItem color="#38bdf8" label="PCIe 总线" />
+            {layout.links.some((l) => l.kind === "upi") && (
+              <LegendItem color="#64748b" label="CPU 互联" />
+            )}
+            <LegendItem color="#10b981" label="卡间直连 (NVLink / HCCS / MetaXLink / xGMI)" />
+            <LegendItem color="#a855f7" label="PCIe P2P (PIX/PXB)" />
+            <LegendItem color="#14b8a6" dashed label="虚拟化 (VM/LXC)" />
+          </div>
+        )}
         {selectedId && (
           <span className="text-zinc-500">已高亮选中设备通路 · 点击空白处取消</span>
         )}
@@ -834,6 +845,14 @@ export function HardwareTwinCanvas({
             )}
 
             <div className="mt-3 space-y-2 text-xs">
+              {selectedItem.node.kind === "CPU_SOCKET" &&
+                Boolean(selectedItem.node.metadata?.is_soc) &&
+                typeof selectedItem.node.metadata?.soc === "object" &&
+                selectedItem.node.metadata?.soc !== null && (
+                  <AppleSocInspectorSection
+                    soc={selectedItem.node.metadata.soc as Record<string, unknown>}
+                  />
+                )}
               {selectedItem.gpuMetric && (
                 <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 tabular-nums">
                   <div className="flex justify-between">
@@ -1222,6 +1241,98 @@ function HardwareCard({
     );
   }
 
+  if (isCPU && Boolean(node.metadata?.is_soc)) {
+    const soc = (node.metadata?.soc ?? {}) as Record<string, unknown>;
+    const chipName = String(soc.chip_name ?? node.metadata?.model ?? item.displayLabel);
+    const totalCores = Number(soc.total_cores ?? node.metadata?.cores ?? 0);
+    const pCores = Number(soc.performance_cores ?? 0);
+    const eCores = Number(soc.efficiency_cores ?? 0);
+    const gpuCores = Number(soc.gpu_cores ?? 0);
+    const metalVer = String(soc.metal_version ?? "Metal");
+    const memSize = String(soc.unified_memory_size ?? "");
+    const memType = String(soc.unified_memory_type ?? "LPDDR");
+    const storageCtrl = String(soc.storage_controller ?? "Apple Fabric NVMe");
+
+    return (
+      <div
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!editMode) onSelect();
+        }}
+        onPointerDown={onPointerDown}
+        style={{
+          left: item.x,
+          top: item.y,
+          width: item.w,
+          height: item.h,
+          borderColor: selected ? "#60a5fa" : "#3f3f46",
+        }}
+        className={clsx(
+          "bp-btn absolute flex flex-col justify-between rounded-xl border bg-gradient-to-br from-zinc-900 via-zinc-900 to-slate-950 p-3 text-zinc-100 select-none shadow-lg",
+          editMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer",
+          selected && "ring-2 ring-blue-400/80 shadow-[0_0_20px_rgba(96,165,250,0.25)]"
+        )}
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-sky-400" />
+            <span className="text-sm font-semibold tracking-tight text-zinc-100">{chipName}</span>
+          </div>
+          <span className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-xs text-sky-300">
+            Unified SoC Package
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 py-1.5 sm:grid-cols-4">
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-2">
+            <div className="text-xs text-zinc-400">CPU 簇</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100 tabular-nums">
+              {totalCores > 0 ? `${totalCores} Cores` : "ARM64 CPU"}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+              {pCores > 0 || eCores > 0 ? `${pCores}P + ${eCores}E` : "片上异构多核"}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-emerald-500/25 bg-emerald-950/15 p-2">
+            <div className="text-xs text-emerald-400">片上 GPU</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-emerald-200 tabular-nums">
+              {gpuCores > 0 ? `${gpuCores}-Core GPU` : "Integrated GPU"}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-400/75">
+              {metalVer} · 共享内存
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-sky-500/25 bg-sky-950/15 p-2">
+            <div className="text-xs text-sky-400">统一内存封装</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-sky-200 tabular-nums">
+              {memSize || "Unified RAM"}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-sky-400/75">
+              {memType} · 无插槽直连
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-500/25 bg-amber-950/15 p-2">
+            <div className="text-xs text-amber-400">片上 I/O 与存储</div>
+            <div className="mt-0.5 truncate font-mono text-xs font-semibold text-amber-200">
+              Apple Fabric
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-amber-400/75">
+              {storageCtrl}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-zinc-800/70 pt-1.5 font-mono text-[11px] text-zinc-500">
+          <span>CPU / GPU / NPU / 内存同片互联（Co-Packaged Substrate）</span>
+          <span>点击查看详情</span>
+        </div>
+      </div>
+    );
+  }
+
   if (isCPU) {
     const modelText = String(node.metadata?.model ?? node.metadata?.architecture ?? "");
     const cores = node.metadata?.cores ?? node.metadata?.vcpus;
@@ -1315,10 +1426,16 @@ function HardwareCard({
                 : node.kind === "NVSWITCH"
                   ? "NVSwitch Fabric"
                   : node.kind === "NIC"
-                ? `${String(node.metadata?.speed_mbps ?? 0)} Mbps`
-                : node.kind === "VM" || node.kind === "LXC"
-                  ? `${node.status} · ${String(node.metadata?.mem_mb ?? 0)} MB`
-                  : String(node.metadata?.model ?? node.metadata?.driver ?? "")}
+                  ? node.metadata?.speed_mbps && Number(node.metadata.speed_mbps) > 0
+                    ? `${String(node.metadata.speed_mbps)} Mbps`
+                    : String(node.metadata?.bridge || node.metadata?.oper_state || "NIC")
+                  : node.kind === "DRIVE"
+                    ? [String(node.metadata?.model ?? ""), String(node.metadata?.size ?? "")]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : node.kind === "VM" || node.kind === "LXC"
+                      ? `${node.status} · ${String(node.metadata?.mem_mb ?? 0)} MB`
+                      : String(node.metadata?.model ?? node.metadata?.driver ?? "")}
           </span>
           {item.gpuMetric?.hccs && (
             <span
@@ -1449,6 +1566,57 @@ function PanelCard({
         {icon}
       </div>
       {children}
+    </div>
+  );
+}
+
+function AppleSocInspectorSection({ soc }: { soc: Record<string, unknown> }) {
+  const total = Number(soc.total_cores ?? 0);
+  const p = Number(soc.performance_cores ?? 0);
+  const e = Number(soc.efficiency_cores ?? 0);
+  const gpuCores = Number(soc.gpu_cores ?? 0);
+  const metal = String(soc.metal_version ?? "");
+  const memSize = String(soc.unified_memory_size ?? "");
+  const memType = String(soc.unified_memory_type ?? "");
+  const memVendor = String(soc.unified_memory_vendor ?? "");
+  const storageCtrl = String(soc.storage_controller ?? "");
+
+  return (
+    <div className="space-y-1.5 rounded-lg border border-sky-500/25 bg-zinc-950/75 p-2.5 tabular-nums">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[13px] font-semibold text-sky-300">Apple Silicon 统一芯片架构</span>
+        <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-xs text-sky-300">
+          SoC
+        </span>
+      </div>
+      <div className="flex justify-between gap-2">
+        <span className="text-zinc-400">CPU 核数</span>
+        <span className="font-mono text-zinc-100">
+          {total > 0 ? `${total}C` : "-"}
+          {p > 0 || e > 0 ? ` (${p}P + ${e}E)` : ""}
+        </span>
+      </div>
+      <div className="flex justify-between gap-2">
+        <span className="text-zinc-400">片上集成 GPU</span>
+        <span className="font-mono text-zinc-100">
+          {gpuCores > 0 ? `${gpuCores}-Core` : "Apple GPU"}
+          {metal ? ` · ${metal}` : ""}
+        </span>
+      </div>
+      {(memSize || memType) && (
+        <div className="flex justify-between gap-2">
+          <span className="text-zinc-400">片上统一内存</span>
+          <span className="font-mono text-zinc-100">
+            {[memSize, memType, memVendor].filter(Boolean).join(" · ")}
+          </span>
+        </div>
+      )}
+      {storageCtrl && (
+        <div className="flex justify-between gap-2">
+          <span className="text-zinc-400">片上存储控制</span>
+          <span className="font-mono text-zinc-100">{storageCtrl}</span>
+        </div>
+      )}
     </div>
   );
 }
