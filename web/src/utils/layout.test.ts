@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeHardwareTwinLayout, pcbMiterPath } from "./layout";
+import { computeHardwareTwinLayout, isAppleSocTopology, pcbMiterPath } from "./layout";
 import type {
   GraphEdge,
   GraphNode,
@@ -562,5 +562,41 @@ describe("computeHardwareTwinLayout: 不变式", () => {
       expect(it.x + it.w).toBeLessThanOrEqual(r.width);
       expect(it.y + it.h).toBeLessThanOrEqual(r.height);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Apple Silicon SoC 专属平面拓扑
+// ---------------------------------------------------------------------------
+
+describe("computeHardwareTwinLayout: Apple Silicon SoC", () => {
+  it("uses apple_soc zones and eliminates server motherboard DIMM/baseboard zones", () => {
+    const t = topo(
+      [
+        node("mac", "HOST", "MacBook-Air.local", { architecture_mode: "apple_soc" }),
+        node("soc0", "CPU_SOCKET", "Apple M2", {
+          is_soc: true,
+          soc: { chip_name: "Apple M2", gpu_cores: 8, unified_memory_size: "16 GB" },
+        }),
+        node("disk0", "DRIVE", "disk0", { transport: "nvme", size: "500 GB", model: "APPLE SSD AP0512Z" }),
+        node("en0", "NIC", "en0", { bridge: "Wi-Fi" }),
+      ],
+      [
+        edge("e0", "mac", "soc0", "CONTAINS"),
+        edge("e1", "soc0", "disk0", "CONTAINS"),
+        edge("e2", "soc0", "en0", "CONTAINS"),
+      ]
+    );
+    expect(isAppleSocTopology(t)).toBe(true);
+    const r = computeHardwareTwinLayout(t);
+    expect(r.architectureMode).toBe("apple_soc");
+    const zoneIds = r.zones.map((z) => z.id);
+    expect(zoneIds).toContain("zone-soc-package");
+    expect(zoneIds).toContain("zone-soc-storage");
+    expect(zoneIds).toContain("zone-soc-network");
+    expect(zoneIds).not.toContain("zone-gpu-baseboard");
+    expect(zoneIds).not.toContain("zone-motherboard");
+    expect(r.links.some((l) => l.kind === "storage" && l.from.node.id === "soc0" && l.to.node.id === "disk0")).toBe(true);
+    expect(r.links.some((l) => l.kind === "pcie" && l.from.node.id === "soc0" && l.to.node.id === "en0")).toBe(true);
   });
 });

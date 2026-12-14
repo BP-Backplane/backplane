@@ -55,6 +55,7 @@ export interface HCCSFabricBus {
 }
 
 export interface TwinLayoutResult {
+  architectureMode?: "server" | "apple_soc";
   width: number;
   height: number;
   zones: PCBZone[];
@@ -113,7 +114,20 @@ export function pcbMiterPath(pts: Array<[number, number]>, chamfer = 8): string 
  *   Zone 3 (Bottom): I/O Riser & Storage Backplane (NICs, Storage Controllers, Drives, Empty Slots)
  *   Zone 4 (Right):  Hypervisor Guests (VM / LXC)
  */
+export function isAppleSocTopology(topo: NodeTopologyResponse): boolean {
+  const nodes = topo.graph.nodes ?? [];
+  return nodes.some(
+    (n) =>
+      ((n.kind === "HOST" || n.kind === "HYPERVISOR") &&
+        n.metadata?.architecture_mode === "apple_soc") ||
+      (n.kind === "CPU_SOCKET" && Boolean(n.metadata?.is_soc))
+  );
+}
+
 export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayoutResult {
+  if (isAppleSocTopology(topo)) {
+    return computeAppleSocLayout(topo);
+  }
   const nodes = topo.graph.nodes ?? [];
   const edges = topo.graph.edges ?? [];
   const overrides = topo.layout ?? {};
@@ -920,5 +934,275 @@ export function computeHardwareTwinLayout(topo: NodeTopologyResponse): TwinLayou
   const maxX = zones.reduce((m, z) => Math.max(m, z.x + z.w), 900) + 32;
   const maxY = zones.reduce((m, z) => Math.max(m, z.y + z.h), 420) + 32;
 
-  return { width: maxX, height: maxY, zones, items, byId, links, hccsFabricBus };
+  return { architectureMode: "server", width: maxX, height: maxY, zones, items, byId, links, hccsFabricBus };
+}
+
+/**
+ * Computes a dedicated Apple Silicon SoC unified-package layout:
+ *   Zone 1 (Top):    Apple Silicon Unified SoC Package (CPU + GPU + Unified Memory + Fabric)
+ *   Zone 2 (Bottom): Storage NAND & Peripherals (Direct SoC-to-NVMe/USB traces, no fake DIMM/HBA)
+ *   Zone 3 (Bottom): Network & Wireless Fabric (Wi-Fi, Thunderbolt/USB Ethernet, Bridges)
+ */
+function computeAppleSocLayout(topo: NodeTopologyResponse): TwinLayoutResult {
+  const nodes = topo.graph.nodes ?? [];
+  const overrides = topo.layout ?? {};
+
+  const items: PositionedNode[] = [];
+  const byId: Record<string, PositionedNode> = {};
+  const zones: PCBZone[] = [];
+  const links: RoutedLink[] = [];
+
+  const placeItem = (node: GraphNode, defaultX: number, defaultY: number, w: number, h: number, colIdx: number) => {
+    const ov: NodeLayoutOverride | undefined = overrides[node.id];
+    const p: PositionedNode = {
+      node,
+      x: ov ? ov.x : defaultX,
+      y: ov ? ov.y : defaultY,
+      w,
+      h,
+      columnIndex: colIdx,
+      displayLabel: ov?.label || node.name,
+      heatRatio: 0,
+      attachedChildren: [],
+    };
+    items.push(p);
+    byId[node.id] = p;
+    return p;
+  };
+
+  const socNode = nodes.find((n) => n.kind === "CPU_SOCKET");
+  const drives = nodes
+    .filter((n) => n.kind === "DRIVE")
+    .sort((a, b) => {
+      const aNvme = String(a.metadata?.transport ?? "").toLowerCase() === "nvme" ? 0 : 1;
+      const bNvme = String(b.metadata?.transport ?? "").toLowerCase() === "nvme" ? 0 : 1;
+      if (aNvme !== bNvme) return aNvme - bNvme;
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
+  const nics = nodes
+    .filter((n) => n.kind === "NIC")
+    .sort((a, b) => {
+      const aUp = a.status === "online" ? 0 : 1;
+      const bUp = b.status === "online" ? 0 : 1;
+      if (aUp !== bUp) return aUp - bUp;
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
+  const extGPUs = nodes.filter((n) => n.kind === "GPU");
+  const guests = nodes.filter((n) => n.kind === "VM" || n.kind === "LXC");
+
+  const boardX = 28;
+  const cardW = 224;
+  const cardH = 74;
+  const gapX = 20;
+  const gapY = 18;
+
+  const storageCols = Math.min(3, Math.max(1, drives.length));
+  const netCols = Math.min(3, Math.max(1, nics.length));
+  const storageZoneW = Math.max(280, storageCols * cardW + Math.max(0, storageCols - 1) * gapX + 36);
+  const netZoneW = Math.max(280, netCols * cardW + Math.max(0, netCols - 1) * gapX + 36);
+  const splitGap = 24;
+  const combinedBottomW =
+    drives.length > 0 && nics.length > 0
+      ? storageZoneW + splitGap + netZoneW
+      : Math.max(storageZoneW, netZoneW);
+
+  const zoneW = Math.max(760, combinedBottomW);
+
+  // Zone 1: Apple Silicon Unified SoC Package
+  const socW = Math.min(680, zoneW - 80);
+  const socH = 186;
+  const socX = boardX + Math.round((zoneW - socW) / 2);
+  const socY = 54;
+
+  let socItem: PositionedNode | undefined;
+  if (socNode) {
+    socItem = placeItem(socNode, socX, socY, socW, socH, 0);
+  }
+  const socZoneBottom = socY + socH + 26;
+  const chipLabel = socNode?.name ? `Apple Silicon 统一芯片封装 (${socNode.name})` : "Apple Silicon 统一芯片封装 (SoC)";
+  zones.push({
+    id: "zone-soc-package",
+    label: chipLabel,
+    x: boardX,
+    y: 22,
+    w: zoneW,
+    h: socZoneBottom - 22,
+    tone: "board",
+  });
+
+  let curY = socZoneBottom + 48;
+
+  // Optional External eGPU zone (Intel Mac / Thunderbolt eGPU only)
+  if (extGPUs.length > 0) {
+    const extTop = curY;
+    extGPUs.forEach((g, idx) => {
+      const gx = boardX + 24 + idx * (GPU_W + 24);
+      const item = placeItem(g, gx, extTop + 26, GPU_W, GPU_H, idx);
+      if (socItem) {
+        const sx = socItem.x + socItem.w / 2;
+        const sy = socItem.y + socItem.h;
+        const tx = item.x + item.w / 2;
+        const ty = item.y;
+        const midY = sy + 18;
+        links.push({
+          id: `soc-egpu:${socItem.node.id}->${item.node.id}`,
+          edge: { id: `egpu-${idx}`, from: socItem.node.id, to: item.node.id, relation: "CONTAINS" },
+          kind: "pcie",
+          from: socItem,
+          to: item,
+          path: pcbMiterPath([[sx, sy], [sx, midY], [tx, midY], [tx, ty]], 7),
+          startDot: { x: sx, y: sy },
+          endDot: { x: tx, y: ty },
+        });
+      }
+    });
+    const extH = GPU_H + 52;
+    zones.push({
+      id: "zone-soc-egpu",
+      label: "外接雷雳 / PCIe 独立显卡 (eGPU)",
+      x: boardX,
+      y: extTop,
+      w: zoneW,
+      h: extH,
+      tone: "baseboard",
+    });
+    curY = extTop + extH + 40;
+  }
+
+  // Bottom Zones: Left = Storage (Drives), Right = Network (NICs)
+  const hasDrives = drives.length > 0;
+  const hasNICs = nics.length > 0;
+  const storageRows = hasDrives ? Math.ceil(drives.length / storageCols) : 0;
+  const nicRows = hasNICs ? Math.ceil(nics.length / netCols) : 0;
+  const bottomRows = Math.max(1, storageRows, nicRows);
+  const bottomH = bottomRows * cardH + Math.max(0, bottomRows - 1) * gapY + 52;
+
+  const actualStorageW =
+    hasDrives && hasNICs
+      ? Math.max(storageZoneW, Math.round(((zoneW - splitGap) * storageZoneW) / (storageZoneW + netZoneW)))
+      : zoneW;
+  const actualNetX = hasDrives ? boardX + actualStorageW + splitGap : boardX;
+  const actualNetW = hasDrives ? zoneW - actualStorageW - splitGap : zoneW;
+
+  if (hasDrives) {
+    drives.forEach((d, idx) => {
+      const col = idx % storageCols;
+      const row = Math.floor(idx / storageCols);
+      const dx = boardX + 18 + col * (cardW + gapX);
+      const dy = curY + 26 + row * (cardH + gapY);
+      const item = placeItem(d, dx, dy, cardW, cardH, col);
+      if (socItem) {
+        const sx = socItem.x + socItem.w * 0.3;
+        const sy = socItem.y + socItem.h;
+        const tx = item.x + item.w / 2;
+        const ty = item.y;
+        const busY = sy + 16 + (idx % 3) * 8;
+        links.push({
+          id: `soc-drive:${socItem.node.id}->${item.node.id}`,
+          edge: { id: `drive-${idx}`, from: socItem.node.id, to: item.node.id, relation: "CONTAINS" },
+          kind: "storage",
+          from: socItem,
+          to: item,
+          path: pcbMiterPath([[sx, sy], [sx, busY], [tx, busY], [tx, ty]], 7),
+          startDot: { x: sx, y: sy },
+          endDot: { x: tx, y: ty },
+        });
+      }
+    });
+    zones.push({
+      id: "zone-soc-storage",
+      label: "板载闪存与外部存储 (Apple Fabric NVMe / USB)",
+      x: boardX,
+      y: curY,
+      w: actualStorageW,
+      h: bottomH,
+      tone: "io",
+    });
+  }
+
+  if (hasNICs) {
+    nics.forEach((nic, idx) => {
+      const col = idx % netCols;
+      const row = Math.floor(idx / netCols);
+      const nx = actualNetX + 18 + col * (cardW + gapX);
+      const ny = curY + 26 + row * (cardH + gapY);
+      const item = placeItem(nic, nx, ny, cardW, cardH, col);
+      if (socItem) {
+        const sx = hasDrives ? socItem.x + socItem.w * 0.72 : socItem.x + socItem.w * 0.5;
+        const sy = socItem.y + socItem.h;
+        const tx = item.x + item.w / 2;
+        const ty = item.y;
+        const busY = sy + 16 + (idx % 3) * 8;
+        links.push({
+          id: `soc-nic:${socItem.node.id}->${item.node.id}`,
+          edge: { id: `nic-${idx}`, from: socItem.node.id, to: item.node.id, relation: "CONTAINS" },
+          kind: "pcie",
+          from: socItem,
+          to: item,
+          path: pcbMiterPath([[sx, sy], [sx, busY], [tx, busY], [tx, ty]], 7),
+          startDot: { x: sx, y: sy },
+          endDot: { x: tx, y: ty },
+        });
+      }
+    });
+    zones.push({
+      id: "zone-soc-network",
+      label: "网络与无线接口 (Wi-Fi / Thunderbolt / Bridge)",
+      x: actualNetX,
+      y: curY,
+      w: actualNetW,
+      h: bottomH,
+      tone: "io",
+    });
+  }
+
+  let totalBottom = curY + (hasDrives || hasNICs ? bottomH : 0);
+
+  if (guests.length > 0) {
+    const guestTop = totalBottom + 32;
+    const guestCols = Math.min(3, Math.max(1, guests.length));
+    const guestRows = Math.ceil(guests.length / guestCols);
+    guests.forEach((g, idx) => {
+      const col = idx % guestCols;
+      const row = Math.floor(idx / guestCols);
+      const gx = boardX + 18 + col * (cardW + gapX);
+      const gy = guestTop + 26 + row * (cardH + gapY);
+      const item = placeItem(g, gx, gy, cardW, cardH, col);
+      if (socItem) {
+        const sx = socItem.x + socItem.w / 2;
+        const sy = socItem.y + socItem.h;
+        const tx = item.x + item.w / 2;
+        const ty = item.y;
+        links.push({
+          id: `soc-guest:${socItem.node.id}->${item.node.id}`,
+          edge: { id: `guest-${idx}`, from: socItem.node.id, to: item.node.id, relation: "CONTAINS" },
+          kind: "virt",
+          from: socItem,
+          to: item,
+          path: pcbMiterPath([[sx, sy], [tx, ty]], 7),
+        });
+      }
+    });
+    const gH = guestRows * cardH + Math.max(0, guestRows - 1) * gapY + 52;
+    zones.push({
+      id: "zone-soc-guests",
+      label: "虚拟化与容器实例",
+      x: boardX,
+      y: guestTop,
+      w: zoneW,
+      h: gH,
+      tone: "virt",
+    });
+    totalBottom = guestTop + gH;
+  }
+
+  return {
+    architectureMode: "apple_soc",
+    width: boardX + zoneW + 32,
+    height: Math.max(460, totalBottom + 32),
+    zones,
+    items,
+    byId,
+    links,
+  };
 }
