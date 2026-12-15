@@ -173,6 +173,21 @@ type PromRawMetrics struct {
 	SpecAccepted     float64
 	SpecDrafted      float64
 	MatchedAnyMetric bool
+	// TPOTSum/TPOTCount come from time_per_output_token_seconds sum/count (vLLM/SGLang).
+	TPOTSum   float64
+	TPOTCount float64
+	// PrefixCacheQueries/PrefixCacheHits come from prefix_cache_queries_total/hits_total
+	// (vllm:prefix_cache_* or sglang:prefix_cache_*).
+	PrefixCacheQueries float64
+	PrefixCacheHits    float64
+	// QueueTimeSum/QueueTimeCount come from queue_time_seconds sum/count (vllm:queue_time_seconds_*).
+	QueueTimeSum   float64
+	QueueTimeCount float64
+	// KVOffloadTokens is the sum of every `*_offload_tokens_total` / `kv_cache_offload*` counter
+	// (external KV connector offload volume, e.g. Mooncake/LMCache/NIXL-style metrics).
+	KVOffloadTokens float64
+	// Preemptions is the sum of preemption counters (vllm:num_preemptions_total / sglang:num_preemptions).
+	Preemptions float64
 }
 
 // ParseAIPrometheusMetrics parses text-exposition `/metrics` from vLLM, SGLang, llama.cpp, or Triton.
@@ -232,7 +247,34 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 		case "vllm:spec_decode_num_draft_tokens_total":
 			m.SpecDrafted += val
 			m.MatchedAnyMetric = true
+		case "vllm:time_per_output_token_seconds_sum", "sglang:time_per_output_token_seconds_sum":
+			m.TPOTSum += val
+			m.MatchedAnyMetric = true
+		case "vllm:time_per_output_token_seconds_count", "sglang:time_per_output_token_seconds_count":
+			m.TPOTCount += val
+			m.MatchedAnyMetric = true
+		case "vllm:prefix_cache_queries_total", "sglang:prefix_cache_queries_total":
+			m.PrefixCacheQueries += val
+			m.MatchedAnyMetric = true
+		case "vllm:prefix_cache_hits_total", "sglang:prefix_cache_hits_total":
+			m.PrefixCacheHits += val
+			m.MatchedAnyMetric = true
+		case "vllm:queue_time_seconds_sum":
+			m.QueueTimeSum += val
+			m.MatchedAnyMetric = true
+		case "vllm:queue_time_seconds_count":
+			m.QueueTimeCount += val
+			m.MatchedAnyMetric = true
+		case "vllm:num_preemptions_total", "sglang:num_preemptions":
+			m.Preemptions += val
+			m.MatchedAnyMetric = true
 		case "nv_inference_request_success":
+			m.MatchedAnyMetric = true
+		}
+		// External KV offload: accept any counter whose name contains "offload" and ends with
+		// "_total" (vllm:v1/kv_cache_external_offload_tokens_total, connector-specific *_offload_*_total, ...).
+		if strings.Contains(name, "offload") && strings.HasSuffix(name, "_total") {
+			m.KVOffloadTokens += val
 			m.MatchedAnyMetric = true
 		}
 	}

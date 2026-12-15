@@ -88,6 +88,8 @@ type Server struct {
 	// perfCacheTTL 诊断缓存最短有效时长（默认 perfAnalysisRefreshTTL，便于单测注入）。
 	// 由 perfMu 保护读写。
 	perfCacheTTL time.Duration
+	// aiIPStats 记录 AI 反向代理观察到的 per-IP 请求量（内存 + DataDir JSON 持久化）。
+	aiIPStats *aiIPStatsStore
 
 	settingsMu        sync.RWMutex
 	settingsStore     *SettingsStore
@@ -149,6 +151,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		s.executor = s.hub
 	}
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
+	s.aiIPStats = newAIIPStatsStore(cfg.DataDir)
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)
 	s.loadBMCState()
@@ -255,6 +258,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/inspections", s.handleGroupInspection)
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
+	s.mux.HandleFunc("GET /api/v1/ai/ip-stats", s.handleAIIPStats)
+	s.mux.HandleFunc("/api/v1/ai/proxy/{service_id}/{path...}", s.handleAIProxy)
 	// 写路径改指审计包装 handler（复刻校验+store+PollNode 逻辑并在成功后记审计）；
 	// ai_monitor.go 为禁改文件，原 handler 保留未动。
 	s.mux.HandleFunc("POST /api/v1/ai/endpoints", s.handleUpsertManualAIEndpointAudit)

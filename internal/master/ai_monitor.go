@@ -363,6 +363,11 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 	var kvSum float64
 	var kvCount int
 	var activeServices, trainingJobs int
+	var deepSumTTFT, deepCntTTFT float64
+	var deepSumTPOT, deepCntTPOT float64
+	var deepSumQueue, deepCntQueue float64
+	var deepSumPrefixHit, deepCntPrefixHit float64
+	var deepKVOffload, deepPreempt float64
 
 	for _, n := range nodes {
 		if n.Status != graph.StatusOnline {
@@ -396,21 +401,37 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 						kvSum += svc.Metrics.KVCacheUsagePct
 						kvCount++
 					}
+					deepSumTTFT += svc.Metrics.AvgTTFTMs
+					deepCntTTFT += boolCount(svc.Metrics.AvgTTFTMs > 0)
+					deepSumTPOT += svc.Metrics.AvgTPOTMs
+					deepCntTPOT += boolCount(svc.Metrics.AvgTPOTMs > 0)
+					deepSumQueue += svc.Metrics.AvgQueueTimeMs
+					deepCntQueue += boolCount(svc.Metrics.AvgQueueTimeMs > 0)
+					deepSumPrefixHit += svc.Metrics.PrefixCacheHitRatePct
+					deepCntPrefixHit += boolCount(svc.Metrics.PrefixCacheHitRatePct > 0)
+					deepKVOffload += svc.Metrics.KVOffloadTokensTotal
+					deepPreempt += svc.Metrics.PreemptionTotal
 				}
 			}
 		}
 	}
 
 	clusterPt := protocol.AITrendPoint{
-		TimestampUnix:    nowUnix,
-		VRAMUsedMB:       vramUsedMB,
-		VRAMTotalMB:      vramTotalMB,
-		GenToksPerSec:    round1(genToks),
-		PromptToksPerSec: round1(promptToks),
-		RequestsRunning:  reqRun,
-		RequestsWaiting:  reqWait,
-		ActiveServices:   activeServices,
-		TrainingJobs:     trainingJobs,
+		TimestampUnix:         nowUnix,
+		VRAMUsedMB:            vramUsedMB,
+		VRAMTotalMB:           vramTotalMB,
+		GenToksPerSec:         round1(genToks),
+		PromptToksPerSec:      round1(promptToks),
+		RequestsRunning:       reqRun,
+		RequestsWaiting:       reqWait,
+		ActiveServices:        activeServices,
+		TrainingJobs:          trainingJobs,
+		AvgTTFTMs:             avgOf(deepSumTTFT, deepCntTTFT),
+		AvgTPOTMs:             avgOf(deepSumTPOT, deepCntTPOT),
+		AvgQueueTimeMs:        avgOf(deepSumQueue, deepCntQueue),
+		PrefixCacheHitRatePct: avgOf(deepSumPrefixHit, deepCntPrefixHit),
+		KVOffloadTokensTotal:  deepKVOffload,
+		PreemptionTotal:       deepPreempt,
 	}
 	if totalGPUs > 0 {
 		clusterPt.GPUUtilAvgPct = round1(gpuUtilSum / float64(totalGPUs))
@@ -451,6 +472,11 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 
 	var kvSum float64
 	var kvCount int
+	var deepSumTTFT, deepCntTTFT float64
+	var deepSumTPOT, deepCntTPOT float64
+	var deepSumQueue, deepCntQueue float64
+	var deepSumPrefixHit, deepCntPrefixHit float64
+	var deepKVOffload, deepPreempt float64
 	for _, svc := range services {
 		if svc.Role == "training" || svc.Engine == "training" {
 			pt.TrainingJobs++
@@ -466,6 +492,24 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 				kvSum += svc.Metrics.KVCacheUsagePct
 				kvCount++
 			}
+			deepSumTTFT += svc.Metrics.AvgTTFTMs
+			if svc.Metrics.AvgTTFTMs > 0 {
+				deepCntTTFT++
+			}
+			deepSumTPOT += svc.Metrics.AvgTPOTMs
+			if svc.Metrics.AvgTPOTMs > 0 {
+				deepCntTPOT++
+			}
+			deepSumQueue += svc.Metrics.AvgQueueTimeMs
+			if svc.Metrics.AvgQueueTimeMs > 0 {
+				deepCntQueue++
+			}
+			deepSumPrefixHit += svc.Metrics.PrefixCacheHitRatePct
+			if svc.Metrics.PrefixCacheHitRatePct > 0 {
+				deepCntPrefixHit++
+			}
+			deepKVOffload += svc.Metrics.KVOffloadTokensTotal
+			deepPreempt += svc.Metrics.PreemptionTotal
 		}
 	}
 	pt.GenToksPerSec = round1(pt.GenToksPerSec)
@@ -473,6 +517,12 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 	if kvCount > 0 {
 		pt.KVCacheAvgPct = round1(kvSum / float64(kvCount))
 	}
+	pt.AvgTTFTMs = avgOf(deepSumTTFT, deepCntTTFT)
+	pt.AvgTPOTMs = avgOf(deepSumTPOT, deepCntTPOT)
+	pt.AvgQueueTimeMs = avgOf(deepSumQueue, deepCntQueue)
+	pt.PrefixCacheHitRatePct = avgOf(deepSumPrefixHit, deepCntPrefixHit)
+	pt.KVOffloadTokensTotal = deepKVOffload
+	pt.PreemptionTotal = deepPreempt
 	return &pt
 }
 
@@ -793,6 +843,21 @@ func sortAIServices(svcs []protocol.AIServiceRecord) {
 
 func round1(v float64) float64 {
 	return math.Round(v*10) / 10
+}
+
+// avgOf returns sum/count rounded to 1 decimal, or 0 when no samples reported the metric.
+func avgOf(sum, count float64) float64 {
+	if count <= 0 {
+		return 0
+	}
+	return round1(sum / count)
+}
+
+func boolCount(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // validateManualEndpoint validates user-supplied custom AI endpoint parameters.
