@@ -1,9 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { LogOut, UserRound } from "lucide-react";
 import { BackplaneLockup } from "./BackplaneLogo";
 
 export type ConsoleRole = "viewer" | "operator" | "admin";
-type ConsoleUser = { username: string; role: ConsoleRole };
-const ROLE_LABEL: Record<ConsoleRole, string> = { viewer: "只读", operator: "运维", admin: "管理员" };
+export type ConsoleUser = { username: string; role: ConsoleRole };
+export const CONSOLE_ROLE_LABEL: Record<ConsoleRole, string> = { viewer: "只读", operator: "运维", admin: "管理员" };
+export const CONSOLE_ROLE_ORDER: ConsoleRole[] = ["viewer", "operator", "admin"];
 
 const ConsoleContext = createContext<{ user: ConsoleUser; clear: () => void } | null>(null);
 
@@ -11,7 +13,12 @@ export function useConsoleRole(): ConsoleRole {
   return useContext(ConsoleContext)?.user.role ?? "admin";
 }
 
-async function consoleRequest<T>(path: string, method = "GET", body?: object): Promise<T> {
+export function useConsoleUser(): ConsoleUser | null {
+  return useContext(ConsoleContext)?.user ?? null;
+}
+
+/** 调用当前登录用户的控制台接口；调用方负责捕获错误。 */
+export async function consoleRequest<T>(path: string, method = "GET", body?: object): Promise<T> {
   const response = await fetch(`/api/v1/auth/${path}`, {
     method,
     ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
@@ -86,120 +93,130 @@ export function ConsoleGate({ children }: { children: ReactNode }) {
   );
 }
 
+/** 顶栏账号菜单：用户名 + 下拉（修改密码、退出登录）。用户管理已迁移至系统设置「用户与权限」。 */
 export function ConsoleAccountMenu() {
   const session = useContext(ConsoleContext);
   const [open, setOpen] = useState(false);
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
   if (!session) return null;
+  const { user, clear } = session;
+
+  const logout = () => {
+    setBusy(true);
+    void consoleRequest("logout", "POST")
+      .catch(() => undefined)
+      .finally(() => {
+        setOpen(false);
+        clear();
+      });
+  };
+
   return (
-    <>
-      <button type="button" onClick={() => setOpen(true)} className={buttonClass}>{session.user.username}</button>
-      {open && <ConsoleAccountDialog user={session.user} clear={session.clear} close={() => setOpen(false)} />}
-    </>
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-200 hover:border-sky-500"
+      >
+        <UserRound className="h-3.5 w-3.5 text-zinc-400" />
+        <span className="max-w-28 truncate">{user.username}</span>
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 z-50 mt-1.5 w-44 rounded-xl border border-zinc-800/90 bg-[#16161b]/95 p-1 shadow-xl backdrop-blur-md"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              setPasswordOpen(true);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-zinc-100"
+          >
+            <UserRound className="h-3.5 w-3.5 text-zinc-400" />
+            修改密码
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={busy}
+            onClick={logout}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
+          >
+            <LogOut className="h-3.5 w-3.5 text-zinc-400" />
+            退出登录
+          </button>
+        </div>
+      )}
+      {passwordOpen && <ChangePasswordDialog close={() => setPasswordOpen(false)} />}
+    </div>
   );
 }
 
-function ConsoleAccountDialog({ user, clear, close }: { user: ConsoleUser; clear: () => void; close: () => void }) {
-  const [users, setUsers] = useState<ConsoleUser[]>([]);
-  const [edit, setEdit] = useState<ConsoleUser | null>(null);
+function ChangePasswordDialog({ close }: { close: () => void }) {
+  const session = useContext(ConsoleContext);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const admin = user.role === "admin";
-  const loadUsers = useCallback(async () => {
-    const result = await consoleRequest<{ users: ConsoleUser[] }>("users");
-    setUsers(result.users);
-  }, []);
-  useEffect(() => {
-    if (admin) void loadUsers().catch((failure) => setError(String(failure)));
-  }, [admin, loadUsers]);
-
-  const run = async (action: () => Promise<void>) => {
-    setError("");
-    setBusy(true);
-    try {
-      await action();
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const changePassword = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    void run(async () => {
-      await consoleRequest("password", "POST", { current_password: data.get("current"), password: data.get("password") });
-      clear();
-    });
-  };
-
-  const save = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const username = edit?.username ?? String(data.get("username"));
-    void run(async () => {
-      await consoleRequest(edit ? `users/${encodeURIComponent(username)}` : "users", edit ? "PUT" : "POST", {
-        username, role: data.get("role"), password: data.get("password"),
-      });
-      if (username === user.username) {
-        clear();
-        return;
-      }
-      form.reset();
-      setEdit(null);
-      await loadUsers();
-    });
-  };
-
+  if (!session) return null;
+  const { clear } = session;
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-4 backdrop-blur-sm">
-      <section role="dialog" aria-modal="true" aria-labelledby="console-account-title" className="max-h-[90vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl border border-zinc-800 bg-[#141418] p-5 text-zinc-200">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 id="console-account-title" className="mr-auto text-base font-semibold">{user.username} · {ROLE_LABEL[user.role]}</h2>
-          <button type="button" disabled={busy} onClick={() => void run(async () => { await consoleRequest("logout", "POST"); clear(); })} className={buttonClass}>退出登录</button>
-          <button type="button" onClick={close} className={buttonClass}>关闭</button>
-        </div>
-        {error && <p role="alert" className="text-sm text-rose-400">{error}</p>}
-        <form onSubmit={changePassword} className="space-y-2 border-t border-zinc-800 pt-3">
-          <h3 className="text-sm font-medium">修改密码</h3>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <input aria-label="当前密码" name="current" type="password" placeholder="当前密码" autoComplete="current-password" className={inputClass} required />
-            <input aria-label="新密码" name="password" type="password" placeholder="新密码（至少 12 字节）" autoComplete="new-password" className={inputClass} minLength={12} required />
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="console-password-title"
+        className="w-full max-w-sm space-y-3 rounded-2xl border border-zinc-800 bg-[#141418] p-5 text-zinc-200"
+      >
+        <h2 id="console-password-title" className="text-base font-semibold">修改密码</h2>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            setError("");
+            setBusy(true);
+            void consoleRequest("password", "POST", { current_password: data.get("current"), password: data.get("password") })
+              .then(() => {
+                close();
+                clear();
+              })
+              .catch((failure) => setError(failure instanceof Error ? failure.message : String(failure)))
+              .finally(() => setBusy(false));
+          }}
+          className="space-y-2"
+        >
+          <input aria-label="当前密码" name="current" type="password" placeholder="当前密码" autoComplete="current-password" className={inputClass} required />
+          <input aria-label="新密码" name="password" type="password" placeholder="新密码（至少 12 字节）" autoComplete="new-password" minLength={12} className={inputClass} required />
+          {error && <p role="alert" className="text-sm text-rose-400">{error}</p>}
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={close} className={buttonClass}>取消</button>
+            <button disabled={busy} className="bp-btn rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50">
+              {busy ? "提交中…" : "修改并重新登录"}
+            </button>
           </div>
-          <button disabled={busy} className={buttonClass}>修改并重新登录</button>
         </form>
-        {admin && (
-          <div className="space-y-3 border-t border-zinc-800 pt-3">
-            <h3 className="text-sm font-medium">控制台账号</h3>
-            <ul className="space-y-1">
-              {users.map((account) => (
-                <li key={account.username} className="flex items-center gap-2 rounded-lg bg-zinc-900 px-2 py-1">
-                  <span className="mr-auto text-sm">{account.username} · {ROLE_LABEL[account.role]}</span>
-                  <button type="button" disabled={busy} className={buttonClass} onClick={() => setEdit(account)}>编辑</button>
-                  {account.username !== user.username && <button type="button" disabled={busy} className={buttonClass} onClick={() => {
-                    if (window.confirm(`删除账号 ${account.username}？`)) void run(async () => {
-                      await consoleRequest(`users/${encodeURIComponent(account.username)}`, "DELETE");
-                      if (edit?.username === account.username) setEdit(null);
-                      await loadUsers();
-                    });
-                  }}>删除</button>}
-                </li>
-              ))}
-            </ul>
-            <form key={edit?.username ?? "new"} onSubmit={save} className="space-y-2">
-              <input name="username" aria-label="用户名" placeholder="用户名" defaultValue={edit?.username} readOnly={Boolean(edit)} className={inputClass} required />
-              <select name="role" aria-label="角色" defaultValue={edit?.role ?? "viewer"} className={inputClass}>
-                {Object.entries(ROLE_LABEL).map(([role, label]) => <option key={role} value={role}>{label}</option>)}
-              </select>
-              <input name="password" aria-label="账号密码" type="password" autoComplete="new-password" minLength={12} placeholder={edit ? "新密码（留空保留现有密码）" : "初始密码（至少 12 字节）"} required={!edit} className={inputClass} />
-              <div className="flex justify-end gap-2">
-                {edit && <button type="button" disabled={busy} onClick={() => setEdit(null)} className={buttonClass}>取消编辑</button>}
-                <button disabled={busy} className={buttonClass}>{edit ? "保存账号" : "创建账号"}</button>
-              </div>
-            </form>
-          </div>
-        )}
       </section>
     </div>
   );
