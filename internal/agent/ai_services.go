@@ -44,6 +44,22 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	if raw.SpecDrafted > 0 {
 		snap.SpecAcceptRatePct = (raw.SpecAccepted / raw.SpecDrafted) * 100.0
 	}
+	if raw.PrefixCacheQueries > 0 && raw.PrefixCacheHits >= 0 {
+		rate := (raw.PrefixCacheHits / raw.PrefixCacheQueries) * 100.0
+		if rate > 100 {
+			rate = 100
+		}
+		snap.PrefixCacheHitRatePct = rate
+	}
+	if raw.QueueTimeCount > 0 && raw.QueueTimeSum > 0 {
+		snap.AvgQueueTimeMs = (raw.QueueTimeSum / raw.QueueTimeCount) * 1000.0
+	}
+	if raw.KVOffloadTokens > 0 {
+		snap.KVOffloadTokensTotal = raw.KVOffloadTokens
+	}
+	if raw.Preemptions > 0 {
+		snap.PreemptionTotal = raw.Preemptions
+	}
 
 	aiPromMu.Lock()
 	prev, hadPrev := aiPromState[serviceKey]
@@ -69,6 +85,11 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 					snap.AvgE2EMs = (dSum / dCnt) * 1000.0
 				}
 			}
+			if dCnt := raw.TPOTCount - prev.raw.TPOTCount; dCnt > 0 {
+				if dSum := raw.TPOTSum - prev.raw.TPOTSum; dSum >= 0 {
+					snap.AvgTPOTMs = (dSum / dCnt) * 1000.0
+				}
+			}
 		}
 	}
 	if snap.AvgTTFTMs == 0 && raw.TTFTCount > 0 && raw.TTFTSum > 0 {
@@ -76,6 +97,23 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	}
 	if snap.AvgE2EMs == 0 && raw.E2ECount > 0 && raw.E2ESum > 0 {
 		snap.AvgE2EMs = (raw.E2ESum / raw.E2ECount) * 1000.0
+	}
+	if snap.AvgTPOTMs == 0 && raw.TPOTCount > 0 && raw.TPOTSum > 0 {
+		snap.AvgTPOTMs = (raw.TPOTSum / raw.TPOTCount) * 1000.0
+	}
+	// TPOT fallback when the engine exposes no time_per_output_token histogram:
+	// approximate per-output-token decode time as (E2E - TTFT) / observed generation tokens
+	// in this scrape window (delta-based when available, lifetime average otherwise).
+	if snap.AvgTPOTMs == 0 && !snap.TPOTApprox && snap.AvgE2EMs > 0 && raw.GenTokens > 0 {
+		genTokens := raw.GenTokens
+		if hadPrev && raw.GenTokens >= prev.raw.GenTokens && raw.GenTokens-prev.raw.GenTokens > 0 {
+			genTokens = raw.GenTokens - prev.raw.GenTokens
+		}
+		decodeMs := snap.AvgE2EMs - snap.AvgTTFTMs
+		if decodeMs > 0 {
+			snap.AvgTPOTMs = decodeMs / genTokens
+			snap.TPOTApprox = true
+		}
 	}
 	return snap
 }
