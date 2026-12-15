@@ -326,7 +326,7 @@ func collectDarwinListeningPorts() []protocol.PortBinding {
 	}()
 	wg.Wait()
 
-	return mergeAndSortPortBindings(
+	return MergeAndSortPortBindings(
 		ParseDarwinLsofPorts("tcp", string(tcpOut)),
 		ParseDarwinLsofPorts("udp", string(udpOut)),
 	)

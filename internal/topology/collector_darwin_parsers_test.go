@@ -286,6 +286,10 @@ destination: default
 	if len(tcpPorts) != 2 || tcpPorts[0].Port != 18080 || tcpPorts[1].Address != "0.0.0.0" {
 		t.Fatalf("unexpected lsof ports: %+v", tcpPorts)
 	}
+	mergedPorts := MergeAndSortPortBindings(tcpPorts, ParseDarwinLsofPorts("udp", "p999\ncmdns\nn*:5353\n"))
+	if len(mergedPorts) != 3 || mergedPorts[0].Port != 22 || mergedPorts[2].Port != 18080 {
+		t.Fatalf("unexpected merged ports: %+v", mergedPorts)
+	}
 
 	sensors := ParseDarwinBatterySensors(`"Temperature" = 3015`)
 	if len(sensors) != 1 || sensors[0].Value < 28.0 || sensors[0].Value > 29.0 {

@@ -808,7 +808,8 @@ func ParseDarwinLsofPorts(proto, lsofOut string) []protocol.PortBinding {
 	return bindings
 }
 
-func mergeAndSortPortBindings(groups ...[]protocol.PortBinding) []protocol.PortBinding {
+// MergeAndSortPortBindings merges, deduplicates, and sorts listening port slices by port then proto.
+func MergeAndSortPortBindings(groups ...[]protocol.PortBinding) []protocol.PortBinding {
 	var out []protocol.PortBinding
 	seen := make(map[string]struct{})
 	for _, grp := range groups {

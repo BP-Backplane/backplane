@@ -358,9 +358,10 @@ func ParseDarwinDfStorage(content string, fsTypes map[string]string) (totalBytes
 			usedVal = r.total
 		}
 		rank := 1
-		if r.mp == "/" {
+		switch r.mp {
+		case "/":
 			rank = 3
-		} else if r.mp == "/System/Volumes/Data" {
+		case "/System/Volumes/Data":
 			rank = 2
 		}
 
