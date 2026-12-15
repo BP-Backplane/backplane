@@ -1,0 +1,362 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import clsx from "clsx";
+import { KeyRound, Pencil, Plus, ShieldCheck, Trash2, UserPlus, X } from "lucide-react";
+import { consoleRequest, CONSOLE_ROLE_LABEL, CONSOLE_ROLE_ORDER, useConsoleUser, type ConsoleRole, type ConsoleUser } from "../ConsoleAuth";
+import { CustomSelect } from "../CustomSelect";
+
+const BTN_PRIMARY =
+  "bp-btn inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-45";
+const BTN_SECONDARY =
+  "bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100 disabled:opacity-45";
+const BTN_DANGER =
+  "bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:border-rose-500/60 hover:bg-rose-500/10 hover:text-rose-200 disabled:opacity-45";
+const INPUT_CLASS =
+  "w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-zinc-600 disabled:opacity-50";
+
+const ROLE_BADGE: Record<ConsoleRole, string> = {
+  admin: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+  operator: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+  viewer: "border-zinc-600 bg-zinc-800/70 text-zinc-300",
+};
+
+function RoleBadge({ role }: { role: ConsoleRole }) {
+  return (
+    <span className={clsx("inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs font-medium", ROLE_BADGE[role])}>
+      <ShieldCheck className="h-3 w-3" />
+      {CONSOLE_ROLE_LABEL[role]}
+    </span>
+  );
+}
+
+/** 隐藏的原生 select 承载表单值，CustomSelect 提供深色主题下拉外观。 */
+function RoleSelect({ name, defaultRole }: { name: string; defaultRole: ConsoleRole }) {
+  const [role, setRole] = useState<ConsoleRole>(defaultRole);
+  return (
+    <div className="relative">
+      <select name={name} value={role} onChange={(e) => setRole(e.target.value as ConsoleRole)} className="sr-only" tabIndex={-1} aria-hidden="true">
+        {CONSOLE_ROLE_ORDER.map((r) => (
+          <option key={r} value={r}>{CONSOLE_ROLE_LABEL[r]}</option>
+        ))}
+      </select>
+      <CustomSelect
+        ariaLabel="角色"
+        className="w-full"
+        value={role}
+        options={CONSOLE_ROLE_ORDER.map((r) => ({ value: r, label: CONSOLE_ROLE_LABEL[r] }))}
+        onChange={(v) => setRole(v as ConsoleRole)}
+      />
+    </div>
+  );
+}
+
+type UserFormState = { mode: "create" } | { mode: "edit"; user: ConsoleUser };
+
+export function UsersSection() {
+  const me = useConsoleUser();
+  const [users, setUsers] = useState<ConsoleUser[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [form, setForm] = useState<UserFormState | null>(null);
+  const [formError, setFormError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<ConsoleUser | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+  const [resetting, setResetting] = useState<ConsoleUser | null>(null);
+  const [resetError, setResetError] = useState("");
+
+  const loadUsers = useCallback(async () => {
+    try {
+      const result = await consoleRequest<{ users: ConsoleUser[] }>("users");
+      setUsers(result.users);
+      setLoadError("");
+    } catch (failure) {
+      setLoadError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUsers();
+  }, [loadUsers]);
+
+  const isSelf = (u: ConsoleUser) => me != null && u.username === me.username;
+  const adminCount = users?.filter((u) => u.role === "admin").length ?? 0;
+
+  const openCreate = () => {
+    setFormError("");
+    setForm({ mode: "create" });
+  };
+  const openEdit = (u: ConsoleUser) => {
+    setFormError("");
+    setForm({ mode: "edit", user: u });
+  };
+
+  const saveUser = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!form) return;
+    const data = new FormData(event.currentTarget);
+    const username = form.mode === "edit" ? form.user.username : String(data.get("username")).trim();
+    const role = String(data.get("role")) as ConsoleRole;
+    const password = String(data.get("password") ?? "");
+    setFormError("");
+    setBusy(true);
+    try {
+      await consoleRequest(form.mode === "edit" ? `users/${encodeURIComponent(username)}` : "users", form.mode === "edit" ? "PUT" : "POST", {
+        username,
+        role,
+        password,
+      });
+      setForm(null);
+      await loadUsers();
+    } catch (failure) {
+      setFormError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeUser = async (target: ConsoleUser) => {
+    setBusy(true);
+    setDeleteError("");
+    try {
+      await consoleRequest(`users/${encodeURIComponent(target.username)}`, "DELETE");
+      setConfirmDelete(null);
+      if (form?.mode === "edit" && form.user.username === target.username) setForm(null);
+      await loadUsers();
+    } catch (failure) {
+      setDeleteError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetPassword = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!resetting) return;
+    const data = new FormData(event.currentTarget);
+    setResetError("");
+    setBusy(true);
+    try {
+      await consoleRequest(`users/${encodeURIComponent(resetting.username)}`, "PUT", {
+        username: resetting.username,
+        role: resetting.role,
+        password: String(data.get("password") ?? ""),
+      });
+      setResetting(null);
+    } catch (failure) {
+      setResetError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-100">控制台账号</h3>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              管理可登录控制台的用户与角色；至少保留一名管理员。密码长度须为 12 ~ 256 字节。
+            </p>
+          </div>
+          <button type="button" onClick={openCreate} className={BTN_PRIMARY}>
+            <UserPlus className="h-3.5 w-3.5" />
+            新增账号
+          </button>
+        </div>
+
+        {loadError ? (
+          <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            加载账号列表失败：{loadError}
+            <button type="button" onClick={() => void loadUsers()} className="ml-2 underline hover:text-rose-200">
+              重试
+            </button>
+          </div>
+        ) : users === null ? (
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-4 text-center text-xs text-zinc-500">正在加载账号列表...</div>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-zinc-800">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
+                <tr>
+                  <th className="py-2 pl-3 pr-3">用户名</th>
+                  <th className="py-2 pr-3">角色</th>
+                  <th className="py-2 pr-3 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/60">
+                {users.length === 0 && (
+                  <tr>
+                    <td colSpan={3} className="py-4 text-center text-zinc-500">暂无账号</td>
+                  </tr>
+                )}
+                {users.map((u) => (
+                  <tr key={u.username} className="hover:bg-white/[0.02]">
+                    <td className="py-2 pl-3 pr-3">
+                      <span className="font-mono font-medium text-zinc-200">{u.username}</span>
+                      {isSelf(u) && (
+                        <span className="ml-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-xs text-emerald-300">
+                          当前登录
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <RoleBadge role={u.role} />
+                    </td>
+                    <td className="py-2 pr-3">
+                      <div className="flex justify-end gap-1.5">
+                        <button type="button" onClick={() => openEdit(u)} className={BTN_SECONDARY}>
+                          <Pencil className="h-3 w-3" />
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetError("");
+                            setResetting(u);
+                          }}
+                          className={BTN_SECONDARY}
+                        >
+                          <KeyRound className="h-3 w-3" />
+                          重置密码
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSelf(u) || (u.role === "admin" && adminCount <= 1)}
+                          title={
+                            isSelf(u)
+                              ? "不能删除当前登录账号"
+                              : u.role === "admin" && adminCount <= 1
+                                ? "至少保留一名管理员"
+                                : undefined
+                          }
+                          onClick={() => {
+                            setDeleteError("");
+                            setConfirmDelete(u);
+                          }}
+                          className={BTN_DANGER}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {form && (
+        <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-100">
+              {form.mode === "create" ? <Plus className="h-4 w-4 text-sky-400" /> : <Pencil className="h-4 w-4 text-sky-400" />}
+              {form.mode === "create" ? "新增账号" : `编辑账号 · ${form.user.username}`}
+            </h4>
+            <button type="button" onClick={() => setForm(null)} aria-label="关闭表单" className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <form key={form.mode === "edit" ? form.user.username : "create"} onSubmit={(e) => void saveUser(e)} className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">用户名</label>
+              {form.mode === "edit" ? (
+                <input value={form.user.username} readOnly className={clsx(INPUT_CLASS, "cursor-not-allowed text-zinc-400")} />
+              ) : (
+                <input name="username" autoComplete="off" placeholder="登录用户名" className={INPUT_CLASS} required />
+              )}
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">角色</label>
+              <RoleSelect name="role" defaultRole={form.mode === "edit" ? form.user.role : "viewer"} />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">密码</label>
+              <input
+                name="password"
+                type="password"
+                autoComplete="new-password"
+                minLength={12}
+                placeholder={form.mode === "edit" ? "留空表示不修改密码" : "初始密码（至少 12 字节）"}
+                className={INPUT_CLASS}
+                required={form.mode === "create"}
+              />
+            </div>
+            {formError && (
+              <p role="alert" className="text-xs text-rose-400 sm:col-span-3">{formError}</p>
+            )}
+            <div className="flex justify-end gap-2 sm:col-span-3">
+              <button type="button" onClick={() => setForm(null)} className={BTN_SECONDARY}>取消</button>
+              <button type="submit" disabled={busy} className={BTN_PRIMARY}>
+                {busy ? "保存中…" : form.mode === "create" ? "创建账号" : "保存修改"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+              <Trash2 className="h-4 w-4 text-rose-400" />
+              <span>删除账号 {confirmDelete.username}</span>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+              该账号将立即失效并被移除{isSelf(confirmDelete) ? "（你当前正以该账号登录）" : ""}。此操作不可撤销，是否确认删除？
+            </p>
+            {deleteError && <p role="alert" className="mt-2 text-xs text-rose-400">{deleteError}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={() => setConfirmDelete(null)} className={BTN_SECONDARY}>取消</button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void removeUser(confirmDelete)}
+                className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-45"
+              >
+                {busy ? "删除中…" : "确认删除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {resetting && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+              <KeyRound className="h-4 w-4 text-sky-400" />
+              <span>重置 {resetting.username} 的密码</span>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">设置新密码后该账号现有会话将被强制下线。密码长度须为 12 ~ 256 字节。</p>
+            <form
+              onSubmit={(e) => void resetPassword(e)}
+              className="mt-3 space-y-2"
+            >
+              <input
+                name="password"
+                type="password"
+                autoComplete="new-password"
+                autoFocus
+                minLength={12}
+                maxLength={256}
+                placeholder="新密码（至少 12 字节）"
+                className={INPUT_CLASS}
+                required
+              />
+              {resetError && <p role="alert" className="text-xs text-rose-400">{resetError}</p>}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setResetting(null)} className={BTN_SECONDARY}>取消</button>
+                <button type="submit" disabled={busy} className={BTN_PRIMARY}>
+                  {busy ? "提交中…" : "重置密码"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
