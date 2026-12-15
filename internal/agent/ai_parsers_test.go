@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestParseMetaXShowProcess(t *testing.T) {
 	sample := `mx-smi  version: 3.100.1
@@ -80,6 +83,106 @@ vllm:spec_decode_num_draft_tokens_total{model_name="qwen4"} 100
 	}
 	if m.GenTokens != 4500 || m.PromptTokens != 12000 || m.SpecAccepted != 75 || m.SpecDrafted != 100 {
 		t.Fatalf("unexpected token counters: %+v", m)
+	}
+}
+
+func TestParseAIPrometheusMetricsDeepInference(t *testing.T) {
+	vllmSample := `# HELP vllm:time_per_output_token_seconds Time per output token seconds
+vllm:time_per_output_token_seconds_sum{model_name="qwen4"} 2.4
+vllm:time_per_output_token_seconds_count{model_name="qwen4"} 200
+vllm:prefix_cache_queries_total{model_name="qwen4"} 1000
+vllm:prefix_cache_hits_total{model_name="qwen4"} 640
+vllm:queue_time_seconds_sum{model_name="qwen4"} 1.25
+vllm:queue_time_seconds_count{model_name="qwen4"} 50
+vllm:num_preemptions_total{model_name="qwen4"} 7
+vllm:v1:kv_cache_external_offload_tokens_total{model_name="qwen4"} 40960
+vllm:generation_tokens_total{model_name="qwen4"} 8000
+`
+	m := ParseAIPrometheusMetrics(vllmSample)
+	if m.TPOTSum != 2.4 || m.TPOTCount != 200 {
+		t.Fatalf("unexpected TPOT: %+v", m)
+	}
+	if m.PrefixCacheQueries != 1000 || m.PrefixCacheHits != 640 {
+		t.Fatalf("unexpected prefix cache: %+v", m)
+	}
+	if m.QueueTimeSum != 1.25 || m.QueueTimeCount != 50 {
+		t.Fatalf("unexpected queue time: %+v", m)
+	}
+	if m.Preemptions != 7 {
+		t.Fatalf("expected 7 preemptions, got %v", m.Preemptions)
+	}
+	if m.KVOffloadTokens != 40960 {
+		t.Fatalf("expected 40960 offload tokens, got %v", m.KVOffloadTokens)
+	}
+
+	sglangSample := `sglang:time_per_output_token_seconds_sum 0.5
+sglang:time_per_output_token_seconds_count 25
+sglang:prefix_cache_queries_total 100
+sglang:prefix_cache_hits_total 30
+sglang:num_preemptions 2
+sglang:generation_tokens_total 300
+`
+	s := ParseAIPrometheusMetrics(sglangSample)
+	if s.TPOTSum != 0.5 || s.TPOTCount != 25 || s.PrefixCacheQueries != 100 || s.PrefixCacheHits != 30 || s.Preemptions != 2 || s.GenTokens != 300 {
+		t.Fatalf("unexpected sglang parse: %+v", s)
+	}
+
+	// Generic offload counter naming (connector-specific) is also picked up.
+	generic := ParseAIPrometheusMetrics("lmcache_offload_tokens_total 123\nvllm:other_counter_total 5\n")
+	if generic.KVOffloadTokens != 123 {
+		t.Fatalf("expected generic offload counter 123, got %v", generic.KVOffloadTokens)
+	}
+}
+
+func TestComputeAIMetricsFromPromDeepFields(t *testing.T) {
+	aiPromMu.Lock()
+	aiPromState = make(map[string]promSampleState)
+	aiPromMu.Unlock()
+
+	raw := ParseAIPrometheusMetrics(`vllm:time_to_first_token_seconds_sum 1.0
+vllm:time_to_first_token_seconds_count 10
+vllm:e2e_request_latency_seconds_sum 5.0
+vllm:e2e_request_latency_seconds_count 10
+vllm:generation_tokens_total 1000
+vllm:prefix_cache_queries_total 100
+vllm:prefix_cache_hits_total 25
+vllm:queue_time_seconds_sum 0.5
+vllm:queue_time_seconds_count 10
+vllm:num_preemptions_total 3
+vllm:kv_cache_offload_tokens_total 999
+`)
+	snap := computeAIMetricsFromProm("svc-deep", raw, time.Now())
+	if snap == nil {
+		t.Fatal("expected snapshot")
+	}
+	if snap.AvgTTFTMs != 100 {
+		t.Fatalf("expected avg TTFT 100ms, got %v", snap.AvgTTFTMs)
+	}
+	// No TPOT histogram → approximated from (E2E - TTFT) / generation tokens = (500-100)/1000 = 0.4ms.
+	if snap.AvgTPOTMs <= 0 || !snap.TPOTApprox {
+		t.Fatalf("expected approximated TPOT, got %+v", snap)
+	}
+	if snap.PrefixCacheHitRatePct != 25 {
+		t.Fatalf("expected 25%% prefix cache hit, got %v", snap.PrefixCacheHitRatePct)
+	}
+	if snap.AvgQueueTimeMs != 50 {
+		t.Fatalf("expected avg queue 50ms, got %v", snap.AvgQueueTimeMs)
+	}
+	if snap.PreemptionTotal != 3 || snap.KVOffloadTokensTotal != 999 {
+		t.Fatalf("unexpected preemption/offload: %+v", snap)
+	}
+
+	// With a native TPOT histogram the engine value wins and TPOTApprox stays false.
+	aiPromMu.Lock()
+	aiPromState = make(map[string]promSampleState)
+	aiPromMu.Unlock()
+	raw2 := ParseAIPrometheusMetrics(`vllm:time_per_output_token_seconds_sum 0.8
+vllm:time_per_output_token_seconds_count 40
+vllm:generation_tokens_total 40
+`)
+	snap2 := computeAIMetricsFromProm("svc-deep2", raw2, time.Now())
+	if snap2 == nil || snap2.AvgTPOTMs != 20 || snap2.TPOTApprox {
+		t.Fatalf("expected native TPOT 20ms without approx flag, got %+v", snap2)
 	}
 }
 

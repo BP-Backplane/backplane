@@ -38,6 +38,42 @@ type AIMetricsSnapshot struct {
 	QueuePending          int     `json:"queue_pending,omitempty"`
 	QueueRunning          int     `json:"queue_running,omitempty"`
 	HasPrometheusMetrics  bool    `json:"has_prometheus_metrics,omitempty"`
+	// AvgTPOTMs is time-per-output-token in milliseconds. Sourced from the engine's
+	// time_per_output_token_seconds sum/count when available (vLLM/SGLang), otherwise
+	// approximated as (E2E latency - TTFT) / generation tokens; TPOTApprox marks the latter.
+	AvgTPOTMs  float64 `json:"avg_tpot_ms,omitempty"`
+	TPOTApprox bool    `json:"tpot_approx,omitempty"`
+	// PrefixCacheHitRatePct is prefix-cache hit ratio (hits/queries*100), from
+	// vllm:prefix_cache_queries_total/hits_total or sglang:prefix_cache_* counters.
+	PrefixCacheHitRatePct float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
+	// AvgQueueTimeMs is mean queue/scheduling wait time from queue_time_seconds sum/count.
+	AvgQueueTimeMs float64 `json:"avg_queue_time_ms,omitempty"`
+	// KVOffloadTokensTotal is cumulative tokens offloaded to external KV storage
+	// (e.g. Mooncake/LMCache connector counters matching kv_cache_offload* or *_offload_tokens_total).
+	KVOffloadTokensTotal float64 `json:"kv_offload_tokens_total,omitempty"`
+	// PreemptionTotal is cumulative preemption count (vllm:num_preemptions_total / sglang:num_preemptions).
+	PreemptionTotal float64 `json:"preemption_total,omitempty"`
+}
+
+// AIIPStat is one client-IP request counter observed by Master's AI reverse proxy
+// (GET /api/v1/ai/proxy/{service_id}/{path...}); users point a client's base_url at the
+// proxy to get per-IP request attribution that the inference engines themselves don't expose.
+type AIIPStat struct {
+	IP           string `json:"ip"`
+	Requests     uint64 `json:"requests"`
+	LastSeenUnix int64  `json:"last_seen_unix"`
+}
+
+// AIIPStatsResponse is served by GET /api/v1/ai/ip-stats.
+type AIIPStatsResponse struct {
+	ServiceID string     `json:"service_id,omitempty"`
+	NodeID    string     `json:"node_id,omitempty"`
+	ProxyBase string     `json:"proxy_base,omitempty"`
+	Generated int64      `json:"generated_unix"`
+	TotalIPs  int        `json:"total_ips"`
+	TotalReqs uint64     `json:"total_requests"`
+	Truncated bool       `json:"truncated,omitempty"`
+	Stats     []AIIPStat `json:"stats"`
 }
 
 // AIServiceCapabilities tells the UI which remote actions are supported for a given AI service.
@@ -55,10 +91,10 @@ type AIServiceRecord struct {
 	NodeID        string                `json:"node_id,omitempty"`
 	Hostname      string                `json:"hostname,omitempty"`
 	Name          string                `json:"name"`
-	Engine        string                `json:"engine"`                  // "vllm", "sglang", "ollama", "llama.cpp", "xinference", "comfyui", "triton", "router", "training", "custom"
-	Role          string                `json:"role"`                    // "inference", "prefill", "decode", "router", "training"
-	Source        string                `json:"source"`                  // "docker", "systemd", "process", "manual"
-	Status        string                `json:"status"`                  // "healthy", "running", "degraded", "stopped", "error"
+	Engine        string                `json:"engine"` // "vllm", "sglang", "ollama", "llama.cpp", "xinference", "comfyui", "triton", "router", "training", "custom"
+	Role          string                `json:"role"`   // "inference", "prefill", "decode", "router", "training"
+	Source        string                `json:"source"` // "docker", "systemd", "process", "manual"
+	Status        string                `json:"status"` // "healthy", "running", "degraded", "stopped", "error"
 	PID           int                   `json:"pid,omitempty"`
 	ContainerName string                `json:"container_name,omitempty"`
 	ContainerID   string                `json:"container_id,omitempty"`
@@ -134,4 +170,12 @@ type AITrendPoint struct {
 	KVCacheAvgPct    float64 `json:"kv_cache_avg_pct"`
 	ActiveServices   int     `json:"active_services"`
 	TrainingJobs     int     `json:"training_jobs"`
+	// AvgTTFTMs/AvgTPOTMs/AvgQueueTimeMs are means over services reporting the metric (0 when none);
+	// PrefixCacheHitRatePct is the mean hit rate; KVOffloadTokensTotal/PreemptionTotal are summed counters.
+	AvgTTFTMs             float64 `json:"avg_ttft_ms,omitempty"`
+	AvgTPOTMs             float64 `json:"avg_tpot_ms,omitempty"`
+	PrefixCacheHitRatePct float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
+	AvgQueueTimeMs        float64 `json:"avg_queue_time_ms,omitempty"`
+	KVOffloadTokensTotal  float64 `json:"kv_offload_tokens_total,omitempty"`
+	PreemptionTotal       float64 `json:"preemption_total,omitempty"`
 }

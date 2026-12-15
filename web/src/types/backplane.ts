@@ -725,6 +725,29 @@ export interface AIMetricsSnapshot {
   queue_pending?: number;
   queue_running?: number;
   has_prometheus_metrics?: boolean;
+  avg_tpot_ms?: number;
+  tpot_approx?: boolean;
+  prefix_cache_hit_rate_pct?: number;
+  avg_queue_time_ms?: number;
+  kv_offload_tokens_total?: number;
+  preemption_total?: number;
+}
+
+export interface AIIPStat {
+  ip: string;
+  requests: number;
+  last_seen_unix: number;
+}
+
+export interface AIIPStatsResponse {
+  service_id?: string;
+  node_id?: string;
+  proxy_base?: string;
+  generated_unix: number;
+  total_ips: number;
+  total_requests: number;
+  truncated?: boolean;
+  stats: AIIPStat[];
 }
 
 export interface AIServiceCapabilities {
@@ -808,6 +831,12 @@ export interface AITrendPoint {
   kv_cache_avg_pct: number;
   active_services: number;
   training_jobs: number;
+  avg_ttft_ms?: number;
+  avg_tpot_ms?: number;
+  prefix_cache_hit_rate_pct?: number;
+  avg_queue_time_ms?: number;
+  kv_offload_tokens_total?: number;
+  preemption_total?: number;
 }
 
 export interface AIOverviewSummary {
