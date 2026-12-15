@@ -140,7 +140,7 @@ func (b *brewPkgBackend) SaveFile(ctx context.Context, path, content string, run
 }
 
 func (b *brewPkgBackend) DeleteFile(_ context.Context, _ string) (map[string]any, error) {
-	return nil, fmt.Errorf("Homebrew 不支持删除 brew.env 配置文件")
+	return nil, fmt.Errorf("当前 Homebrew 模式不支持删除 brew.env 配置文件")
 }
 
 func builtinBrewMirrorPresets() []PkgMirrorPreset {

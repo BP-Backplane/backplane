@@ -135,9 +135,7 @@ func ParseDarwinNetstatIBErrors(raw string) (rxErrs, txErrs uint64, ok bool) {
 // running/blocked task counts, uninterruptible sleep ('U' -> 'D') items, and Top 10 CPU items.
 func ParseDarwinPSProcesses(raw string) (running, blocked int, dState, topCPU []protocol.ProcessPerfItem) {
 	dState = []protocol.ProcessPerfItem{}
-	topCPU = []protocol.ProcessPerfItem{}
-
-	var all []protocol.ProcessPerfItem
+	all := []protocol.ProcessPerfItem{}
 	for _, rawLine := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
 		fields := strings.Fields(strings.TrimSpace(rawLine))
 		if len(fields) < 6 {
