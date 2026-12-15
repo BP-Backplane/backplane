@@ -33,6 +33,7 @@ import type {
   GPUDynamicMetric,
   ManualAIEndpoint,
   NodeRecord,
+  AIIPStatsResponse,
 } from "../types/backplane";
 import { CustomSelect } from "./CustomSelect";
 import { TimeSeriesChart, type TimeSeriesPoint, type TimeSeriesPreset } from "./TimeSeriesChart";
@@ -113,6 +114,14 @@ function formatUptime(sec?: number): string {
   return `${Math.max(1, m)}m`;
 }
 
+function formatCompactCount(n?: number): string {
+  if (!n || n <= 0) return "0";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
 function formatGPUChips(vendor?: string, indices?: number[]): string {
   if (!indices || indices.length === 0) return "";
   const prefix = vendor === "huawei" ? "NPU" : "GPU";
@@ -181,6 +190,8 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [controlRunning, setControlRunning] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedCmdIds, setExpandedCmdIds] = useState<Record<string, boolean>>({});
+  const [ipStats, setIpStats] = useState<AIIPStatsResponse | null>(null);
+  const [ipStatsLoading, setIpStatsLoading] = useState(false);
 
   const fetchData = useCallback(
     async (forceRefresh = false) => {
@@ -225,6 +236,30 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
     }, 15000);
     return () => window.clearInterval(timer);
   }, [fetchData]);
+
+  // 客户端 IP 请求量（来自 Master AI 反向代理计数，无数据时静默降级）。
+  const fetchIPStats = useCallback(async () => {
+    setIpStatsLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (nodeId) params.set("node_id", nodeId);
+      const res = await fetch(`/api/v1/ai/ip-stats?${params.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setIpStats((await res.json()) as AIIPStatsResponse);
+    } catch {
+      setIpStats(null);
+    } finally {
+      setIpStatsLoading(false);
+    }
+  }, [nodeId]);
+
+  useEffect(() => {
+    void fetchIPStats();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchIPStats();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [fetchIPStats]);
 
   const summary: AIOverviewSummary | null = nodeId ? (nodeDetail?.summary ?? null) : (overview?.summary ?? null);
   const services: AIServiceRecord[] = useMemo(
@@ -1037,6 +1072,57 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                             ) : null}
                           </div>
                         ) : null}
+
+                        {/* 推理统计：TPOT / 队列 / 前缀缓存命中 / KV 卸载 / 抢占 / prefill & decoding */}
+                        <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2">
+                          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-zinc-400">
+                            <Gauge className="h-3 w-3 text-violet-400" />
+                            <span>推理统计</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs tabular-nums sm:grid-cols-3">
+                            {svc.metrics.avg_tpot_ms ? (
+                              <span title={svc.metrics.tpot_approx ? "近似值：(E2E−TTFT)/生成 token" : "来自引擎 time_per_output_token 指标"}>
+                                <span className="text-zinc-500">TPOT </span>
+                                <span className="text-zinc-200">{svc.metrics.avg_tpot_ms.toFixed(1)}ms</span>
+                                {svc.metrics.tpot_approx ? <span className="text-amber-400/80">≈</span> : null}
+                              </span>
+                            ) : null}
+                            {svc.metrics.avg_queue_time_ms ? (
+                              <span title="平均排队等待时间（IPT）">
+                                <span className="text-zinc-500">排队 </span>
+                                <span className="text-zinc-200">{svc.metrics.avg_queue_time_ms.toFixed(1)}ms</span>
+                              </span>
+                            ) : null}
+                            {svc.metrics.prefix_cache_hit_rate_pct ? (
+                              <span title="前缀缓存命中率（IPL = hits/queries）">
+                                <span className="text-zinc-500">前缀缓存 </span>
+                                <span className="text-emerald-300">{svc.metrics.prefix_cache_hit_rate_pct.toFixed(1)}%</span>
+                              </span>
+                            ) : null}
+                            <span title="prefill 阶段吞吐（prompt tokens/s）">
+                              <span className="text-zinc-500">Prefill </span>
+                              <span className="text-sky-300">{svc.metrics.prompt_toks_per_sec.toFixed(1)}/s</span>
+                            </span>
+                            <span title="decoding 阶段吞吐（generation tokens/s）">
+                              <span className="text-zinc-500">Decoding </span>
+                              <span className="text-emerald-300">{svc.metrics.gen_toks_per_sec.toFixed(1)}/s</span>
+                            </span>
+                            {svc.metrics.kv_offload_tokens_total ? (
+                              <span title="KV cache 外部卸载累计 token 数">
+                                <span className="text-zinc-500">KV 卸载 </span>
+                                <span className="text-zinc-200">{formatCompactCount(svc.metrics.kv_offload_tokens_total)}</span>
+                              </span>
+                            ) : null}
+                            {svc.metrics.preemption_total ? (
+                              <span title="累计抢占次数（调度器驱逐重算）">
+                                <span className="text-zinc-500">抢占 </span>
+                                <span className={svc.metrics.preemption_total > 0 ? "text-rose-300" : "text-zinc-200"}>
+                                  {formatCompactCount(svc.metrics.preemption_total)}
+                                </span>
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
                       </div>
                     ) : svc.engine === "comfyui" && svc.metrics ? (
                       <div className="mt-1.5 text-xs tabular-nums text-zinc-300">
@@ -1058,6 +1144,51 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* 客户端 IP 请求量（Master AI 反向代理计数） */}
+      {ipStats && ipStats.stats.length > 0 && (
+        <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
+              <Activity className="h-3.5 w-3.5 text-sky-400" />
+              客户端 IP 请求量 ({ipStats.total_ips} 个 IP · 共 {formatCompactCount(ipStats.total_requests)} 次)
+            </span>
+            {ipStats.proxy_base ? (
+              <span className="text-xs text-zinc-500">
+                代理入口：<code className="font-mono text-zinc-400">{ipStats.proxy_base}</code>
+              </span>
+            ) : null}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-zinc-800 text-zinc-500">
+                  <th className="pb-1.5 pr-3 font-medium">客户端 IP</th>
+                  <th className="pb-1.5 pr-3 text-right font-medium">请求数</th>
+                  <th className="pb-1.5 text-right font-medium">最近请求</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ipStats.stats.slice(0, 20).map((row) => (
+                  <tr key={row.ip} className="border-b border-zinc-800/50 last:border-0">
+                    <td className="py-1.5 pr-3 font-mono text-zinc-200">{row.ip}</td>
+                    <td className="py-1.5 pr-3 text-right text-zinc-200">{formatCompactCount(row.requests)}</td>
+                    <td className="py-1.5 text-right text-zinc-400">
+                      {row.last_seen_unix
+                        ? new Date(row.last_seen_unix * 1000).toLocaleString([], { hour12: false })
+                        : "-"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {ipStats.stats.length > 20 ? (
+            <p className="mt-2 text-xs text-zinc-500">仅展示请求量 Top 20（共 {ipStats.stats.length} 个 IP）</p>
+          ) : null}
+          {ipStatsLoading ? <p className="mt-1 text-xs text-zinc-600">刷新中...</p> : null}
         </div>
       )}
 
