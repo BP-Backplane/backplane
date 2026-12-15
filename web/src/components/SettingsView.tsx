@@ -16,6 +16,7 @@ import {
   Save,
   Server,
   ShieldCheck,
+  Users,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -31,9 +32,11 @@ import type {
   UpdateCheckResult,
 } from "../types/backplane";
 import { formatBytes, formatUptime } from "../utils/thermal";
+import { useConsoleRole } from "./ConsoleAuth";
 import { NodeManagementSection } from "./settings/NodeManagementSection";
+import { UsersSection } from "./settings/UsersSection";
 
-type SettingsSection = "intervals" | "nodes" | "updates" | "database" | "system";
+type SettingsSection = "intervals" | "nodes" | "updates" | "database" | "users" | "system";
 
 const DEFAULT_INTERVALS: ProbeIntervalsConfig = {
   heartbeat_interval_sec: 5,
@@ -69,6 +72,8 @@ interface SettingsViewProps {
 }
 
 export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: SettingsViewProps) {
+  const role = useConsoleRole();
+  const isAdmin = role === "admin";
   const [section, setSection] = useState<SettingsSection>("intervals");
   const [loading, setLoading] = useState(true);
   const [settingsView, setSettingsView] = useState<SystemSettingsView | null>(null);
@@ -419,6 +424,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
     { id: "nodes", label: "节点管理", icon: HardDrive },
     { id: "updates", label: "检查更新与升级", icon: ArrowUpCircle },
     { id: "database", label: "数据库连接", icon: Database },
+    ...(isAdmin ? [{ id: "users" as const, label: "用户与权限", icon: Users }] : []),
     { id: "system", label: "Master 状态与重启", icon: Server },
   ];
 
@@ -1183,7 +1189,10 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
         </div>
       )}
 
-      {/* SECTION 4: MASTER INFO & RESTART */}
+      {/* SECTION 4: CONSOLE USERS & ROLES (admin only) */}
+      {section === "users" && isAdmin && <UsersSection />}
+
+      {/* SECTION 5: MASTER INFO & RESTART */}
       {section === "system" && (
         <div className="space-y-4">
           <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-4">
