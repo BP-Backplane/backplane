@@ -127,7 +127,7 @@ func (s *aiIPStatsStore) record(serviceID, ip string, now time.Time) {
 
 func (s *aiIPStatsStore) evictSmallestLocked(m map[string]*aiIPStatEntry) {
 	var victimIP string
-	var victim uint64 = ^uint64(0)
+	victim := ^uint64(0)
 	for ip, e := range m {
 		if e.Requests < victim {
 			victimIP = ip
