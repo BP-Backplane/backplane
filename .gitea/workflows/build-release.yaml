@@ -31,10 +31,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: https://git.itouc.cn/actions/checkout@v4
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: https://git.itouc.cn/actions/setup-node@v4
+        uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
@@ -54,10 +54,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: https://git.itouc.cn/actions/checkout@v4
+        uses: actions/checkout@v4
 
       - name: Setup Go
-        uses: https://git.itouc.cn/actions/setup-go@v5
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
@@ -77,10 +77,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: https://git.itouc.cn/actions/checkout@v4
+        uses: actions/checkout@v4
 
       - name: Setup Go
-        uses: https://git.itouc.cn/actions/setup-go@v5
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
@@ -113,10 +113,10 @@ jobs:
     if: github.event_name != 'pull_request'
     steps:
       - name: Checkout repository
-        uses: https://git.itouc.cn/actions/checkout@v4
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: https://git.itouc.cn/actions/setup-node@v4
+        uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
@@ -124,7 +124,7 @@ jobs:
           mirror: ${{ env.NODE_MIRROR }}
 
       - name: Setup Go
-        uses: https://git.itouc.cn/actions/setup-go@v5
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
