@@ -105,6 +105,11 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
   const [logAutoScroll, setLogAutoScroll] = useState(true);
   const snapInFlightRef = useRef(false);
   const logsInFlightRef = useRef(false);
+  // 服务日志 latest-wins 防护：单调递增序号标识最新一次请求；controller 中止上一次在途请求
+  const logsReqSeqRef = useRef(0);
+  const logsAbortRef = useRef<AbortController | null>(null);
+  // 当前生效的 (node.id, selectedUnit) 作用域快照：控制操作后的延迟刷新回调触发时用它校验最新值，防止串号
+  const activeScopeRef = useRef({ nodeId: node.id, unit: selectedUnit });
 
   // Resources sub-tab state
   const [procSort, setProcSort] = useState<SortState<ProcessSortKey>>({ key: "cpu", dir: "desc" });
@@ -221,11 +226,21 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
   }, [node.last_heartbeat, node.host.mem_total_bytes]);
 
   const fetchServiceLogs = useCallback(
-    async (unit: string, quiet = false, signal?: AbortSignal) => {
+    async (unit: string, quiet = false, externalSignal?: AbortSignal) => {
       if (quiet && logsInFlightRef.current) {
         return;
       }
       if (node.status !== "online") return;
+      if (externalSignal?.aborted) return;
+      // latest-wins：新请求取更大序号并中止上一次在途请求；迟到响应回来先比对序号，
+      // 避免慢速旧服务的响应覆盖新服务的日志。
+      const seq = ++logsReqSeqRef.current;
+      logsAbortRef.current?.abort();
+      const controller = new AbortController();
+      logsAbortRef.current = controller;
+      if (externalSignal) {
+        externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+      }
       logsInFlightRef.current = true;
       if (!quiet) setLogsLoading(true);
       setLogsError(null);
@@ -237,9 +252,10 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
             action: "service_logs",
             params: { unit, lines: logLines },
           }),
-          signal,
+          signal: controller.signal,
         });
         const data = await resp.json();
+        if (seq !== logsReqSeqRef.current) return;
         if (!resp.ok || !data.ok) {
           setLogsError(data.error || `读取 ${unit} 日志失败 (HTTP ${resp.status})`);
           return;
@@ -247,10 +263,13 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
         const list = Array.isArray(data.data?.entries) ? (data.data.entries as ServiceLogEntry[]) : [];
         setLogEntries(list);
       } catch (err) {
+        if (seq !== logsReqSeqRef.current) return;
         if (!isAbortError(err)) setLogsError(`读取日志异常: ${String(err)}`);
       } finally {
-        logsInFlightRef.current = false;
-        if (!quiet) setLogsLoading(false);
+        if (seq === logsReqSeqRef.current) {
+          logsInFlightRef.current = false;
+          if (!quiet) setLogsLoading(false);
+        }
       }
     },
     [logLines, node.id, node.status]
@@ -265,6 +284,26 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     setSnapLiveRefresh(false);
     void fetchSnapshot(false);
   }, [fetchSnapshot]);
+
+  // 同步生效作用域快照，供控制操作后的延迟刷新回调在触发时校验
+  useEffect(() => {
+    activeScopeRef.current = { nodeId: node.id, unit: selectedUnit };
+  }, [node.id, selectedUnit]);
+
+  // 切换节点/服务/行数或卸载时中止在途日志请求，并作废旧序号，防止迟到响应写入状态
+  useEffect(() => {
+    return () => {
+      logsAbortRef.current?.abort();
+      logsAbortRef.current = null;
+      logsReqSeqRef.current += 1;
+    };
+  }, [node.id, selectedUnit, logLines]);
+
+  // 切换服务时清空上一服务的日志与错误，避免加载期间旧日志残留在新服务表头下
+  useEffect(() => {
+    setLogEntries([]);
+    setLogsError(null);
+  }, [selectedUnit]);
 
   useEffect(() => {
     if (!selectedUnit) return;
@@ -306,6 +345,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
       }
       toast.success(data.output || `${unit} ${operation} 成功`);
       const updated = data.data?.service as ServiceUnit | undefined;
+      const nodeIdAtSchedule = node.id;
       if (updated && snapshot) {
         setSnapshot((prev) =>
           prev
@@ -317,11 +357,16 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
         );
       } else {
         window.setTimeout(() => {
+          // 触发时校验节点未切换，防止旧节点的延迟刷新串到新节点
+          if (activeScopeRef.current.nodeId !== nodeIdAtSchedule) return;
           void fetchSnapshot(true);
         }, operation === "restart" && (unit === "bp-agent.service" || unit === "backplaned.service") ? 3500 : 300);
       }
       if (selectedUnit === unit) {
         window.setTimeout(() => {
+          // 触发时按当前 (node.id, selectedUnit) 校验：期间已切换节点或服务则跳过，防止旧单元刷新串号
+          const scope = activeScopeRef.current;
+          if (scope.nodeId !== nodeIdAtSchedule || scope.unit !== unit) return;
           void fetchServiceLogs(unit, true);
         }, 400);
       }
