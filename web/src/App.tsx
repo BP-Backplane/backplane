@@ -1,5 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Loader2, Menu, Settings } from "lucide-react";
+import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, Menu, Settings } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import { BackplaneMark } from "./components/BackplaneLogo";
 import { ClusterOverview } from "./components/ClusterOverview";
@@ -7,12 +7,17 @@ import { ConsoleAccountMenu, ConsoleGate, useConsoleRole } from "./components/Co
 import { EnrollAgentModal, EnrollHostButton } from "./components/EnrollAgentPanel";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar, VIEW_TITLES, type RouteView } from "./components/Sidebar";
+import { WsStreamBadge } from "./components/WsStreamBadge";
 import type { AlertEvent, MasterEvent, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "./types/backplane";
+import { applyHeartbeats, createHeartbeatBatcher, type HeartbeatBatcher } from "./utils/heartbeatBatch";
+import { emitWsEventTime } from "./utils/wsEventTime";
 
 // 路由级视图按需加载，拆分主包；仅在进入对应视图时才拉取代码
 const LazyNodeWorkspace = lazy(() =>
   import("./components/NodeWorkspace").then((m) => ({ default: m.NodeWorkspace }))
 );
+// memo 包裹：配合 App 侧稳定 props，避免高频心跳更新触发 NodeWorkspace 重渲染
+const NodeWorkspaceView = memo(LazyNodeWorkspace);
 const LazyBmcManagerView = lazy(() =>
   import("./components/BmcManagerView").then((m) => ({ default: m.BmcManagerView }))
 );
@@ -56,7 +61,6 @@ function ConsoleApp() {
   );
   const [selectedTopo, setSelectedTopo] = useState<NodeTopologyResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
-  const [lastEventTime, setLastEventTime] = useState<string | null>(null);
   const [firingAlertCount, setFiringAlertCount] = useState(() => 0);
   // 递增信号：WS 告警事件与节点 meta 变更时递增，驱动 AlertsCenterView 重拉
   const [alertRefreshSignal, setAlertRefreshSignal] = useState(() => 0);
@@ -299,6 +303,13 @@ function ConsoleApp() {
     let nodesDebounceTimer: number | undefined;
     let closed = false;
 
+    // 心跳批量合并：多节点高频心跳合并为至多每秒一次的 setNodes
+    const heartbeatBatcher: HeartbeatBatcher = createHeartbeatBatcher({
+      onFlush: (updates) => {
+        setNodes((prev) => applyHeartbeats(prev, updates, { nowMs: Date.now() }));
+      },
+    });
+
     const scheduleFetchNodes = () => {
       window.clearTimeout(nodesDebounceTimer);
       nodesDebounceTimer = window.setTimeout(() => {
@@ -329,30 +340,15 @@ function ConsoleApp() {
       ws.onmessage = (ev) => {
         try {
           const evt: MasterEvent = JSON.parse(ev.data);
-          setLastEventTime(new Date().toLocaleTimeString([], { hour12: false }));
+          emitWsEventTime(new Date().toLocaleTimeString([], { hour12: false }));
           if (evt.type === "heartbeat" && evt.node_id && evt.payload) {
-            const nowISO = new Date().toISOString();
-            const hb = evt.payload as NonNullable<NodeRecord["last_heartbeat"]>;
-            const minUnix = (hb.timestamp_unix || Math.floor(Date.now() / 1000)) - ((hb.timestamp_unix || Math.floor(Date.now() / 1000)) % 60);
-            setNodes((prev) =>
-              prev.map((n) => {
-                if (n.id !== evt.node_id) return n;
-                const hist = [...(n.status_history ?? [])];
-                const last = hist[hist.length - 1];
-                if (!last || last.m < minUnix) {
-                  hist.push({ m: minUnix, up: true });
-                }
-                const trimmed = hist.length > 24 ? hist.slice(hist.length - 24) : hist;
-                return {
-                  ...n,
-                  status: "online",
-                  last_seen: nowISO,
-                  last_heartbeat: hb,
-                  status_history: trimmed,
-                };
-              })
+            heartbeatBatcher.record(
+              evt.node_id,
+              evt.payload as NonNullable<NodeRecord["last_heartbeat"]>
             );
           } else if (evt.type === "node_online" || evt.type === "node_offline" || evt.type === "host_updated") {
+            // 先落地缓冲中的心跳，避免其在随后的全量重拉之后才 flush、把已离线节点覆盖回 online
+            heartbeatBatcher.flush();
             scheduleFetchNodes();
           } else if (evt.type === "alert_triggered" || evt.type === "alert_resolved") {
             // 告警事件：防抖重拉 firing 计数 + 递增信号通知告警中心重拉；
@@ -387,12 +383,20 @@ function ConsoleApp() {
     connect();
     return () => {
       closed = true;
+      heartbeatBatcher.dispose();
       window.clearTimeout(timer);
       window.clearTimeout(nodesDebounceTimer);
       window.clearTimeout(firingDebounceTimer);
       ws?.close();
     };
   }, [fetchNodes, fetchNodeTopo, fetchFiringCount]);
+
+  // 传给子视图的稳定回调，配合 React.memo 避免高频重渲染
+  const handleSelectNodeFromCard = useCallback((id: string) => selectNode(id), [selectNode]);
+  const handleNodeWorkspaceBack = useCallback(() => selectNode(null), [selectNode]);
+  const handleNodeSavedLayout = useCallback((layout: Record<string, NodeLayoutOverride>) => {
+    setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev));
+  }, []);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
   const onlineCount = nodes.filter((n) => n.status === "online").length;
@@ -477,23 +481,7 @@ function ConsoleApp() {
                   </button>
                 )}
                 <ConsoleAccountMenu />
-                <div className="flex items-center gap-2">
-                  <span
-                    className={
-                      wsConnected
-                        ? "inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
-                        : "inline-block h-2 w-2 rounded-full bg-zinc-500"
-                    }
-                  />
-                  <Activity className={wsConnected ? "h-4 w-4 text-emerald-400" : "h-4 w-4 text-zinc-500"} />
-                  <span className="hidden sm:inline">
-                    {wsConnected
-                      ? lastEventTime
-                        ? `实时流已连接 · ${lastEventTime}`
-                        : "实时流已连接"
-                      : "重连中..."}
-                  </span>
-                </div>
+                <WsStreamBadge connected={wsConnected} />
               </div>
             </div>
           </header>
@@ -508,13 +496,11 @@ function ConsoleApp() {
               >
                 {selectedNode && selectedTopo ? (
                   <Suspense fallback={ViewSuspenseFallback}>
-                    <LazyNodeWorkspace
+                    <NodeWorkspaceView
                       node={selectedNode}
                       topo={selectedTopo}
-                      onBack={() => selectNode(null)}
-                      onSavedLayout={(layout: Record<string, NodeLayoutOverride>) =>
-                        setSelectedTopo((prev) => (prev ? { ...prev, layout } : prev))
-                      }
+                      onBack={handleNodeWorkspaceBack}
+                      onSavedLayout={handleNodeSavedLayout}
                     />
                   </Suspense>
                 ) : routeView === "bmc" ? (
@@ -563,7 +549,7 @@ function ConsoleApp() {
                 ) : (
                   <ClusterOverview
                     nodes={nodes}
-                    onSelectNode={(id) => selectNode(id)}
+                    onSelectNode={handleSelectNodeFromCard}
                   />
                 )}
               </ErrorBoundary>
