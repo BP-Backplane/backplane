@@ -188,6 +188,10 @@ type PromRawMetrics struct {
 	KVOffloadTokens float64
 	// Preemptions is the sum of preemption counters (vllm:num_preemptions_total / sglang:num_preemptions).
 	Preemptions float64
+	// PrefillTimeSum/PrefillTimeCount come from vllm:request_prefill_time_seconds sum/count
+	// (IPL: input prefill latency). Engines without the histogram leave them at 0.
+	PrefillTimeSum   float64
+	PrefillTimeCount float64
 }
 
 // ParseAIPrometheusMetrics parses text-exposition `/metrics` from vLLM, SGLang, llama.cpp, or Triton.
@@ -267,6 +271,12 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 			m.MatchedAnyMetric = true
 		case "vllm:num_preemptions_total", "sglang:num_preemptions":
 			m.Preemptions += val
+			m.MatchedAnyMetric = true
+		case "vllm:request_prefill_time_seconds_sum":
+			m.PrefillTimeSum += val
+			m.MatchedAnyMetric = true
+		case "vllm:request_prefill_time_seconds_count":
+			m.PrefillTimeCount += val
 			m.MatchedAnyMetric = true
 		case "nv_inference_request_success":
 			m.MatchedAnyMetric = true

@@ -95,6 +95,8 @@ vllm:prefix_cache_hits_total{model_name="qwen4"} 640
 vllm:queue_time_seconds_sum{model_name="qwen4"} 1.25
 vllm:queue_time_seconds_count{model_name="qwen4"} 50
 vllm:num_preemptions_total{model_name="qwen4"} 7
+vllm:request_prefill_time_seconds_sum{model_name="qwen4"} 0.75
+vllm:request_prefill_time_seconds_count{model_name="qwen4"} 50
 vllm:v1:kv_cache_external_offload_tokens_total{model_name="qwen4"} 40960
 vllm:generation_tokens_total{model_name="qwen4"} 8000
 `
@@ -110,6 +112,9 @@ vllm:generation_tokens_total{model_name="qwen4"} 8000
 	}
 	if m.Preemptions != 7 {
 		t.Fatalf("expected 7 preemptions, got %v", m.Preemptions)
+	}
+	if m.PrefillTimeSum != 0.75 || m.PrefillTimeCount != 50 {
+		t.Fatalf("unexpected prefill time: %+v", m)
 	}
 	if m.KVOffloadTokens != 40960 {
 		t.Fatalf("expected 40960 offload tokens, got %v", m.KVOffloadTokens)
@@ -149,6 +154,8 @@ vllm:prefix_cache_hits_total 25
 vllm:queue_time_seconds_sum 0.5
 vllm:queue_time_seconds_count 10
 vllm:num_preemptions_total 3
+vllm:request_prefill_time_seconds_sum 0.25
+vllm:request_prefill_time_seconds_count 10
 vllm:kv_cache_offload_tokens_total 999
 `)
 	snap := computeAIMetricsFromProm("svc-deep", raw, time.Now())
@@ -170,6 +177,9 @@ vllm:kv_cache_offload_tokens_total 999
 	}
 	if snap.PreemptionTotal != 3 || snap.KVOffloadTokensTotal != 999 {
 		t.Fatalf("unexpected preemption/offload: %+v", snap)
+	}
+	if snap.AvgPrefillMs != 25 {
+		t.Fatalf("expected avg prefill (IPL) 25ms, got %v", snap.AvgPrefillMs)
 	}
 
 	// With a native TPOT histogram the engine value wins and TPOTApprox stays false.
