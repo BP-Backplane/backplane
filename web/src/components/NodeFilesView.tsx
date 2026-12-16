@@ -25,9 +25,12 @@ import { UploadQueue } from "./files/UploadQueue";
 import {
   buildBreadcrumbs,
   downloadFileViaAnchor,
+  isNameTakenInEntries,
   isWindowsPermModel,
   joinInCurrentDir,
   sepFromListing,
+  sameExecIdentity,
+  type ExecIdentity,
 } from "./files/types";
 import { useFileUploads } from "./files/useFileUploads";
 import { usePermTarget } from "./files/usePermTarget";
@@ -45,6 +48,8 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
   const [curPath, setCurPath] = useState("");
   const [pathInput, setPathInput] = useState("");
   const [listing, setListing] = useState<FileListResult | null>(null);
+  // 当前列表所属的执行目标身份：与 execIdentity 不一致时视为过期列表（stale）。
+  const [listingScope, setListingScope] = useState<ExecIdentity | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [showHidden, setShowHidden] = useState(true);
@@ -53,8 +58,21 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
   const [sortDir, setSortDir] = useState<FileSortDir>("asc");
   const [isDragOver, setIsDragOver] = useState(false);
 
+  // 当前执行目标身份及其同步 ref：文件操作在发起时捕获身份，响应到达时与
+  // 当前身份比对，切换上下文后的迟到结果一律作废。
+  const execIdentity = useMemo<ExecIdentity>(
+    () => ({ nodeId: node.id, targetType, targetID }),
+    [node.id, targetType, targetID]
+  );
+  const activeExecRef = useRef(execIdentity);
+  activeExecRef.current = execIdentity;
+
   // Modals / Drawers
-  const [editorFile, setEditorFile] = useState<FileReadResult | null>(null);
+  // 编辑器会话绑定打开时捕获的执行目标身份：保存时按该身份写入，
+  // 避免切换目标后用当前目标 + 旧目标的路径/内容错写。
+  const [editorFile, setEditorFile] = useState<{ file: FileReadResult; exec: ExecIdentity } | null>(
+    null
+  );
   const [editorSaving, setEditorSaving] = useState(false);
   const [newDirOpen, setNewDirOpen] = useState(false);
   const [newDirName, setNewDirName] = useState("");
@@ -87,6 +105,17 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
   const listSeqRef = useRef(0);
   const listAbortRef = useRef<AbortController | null>(null);
 
+  // fs_read 竞态防护：与 fs_list 同模式的序号 + AbortController；
+  // 切换节点/执行目标或复位在线状态时作废在途读取，迟到响应不再打开编辑器。
+  const readSeqRef = useRef(0);
+  const readAbortRef = useRef<AbortController | null>(null);
+
+  // 作废在途 fs_read：中止请求并递增序号，迟到响应一律丢弃。
+  const invalidateReadSession = useCallback(() => {
+    readAbortRef.current?.abort();
+    readSeqRef.current += 1;
+  }, []);
+
   const loadDirectory = useCallback(
     async (reqPath: string, tType = targetType, tID = targetID) => {
       if (!isOnline) return;
@@ -110,6 +139,8 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
         const result = data?.data?.result as FileListResult | undefined;
         if (result) {
           setListing(result);
+          // 列表与其来源身份一并记录，供 stale 判定：身份不一致的列表不可操作。
+          setListingScope({ nodeId: node.id, targetType: tType, targetID: tID });
           setCurPath(result.path);
           setPathInput(result.path);
         }
@@ -121,29 +152,43 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
         if (seq === listSeqRef.current) setLoading(false);
       }
     },
-    [isOnline, runFSCommand, targetType, targetID]
+    [isOnline, node.id, runFSCommand, targetType, targetID]
   );
 
-  // Reset on node switch
+  // Reset on node switch / online-status reset
   useEffect(() => {
     setTargetType("host");
     setTargetID("");
     setCurPath("");
     setPathInput("");
     setListing(null);
+    setListingScope(null);
     setError("");
+    setEditorFile(null);
+    setEditorSaving(false);
+    invalidateReadSession();
+    closeContextDialogs();
     void loadDirectory("", "host", "");
     return () => {
-      // 节点切换/卸载：中止在途列表请求并作废其响应，避免旧节点数据覆盖新视图
+      // 节点切换/卸载：中止在途列表与读取请求并作废其响应，避免旧节点数据覆盖新视图
       listAbortRef.current?.abort();
       listSeqRef.current += 1;
+      invalidateReadSession();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.id, isOnline]);
 
   const handleTargetChange = (next: { type: ExecTargetType; id: string; label: string }) => {
+    if (next.type === targetType && next.id === targetID) return;
     setTargetType(next.type);
     setTargetID(next.id);
+    // 清空旧目标列表：新列表到达前不再渲染可操作的旧行；
+    // 作废在途 fs_read 与依赖当前上下文的弹窗。编辑器保持打开，
+    // 由打开时捕获的执行目标身份绑定（保存仍写入原目标）。
+    setListing(null);
+    setListingScope(null);
+    invalidateReadSession();
+    closeContextDialogs();
     const startPath = next.type === "host" ? "" : "/";
     setCurPath(startPath);
     setPathInput(startPath);
@@ -195,27 +240,59 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     winSecurityLoading,
     winSecurityError,
     openPermModal,
+    resetPermSession,
   } = usePermTarget({ runFSCommand, targetType, targetID, isWindowsPerm });
+
+  // 关闭依赖当前上下文（curPath + 当前执行目标）的弹窗：新建文件/目录、重命名、
+  // 删除确认、权限编辑。切换执行目标或节点/在线状态复位后不得再携带旧上下文操作。
+  const closeContextDialogs = useCallback(() => {
+    setNewDirOpen(false);
+    setNewDirName("");
+    setNewFileOpen(false);
+    setNewFileName("");
+    setRenameTarget(null);
+    setDeleteTarget(null);
+    resetPermSession();
+  }, [resetPermSession]);
+
+  // 列表与当前执行目标身份不一致（刚切换节点/目标，新列表尚未返回）：
+  // FileTable 据此展示加载态，不再渲染上一目标的可行操作行。
+  const listingStale = listing !== null && !sameExecIdentity(listingScope, execIdentity);
 
   const openEntry = async (entry: FileEntry) => {
     if (entry.is_dir) {
       void loadDirectory(entry.path);
       return;
     }
+    // fs_read 竞态防护：捕获打开时的执行目标身份，序号 + AbortController 作废迟到响应，
+    // 避免切换目标后旧目标的文件打开编辑器、再以当前目标保存错写。
+    readAbortRef.current?.abort();
+    const controller = new AbortController();
+    readAbortRef.current = controller;
+    const seq = ++readSeqRef.current;
+    const execAtOpen: ExecIdentity = { nodeId: node.id, targetType, targetID };
     try {
-      const data = await runFSCommand("fs_read", {
-        target_type: targetType,
-        target_id: targetID,
-        path: entry.path,
-      });
+      const data = await runFSCommand(
+        "fs_read",
+        {
+          target_type: execAtOpen.targetType,
+          target_id: execAtOpen.targetID,
+          path: entry.path,
+        },
+        controller.signal
+      );
+      if (seq !== readSeqRef.current) return; // 过期响应：已有更新的读取或上下文已切换
+      if (!sameExecIdentity(activeExecRef.current, execAtOpen)) return;
       const file = data?.data?.file as FileReadResult | undefined;
       if (!file) return;
       if (file.is_binary) {
         toast.info("检测到二进制文件，请点击下载按钮保存到本地查看");
         return;
       }
-      setEditorFile(file);
+      setEditorFile({ file, exec: execAtOpen });
     } catch (err) {
+      if (seq !== readSeqRef.current) return;
+      if (isAbortError(err)) return; // 主动取消，不展示错误
       toast.error(String(err instanceof Error ? err.message : err));
     }
   };
@@ -226,16 +303,20 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
 
   const saveEditor = async (nextContent: string): Promise<boolean> => {
     if (!editorFile) return false;
+    // 按打开文件时捕获的目标身份写入，确保 path/content 与 target 匹配，
+    // 不会因中途切换执行目标而用新目标 + 旧路径错写。
+    const { file, exec } = editorFile;
     setEditorSaving(true);
     try {
       await runFSCommand("fs_write", {
-        target_type: targetType,
-        target_id: targetID,
-        path: editorFile.path,
+        target_type: exec.targetType,
+        target_id: exec.targetID,
+        path: file.path,
         content: nextContent,
       });
-      toast.success(`已保存 ${editorFile.path}`);
-      void loadDirectory(curPath);
+      toast.success(`已保存 ${file.path}`);
+      // 仅当仍停留在打开文件时的节点才刷新当前目录（runFSCommand 绑定当前节点）。
+      if (activeExecRef.current.nodeId === exec.nodeId) void loadDirectory(curPath);
       return true;
     } catch (err) {
       toast.error(String(err instanceof Error ? err.message : err));
@@ -272,6 +353,12 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     const name = newFileName.trim();
     if (!name) return;
     const dest = joinInCurrentDirPath(name);
+    // fs_write 对已存在文件直接截断覆盖（Agent 端无 create-only 语义），
+    // 创建前先对照当前目录列表拒绝重名，防止静默覆盖已有文件。
+    if (isNameTakenInEntries(listing?.entries, name, dest)) {
+      toast.error(`当前目录已存在文件 ${name}，请换个名称以免覆盖已有文件`);
+      return;
+    }
     setActionBusy(true);
     try {
       await runFSCommand("fs_write", {
@@ -284,7 +371,10 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
       setNewFileOpen(false);
       setNewFileName("");
       void loadDirectory(curPath);
-      setEditorFile({ path: dest, size: 0, content: "", is_binary: false });
+      setEditorFile({
+        file: { path: dest, size: 0, content: "", is_binary: false },
+        exec: { nodeId: node.id, targetType, targetID },
+      });
     } catch (err) {
       toast.error(String(err instanceof Error ? err.message : err));
     } finally {
@@ -469,6 +559,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
       <FileTable
         isOnline={isOnline}
         loading={loading}
+        stale={listingStale}
         listing={listing}
         error={error}
         entries={filteredEntries}
@@ -500,7 +591,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
       {/* Syntax-Highlighted Multi-Mode Editor Modal */}
       {editorFile && (
         <FileEditorModalLazy
-          file={editorFile}
+          file={editorFile.file}
           saving={editorSaving}
           onSave={saveEditor}
           onDownload={downloadFile}
