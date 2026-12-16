@@ -178,8 +178,12 @@ type AITrendPoint struct {
 	TrainingJobs     int     `json:"training_jobs"`
 	// AvgTTFTMs/AvgTPOTMs/AvgQueueTimeMs are means over services reporting the metric (0 when none);
 	// PrefixCacheHitRatePct is the mean hit rate; KVOffloadTokensTotal/PreemptionTotal are summed counters.
-	AvgTTFTMs             float64 `json:"avg_ttft_ms,omitempty"`
-	AvgTPOTMs             float64 `json:"avg_tpot_ms,omitempty"`
+	AvgTTFTMs float64 `json:"avg_ttft_ms,omitempty"`
+	AvgTPOTMs float64 `json:"avg_tpot_ms,omitempty"`
+	// AvgPrefillMs is the mean input-prefill latency (IPL) across services reporting it.
+	AvgPrefillMs float64 `json:"avg_prefill_ms,omitempty"`
+	// AvgE2EMs is the mean end-to-end request latency across services reporting it.
+	AvgE2EMs              float64 `json:"avg_e2e_ms,omitempty"`
 	PrefixCacheHitRatePct float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
 	AvgQueueTimeMs        float64 `json:"avg_queue_time_ms,omitempty"`
 	KVOffloadTokensTotal  float64 `json:"kv_offload_tokens_total,omitempty"`
