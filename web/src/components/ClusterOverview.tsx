@@ -343,8 +343,9 @@ const FRESHNESS_STALE_SEC = 20;
 
 /**
  * 数据新鲜度徽标：内部自带 1s 定时器刷新相对时间文案（"N 秒前更新"），
- * 并通过 IntersectionObserver 在滚出视口 / 页面隐藏时暂停，避免无谓重渲染。
- * 独立于 NodeCard，防止整个卡片树随秒针重渲染。
+ * 并通过 IntersectionObserver 在滚出视口时暂停；同时监听 visibilitychange，
+ * 页面隐藏时清除定时器，恢复可见时立即同步当前时间并重启定时器，
+ * 避免后台无谓重渲染与恢复可见后的过期文案。独立于 NodeCard，防止整个卡片树随秒针重渲染。
  */
 function FreshnessBadge({
   lastSeenISO,
@@ -371,9 +372,35 @@ function FreshnessBadge({
   }, []);
 
   useEffect(() => {
-    if (!inView || document.hidden) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    if (!inView) return;
+    // document.hidden 仅在 effect 建立时检查一次是不够的：页面可能在徽标挂载后才隐藏，
+    // 因此需要 visibilitychange 监听来动态启停定时器，并在恢复可见时立即同步时间。
+    let timer: number | undefined;
+    const start = () => {
+      if (timer === undefined && !document.hidden) {
+        timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+      }
+    };
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNowMs(Date.now()); // 恢复可见时立即同步，避免显示隐藏期间过期的相对时间
+        start();
+      }
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [inView]);
 
   const { label, stale } = computeFreshness(lastSeenISO, lastHeartbeatUnix, nowMs, staleAfterSec);
