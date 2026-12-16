@@ -114,6 +114,25 @@ function formatUptime(sec?: number): string {
   return `${Math.max(1, m)}m`;
 }
 
+function DetailMetric({
+  label,
+  value,
+  title,
+  tone = "text-zinc-200",
+}: {
+  label: string;
+  value: string | null;
+  title?: string;
+  tone?: string;
+}) {
+  return (
+    <span className="flex items-baseline gap-1" title={title}>
+      <span className="shrink-0 text-zinc-500">{label}</span>
+      <span className={tone}>{value ?? "—"}</span>
+    </span>
+  );
+}
+
 function formatCompactCount(n?: number): string {
   if (!n || n <= 0) return "0";
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
@@ -1073,54 +1092,79 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                           </div>
                         ) : null}
 
-                        {/* 推理统计：TPOT / 队列 / 前缀缓存命中 / KV 卸载 / 抢占 / prefill & decoding */}
+                        {/* 详细指标面板：TTFT / TPOT / IPT / IPL / Prefill·Decode 吞吐 / KV 卸载 / 抢占 */}
                         <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2">
                           <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-zinc-400">
                             <Gauge className="h-3 w-3 text-violet-400" />
-                            <span>推理统计</span>
+                            <span>详细指标</span>
                           </div>
-                          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs tabular-nums sm:grid-cols-3">
-                            {svc.metrics.avg_tpot_ms ? (
-                              <span title={svc.metrics.tpot_approx ? "近似值：(E2E−TTFT)/生成 token" : "来自引擎 time_per_output_token 指标"}>
-                                <span className="text-zinc-500">TPOT </span>
-                                <span className="text-zinc-200">{svc.metrics.avg_tpot_ms.toFixed(1)}ms</span>
-                                {svc.metrics.tpot_approx ? <span className="text-amber-400/80">≈</span> : null}
-                              </span>
-                            ) : null}
-                            {svc.metrics.avg_queue_time_ms ? (
-                              <span title="平均排队等待时间（IPT）">
-                                <span className="text-zinc-500">排队 </span>
-                                <span className="text-zinc-200">{svc.metrics.avg_queue_time_ms.toFixed(1)}ms</span>
-                              </span>
-                            ) : null}
-                            {svc.metrics.prefix_cache_hit_rate_pct ? (
-                              <span title="前缀缓存命中率（IPL = hits/queries）">
-                                <span className="text-zinc-500">前缀缓存 </span>
-                                <span className="text-emerald-300">{svc.metrics.prefix_cache_hit_rate_pct.toFixed(1)}%</span>
-                              </span>
-                            ) : null}
-                            <span title="prefill 阶段吞吐（prompt tokens/s）">
-                              <span className="text-zinc-500">Prefill </span>
-                              <span className="text-sky-300">{svc.metrics.prompt_toks_per_sec.toFixed(1)}/s</span>
-                            </span>
-                            <span title="decoding 阶段吞吐（generation tokens/s）">
-                              <span className="text-zinc-500">Decoding </span>
-                              <span className="text-emerald-300">{svc.metrics.gen_toks_per_sec.toFixed(1)}/s</span>
-                            </span>
-                            {svc.metrics.kv_offload_tokens_total ? (
-                              <span title="KV cache 外部卸载累计 token 数">
-                                <span className="text-zinc-500">KV 卸载 </span>
-                                <span className="text-zinc-200">{formatCompactCount(svc.metrics.kv_offload_tokens_total)}</span>
-                              </span>
-                            ) : null}
-                            {svc.metrics.preemption_total ? (
-                              <span title="累计抢占次数（调度器驱逐重算）">
-                                <span className="text-zinc-500">抢占 </span>
-                                <span className={svc.metrics.preemption_total > 0 ? "text-rose-300" : "text-zinc-200"}>
-                                  {formatCompactCount(svc.metrics.preemption_total)}
-                                </span>
-                              </span>
-                            ) : null}
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs tabular-nums sm:grid-cols-3 lg:grid-cols-4">
+                            <DetailMetric
+                              label="TTFT"
+                              title="首 token 延迟（time_to_first_token 均值）"
+                              value={svc.metrics.avg_ttft_ms ? `${svc.metrics.avg_ttft_ms.toFixed(0)}ms` : null}
+                            />
+                            <DetailMetric
+                              label="TPOT"
+                              title={svc.metrics.tpot_approx ? "近似值：(E2E−TTFT)/生成 token" : "单输出 token 时间（time_per_output_token 均值）"}
+                              value={svc.metrics.avg_tpot_ms ? `${svc.metrics.avg_tpot_ms.toFixed(1)}ms${svc.metrics.tpot_approx ? "≈" : ""}` : null}
+                            />
+                            <DetailMetric
+                              label="IPT"
+                              tone="text-sky-300"
+                              title="Input Tokens/sec：prefill 阶段输入 token 吞吐（prompt_tokens_total 速率）"
+                              value={`${svc.metrics.prompt_toks_per_sec.toFixed(1)}/s`}
+                            />
+                            <DetailMetric
+                              label="IPL"
+                              title="Input Prefill Latency：vllm:request_prefill_time_seconds 均值；引擎未暴露时显示 —"
+                              value={svc.metrics.avg_prefill_ms ? `${svc.metrics.avg_prefill_ms.toFixed(1)}ms` : null}
+                            />
+                            <DetailMetric
+                              label="Decode"
+                              tone="text-emerald-300"
+                              title="decoding 阶段吞吐（generation_tokens_total 速率）"
+                              value={`${svc.metrics.gen_toks_per_sec.toFixed(1)}/s`}
+                            />
+                            <DetailMetric
+                              label="排队"
+                              title="平均排队等待时间（queue_time_seconds 均值）"
+                              value={svc.metrics.avg_queue_time_ms ? `${svc.metrics.avg_queue_time_ms.toFixed(1)}ms` : null}
+                            />
+                            <DetailMetric
+                              label="E2E"
+                              title="端到端请求延迟均值"
+                              value={svc.metrics.avg_e2e_ms ? `${(svc.metrics.avg_e2e_ms / 1000).toFixed(2)}s` : null}
+                            />
+                            <DetailMetric
+                              label="前缀缓存"
+                              tone="text-emerald-300"
+                              title="前缀缓存命中率（hits/queries）"
+                              value={svc.metrics.prefix_cache_hit_rate_pct ? `${svc.metrics.prefix_cache_hit_rate_pct.toFixed(1)}%` : null}
+                            />
+                            <DetailMetric
+                              label="KV Cache"
+                              value={`${kvPct.toFixed(1)}%`}
+                              tone={kvPct >= 90 ? "text-rose-300" : kvPct >= 75 ? "text-amber-300" : "text-zinc-200"}
+                              title="KV cache 使用率"
+                            />
+                            <DetailMetric
+                              label="KV 卸载"
+                              title="KV cache 外部卸载累计 token 数（Mooncake/LMCache/NIXL 等 connector）"
+                              value={svc.metrics.kv_offload_tokens_total ? formatCompactCount(svc.metrics.kv_offload_tokens_total) : null}
+                            />
+                            <DetailMetric
+                              label="抢占"
+                              tone={svc.metrics.preemption_total ? "text-rose-300" : "text-zinc-200"}
+                              title="累计抢占次数（调度器驱逐重算）"
+                              value={svc.metrics.preemption_total ? formatCompactCount(svc.metrics.preemption_total) : null}
+                            />
+                            <DetailMetric
+                              label="投机接收率"
+                              tone="text-cyan-300"
+                              title="投机解码接受率"
+                              value={svc.metrics.spec_accept_rate_pct ? `${svc.metrics.spec_accept_rate_pct.toFixed(1)}%` : null}
+                            />
                           </div>
                         </div>
                       </div>

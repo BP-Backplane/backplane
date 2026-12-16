@@ -729,6 +729,8 @@ export interface AIMetricsSnapshot {
   tpot_approx?: boolean;
   prefix_cache_hit_rate_pct?: number;
   avg_queue_time_ms?: number;
+  /** 平均输入 prefill 延迟（IPL，vllm:request_prefill_time_seconds 均值；引擎未暴露时缺省）。 */
+  avg_prefill_ms?: number;
   kv_offload_tokens_total?: number;
   preemption_total?: number;
 }
