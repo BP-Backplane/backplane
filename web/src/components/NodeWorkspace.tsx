@@ -8,7 +8,6 @@ import {
   Disc3,
   FolderOpen,
   Lightbulb,
-  Loader2,
   Network,
   Package,
   RefreshCw,
@@ -22,24 +21,8 @@ import { toast } from "sonner";
 import type { AINodeDetailResponse, NodeLayoutOverride, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { detailHasAIServices, resolveEffectiveNodeTab, resolveNodeAIPresence, type NodeAIPresence } from "../utils/aiPresence";
 import { formatBytes } from "../utils/thermal";
-import { AIServicesView } from "./AIServicesView";
 import { useConsoleRole } from "./ConsoleAuth";
-import { HardwareTwinCanvas } from "./HardwareTwinCanvas";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { NodePkgSourcesView } from "./NodePkgSourcesView";
-import { NodeDisksView } from "./NodeDisksView";
-import { NodeFilesView } from "./NodeFilesView";
-import { NodeKernelLogsView } from "./NodeKernelLogsView";
-import { NodeNetworkView } from "./NodeNetworkView";
-import { NodePerfAnalysisView } from "./NodePerfAnalysisView";
-import { NodeRuntimeView } from "./NodeRuntimeView";
-import { NodeSensorsView } from "./NodeSensorsView";
-import { NodeServicesView } from "./NodeServicesView";
-import { NodeWebServicesView } from "./NodeWebServicesView";
-
-const LazyNodeTerminalView = lazy(() =>
-  import("./NodeTerminalView").then((m) => ({ default: m.NodeTerminalView }))
-);
 
 export type NodeTab =
   | "topology"
@@ -55,6 +38,50 @@ export type NodeTab =
   | "network"
   | "runtime"
   | "pkg";
+
+// 各标签页视图的动态导入工厂（唯一来源）：lazy() 组件与 hover/focus 预取共用，
+// 保证一个标签页只对应一个 chunk，且预取与渲染命中同一条 chunk 路径。
+const tabImportFactories = {
+  topology: () => import("./HardwareTwinCanvas").then((m) => ({ default: m.HardwareTwinCanvas })),
+  ai: () => import("./AIServicesView").then((m) => ({ default: m.AIServicesView })),
+  terminal: () => import("./NodeTerminalView").then((m) => ({ default: m.NodeTerminalView })),
+  files: () => import("./NodeFilesView").then((m) => ({ default: m.NodeFilesView })),
+  sensors: () => import("./NodeSensorsView").then((m) => ({ default: m.NodeSensorsView })),
+  disks: () => import("./NodeDisksView").then((m) => ({ default: m.NodeDisksView })),
+  services: () => import("./NodeServicesView").then((m) => ({ default: m.NodeServicesView })),
+  webservices: () => import("./NodeWebServicesView").then((m) => ({ default: m.NodeWebServicesView })),
+  perf: () => import("./NodePerfAnalysisView").then((m) => ({ default: m.NodePerfAnalysisView })),
+  kernel: () => import("./NodeKernelLogsView").then((m) => ({ default: m.NodeKernelLogsView })),
+  network: () => import("./NodeNetworkView").then((m) => ({ default: m.NodeNetworkView })),
+  runtime: () => import("./NodeRuntimeView").then((m) => ({ default: m.NodeRuntimeView })),
+  pkg: () => import("./NodePkgSourcesView").then((m) => ({ default: m.NodePkgSourcesView })),
+};
+
+const LazyHardwareTwinCanvas = lazy(tabImportFactories.topology);
+const LazyAIServicesView = lazy(tabImportFactories.ai);
+const LazyNodeTerminalView = lazy(tabImportFactories.terminal);
+const LazyNodeFilesView = lazy(tabImportFactories.files);
+const LazyNodeSensorsView = lazy(tabImportFactories.sensors);
+const LazyNodeDisksView = lazy(tabImportFactories.disks);
+const LazyNodeServicesView = lazy(tabImportFactories.services);
+const LazyNodeWebServicesView = lazy(tabImportFactories.webservices);
+const LazyNodePerfAnalysisView = lazy(tabImportFactories.perf);
+const LazyNodeKernelLogsView = lazy(tabImportFactories.kernel);
+const LazyNodeNetworkView = lazy(tabImportFactories.network);
+const LazyNodeRuntimeView = lazy(tabImportFactories.runtime);
+const LazyNodePkgSourcesView = lazy(tabImportFactories.pkg);
+
+// 固定高度占位符：避免标签页切换时布局跳动（不用 spinner）。
+const tabFallback = (
+  <div className="flex h-[560px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-900/60 text-xs text-zinc-400">
+    正在加载视图...
+  </div>
+);
+
+function prefetchNodeTab(tab: NodeTab): void {
+  // 预取失败（如网络抖动）静默忽略：真正渲染时 lazy() 会再次加载并由 ErrorBoundary 兜底
+  tabImportFactories[tab]().catch(() => undefined);
+}
 
 interface NodeWorkspaceProps {
   node: NodeRecord;
@@ -189,6 +216,11 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
     aiKnown,
   });
 
+  // 预取当前有效标签页（初始 URL 标签、以及无权限/无 AI 时的回退默认页）的 chunk。
+  useEffect(() => {
+    prefetchNodeTab(effectiveTab);
+  }, [effectiveTab]);
+
   return (
     <div className="space-y-4">
       {/* Shared Host Header + Sub-Nav */}
@@ -263,6 +295,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             icon={<Cpu className="h-3.5 w-3.5" />}
             label="硬件拓扑"
             onClick={() => switchTab("topology")}
+            onPrefetch={() => prefetchNodeTab("topology")}
           />
           {hasAIServices && (
             <TabButton
@@ -271,6 +304,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
               label="AI 服务"
               badge={aiServiceCount > 0 ? String(aiServiceCount) : undefined}
               onClick={() => switchTab("ai")}
+              onPrefetch={() => prefetchNodeTab("ai")}
             />
           )}
           {role === "admin" && <>
@@ -279,12 +313,14 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             icon={<Terminal className="h-3.5 w-3.5" />}
             label="运维终端"
             onClick={() => switchTab("terminal")}
+            onPrefetch={() => prefetchNodeTab("terminal")}
           />
           <TabButton
             active={effectiveTab === "files"}
             icon={<FolderOpen className="h-3.5 w-3.5" />}
             label="文件管理"
             onClick={() => switchTab("files")}
+            onPrefetch={() => prefetchNodeTab("files")}
           />
           </>}
           <TabButton
@@ -293,6 +329,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             label="传感器"
             badge={sensorCount > 0 ? String(sensorCount) : undefined}
             onClick={() => switchTab("sensors")}
+            onPrefetch={() => prefetchNodeTab("sensors")}
           />
           <TabButton
             active={effectiveTab === "disks"}
@@ -306,6 +343,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
                   : undefined
             }
             onClick={() => switchTab("disks")}
+            onPrefetch={() => prefetchNodeTab("disks")}
           />
           <TabButton
             active={effectiveTab === "services"}
@@ -313,18 +351,21 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             label="服务与端口"
             badge={systemdServiceCount > 0 ? String(systemdServiceCount) : undefined}
             onClick={() => switchTab("services")}
+            onPrefetch={() => prefetchNodeTab("services")}
           />
           <TabButton
             active={effectiveTab === "webservices"}
             icon={<Activity className="h-3.5 w-3.5" />}
             label="Web 服务"
             onClick={() => switchTab("webservices")}
+            onPrefetch={() => prefetchNodeTab("webservices")}
           />
           <TabButton
             active={effectiveTab === "perf"}
             icon={<Cpu className="h-3.5 w-3.5" />}
             label="性能分析"
             onClick={() => switchTab("perf")}
+            onPrefetch={() => prefetchNodeTab("perf")}
           />
           <TabButton
             active={effectiveTab === "kernel"}
@@ -333,24 +374,28 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             badge={kernelAlertCount > 0 ? String(kernelAlertCount) : undefined}
             badgeTone="amber"
             onClick={() => switchTab("kernel")}
+            onPrefetch={() => prefetchNodeTab("kernel")}
           />
           <TabButton
             active={effectiveTab === "network"}
             icon={<Network className="h-3.5 w-3.5" />}
             label="网络诊断"
             onClick={() => switchTab("network")}
+            onPrefetch={() => prefetchNodeTab("network")}
           />
           <TabButton
             active={effectiveTab === "runtime"}
             icon={<Boxes className="h-3.5 w-3.5" />}
             label="容器与 VM"
             onClick={() => switchTab("runtime")}
+            onPrefetch={() => prefetchNodeTab("runtime")}
           />
           <TabButton
             active={effectiveTab === "pkg"}
             icon={<Package className="h-3.5 w-3.5" />}
             label="软件源"
             onClick={() => switchTab("pkg")}
+            onPrefetch={() => prefetchNodeTab("pkg")}
           />
         </nav>
       </div>
@@ -362,60 +407,53 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         onBack={() => switchTab("topology")}
         backLabel="切回硬件拓扑"
       >
-        {effectiveTab === "ai" ? (
-          <AIServicesView
-            nodes={[node]}
-            nodeId={node.id}
-            onDetailChange={(detail) =>
-              setAiOverride({
-                nodeId: node.id,
-                presence: {
-                  hasAI: detailHasAIServices(detail),
-                  serviceCount: detail.services?.length ?? 0,
-                },
-              })
-            }
-          />
-        ) : effectiveTab === "terminal" ? (
-          <Suspense
-            fallback={
-              <div className="flex h-[560px] items-center justify-center rounded-xl border border-zinc-800/90 bg-zinc-900/60 text-xs text-zinc-400">
-                <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
-                正在加载运维终端...
-              </div>
-            }
-          >
+        <Suspense fallback={tabFallback}>
+          {effectiveTab === "ai" ? (
+            <LazyAIServicesView
+              nodes={[node]}
+              nodeId={node.id}
+              onDetailChange={(detail) =>
+                setAiOverride({
+                  nodeId: node.id,
+                  presence: {
+                    hasAI: detailHasAIServices(detail),
+                    serviceCount: detail.services?.length ?? 0,
+                  },
+                })
+              }
+            />
+          ) : effectiveTab === "terminal" ? (
             <LazyNodeTerminalView node={node} />
-          </Suspense>
-        ) : effectiveTab === "files" ? (
-          <NodeFilesView node={node} />
-        ) : effectiveTab === "sensors" ? (
-          <NodeSensorsView topo={topo} />
-        ) : effectiveTab === "disks" ? (
-          <NodeDisksView node={node} topo={topo} />
-        ) : effectiveTab === "services" ? (
-          <NodeServicesView node={node} topo={topo} onOpenPerf={() => switchTab("perf")} />
-        ) : effectiveTab === "webservices" ? (
-          <NodeWebServicesView node={node} topo={topo} />
-        ) : effectiveTab === "perf" ? (
-          <NodePerfAnalysisView node={node} topo={topo} />
-        ) : effectiveTab === "kernel" ? (
-          <NodeKernelLogsView node={node} topo={topo} />
-        ) : effectiveTab === "network" ? (
-          <NodeNetworkView node={node} topo={topo} />
-        ) : effectiveTab === "runtime" ? (
-          <NodeRuntimeView node={node} topo={topo} />
-        ) : effectiveTab === "pkg" ? (
-          <NodePkgSourcesView node={node} />
-        ) : (
-          <HardwareTwinCanvas
-            node={node}
-            topo={topo}
-            embedded
-            onBack={onBack}
-            onSavedLayout={onSavedLayout}
-          />
-        )}
+          ) : effectiveTab === "files" ? (
+            <LazyNodeFilesView node={node} />
+          ) : effectiveTab === "sensors" ? (
+            <LazyNodeSensorsView topo={topo} />
+          ) : effectiveTab === "disks" ? (
+            <LazyNodeDisksView node={node} topo={topo} />
+          ) : effectiveTab === "services" ? (
+            <LazyNodeServicesView node={node} topo={topo} onOpenPerf={() => switchTab("perf")} />
+          ) : effectiveTab === "webservices" ? (
+            <LazyNodeWebServicesView node={node} topo={topo} />
+          ) : effectiveTab === "perf" ? (
+            <LazyNodePerfAnalysisView node={node} topo={topo} />
+          ) : effectiveTab === "kernel" ? (
+            <LazyNodeKernelLogsView node={node} topo={topo} />
+          ) : effectiveTab === "network" ? (
+            <LazyNodeNetworkView node={node} topo={topo} />
+          ) : effectiveTab === "runtime" ? (
+            <LazyNodeRuntimeView node={node} topo={topo} />
+          ) : effectiveTab === "pkg" ? (
+            <LazyNodePkgSourcesView node={node} />
+          ) : (
+            <LazyHardwareTwinCanvas
+              node={node}
+              topo={topo}
+              embedded
+              onBack={onBack}
+              onSavedLayout={onSavedLayout}
+            />
+          )}
+        </Suspense>
       </ErrorBoundary>
     </div>
   );
@@ -428,6 +466,7 @@ function TabButton({
   badge,
   badgeTone = "zinc",
   onClick,
+  onPrefetch,
 }: {
   active: boolean;
   icon: React.ReactNode;
@@ -435,11 +474,14 @@ function TabButton({
   badge?: string;
   badgeTone?: "zinc" | "amber";
   onClick: () => void;
+  onPrefetch?: () => void;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      onMouseEnter={onPrefetch}
+      onFocus={onPrefetch}
       className={clsx(
         "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors",
         active
