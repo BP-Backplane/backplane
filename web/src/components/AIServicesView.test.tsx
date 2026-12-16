@@ -1,0 +1,299 @@
+// @vitest-environment jsdom
+import { act, createElement, useState } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  AINodeDetailResponse,
+  AIServiceRecord,
+  HostSummary,
+  NodeRecord,
+  NodeTopologyResponse,
+} from "../types/backplane";
+import { AIServicesView } from "./AIServicesView";
+import { NodeWorkspace } from "./NodeWorkspace";
+
+// React 19 的 act 需要该环境标记，否则 react-dom 会告警。
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+interface FakeRes {
+  ok: boolean;
+  json: () => Promise<unknown>;
+}
+
+interface AiCall {
+  url: string;
+  resolve: (res: FakeRes) => void;
+}
+
+/** 捕获发往节点 AI 详情接口的请求（轮询与手动刷新共用该 URL 形态）。 */
+let aiCalls: AiCall[] = [];
+
+const NODE_ID = "n1";
+const AI_URL_RE = /^\/api\/v1\/nodes\/[^/]+\/ai(\?|$)/;
+
+function summary(): AINodeDetailResponse["summary"] {
+  return {
+    total_services: 1,
+    inference_services: 1,
+    training_jobs: 0,
+    healthy_services: 1,
+    degraded_services: 0,
+    loaded_models: 1,
+    total_gpus: 1,
+    gpu_util_avg_pct: 12.5,
+    vram_used_mb: 1024,
+    vram_total_mb: 8192,
+    vram_util_pct: 12.5,
+    gen_toks_per_sec: 20,
+    prompt_toks_per_sec: 120,
+    requests_running: 0,
+    requests_waiting: 0,
+    kv_cache_avg_pct: 5,
+    nodes_with_ai: 1,
+    online_nodes: 1,
+  };
+}
+
+function service(): AIServiceRecord {
+  return {
+    id: "svc-1",
+    node_id: NODE_ID,
+    hostname: "node-1",
+    name: "vllm-main",
+    engine: "vllm",
+    role: "inference",
+    source: "docker",
+    status: "running",
+    capabilities: {
+      can_stop: true,
+      can_restart: true,
+      can_logs: true,
+      can_benchmark: true,
+      can_manage_models: true,
+    },
+  };
+}
+
+function detailPayload(): AINodeDetailResponse {
+  return {
+    node_id: NODE_ID,
+    hostname: "node-1",
+    status: "online",
+    collected_at_unix: 1_700_000_000,
+    summary: summary(),
+    services: [service()],
+    trends: [],
+    manual_endpoints: [],
+  };
+}
+
+function detailRes(): FakeRes {
+  return { ok: true, json: async () => detailPayload() };
+}
+
+function nodeRecord(): NodeRecord {
+  return {
+    id: NODE_ID,
+    status: "online",
+    agent_version: "1.2.3",
+    host: {} as HostSummary,
+    last_seen: "",
+    created_at: "",
+  };
+}
+
+/** 冲刷微任务队列，让 fetch 响应链与 setState 全部落地（多拍，覆盖 json() 等链式微任务）。 */
+async function flushMicrotasks() {
+  await act(async () => {
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+    }
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  aiCalls = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => {
+      if (AI_URL_RE.test(url)) {
+        return new Promise<FakeRes>((resolve) => {
+          aiCalls.push({ url, resolve });
+        });
+      }
+      // ip-stats 等其他接口：立即返回空数据，静默降级。
+      return Promise.resolve<FakeRes>({
+        ok: true,
+        json: async () => ({ generated_unix: 0, total_ips: 0, total_requests: 0, stats: [] }),
+      });
+    })
+  );
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("AIServicesView 轮询反馈循环回归", () => {
+  it("onDetailChange 不稳定 + 父组件 setState：仅 1 次初始请求，之后遵守 15s 轮询节奏", async () => {
+    const detailCalls: AINodeDetailResponse[] = [];
+    // 复刻 NodeWorkspace 修复前的最坏场景：内联回调每次渲染都是新身份，
+    // 且每次成功响应都触发父组件 setState 强制重渲染。
+    function ParentHarness() {
+      const [, setRenderTick] = useState(0);
+      return createElement(AIServicesView, {
+        nodes: [nodeRecord()],
+        nodeId: NODE_ID,
+        onDetailChange: (detail: AINodeDetailResponse) => {
+          detailCalls.push(detail);
+          setRenderTick((t) => t + 1);
+        },
+      });
+    }
+
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(ParentHarness));
+    });
+
+    // 挂载即发起首次请求（usePolling 立即执行）。
+    expect(aiCalls).toHaveLength(1);
+
+    // 首次响应落地：onDetailChange 被调用、父组件 setState 重渲染并生成新回调身份，
+    // 但 fetchData 身份不变 → 不得触发反馈式立即重拉。
+    await act(async () => {
+      aiCalls[0].resolve(detailRes());
+    });
+    await flushMicrotasks();
+    expect(detailCalls).toHaveLength(1);
+    expect(aiCalls).toHaveLength(1);
+
+    // 不足 15s：无请求。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(14_000);
+    });
+    expect(aiCalls).toHaveLength(1);
+
+    // 满 15s：第一次周期轮询。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(aiCalls).toHaveLength(2);
+    await act(async () => {
+      aiCalls[1].resolve(detailRes());
+    });
+    await flushMicrotasks();
+    expect(detailCalls).toHaveLength(2);
+    expect(aiCalls).toHaveLength(2);
+
+    // 再满 15s：第二次周期轮询，依然无循环。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(aiCalls).toHaveLength(3);
+    await act(async () => {
+      aiCalls[2].resolve(detailRes());
+    });
+    await flushMicrotasks();
+    expect(detailCalls).toHaveLength(3);
+    expect(aiCalls).toHaveLength(3);
+
+    act(() => root.unmount());
+  });
+
+  it("onDetailChange 换身份但 nodeId 不变时不重建轮询；切换节点才重拉", async () => {
+    const container = document.createElement("div");
+    let root: Root | null = createRoot(container);
+    const render = (onDetailChange: (detail: AINodeDetailResponse) => void) => {
+      act(() => {
+        root!.render(
+          createElement(AIServicesView, { nodes: [nodeRecord()], nodeId: NODE_ID, onDetailChange })
+        );
+      });
+    };
+
+    render(() => undefined);
+    expect(aiCalls).toHaveLength(1);
+    await act(async () => {
+      aiCalls[0].resolve(detailRes());
+    });
+    await flushMicrotasks();
+
+    // 父组件以新身份重传同一回调（如 NodeWorkspace 重渲染）：不得立即重拉。
+    render(() => undefined);
+    await flushMicrotasks();
+    expect(aiCalls).toHaveLength(1);
+
+    // 切换节点：中止旧请求并以新 nodeId 重拉。
+    act(() => {
+      root!.render(
+        createElement(AIServicesView, { nodes: [nodeRecord()], nodeId: "n2", onDetailChange: () => undefined })
+      );
+    });
+    expect(aiCalls).toHaveLength(2);
+    expect(aiCalls[1].url).toContain("/api/v1/nodes/n2/ai");
+    expect(aiCalls[0].url).toContain(`/api/v1/nodes/${NODE_ID}/ai`);
+
+    act(() => root?.unmount());
+    root = null;
+  });
+});
+
+describe("NodeWorkspace + AIServicesView 端到端轮询节奏", () => {
+  it("AI 详情响应 presence 不变时不引发重渲染循环，轮询遵守 15s 间隔", async () => {
+    // 选中 AI 标签页；topo 已带 AI 快照（跳过轻量探测，聚焦轮询路径）。
+    window.history.replaceState(null, "", "/?tab=ai");
+    const node = nodeRecord();
+    const topo: NodeTopologyResponse = {
+      node_id: NODE_ID,
+      collected_at_unix: 1_700_000_000,
+      topology_hash: "h1",
+      graph: {} as NodeTopologyResponse["graph"],
+      has_ai_services: true,
+      ai_service_count: 1,
+      ai_snapshot_ready: true,
+    };
+
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(
+        createElement(NodeWorkspace, {
+          node,
+          topo,
+          onBack: () => undefined,
+          onSavedLayout: () => undefined,
+        })
+      );
+    });
+    // 冲刷 lazy() 动态 import 与 Suspense 挂载（含 ip-stats 等即决请求的 setState）。
+    await flushMicrotasks();
+
+    // AIServicesView 挂载后发起首次请求。
+    expect(aiCalls).toHaveLength(1);
+
+    // 首次响应：presence 与 topo 一致 → NodeWorkspace bail out，不重渲染循环。
+    await act(async () => {
+      aiCalls[0].resolve(detailRes());
+    });
+    await flushMicrotasks();
+    expect(aiCalls).toHaveLength(1);
+
+    // 15s 后才出现第二次请求。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(aiCalls).toHaveLength(2);
+    await act(async () => {
+      aiCalls[1].resolve(detailRes());
+    });
+    await flushMicrotasks();
+    expect(aiCalls).toHaveLength(2);
+
+    act(() => root.unmount());
+  });
+});
