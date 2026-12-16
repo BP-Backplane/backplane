@@ -29,6 +29,8 @@ import type {
 } from "../types/backplane";
 import { copyTextToClipboard, formatBytes } from "../utils/thermal";
 import { summarizeSaturatedDisks } from "../utils/perf";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 import {
   isBackplaneCoreUnit,
   isPlatformUnsupported,
@@ -120,8 +122,8 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
   const [ifaceSort, setIfaceSort] = useState<SortState<NetIfaceSortKey>>({ key: "rx_bps", dir: "desc" });
 
   const fetchSnapshot = useCallback(
-    async (quiet = false) => {
-      if (quiet && (document.hidden || snapInFlightRef.current)) {
+    async (quiet = false, signal?: AbortSignal) => {
+      if (quiet && snapInFlightRef.current) {
         return;
       }
       if (node.status !== "online") {
@@ -136,6 +138,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "services_snapshot" }),
+          signal,
         });
         const data = await resp.json();
         if (!resp.ok || !data.ok) {
@@ -158,7 +161,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
               : undefined,
         });
       } catch (err) {
-        setSnapError(`请求服务快照异常: ${String(err)}`);
+        if (!isAbortError(err)) setSnapError(`请求服务快照异常: ${String(err)}`);
       } finally {
         snapInFlightRef.current = false;
         if (!quiet) setSnapLoading(false);
@@ -167,15 +170,17 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     [node.id, node.status]
   );
 
+  // 指标历史：每 5 分钟拉取一次，切换节点（deps 变化）时中止旧请求
   useEffect(() => {
-    const controller = new AbortController();
     setMetricHistory([]);
-    const refresh = async () => {
+  }, [node.id]);
+  usePolling(
+    async (signal) => {
       try {
-        const response = await fetch(`/api/v1/nodes/${node.id}/metrics/history`, { signal: controller.signal });
+        const response = await fetch(`/api/v1/nodes/${node.id}/metrics/history`, { signal });
         if (!response.ok) return;
         const data = await response.json();
-        if (controller.signal.aborted || !Array.isArray(data.history)) return;
+        if (signal.aborted || !Array.isArray(data.history)) return;
         const history = data.history as HostMetricSample[];
         const cutoff = Math.floor(Date.now() / 1000) - HOST_METRIC_SPAN_SEC;
         const latest = history[history.length - 1]?.ts ?? cutoff;
@@ -183,14 +188,9 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
       } catch {
         // Leave the last loaded history visible while the connection is unavailable.
       }
-    };
-    void refresh();
-    const timer = window.setInterval(refresh, 5 * 60 * 1000);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [node.id]);
+    },
+    { intervalMs: 5 * 60 * 1000, deps: [node.id] }
+  );
 
   // Append incoming 5s WebSocket heartbeat metrics onto charts automatically
   useEffect(() => {
@@ -221,8 +221,8 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
   }, [node.last_heartbeat, node.host.mem_total_bytes]);
 
   const fetchServiceLogs = useCallback(
-    async (unit: string, quiet = false) => {
-      if (quiet && (document.hidden || logsInFlightRef.current)) {
+    async (unit: string, quiet = false, signal?: AbortSignal) => {
+      if (quiet && logsInFlightRef.current) {
         return;
       }
       if (node.status !== "online") return;
@@ -237,6 +237,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
             action: "service_logs",
             params: { unit, lines: logLines },
           }),
+          signal,
         });
         const data = await resp.json();
         if (!resp.ok || !data.ok) {
@@ -246,7 +247,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
         const list = Array.isArray(data.data?.entries) ? (data.data.entries as ServiceLogEntry[]) : [];
         setLogEntries(list);
       } catch (err) {
-        setLogsError(`读取日志异常: ${String(err)}`);
+        if (!isAbortError(err)) setLogsError(`读取日志异常: ${String(err)}`);
       } finally {
         logsInFlightRef.current = false;
         if (!quiet) setLogsLoading(false);
@@ -270,21 +271,21 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     void fetchServiceLogs(selectedUnit, false);
   }, [selectedUnit, logLines, fetchServiceLogs]);
 
-  useEffect(() => {
-    if (!logLiveRefresh || !selectedUnit || node.status !== "online") return;
-    const timer = window.setInterval(() => {
-      void fetchServiceLogs(selectedUnit, true);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [logLiveRefresh, selectedUnit, node.status, fetchServiceLogs]);
+  // 实时刷新开关（手动开启后由 usePolling 周期拉取；hidden 期间跳过，回到前台自动补跑）
+  usePolling(
+    async (signal) => {
+      if (!selectedUnit) return;
+      await fetchServiceLogs(selectedUnit, true, signal);
+    },
+    { intervalMs: 3000, enabled: logLiveRefresh && Boolean(selectedUnit) && node.status === "online" }
+  );
 
-  useEffect(() => {
-    if (!snapLiveRefresh || node.status !== "online") return;
-    const timer = window.setInterval(() => {
-      void fetchSnapshot(true);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [snapLiveRefresh, node.status, fetchSnapshot]);
+  usePolling(
+    async (signal) => {
+      await fetchSnapshot(true, signal);
+    },
+    { intervalMs: 5000, enabled: snapLiveRefresh && node.status === "online" }
+  );
 
   const executeServiceControl = async (unit: string, operation: ServiceControlOp) => {
     setControllingKey(`${unit}:${operation}`);

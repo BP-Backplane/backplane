@@ -12,6 +12,8 @@ import {
   Terminal,
 } from "lucide-react";
 import { toast } from "sonner";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 import type { DmesgEntry, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { copyTextToClipboard } from "../utils/thermal";
 import {
@@ -52,8 +54,8 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   }, [entries.length]);
 
   const fetchLogs = useCallback(
-    async (silent = false) => {
-      if (silent && (document.hidden || inFlightRef.current)) {
+    async (silent = false, signal?: AbortSignal) => {
+      if (silent && inFlightRef.current) {
         return;
       }
       const seq = ++requestSeqRef.current;
@@ -64,7 +66,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
         let hasStored = entriesCountRef.current > 0;
         let sinceIdx = entriesCountRef.current;
         if (!silent) {
-          const histResp = await fetch(`/api/v1/nodes/${node.id}/kernel-logs`);
+          const histResp = await fetch(`/api/v1/nodes/${node.id}/kernel-logs`, { signal });
           if (seq !== requestSeqRef.current) return;
           if (histResp.ok) {
             const histJson = await histResp.json();
@@ -94,6 +96,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
             action: "dmesg_logs",
             params: { limit: 0, since_idx: sinceIdx },
           }),
+          signal,
         });
         if (seq !== requestSeqRef.current) return;
         const json = await resp.json();
@@ -122,7 +125,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
           setEntries(list);
         }
       } catch (err) {
-        if (seq === requestSeqRef.current && !silent) {
+        if (seq === requestSeqRef.current && !silent && !isAbortError(err)) {
           setErrorMsg(String(err));
         }
       } finally {
@@ -144,13 +147,11 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
     fetchLogs();
   }, [fetchLogs]);
 
-  useEffect(() => {
-    if (!liveRefresh || node.status !== "online") return;
-    const timer = window.setInterval(() => {
-      fetchLogs(true);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [liveRefresh, node.status, fetchLogs]);
+  // 实时刷新：usePolling 管理周期执行 / hidden 暂停 / 请求取消（离线时静默跳过）
+  usePolling((signal) => fetchLogs(true, signal), {
+    intervalMs: 3000,
+    enabled: liveRefresh && node.status === "online",
+  });
 
   // Resolve the platform family from the node's reported OS, falling back to
   // entry sources when the OS string is unrecognized.

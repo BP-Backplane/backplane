@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { Eye, EyeOff, KeyRound, Loader2, LogOut, UserRound, X } from "lucide-react";
 import { toast } from "sonner";
 import { BackplaneLockup } from "./BackplaneLogo";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 
 export type ConsoleRole = "viewer" | "operator" | "admin";
 export type ConsoleUser = { username: string; role: ConsoleRole };
@@ -58,27 +60,29 @@ export function ConsoleGate({ children }: { children: ReactNode }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const clear = useCallback(() => setUser(null), []);
-  const refresh = useCallback(async () => {
-    try {
-      const response = await fetch("/api/v1/auth/session");
-      if (response.status === 401) {
-        clear();
-      } else if (response.ok) {
-        const account: ConsoleUser = await response.json();
-        setUser((current) => current?.username === account.username && current.role === account.role ? current : account);
-      } else {
-        throw new Error(`无法读取登录状态（HTTP ${response.status}）`);
+  const refresh = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const response = await fetch("/api/v1/auth/session", { signal });
+        if (response.status === 401) {
+          clear();
+        } else if (response.ok) {
+          const account: ConsoleUser = await response.json();
+          setUser((current) => current?.username === account.username && current.role === account.role ? current : account);
+        } else {
+          throw new Error(`无法读取登录状态（HTTP ${response.status}）`);
+        }
+      } catch (failure) {
+        if (isAbortError(failure)) return;
+        setError(String(failure));
       }
-    } catch (failure) {
-      setError(String(failure));
-    }
-  }, [clear]);
+    },
+    [clear]
+  );
   useEffect(() => { void refresh(); }, [refresh]);
-  useEffect(() => {
-    if (!user) return;
-    const timer = window.setInterval(() => void refresh(), 30_000);
-    return () => window.clearInterval(timer);
-  }, [refresh, user]);
+  // 会话保活/失效检测：页面隐藏时也需继续轮询（否则切走期间被登出要回到前台才能感知），
+  // 因此显式关闭 pauseWhenHidden。
+  usePolling(refresh, { intervalMs: 30_000, enabled: Boolean(user), pauseWhenHidden: false });
 
   const login = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

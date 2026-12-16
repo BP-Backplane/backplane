@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   AlertTriangle,
@@ -32,6 +32,8 @@ import type {
   UpdateCheckResult,
 } from "../types/backplane";
 import { formatBytes, formatUptime } from "../utils/thermal";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 import { useConsoleRole } from "./ConsoleAuth";
 import { NodeManagementSection } from "./settings/NodeManagementSection";
 import { UsersSection } from "./settings/UsersSection";
@@ -199,29 +201,40 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
     broadcast,
   });
 
-  const waitForMasterRecovery = useCallback(() => {
-    setRestartingPhase("reconnecting");
-    const started = Date.now();
-    const timer = window.setInterval(async () => {
-      if (Date.now() - started > 45000) {
-        window.clearInterval(timer);
+  // Master 重启后的恢复轮询：usePolling 每 1.4s 探测 /health，恢复或超时后停止
+  const [recoveryPolling, setRecoveryPolling] = useState(false);
+  const recoveryDeadlineRef = useRef(0);
+
+  const pollMasterRecovery = useCallback(
+    async (signal: AbortSignal) => {
+      if (Date.now() > recoveryDeadlineRef.current) {
+        setRecoveryPolling(false);
         setRestartingPhase("idle");
         toast.error("Master 重启超时未恢复，请检查服务日志");
         return;
       }
       try {
-        const res = await fetch("/api/v1/health", { cache: "no-store" });
-        if (res.ok) {
-          window.clearInterval(timer);
-          setRestartingPhase("idle");
-          toast.success("Master 已重启并恢复上线");
-          await loadAll();
-        }
-      } catch {
+        const res = await fetch("/api/v1/health", { cache: "no-store", signal });
+        if (!res.ok) return; // still restarting
+        setRecoveryPolling(false);
+        setRestartingPhase("idle");
+        toast.success("Master 已重启并恢复上线");
+        await loadAll();
+      } catch (err) {
+        if (isAbortError(err)) return;
         // still restarting
       }
-    }, 1400);
-  }, [loadAll]);
+    },
+    [loadAll]
+  );
+
+  usePolling(pollMasterRecovery, { intervalMs: 1400, enabled: recoveryPolling });
+
+  const waitForMasterRecovery = useCallback(() => {
+    setRestartingPhase("reconnecting");
+    recoveryDeadlineRef.current = Date.now() + 45_000;
+    setRecoveryPolling(true);
+  }, []);
 
   const triggerMasterRestart = async () => {
     setConfirmRestartOpen(false);
