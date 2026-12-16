@@ -48,6 +48,8 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
   const [section, setSection] = useState<SettingsSection>("intervals");
   const [loading, setLoading] = useState(true);
   const [settingsView, setSettingsView] = useState<SystemSettingsView | null>(null);
+  /** 首次设置加载失败的原因；失败时禁止用默认值渲染可编辑表单并保存全量配置。 */
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
 
   const [intervals, setIntervals] = useState<ProbeIntervalsConfig>(DEFAULT_INTERVALS);
@@ -110,6 +112,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setSettingsError(null);
     try {
       const [sRes, iRes] = await Promise.all([
         fetch("/api/v1/system/settings"),
@@ -118,13 +121,25 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
       if (sRes.ok) {
         const sData = (await sRes.json()) as SystemSettingsView;
         hydrateFromView(sData);
+      } else {
+        let detail = `HTTP ${sRes.status}`;
+        try {
+          const sErr = (await sRes.json()) as { error?: string } | null;
+          if (sErr?.error) detail = sErr.error;
+        } catch {
+          /* 响应体非 JSON，保留状态码作为错误详情 */
+        }
+        setSettingsError(detail);
+        toast.error("加载系统设置失败: " + detail);
       }
       if (iRes.ok) {
         const iData = (await iRes.json()) as SystemInfo;
         setSysInfo(iData);
       }
     } catch (err) {
-      toast.error("加载系统设置失败: " + String(err instanceof Error ? err.message : err));
+      const detail = String(err instanceof Error ? err.message : err);
+      setSettingsError(detail);
+      toast.error("加载系统设置失败: " + detail);
     } finally {
       setLoading(false);
     }
@@ -188,6 +203,11 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
   });
 
   const saveSettings = async (broadcast: boolean, restartAfterSave = false) => {
+    // 全量保存提交整个 payload；首次 hydration 失败时不得用默认值提交（会触发意外的 DB 迁移与配置覆盖）。
+    if (!settingsView) {
+      toast.error("系统设置尚未加载成功，无法保存，请先重试加载");
+      return;
+    }
     setSavingSettings(true);
     if (broadcast) setBroadcastResults(null);
     try {
@@ -258,6 +278,30 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
       <div className="flex h-64 items-center justify-center rounded-xl border border-zinc-800/80 bg-zinc-900/50 text-xs text-zinc-400">
         <Loader2 className="mr-2 h-4 w-4 animate-spin text-zinc-400" />
         正在加载系统设置...
+      </div>
+    );
+  }
+
+  // 首次加载失败：渲染可重试的错误状态，禁止用默认值表单编辑与保存全量配置。
+  if (!settingsView) {
+    return (
+      <div className="space-y-3 rounded-xl border border-amber-800/60 bg-amber-950/30 p-4 text-xs text-amber-200">
+        <div className="flex items-center gap-2 font-medium">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>系统设置加载失败，已禁用表单编辑与保存，避免以默认值覆盖服务端配置。</span>
+        </div>
+        {settingsError && (
+          <p className="break-all font-mono text-[13px] text-amber-300/80">{settingsError}</p>
+        )}
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void loadAll()}
+          className={BTN_PRIMARY}
+        >
+          {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          重试加载
+        </button>
       </div>
     );
   }
