@@ -241,19 +241,21 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
 
         {/* 表单 */}
         <div className="flex flex-wrap items-end gap-3">
-          <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
-            <span>目标 Host（域名或 IP）</span>
-            <input
-              type="text"
-              value={host}
-              onChange={(e) => setHost(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") runProbe();
-              }}
-              placeholder="example.com 或 192.168.1.1"
-              className="w-56 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
-            />
-          </label>
+          <div className="min-w-0 max-w-full flex-1 sm:flex-none sm:w-56">
+            <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
+              <span>目标 Host（域名或 IP）</span>
+              <input
+                type="text"
+                value={host}
+                onChange={(e) => setHost(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") runProbe();
+                }}
+                placeholder="example.com 或 192.168.1.1"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
+              />
+            </label>
+          </div>
 
           {showPort && (
             <div className="flex flex-col gap-1">
@@ -270,7 +272,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
                     if (e.key === "Enter") runProbe();
                   }}
                   placeholder={String(modeMeta.defaultPort ?? 443)}
-                  className="w-28 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
+                  className="w-28 max-w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
                 />
               </label>
               <div className="flex flex-wrap gap-1">
@@ -294,19 +296,21 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
           )}
 
           {showPath && (
-            <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
-              <span>Path（默认 /）</span>
-              <input
-                type="text"
-                value={pathStr}
-                onChange={(e) => setPathStr(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") runProbe();
-                }}
-                placeholder="/"
-                className="w-44 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
-              />
-            </label>
+            <div className="min-w-0 max-w-full flex-1 sm:flex-none sm:w-44">
+              <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
+                <span>Path（默认 /）</span>
+                <input
+                  type="text"
+                  value={pathStr}
+                  onChange={(e) => setPathStr(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") runProbe();
+                  }}
+                  placeholder="/"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
+                />
+              </label>
+            </div>
           )}
 
           <label className="flex flex-col gap-1 text-[13px] text-zinc-400">
@@ -319,7 +323,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
               onKeyDown={(e) => {
                 if (e.key === "Enter") runProbe();
               }}
-              className="w-24 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+              className="w-24 max-w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
             />
           </label>
 
@@ -328,7 +332,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
             disabled={offline || probing}
             onClick={runProbe}
             title="从节点本机发起探测（25s 前端超时保护）"
-            className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs text-blue-200 hover:bg-blue-500/25 disabled:opacity-40"
+            className="bp-btn inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs text-blue-200 hover:bg-blue-500/25 disabled:opacity-40"
           >
             <Play className={clsx("h-3.5 w-3.5", probing && "animate-pulse")} />
             {probing ? "探测中..." : "开始探测"}
@@ -361,7 +365,7 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
               net_firewall_status
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[13px] text-emerald-400/90">只读诊断，不修改任何防火墙规则</span>
             <button
               type="button"
@@ -431,24 +435,24 @@ export function NodeNetworkView({ node, topo }: NodeNetworkViewProps) {
                   </span>
                   <span className="text-xs font-normal text-zinc-500">来源徽标</span>
                 </div>
-                <div className="relative">
+                <div className="relative w-full sm:w-auto">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                   <input
                     type="text"
                     value={portKeyword}
                     onChange={(e) => setPortKeyword(e.target.value)}
                     placeholder="搜索端口 / 地址 / 进程..."
-                    className="w-52 rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none sm:w-52"
                   />
                 </div>
               </div>
-              <div className="max-h-72 overflow-y-auto rounded-lg border border-zinc-800">
+              <div className="max-h-72 overflow-auto rounded-lg border border-zinc-800">
                 {filteredPorts.length === 0 ? (
                   <div className="bg-zinc-950 px-3 py-4 text-center text-xs text-zinc-500">
                     无匹配监听端口
                   </div>
                 ) : (
-                  <table className="w-full text-left font-mono text-[13px]">
+                  <table className="w-full min-w-[560px] text-left font-mono text-[13px]">
                     <thead className="sticky top-0 bg-zinc-950 text-zinc-500">
                       <tr className="border-b border-zinc-800">
                         <th className="px-2.5 py-1.5 font-normal">协议</th>
