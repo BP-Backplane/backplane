@@ -141,8 +141,8 @@ export function NodeDisksView({ node, topo }: NodeDisksViewProps) {
   return (
     <div className="space-y-5">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3.5 py-3 sm:px-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-300">
           <span className="inline-flex items-center gap-1.5">
             <FolderTree className="h-3.5 w-3.5 text-sky-400" />
             挂载分区：<strong className="text-zinc-100">{partitions.length}</strong>
@@ -196,7 +196,7 @@ export function NodeDisksView({ node, topo }: NodeDisksViewProps) {
           <div className="py-6 text-center text-xs text-zinc-500">暂无本地磁盘分区挂载记录</div>
         ) : (
           <div className="overflow-x-auto rounded-lg border border-zinc-800/80 bg-zinc-950/50">
-            <table className="w-full text-left text-xs">
+            <table className="w-full min-w-[720px] text-left text-xs">
               <thead>
                 <tr className="border-b border-zinc-800/80 text-[13px] text-zinc-500">
                   <th className="px-3 py-2">挂载点</th>
@@ -377,7 +377,7 @@ export function NodeDisksView({ node, topo }: NodeDisksViewProps) {
                         </div>
                       ) : (
                         <div className="overflow-x-auto rounded-lg border border-zinc-800/80">
-                          <table className="w-full text-left text-xs">
+                          <table className="w-full min-w-[640px] text-left text-xs">
                             <thead>
                               <tr className="border-b border-zinc-800/80 bg-zinc-900/70 text-[13px] text-zinc-400">
                                 <th className="px-3 py-2">指标名称</th>

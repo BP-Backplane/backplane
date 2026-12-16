@@ -224,20 +224,20 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
   return (
     <div className="space-y-4">
       {/* Shared Host Header + Sub-Nav */}
-      <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-4 pt-3">
+      <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-3 pt-3 sm:px-4">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 max-w-full items-center gap-3">
             <button
               type="button"
               onClick={onBack}
-              className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+              className="bp-btn inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               返回概览
             </button>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-zinc-100">
-                <span>{node.host.hostname}</span>
+                <span className="min-w-0 break-all">{node.host.hostname}</span>
                 {(node.host.dmi?.sys_vendor || node.host.dmi?.product_name) && (
                   <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300">
                     {node.host.dmi?.sys_vendor} {node.host.dmi?.product_name}
@@ -289,7 +289,10 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
         </div>
 
         {/* Sub-view navigation bar */}
-        <nav className="-mb-px flex items-center gap-1 overflow-x-auto border-t border-zinc-800/80 pt-1.5" aria-label="主机视图导航">
+        <nav
+          className="-mb-px flex items-center gap-1 overflow-x-auto border-t border-zinc-800/80 pt-1.5 [-webkit-overflow-scrolling:touch] [scrollbar-width:thin] [scrollbar-color:rgba(113,113,122,0.5)_transparent]"
+          aria-label="主机视图导航"
+        >
           <TabButton
             active={effectiveTab === "topology"}
             icon={<Cpu className="h-3.5 w-3.5" />}
