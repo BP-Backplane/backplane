@@ -58,6 +58,49 @@ export function bucketAveragePoints<
     });
 }
 
+export interface SegPoint {
+  ts: number;
+  value: number | null | undefined;
+}
+
+/**
+ * 将采样点按“断线规则”切分为若干连续线段：
+ * - 值为 null / undefined / NaN 的点视为无效，前后断开；
+ * - 相邻两点间隔超过 gapFactor 倍中位采样间隔（默认 3 倍）时断开（如离线缺口）。
+ * 中位间隔为 0（全部同 ts）时不做时间断线，仅按无效值断开。
+ * 返回线段数组，每个线段内至少 1 个点，按原顺序排列。
+ */
+export function splitSegmentsAtGaps<T extends SegPoint>(points: T[], gapFactor = 3): T[][] {
+  if (points.length === 0) return [];
+  const diffs: number[] = [];
+  for (let i = 1; i < points.length; i++) diffs.push(points[i].ts - points[i - 1].ts);
+  const sorted = [...diffs].sort((a, b) => a - b);
+  const median =
+    sorted.length === 0
+      ? 0
+      : sorted.length % 2 === 1
+        ? sorted[(sorted.length - 1) / 2]
+        : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+  const threshold = median > 0 ? median * gapFactor : Infinity;
+
+  const segments: T[][] = [];
+  let cur: T[] = [];
+  for (const p of points) {
+    if (p.value === null || p.value === undefined || !Number.isFinite(p.value)) {
+      if (cur.length > 0) segments.push(cur);
+      cur = [];
+      continue;
+    }
+    if (cur.length > 0 && p.ts - cur[cur.length - 1].ts > threshold) {
+      segments.push(cur);
+      cur = [];
+    }
+    cur.push(p);
+  }
+  if (cur.length > 0) segments.push(cur);
+  return segments;
+}
+
 /**
  * 生成对齐到 baseStep 整数倍的 Y 轴刻度值；刻度条数过多时按 2 倍放大步长，
  * 控制在约 3–7 条，避免网格线随数据范围变化而漂移。
