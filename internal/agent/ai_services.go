@@ -90,6 +90,11 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 					snap.AvgTPOTMs = (dSum / dCnt) * 1000.0
 				}
 			}
+			if dCnt := raw.PrefillTimeCount - prev.raw.PrefillTimeCount; dCnt > 0 {
+				if dSum := raw.PrefillTimeSum - prev.raw.PrefillTimeSum; dSum >= 0 {
+					snap.AvgPrefillMs = (dSum / dCnt) * 1000.0
+				}
+			}
 		}
 	}
 	if snap.AvgTTFTMs == 0 && raw.TTFTCount > 0 && raw.TTFTSum > 0 {
@@ -100,6 +105,9 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	}
 	if snap.AvgTPOTMs == 0 && raw.TPOTCount > 0 && raw.TPOTSum > 0 {
 		snap.AvgTPOTMs = (raw.TPOTSum / raw.TPOTCount) * 1000.0
+	}
+	if snap.AvgPrefillMs == 0 && raw.PrefillTimeCount > 0 && raw.PrefillTimeSum > 0 {
+		snap.AvgPrefillMs = (raw.PrefillTimeSum / raw.PrefillTimeCount) * 1000.0
 	}
 	// TPOT fallback when the engine exposes no time_per_output_token histogram:
 	// approximate per-output-token decode time as (E2E - TTFT) / observed generation tokens

@@ -48,6 +48,9 @@ type AIMetricsSnapshot struct {
 	PrefixCacheHitRatePct float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
 	// AvgQueueTimeMs is mean queue/scheduling wait time from queue_time_seconds sum/count.
 	AvgQueueTimeMs float64 `json:"avg_queue_time_ms,omitempty"`
+	// AvgPrefillMs is mean input-prefill latency (IPL) from vllm:request_prefill_time_seconds
+	// sum/count; 0 when the engine does not expose the histogram.
+	AvgPrefillMs float64 `json:"avg_prefill_ms,omitempty"`
 	// KVOffloadTokensTotal is cumulative tokens offloaded to external KV storage
 	// (e.g. Mooncake/LMCache connector counters matching kv_cache_offload* or *_offload_tokens_total).
 	KVOffloadTokensTotal float64 `json:"kv_offload_tokens_total,omitempty"`
