@@ -16,6 +16,48 @@ export function niceCeil(v: number): number {
   return 10 * base;
 }
 
+export const CHART_MAX_RENDER_POINTS = 480;
+
+/**
+ * 按时间桶对采样点取平均后降采样：可见窗口内点数超过 maxPoints 时，
+ * 将窗口均分为若干桶，每桶内各序列取算术平均，避免 5s 瞬时采样
+ * 在宽时间窗口下连成锯齿状折线。桶时间戳取桶起点。
+ */
+export function bucketAveragePoints<
+  T extends { ts: number; values: Record<string, number | undefined> },
+>(
+  points: T[],
+  keys: string[],
+  maxPoints = CHART_MAX_RENDER_POINTS
+): Array<Omit<T, "values" | "ts"> & { ts: number; values: Record<string, number | undefined> }> {
+  if (points.length <= maxPoints || points.length < 2) return points;
+  const firstTS = points[0].ts;
+  const lastTS = points[points.length - 1].ts;
+  const bucketSec = Math.max(1, (lastTS - firstTS) / maxPoints);
+  const lastBucket = Math.floor((lastTS - firstTS) / bucketSec);
+  const buckets: Array<{ first: T; ts: number; sums: Record<string, number>; counts: Record<string, number> }> = [];
+  for (const p of points) {
+    const bi = Math.max(0, Math.min(lastBucket, Math.floor((p.ts - firstTS) / bucketSec)));
+    let b = buckets[bi];
+    if (!b) buckets[bi] = b = { first: p, ts: firstTS + bi * bucketSec, sums: {}, counts: {} };
+    for (const k of keys) {
+      const v = p.values[k];
+      if (v !== undefined && Number.isFinite(v)) {
+        b.sums[k] = (b.sums[k] ?? 0) + v;
+        b.counts[k] = (b.counts[k] ?? 0) + 1;
+      }
+    }
+  }
+  return buckets
+    .filter((b): b is NonNullable<typeof b> => Boolean(b))
+    .map((b) => {
+      const values: Record<string, number | undefined> = {};
+      for (const k of keys) values[k] = b.counts[k] ? b.sums[k] / b.counts[k] : undefined;
+      const { values: _dropped, ts: _ts, ...rest } = b.first;
+      return { ...rest, ts: b.ts, values };
+    });
+}
+
 /**
  * 生成对齐到 baseStep 整数倍的 Y 轴刻度值；刻度条数过多时按 2 倍放大步长，
  * 控制在约 3–7 条，避免网格线随数据范围变化而漂移。

@@ -6,7 +6,7 @@ import {
   findNearestIndexByTS,
   formatChartClock,
 } from "../utils/chartTime";
-import { computeYStepTicks } from "../utils/chartScale";
+import { bucketAveragePoints, computeYStepTicks } from "../utils/chartScale";
 
 export interface TimeSeriesPreset {
   id: string;
@@ -175,6 +175,12 @@ export function TimeSeriesChart({
     return points.slice(firstIn, lastIn + 1);
   }, [points, totalPts, domainStart, domainEnd]);
 
+  // 可见窗口内采样点过多时按时间桶取平均，避免 5s 瞬时值连成锯齿
+  const renderPoints = useMemo(
+    () => bucketAveragePoints(visiblePoints, series.map((s) => s.key)),
+    [visiblePoints, series]
+  );
+
   const domainSpan = Math.max(1, domainEnd - domainStart);
   const showDateInTicks = domainSpan > 10 * 3600;
   const showSecInTicks = domainSpan <= 2 * 3600;
@@ -241,7 +247,7 @@ export function TimeSeriesChart({
 
     let minV = Infinity;
     let maxV = -Infinity;
-    for (const snap of visiblePoints) {
+    for (const snap of renderPoints) {
       for (const s of activeSeries) {
         const val = snap.values[s.key];
         if (val === undefined || !Number.isFinite(val)) continue;
@@ -273,7 +279,7 @@ export function TimeSeriesChart({
 
     const lines = activeSeries.map((s) => {
       const pts: Array<{ x: number; y: number; val: number; idx: number }> = [];
-      visiblePoints.forEach((snap, idx) => {
+      renderPoints.forEach((snap, idx) => {
         const val = snap.values[s.key];
         if (val !== undefined && Number.isFinite(val)) {
           pts.push({ x: xOfTS(snap.ts), y: yOf(val), val, idx });
@@ -298,7 +304,7 @@ export function TimeSeriesChart({
 
     return { W, H, padL, padR, padT, padB, innerW, innerH, lines, yTicks, xTicks, xOfTS, minV, maxV };
   }, [
-    visiblePoints,
+    renderPoints,
     activeSeries,
     chartWidth,
     height,
@@ -314,7 +320,7 @@ export function TimeSeriesChart({
 
   const chartMinV = chart.minV;
   const chartMaxV = chart.maxV;
-  const hoveredSnap = hoverIdx !== null && visiblePoints[hoverIdx] ? visiblePoints[hoverIdx] : null;
+  const hoveredSnap = hoverIdx !== null && renderPoints[hoverIdx] ? renderPoints[hoverIdx] : null;
   const defaultPresetLabel = presets.find((p) => p.id === defaultPresetId)?.label ?? defaultPresetId;
 
   const yDomainOfChart = () => [chartMinV, chartMaxV] as [number, number];
@@ -451,7 +457,7 @@ export function TimeSeriesChart({
                 setIsPanning(false);
               }}
               onMouseMove={(e) => {
-                if (visiblePoints.length === 0) return;
+                if (renderPoints.length === 0) return;
                 const drag = dragPanRef.current;
                 if (drag) {
                   setPreset(null);
@@ -476,7 +482,7 @@ export function TimeSeriesChart({
                 }
                 const clamped = Math.max(chart.padL, Math.min(chart.W - chart.padR, relX));
                 const targetTS = domainStart + ((clamped - chart.padL) / chart.innerW) * domainSpan;
-                const idx = findNearestIndexByTS(visiblePoints, targetTS);
+                const idx = findNearestIndexByTS(renderPoints, targetTS);
                 setHoverIdx(idx >= 0 ? idx : null);
                 const rect = e.currentTarget.getBoundingClientRect();
                 setCursorPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
@@ -522,11 +528,11 @@ export function TimeSeriesChart({
               ))}
 
               {/* Hover vertical guide */}
-              {hoverIdx !== null && visiblePoints[hoverIdx] && (
+              {hoverIdx !== null && renderPoints[hoverIdx] && (
                 <line
-                  x1={chart.xOfTS(visiblePoints[hoverIdx].ts)}
+                  x1={chart.xOfTS(renderPoints[hoverIdx].ts)}
                   y1={chart.padT}
-                  x2={chart.xOfTS(visiblePoints[hoverIdx].ts)}
+                  x2={chart.xOfTS(renderPoints[hoverIdx].ts)}
                   y2={chart.H - chart.padB}
                   stroke="#52525b"
                   strokeWidth={1}
