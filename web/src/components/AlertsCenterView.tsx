@@ -73,6 +73,13 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   const [deletingWebhookId, setDeletingWebhookId] = useState<string | null>(null);
 
   const fetchSeqRef = useRef(0);
+  // 规则 / Webhook 各自的请求序号：并发刷新时仅最新请求可写回状态，
+  // 防止慢的旧响应覆盖新数据（与 fetchSeqRef 分开，避免交叉误杀）
+  const rulesSeqRef = useRef(0);
+  const webhooksSeqRef = useRef(0);
+  // 各自的 AbortController：新请求发起时取消上一个在途请求，卸载时一并取消
+  const rulesAbortRef = useRef<AbortController | null>(null);
+  const webhooksAbortRef = useRef<AbortController | null>(null);
   const lastSignalRef = useRef<number | null>(null);
   // 一键确认进行中：防止重入
   const ackAllInFlightRef = useRef(false);
@@ -104,36 +111,48 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   );
 
   const fetchRules = useCallback(async () => {
+    const seq = ++rulesSeqRef.current;
+    rulesAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    rulesAbortRef.current = ctrl;
     setRulesLoading(true);
     try {
-      const resp = await fetch("/api/v1/alerts/rules");
+      const resp = await fetch("/api/v1/alerts/rules", { signal: ctrl.signal });
       const json = await resp.json();
+      if (seq !== rulesSeqRef.current) return;
       if (!resp.ok) {
         toast.error(json.error || `加载规则失败 (HTTP ${resp.status})`);
         return;
       }
       setRules((json.rules as AlertRule[] | undefined) ?? []);
     } catch (err) {
-      toast.error(`加载规则异常: ${String(err)}`);
+      if ((err as { name?: string }).name === "AbortError") return;
+      if (seq === rulesSeqRef.current) toast.error(`加载规则异常: ${String(err)}`);
     } finally {
-      setRulesLoading(false);
+      if (seq === rulesSeqRef.current) setRulesLoading(false);
     }
   }, []);
 
   const fetchWebhooks = useCallback(async () => {
+    const seq = ++webhooksSeqRef.current;
+    webhooksAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    webhooksAbortRef.current = ctrl;
     setWebhooksLoading(true);
     try {
-      const resp = await fetch("/api/v1/alerts/webhooks");
+      const resp = await fetch("/api/v1/alerts/webhooks", { signal: ctrl.signal });
       const json = await resp.json();
+      if (seq !== webhooksSeqRef.current) return;
       if (!resp.ok) {
         toast.error(json.error || `加载 Webhook 失败 (HTTP ${resp.status})`);
         return;
       }
       setWebhooks((json.webhooks as WebhookTargetView[] | undefined) ?? []);
     } catch (err) {
-      toast.error(`加载 Webhook 异常: ${String(err)}`);
+      if ((err as { name?: string }).name === "AbortError") return;
+      if (seq === webhooksSeqRef.current) toast.error(`加载 Webhook 异常: ${String(err)}`);
     } finally {
-      setWebhooksLoading(false);
+      if (seq === webhooksSeqRef.current) setWebhooksLoading(false);
     }
   }, []);
 
@@ -151,6 +170,14 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
     void fetchRules();
     if (role === "admin") void fetchWebhooks();
   }, [refreshSignal, fetchEvents, fetchRules, fetchWebhooks, role]);
+
+  // 卸载时取消在途的规则 / Webhook 请求，避免卸载后 setState 与无谓等待
+  useEffect(() => {
+    return () => {
+      rulesAbortRef.current?.abort();
+      webhooksAbortRef.current?.abort();
+    };
+  }, []);
 
   // 上报 firing 数量（服务端值，避免与本地 state 同名遮蔽）
   useEffect(() => {
