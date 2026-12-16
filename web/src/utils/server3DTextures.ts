@@ -4,9 +4,26 @@ import type { BlueprintAcceleratorsSpec, BlueprintFrontEarSpec, HardwareBlueprin
 export class TexturePool {
   private items: THREE.Texture[] = [];
 
+  /** 当前仍被池持有的纹理数量（供内存泄漏回归测试断言有界性）。 */
+  get size(): number {
+    return this.items.length;
+  }
+
   track<T extends THREE.Texture>(tex: T): T {
     this.items.push(tex);
     return tex;
+  }
+
+  /**
+   * 显式释放单张纹理：从池中移除并 dispose。用于贴图被就地替换/子组重建的
+   * 场景，避免已 dispose 的 CanvasTexture 连同其 backing canvas 一直滞留池中。
+   */
+  release<T extends THREE.Texture>(tex: T): void {
+    const idx = this.items.indexOf(tex);
+    if (idx >= 0) {
+      this.items.splice(idx, 1);
+    }
+    tex.dispose();
   }
 
   disposeAll() {
@@ -561,6 +578,42 @@ export function createGPUShroudTexture(
   }
 ): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(512, 256);
+  drawGPUShroud(ctx, opts);
+  return finalizeTexture(pool, canvas, 1, 1);
+}
+
+/**
+ * 就地重绘已存在的导风罩贴图：复用同一张 canvas 与 GPU 纹理对象，
+ * 仅标记 needsUpdate，避免每次实时指标刷新都新建 CanvasTexture 造成池内滞留。
+ */
+export function updateGPUShroudTexture(
+  tex: THREE.CanvasTexture,
+  opts: {
+    slotLabel: string;
+    modelName: string;
+    accentHex: string;
+    tempC?: number;
+    utilPct?: number;
+    populated: boolean;
+  }
+): void {
+  const canvas = tex.image as HTMLCanvasElement;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  drawGPUShroud(ctx, opts);
+  tex.needsUpdate = true;
+}
+
+type GPUShroudOpts = {
+  slotLabel: string;
+  modelName: string;
+  accentHex: string;
+  tempC?: number;
+  utilPct?: number;
+  populated: boolean;
+};
+
+function drawGPUShroud(ctx: CanvasRenderingContext2D, opts: GPUShroudOpts): void {
   ctx.fillStyle = opts.populated ? "#161d28" : "#10141c";
   ctx.fillRect(0, 0, 512, 256);
 
@@ -599,8 +652,6 @@ export function createGPUShroudTexture(
     ctx.fillStyle = opts.accentHex;
     ctx.fillRect(28, 206, Math.max(8, Math.round(4.56 * (opts.utilPct ?? 0))), 18);
   }
-
-  return finalizeTexture(pool, canvas, 1, 1);
 }
 
 /**

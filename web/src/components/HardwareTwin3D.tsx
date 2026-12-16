@@ -50,6 +50,7 @@ import {
   createHoneycombGrilleTexture,
   createMotherboardPCBTexture,
   createSilkscreenTagTexture,
+  updateGPUShroudTexture,
 } from "../utils/server3DTextures";
 import { formatBytes, heatToColor } from "../utils/thermal";
 import { useConsoleRole } from "./ConsoleAuth";
@@ -107,16 +108,19 @@ interface TwinSceneHandles {
   applyUid: () => void;
 }
 
-/** GPU 温度/利用率/功率与风扇转速的轻量签名：内容不变时跳过增量刷新。 */
-function twinLiveSig(topo: NodeTopologyResponse): string {
-  const metrics = (topo.gpu_metrics ?? [])
+/** GPU 温度/利用率/功率的轻量签名：仅 GPU 指标变化时才重绘导风罩贴图。 */
+function twinGpuLiveSig(topo: NodeTopologyResponse): string {
+  return (topo.gpu_metrics ?? [])
     .map((m) => `${m.index}|${m.name}|${m.temp_c}|${m.util_gpu_pct}|${m.power_w}`)
     .join(";");
-  const fans = (topo.sensors ?? [])
+}
+
+/** 风扇转速签名：变化时只需刷新悬停卡副标题，无需触碰 GPU 贴图。 */
+function twinFanLiveSig(topo: NodeTopologyResponse): string {
+  return (topo.sensors ?? [])
     .filter((s) => s.kind === "fan")
     .map((s) => `${s.name}|${s.value}|${s.unit}`)
     .join(";");
-  return `${metrics}§${fans}`;
 }
 
 // Vertical offset (scene units) between an SXM2 card model and its heatsink model.
@@ -255,7 +259,8 @@ export function HardwareTwin3D({
   const uidActiveRef = useRef(uidActive);
   uidActiveRef.current = uidActive;
   const lastDisplayRef = useRef<DisplayToggles | null>(null);
-  const liveSigRef = useRef<string | null>(null);
+  const gpuSigRef = useRef<string | null>(null);
+  const fanSigRef = useRef<string | null>(null);
 
   // 蓝图请求竞态防护：AbortController + 自增序号，确保慢速的旧节点响应
   // 不会覆盖新节点的 matchResp / loadingBP 状态。
@@ -463,6 +468,8 @@ export function HardwareTwin3D({
       baseAccent: string;
       mesh: THREE.Mesh;
       payload: InspectablePayload;
+      /** 导风罩贴图：实时指标刷新时就地重绘 canvas，不在池中反复新建。 */
+      shroudTex?: THREE.CanvasTexture;
       heatPad?: THREE.Mesh;
       heatPadMat?: THREE.MeshStandardMaterial;
       heatPadSpec?: { gx: number; gz: number; gw: number; gd: number; y: number };
@@ -650,12 +657,15 @@ export function HardwareTwin3D({
 
     // Chassis top lid / enclosure：机壳子组独立重建，切换 LidMode/丝印
     // 不再牵连整个场景（渲染器/环境贴图/其余组件均保持存活）。
+    // 子组专属纹理池：重建时整体 disposeAll，避免旧贴图滞留主池。
+    const lidTexPool = new TexturePool();
     const lidGroup = new THREE.Group();
     serverRoot.add(lidGroup);
 
     const rebuildLid = () => {
       disposeObject3D(lidGroup);
       lidGroup.clear();
+      lidTexPool.disposeAll();
       const mode = lidModeRef.current;
       if (mode === "closed") {
         const topLid = new THREE.Mesh(
@@ -684,7 +694,7 @@ export function HardwareTwin3D({
 
         // Chassis model badge printed on top lid
         if (silkscreenRef.current) {
-          const lidTag = createSilkscreenTagTexture(texPool, `${blueprint.display_name} · ${blueprint.form_factor}`, {
+          const lidTag = createSilkscreenTagTexture(lidTexPool, `${blueprint.display_name} · ${blueprint.form_factor}`, {
             bg: "#161e2c",
             fg: "#f8fafc",
             accent: accentHex,
@@ -785,6 +795,8 @@ export function HardwareTwin3D({
     }
 
     // 4. Mid Hot-Swap Fan Wall (Hollow Shroud + 7-Blade Impeller + Top Silkscreen Plate)
+    // 风扇模组专属纹理池：丝印切换重建时整体释放旧标签贴图。
+    const fanTexPool = new TexturePool();
     const fanSensors = (topo.sensors ?? []).filter((s) => s.kind === "fan");
     if (blueprint.fan_wall) {
       const fw = blueprint.fan_wall;
@@ -805,7 +817,7 @@ export function HardwareTwin3D({
           const fanLabel = fw.labels?.[idx] ?? `FAN${idx + 1}`;
           const tabColor = fw.tab_color || blueprint.chassis.handle_color || accentHex;
 
-          const { group: fanGrp, rotor, hitTarget } = buildHotSwapFanModule(texPool, {
+          const { group: fanGrp, rotor, hitTarget } = buildHotSwapFanModule(fanTexPool, {
             x: fx,
             y: fy,
             z: fz,
@@ -847,10 +859,11 @@ export function HardwareTwin3D({
     // 丝印开关：仅重建风扇模组自身（小几何体），转子与拾取注册就地替换。
     const rebuildFans = () => {
       const silk = silkscreenRef.current;
+      fanTexPool.disposeAll();
       fanModules.forEach((fm, idx) => {
         serverRoot.remove(fm.group);
         disposeObject3D(fm.group);
-        const { group: fanGrp, rotor, hitTarget } = buildHotSwapFanModule(texPool, {
+        const { group: fanGrp, rotor, hitTarget } = buildHotSwapFanModule(fanTexPool, {
           x: fm.x,
           y: fm.y,
           z: fm.z,
@@ -894,17 +907,18 @@ export function HardwareTwin3D({
     });
 
     // 丝印开关：直接替换 PCB / 加速卡底座贴图，无需重建场景。
+    // 旧贴图通过 pool.release 同时移除池引用并 dispose，防止池内无限滞留。
     const regenSilkscreenTextures = () => {
       const silk = silkscreenRef.current;
       const oldPcb = pcbTopMat.map;
       pcbTopMat.map = createMotherboardPCBTexture(texPool, blueprint, silk);
       pcbTopMat.needsUpdate = true;
-      if (oldPcb) oldPcb.dispose();
+      if (oldPcb) texPool.release(oldPcb);
       if (bbTexTarget) {
         const oldBb = bbTexTarget.mat.map;
         bbTexTarget.mat.map = createAcceleratorBaseboardTexture(texPool, bbTexTarget.acc, silk);
         bbTexTarget.mat.needsUpdate = true;
-        if (oldBb) oldBb.dispose();
+        if (oldBb) texPool.release(oldBb);
       }
     };
 
@@ -1174,6 +1188,7 @@ export function HardwareTwin3D({
           populated,
           baseAccent: accentHex,
           mesh: card,
+          shroudTex,
           payload: {
             id: mapped?.gpuNode?.id ?? `acc-${slot.index}`,
             kind: populated ? "加速卡 / NPU" : "加速卡空槽",
@@ -1228,17 +1243,22 @@ export function HardwareTwin3D({
           slot.faceMat.emissiveIntensity = heatOn && slot.populated ? 0.16 : 0;
 
           const gpuTitle = m?.metric?.name || m?.gpuNode?.name || slot.slotLabel;
-          const oldTex = slot.faceMat.map;
-          slot.faceMat.map = createGPUShroudTexture(texPool, {
+          const shroudOpts = {
             slotLabel: slot.slotLabel,
             modelName: slot.populated ? gpuTitle : "OPEN SLOT",
             accentHex: accent,
             tempC: m?.metric?.temp_c,
             utilPct: m?.metric?.util_gpu_pct,
             populated: slot.populated,
-          });
+          };
+          if (slot.shroudTex) {
+            // 就地重绘同一张 canvas/纹理：池大小保持恒定，无 CanvasTexture 滞留。
+            updateGPUShroudTexture(slot.shroudTex, shroudOpts);
+          } else {
+            slot.shroudTex = createGPUShroudTexture(texPool, shroudOpts);
+            slot.faceMat.map = slot.shroudTex;
+          }
           slot.faceMat.needsUpdate = true;
-          if (oldTex) oldTex.dispose();
 
           if (slot.heatPadSpec) {
             if (heatOn) {
@@ -1431,8 +1451,12 @@ export function HardwareTwin3D({
     }
 
     // 7. Rear PCIe Riser Cages, Detailed PSUs (IEC C14 + Bail Handles) & Rear I/O Cluster
+    // 各后部子组专属纹理池：丝印切换重建时整体释放旧标签贴图。
+    const riserTexPool = new TexturePool();
+    const psuTexPool = new TexturePool();
+    const rearIoTexPool = new TexturePool();
     for (const riser of riserSpecs) {
-      const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(texPool, riser, silkscreenRef.current);
+      const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(riserTexPool, riser, silkscreenRef.current);
       serverRoot.add(riserGrp);
       const payload: InspectablePayload = {
         id: riser.id,
@@ -1448,10 +1472,11 @@ export function HardwareTwin3D({
     // 丝印开关：就地重建 Riser 笼模块并替换拾取注册。
     const rebuildRisers = () => {
       const silk = silkscreenRef.current;
+      riserTexPool.disposeAll();
       riserModules.forEach((rm) => {
         serverRoot.remove(rm.group);
         disposeObject3D(rm.group);
-        const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(texPool, rm.riser, silk);
+        const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(riserTexPool, rm.riser, silk);
         serverRoot.add(riserGrp);
         replaceInspectable(rm.hitTarget, hitTarget, rm.payload);
         rm.group = riserGrp;
@@ -1464,7 +1489,7 @@ export function HardwareTwin3D({
       const rearZ = -cd / 2;
 
       rio.psus.forEach((psu, idx) => {
-        const { group: psuGrp, hitTarget } = buildPSUModule(texPool, psu, rearZ, grilleTex, silkscreenRef.current);
+        const { group: psuGrp, hitTarget } = buildPSUModule(psuTexPool, psu, rearZ, grilleTex, silkscreenRef.current);
         serverRoot.add(psuGrp);
         const payload: InspectablePayload = {
           id: `psu-${idx}`,
@@ -1480,10 +1505,11 @@ export function HardwareTwin3D({
       // 丝印开关：就地重建 PSU 模块并替换拾取注册。
       rebuildPsus = () => {
         const silk = silkscreenRef.current;
+        psuTexPool.disposeAll();
         psuModules.forEach((pm) => {
           serverRoot.remove(pm.group);
           disposeObject3D(pm.group);
-          const { group: psuGrp, hitTarget } = buildPSUModule(texPool, pm.psu, rearZ, grilleTex, silk);
+          const { group: psuGrp, hitTarget } = buildPSUModule(psuTexPool, pm.psu, rearZ, grilleTex, silk);
           serverRoot.add(psuGrp);
           replaceInspectable(pm.hitTarget, hitTarget, pm.payload);
           pm.group = psuGrp;
@@ -1497,7 +1523,7 @@ export function HardwareTwin3D({
       const buildRearIoModule = () => {
         const nicNodes = topo.graph.nodes.filter((n) => n.kind === "NIC");
         const { group: ioGrp, nicHits, bmcHit } = buildRearIOCluster(
-          texPool,
+          rearIoTexPool,
           rio,
           rearZ,
           nicNodes,
@@ -1540,6 +1566,7 @@ export function HardwareTwin3D({
         const oldGroup = rearIoGroup;
         const oldHits = rearIoHits;
         if (!oldGroup) return;
+        rearIoTexPool.disposeAll();
         const { ioGrp, hits } = buildRearIoModule();
         serverRoot.remove(oldGroup);
         disposeObject3D(oldGroup);
@@ -1655,7 +1682,8 @@ export function HardwareTwin3D({
       applyAccHeatsinkGeometry,
       applyUid,
     };
-    liveSigRef.current = twinLiveSig(topo);
+    gpuSigRef.current = twinGpuLiveSig(topo);
+    fanSigRef.current = twinFanLiveSig(topo);
 
     return () => {
       disposed = true;
@@ -1667,6 +1695,11 @@ export function HardwareTwin3D({
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       controls.dispose();
       texPool.disposeAll();
+      lidTexPool.disposeAll();
+      fanTexPool.disposeAll();
+      riserTexPool.disposeAll();
+      psuTexPool.disposeAll();
+      rearIoTexPool.disposeAll();
       glbTextures.forEach((t) => t.dispose());
       glbTextures.clear();
       envRT.dispose();
@@ -1710,15 +1743,19 @@ export function HardwareTwin3D({
   }, [lidMode, showSilkscreen, showHeatmap, showPeerLinks, showAccHeatsink, uidActive]);
 
   // GPU 温度/利用率/功率与风扇转速为实时数据：轮询内容变化时增量刷新，
-  // 内容不变则跳过，避免每次拓扑轮询都重建场景或重绘贴图。
+  // 内容不变则跳过。GPU 与风扇签名分开比对：仅风扇转速变化时只刷新
+  // 悬停卡副标题，不重绘任何导风罩贴图。
   useEffect(() => {
     const handles = sceneHandlesRef.current;
     if (!handles) return;
-    const sig = twinLiveSig(topo);
-    if (sig === liveSigRef.current) return;
-    liveSigRef.current = sig;
-    handles.syncGpuVisuals();
-    handles.syncFanSubtitles();
+    const gpuSig = twinGpuLiveSig(topo);
+    const fanSig = twinFanLiveSig(topo);
+    const gpuChanged = gpuSig !== gpuSigRef.current;
+    const fanChanged = fanSig !== fanSigRef.current;
+    if (gpuChanged) gpuSigRef.current = gpuSig;
+    if (fanChanged) fanSigRef.current = fanSig;
+    if (gpuChanged) handles.syncGpuVisuals();
+    if (fanChanged) handles.syncFanSubtitles();
   }, [topo.gpu_metrics, topo.sensors]);
 
   if (isAppleSocFallback) {
