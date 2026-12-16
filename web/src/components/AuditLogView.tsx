@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Loader2,
   RefreshCw,
   ScrollText,
   Search,
@@ -12,6 +11,7 @@ import {
 } from "lucide-react";
 import type { AuditEvent, AuditListResponse, NodeRecord } from "../types/backplane";
 import { CustomSelect } from "./CustomSelect";
+import { SkeletonBlock } from "./Skeleton";
 import {
   ALL_CATEGORY_FILTERS,
   STATUS_FILTERS,
@@ -259,9 +259,18 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
             {errorMsg}
           </div>
         ) : loading && events.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-10 text-xs text-zinc-500">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            <span>正在加载审计日志...</span>
+          <div className="space-y-1.5">
+            {Array.from({ length: 6 }, (_, i) => (
+              <div key={i} className="rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <SkeletonBlock className="h-5 w-16 rounded" />
+                  <SkeletonBlock className="h-5 w-12 rounded" />
+                  <SkeletonBlock className="h-5 w-24 rounded font-mono" />
+                  <SkeletonBlock className="h-4 min-w-0 flex-1" />
+                </div>
+                <SkeletonBlock className="mt-2 h-3.5 w-1/3" />
+              </div>
+            ))}
           </div>
         ) : events.length === 0 ? (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-10 text-xs text-zinc-500">

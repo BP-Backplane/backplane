@@ -14,6 +14,7 @@ import { pcbMiterPath } from "../utils/layout";
 import { useDragScroll } from "../utils/useDragScroll";
 import { usePolling } from "../utils/usePolling";
 import { EnrollAgentPanel } from "./EnrollAgentPanel";
+import { SkeletonBlock } from "./Skeleton";
 
 interface ClusterTopologyResponse {
   nodes: GraphNode[];
@@ -723,6 +724,36 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
       </div>
 
       {/* Orthogonal Network Tree Canvas */}
+      {loading && !data ? (
+        <div
+          className="max-h-[calc(100vh-225px)] overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950"
+          style={{
+            backgroundImage: "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
+            backgroundSize: "20px 20px",
+            minHeight: "540px",
+          }}
+          aria-hidden
+        >
+          <div className="space-y-4 p-6">
+            <div className="flex justify-center gap-3">
+              <SkeletonBlock className="h-12 w-44 rounded-lg" />
+            </div>
+            <div className="flex justify-center gap-3">
+              {Array.from({ length: 4 }, (_, i) => (
+                <SkeletonBlock key={i} className="h-12 w-40 rounded-lg" />
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
+              {Array.from({ length: 12 }, (_, i) => (
+                <SkeletonBlock key={i} className="h-14 rounded-lg" />
+              ))}
+            </div>
+            <div className="flex justify-center gap-10 pt-4">
+              <SkeletonBlock className="h-3 w-64 rounded-full" />
+            </div>
+          </div>
+        </div>
+      ) : (
       <div
         ref={containerRef}
         {...dragHandlers}
@@ -952,6 +983,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
           })}
         </div>
       </div>
+      )}
 
       {/* Device Inspection & Enroll / Closed-Source Appliance Modal */}
       {actionNode && (
