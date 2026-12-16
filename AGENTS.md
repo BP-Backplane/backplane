@@ -102,3 +102,4 @@ race 测试（`go test -race ./internal/master`）耗时较长（约 90s+），�
 
 - 用户文档：`README.md`（英文）与 `README.zh-CN.md`（简体中文），修改用户可见行为时两份同步更新。
 - CI/CD：`.gitea/workflows/build-release.yaml`（Gitea，主站）与 `.github/workflows/build-release.yaml`（GitHub 镜像）。发布仅在 `main` push 或 `v*` tag 时触发。
+- Gitea action 来源：服务端 `app.ini` 已设 `[actions] DEFAULT_ACTIONS_URL = http://100.68.128.9:3000`，`uses: actions/<name>@<tag>` 由 runner 从本地 Gitea 的 `actions/` 组织克隆（`checkout` / `setup-go` / `setup-node` 为 github.com 同名仓库的 pull mirror，每 6h 同步）。workflow 中**保持默认短写法**，不要写显式 URL：runner 容器到公网 `git.itouc.cn:443` 不通（EOF），也不应依赖 github.com / gitea.com 出网。新增其他 action 时先用管理员账号在 `actions/` 组织下建同名 mirror。
