@@ -6,6 +6,7 @@ import {
   findNearestIndexByTS,
   formatChartClock,
 } from "../utils/chartTime";
+import { computeYStepTicks } from "../utils/chartScale";
 
 export interface TimeSeriesPreset {
   id: string;
@@ -284,10 +285,8 @@ export function TimeSeriesChart({
       return { key: s.key, label: s.label, color: s.color, pts, d };
     });
 
-    const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => {
-      const v = minV + (maxV - minV) * t;
-      return { v, y: yOf(v) };
-    });
+    // 刻度对齐到 yStep 整数倍：域边界变化时刻度值保持整齐，网格线不随数据漂移
+    const yTicks = computeYStepTicks(minV, maxV, yStep).map((v) => ({ v, y: yOf(v) }));
 
     const xTicks = Array.from({ length: 5 }, (_, i) => {
       const ts = Math.round(domainStart + (domainSpan * i) / 4);
