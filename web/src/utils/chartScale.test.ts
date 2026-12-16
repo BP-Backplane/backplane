@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bucketAveragePoints, computeYStepTicks, niceCeil } from "./chartScale";
+import { bucketAveragePoints, computeYStepTicks, niceCeil, splitSegmentsAtGaps } from "./chartScale";
 
 describe("chartScale", () => {
   it("niceCeil rounds up to discrete nice levels", () => {
@@ -77,5 +77,64 @@ describe("chartScale", () => {
     expect(out[1].values.b).toBe(200);
     expect(out[2].values.a).toBe(12);
     expect(out[2].values.b).toBe(300);
+  });
+
+  describe("splitSegmentsAtGaps", () => {
+    const at = (ts: number, value: number | null | undefined) => ({ ts, value });
+
+    it("returns empty for empty input", () => {
+      expect(splitSegmentsAtGaps([])).toEqual([]);
+    });
+
+    it("keeps one segment for a single point", () => {
+      expect(splitSegmentsAtGaps([at(0, 5)])).toEqual([[{ ts: 0, value: 5 }]]);
+    });
+
+    it("keeps one segment for regular sampling", () => {
+      const pts = [0, 5, 10, 15, 20].map((t) => at(t, t));
+      expect(splitSegmentsAtGaps(pts)).toHaveLength(1);
+    });
+
+    it("splits on gap larger than 3x median dt", () => {
+      // 5s 采样，中间插入 25s 缺口（> 3*5s 阈值 15s）
+      const pts = [0, 5, 10, 35, 40, 45].map((t) => at(t, 1));
+      const segs = splitSegmentsAtGaps(pts);
+      expect(segs.map((s) => s.map((p) => p.ts))).toEqual([[0, 5, 10], [35, 40, 45]]);
+    });
+
+    it("keeps a gap within 3x median dt", () => {
+      const pts = [0, 5, 13, 18].map((t) => at(t, 1));
+      expect(splitSegmentsAtGaps(pts)).toHaveLength(1);
+    });
+
+    it("splits at invalid values", () => {
+      const pts = [at(0, 1), at(5, 2), at(10, null), at(15, 4), at(20, Number.NaN), at(25, 6)];
+      const segs = splitSegmentsAtGaps(pts);
+      expect(segs.map((s) => s.map((p) => p.ts))).toEqual([[0, 5], [15], [25]]);
+    });
+
+    it("splits on multiple gaps", () => {
+      const pts = [0, 5, 10, 30, 35, 60, 65].map((t) => at(t, 1));
+      const segs = splitSegmentsAtGaps(pts);
+      expect(segs.map((s) => s.map((p) => p.ts))).toEqual([[0, 5, 10], [30, 35], [60, 65]]);
+    });
+
+    it("uses median dt, tolerating occasional jitter", () => {
+      // 中位 5s，偶发 12s 抖动不触发断线；40s 缺口触发
+      const pts = [0, 5, 12, 17, 22, 27, 67].map((t) => at(t, 1));
+      const segs = splitSegmentsAtGaps(pts);
+      expect(segs.map((s) => s.map((p) => p.ts))).toEqual([[0, 5, 12, 17, 22, 27], [67]]);
+    });
+
+    it("does not split on time when median dt is zero", () => {
+      const pts = [at(0, 1), at(0, 2), at(0, 3)];
+      expect(splitSegmentsAtGaps(pts)).toEqual([pts]);
+    });
+
+    it("respects custom gapFactor", () => {
+      const pts = [0, 5, 10, 18, 23].map((t) => at(t, 1));
+      // 中位 5s，factor 1.2 → 阈值 6s：5→10 正常，10→18 断开，18→23 正常
+      expect(splitSegmentsAtGaps(pts, 1.2)).toHaveLength(2);
+    });
   });
 });
