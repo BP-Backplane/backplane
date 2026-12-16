@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
@@ -78,6 +78,12 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
   const [aiPanelTab, setAIPanelTab] = useState<"services" | "charts">("services");
 
+  // onDetailChange 常是父组件每次渲染新建的内联闭包（如 NodeWorkspace）；经 ref 透传，
+  // 使 fetchData 身份不随回调变化，避免 usePolling deps 重建导致"响应→父组件 setState→
+  // 回调换身份→立即重拉"的轮询反馈循环（绕过 15s 间隔）。
+  const onDetailChangeRef = useRef(onDetailChange);
+  onDetailChangeRef.current = onDetailChange;
+
   const fetchData = useCallback(
     async (forceRefresh = false, signal?: AbortSignal) => {
       if (forceRefresh) {
@@ -95,7 +101,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
         if (nodeId) {
           const detail = data as AINodeDetailResponse;
           setNodeDetail(detail);
-          onDetailChange?.(detail);
+          onDetailChangeRef.current?.(detail);
         } else {
           setOverview(data as AIOverviewResponse);
         }
@@ -109,7 +115,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
         setRefreshing(false);
       }
     },
-    [nodeId, onDetailChange]
+    [nodeId]
   );
 
   useEffect(() => {
