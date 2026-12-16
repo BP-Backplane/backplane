@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Network,
@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { GraphEdge, GraphNode } from "../types/backplane";
+import { isAbortError } from "../utils/api";
 import { pcbMiterPath } from "../utils/layout";
 import { useDragScroll } from "../utils/useDragScroll";
 import { usePolling } from "../utils/usePolling";
@@ -239,7 +240,39 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
   const [snmpComm, setSnmpComm] = useState("public");
   const [probing, setProbing] = useState(false);
 
-  const probeAppliance = async (targetIP: string, protocol: "redfish" | "snmp") => {
+  // 设备遥测采集请求跟踪：seq 单调递增 + 目标设备 ID + AbortController。
+  // 弹窗关闭 / 切换设备 / 组件卸载时中止 in-flight 请求，并防止迟到响应
+  // 把设备 A 的遥测写进设备 B 的弹窗（串台）。
+  const probeSeqRef = useRef(0);
+  const probeReqRef = useRef<{ seq: number; nodeId: string; controller: AbortController } | null>(null);
+
+  const abortApplianceProbe = useCallback(() => {
+    probeReqRef.current?.controller.abort();
+    probeReqRef.current = null;
+  }, []);
+
+  // 卸载时中止 in-flight 采集请求
+  useEffect(() => abortApplianceProbe, [abortApplianceProbe]);
+
+  const openActionNode = useCallback(
+    (node: GraphNode) => {
+      abortApplianceProbe();
+      setActionNode(node);
+    },
+    [abortApplianceProbe]
+  );
+
+  const closeActionNode = useCallback(() => {
+    abortApplianceProbe();
+    setActionNode(null);
+  }, [abortApplianceProbe]);
+
+  const probeAppliance = async (targetNode: GraphNode, targetIP: string, protocol: "redfish" | "snmp") => {
+    // 中止上一次 in-flight 采集，并登记本次请求（seq + 目标设备 + controller）
+    probeReqRef.current?.controller.abort();
+    const seq = ++probeSeqRef.current;
+    const controller = new AbortController();
+    probeReqRef.current = { seq, nodeId: targetNode.id, controller };
     setProbing(true);
     try {
       const resp = await fetch("/api/v1/appliances/probe", {
@@ -252,6 +285,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
           password: rfPass,
           community: snmpComm,
         }),
+        signal: controller.signal,
       });
       const res = await resp.json();
       if (!resp.ok || !res.ok) {
@@ -259,21 +293,25 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
         return;
       }
       toast.success(res.output || "只读采集成功");
-      // Update modal & refresh full topology
-      setActionNode((prev) =>
-        prev
-          ? {
-              ...prev,
-              metadata: {
-                ...prev.metadata,
-                appliance_telemetry: res.data,
-              },
-            }
-          : prev
-      );
+      // Update modal & refresh full topology.
+      // 仅当弹窗仍停留在请求的目标设备、且仍是最新一次请求时才写回，
+      // 防止迟到响应串台进其它设备的弹窗。
+      setActionNode((prev) => {
+        const current = probeReqRef.current;
+        if (!prev || prev.id !== targetNode.id) return prev;
+        if (!current || current.seq !== seq || current.nodeId !== targetNode.id) return prev;
+        return {
+          ...prev,
+          metadata: {
+            ...prev.metadata,
+            appliance_telemetry: res.data,
+          },
+        };
+      });
       await fetchTopo();
     } catch (err) {
-      toast.error(`采集异常: ${String(err)}`);
+      // 主动中止（弹窗关闭 / 切换设备 / 卸载）不视为异常
+      if (!isAbortError(err)) toast.error(`采集异常: ${String(err)}`);
     } finally {
       setProbing(false);
     }
@@ -847,7 +885,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                   }
                   setSelectedId((prev) => (prev === node.id ? null : node.id));
                   if (isUnmanaged || isInfra) {
-                    setActionNode(node);
+                    openActionNode(node);
                   }
                 }}
                 style={{
@@ -958,7 +996,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setActionNode(node);
+                          openActionNode(node);
                         }}
                         className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
                       >
@@ -969,7 +1007,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setActionNode(node);
+                          openActionNode(node);
                         }}
                         className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-300 hover:bg-zinc-700"
                       >
@@ -989,7 +1027,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
       {actionNode && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => setActionNode(null)}
+          onClick={closeActionNode}
         >
           <div
             className="bp-modal w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl"
@@ -1009,7 +1047,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
               </div>
               <button
                 type="button"
-                onClick={() => setActionNode(null)}
+                onClick={closeActionNode}
                 className="bp-btn rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
               >
                 <X className="h-4 w-4" />
@@ -1135,7 +1173,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                                 <button
                                   type="button"
                                   disabled={probing || !probeIP}
-                                  onClick={() => probeAppliance(probeIP, "redfish")}
+                                  onClick={() => probeAppliance(actionNode, probeIP, "redfish")}
                                   className="bp-btn rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
                                 >
                                   {probing ? "采集中..." : "立即采集 Redfish"}
@@ -1177,7 +1215,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
                               <button
                                 type="button"
                                 disabled={probing}
-                                onClick={() => probeAppliance(probeIP, "snmp")}
+                                onClick={() => probeAppliance(actionNode, probeIP, "snmp")}
                                 className="bp-btn rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
                               >
                                 {probing ? "采集中..." : "立即采集 SNMP"}
