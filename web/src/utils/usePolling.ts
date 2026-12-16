@@ -104,7 +104,8 @@ export function usePolling(
       } finally {
         controller = null;
         running = false;
-        if (!disposed) schedule(nextPollDelayMs(consecutiveFailures, intervalMs, maxDelayMs));
+        // enabled=false 时 refresh() 只执行单次，不得借 finally 重新启动周期轮询
+        if (!disposed && enabled) schedule(nextPollDelayMs(consecutiveFailures, intervalMs, maxDelayMs));
       }
     };
 
@@ -119,7 +120,7 @@ export function usePolling(
     };
 
     const onVisibilityChange = () => {
-      if (document.hidden) return;
+      if (!enabled || document.hidden) return;
       if (!shouldCatchUpOnVisible(pauseWhenHidden, document.hidden, lastRunAt, Date.now(), intervalMs)) return;
       consecutiveFailures = 0;
       if (timer !== null) {
