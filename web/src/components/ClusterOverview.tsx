@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   ArrowDown,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { ClusterSummary, NodeRecord } from "../types/backplane";
 import { computeNodeHeatScore, formatBytes, formatThroughput, formatUptime, heatToColor } from "../utils/thermal";
+import { computeFreshness } from "../utils/freshness";
 import { CustomSelect } from "./CustomSelect";
 import { useConsoleRole } from "./ConsoleAuth";
 import { ResourceGauge } from "./overview/ResourceGauge";
@@ -337,6 +338,61 @@ interface NodeCardProps {
   onSelectNode: (nodeId: string) => void;
 }
 
+/** 心跳超过该秒数未更新即视为数据过期（略大于 Master 默认心跳间隔，避免抖动误报） */
+const FRESHNESS_STALE_SEC = 20;
+
+/**
+ * 数据新鲜度徽标：内部自带 1s 定时器刷新相对时间文案（"N 秒前更新"），
+ * 并通过 IntersectionObserver 在滚出视口 / 页面隐藏时暂停，避免无谓重渲染。
+ * 独立于 NodeCard，防止整个卡片树随秒针重渲染。
+ */
+function FreshnessBadge({
+  lastSeenISO,
+  lastHeartbeatUnix,
+  staleAfterSec = FRESHNESS_STALE_SEC,
+}: {
+  lastSeenISO: string;
+  lastHeartbeatUnix: number | undefined;
+  staleAfterSec?: number;
+}) {
+  const badgeRef = useRef<HTMLSpanElement>(null);
+  const [inView, setInView] = useState(true);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const el = badgeRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => setInView(Boolean(entries[0]?.isIntersecting)),
+      { rootMargin: "120px" }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!inView || document.hidden) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [inView]);
+
+  const { label, stale } = computeFreshness(lastSeenISO, lastHeartbeatUnix, nowMs, staleAfterSec);
+  return (
+    <span
+      ref={badgeRef}
+      className={clsx(
+        "shrink-0 rounded border px-1.5 py-px text-[11px] tabular-nums",
+        stale
+          ? "border-amber-500/30 bg-amber-500/10 text-amber-300/90"
+          : "border-zinc-700/70 bg-zinc-800/50 text-zinc-400"
+      )}
+      title={stale ? `数据已过期：${label}` : `数据更新于${label}`}
+    >
+      {label}
+    </span>
+  );
+}
+
 // React.memo：仅当节点数据或回调变化时才重渲染单个节点卡片；onSelectNode 由父级 useCallback 保持稳定
 const NodeCard = memo(function NodeCard({ node, onSelectNode }: NodeCardProps) {
   const isOnline = node.status === "online";
@@ -363,6 +419,13 @@ const NodeCard = memo(function NodeCard({ node, onSelectNode }: NodeCardProps) {
   const nodeMeta = node.meta;
   const nodeTags = nodeTagsList(node);
   const hasNotes = Boolean(nodeMeta?.notes?.trim());
+  const dataStale = computeFreshness(
+    node.last_seen,
+    node.last_heartbeat?.timestamp_unix,
+    Date.now(),
+    FRESHNESS_STALE_SEC
+  ).stale;
+  const dimmed = !isOnline || dataStale;
 
   return (
     <div
@@ -377,18 +440,20 @@ const NodeCard = memo(function NodeCard({ node, onSelectNode }: NodeCardProps) {
         }
       }}
       className={clsx(
-        "bp-btn group relative flex cursor-pointer flex-col justify-between rounded-xl border bg-zinc-900/70 p-4 text-left",
-        "border-zinc-800/90 hover:border-zinc-600/80 hover:bg-zinc-900"
+        "bp-btn group relative flex cursor-pointer flex-col justify-between rounded-xl border bg-zinc-900/70 p-4 text-left transition-all duration-300",
+        dimmed
+          ? "border-zinc-800/70 opacity-60 grayscale-[45%] hover:border-zinc-700/80 hover:bg-zinc-900"
+          : "border-zinc-800/90 hover:border-zinc-600/80 hover:bg-zinc-900"
       )}
     >
       <div className="space-y-3">
-        {/* Host header + RTT latency */}
+        {/* Host header + freshness badge + RTT latency */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span
                 className="inline-block h-2 w-2 shrink-0 rounded-full"
-                style={{ backgroundColor: isOnline ? "#10b981" : "#ef4444" }}
+                style={{ backgroundColor: isOnline && !dataStale ? "#10b981" : isOnline ? "#f59e0b" : "#ef4444" }}
               />
               <span className="truncate text-sm font-semibold text-zinc-100">
                 {nodeMeta?.alias?.trim() ? `${nodeMeta.alias.trim()} (${node.host.hostname || node.id})` : node.host.hostname || node.id}
@@ -414,6 +479,10 @@ const NodeCard = memo(function NodeCard({ node, onSelectNode }: NodeCardProps) {
                   <StickyNote className="h-3 w-3 text-amber-400" />
                 </span>
               )}
+              <FreshnessBadge
+                lastSeenISO={node.last_seen}
+                lastHeartbeatUnix={node.last_heartbeat?.timestamp_unix}
+              />
             </div>
             {nodeTags.length > 0 && (
               <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -436,16 +505,26 @@ const NodeCard = memo(function NodeCard({ node, onSelectNode }: NodeCardProps) {
             className={clsx(
               "shrink-0 rounded-md border px-2 py-0.5 text-[13px] font-medium tabular-nums",
               isOnline
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                ? dataStale
+                  ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                 : "border-red-500/30 bg-red-500/10 text-red-300"
             )}
-            title="Agent ↔ Master 心跳往返时延"
+            title={
+              isOnline
+                ? dataStale
+                  ? "心跳超期未更新，指标可能已过期"
+                  : "Agent ↔ Master 心跳往返时延"
+                : "节点已离线，展示的是最后一次上报的数据"
+            }
           >
             {isOnline
-              ? latencyMs !== undefined && latencyMs > 0
-                ? `${latencyMs.toFixed(2)} ms`
-                : "在线"
-              : "离线"}
+              ? dataStale
+                ? "数据已过期"
+                : latencyMs !== undefined && latencyMs > 0
+                  ? `${latencyMs.toFixed(2)} ms`
+                  : "在线"
+              : "已离线"}
           </span>
         </div>
 
