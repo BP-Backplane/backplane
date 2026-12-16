@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Eye, EyeOff, KeyRound, Loader2, LogOut, UserRound, X } from "lucide-react";
 import { toast } from "sonner";
 import { BackplaneLockup } from "./BackplaneLogo";
@@ -229,7 +230,8 @@ function ChangePasswordDialog({ close }: { close: () => void }) {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [close]);
 
-  return (
+  // 顶栏 header 带 backdrop-blur（会成为 fixed 定位的包含块），必须 portal 到 body 才能全屏居中。
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <form
         role="dialog"
@@ -299,6 +301,7 @@ function ChangePasswordDialog({ close }: { close: () => void }) {
           </button>
         </div>
       </form>
-    </div>
+    </div>,
+    document.body
   );
 }
