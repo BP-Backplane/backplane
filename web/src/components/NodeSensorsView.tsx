@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Fan, Flame, Thermometer, Zap } from "lucide-react";
 import type { NodeTopologyResponse, SensorSnapshot } from "../types/backplane";
 import {
@@ -6,6 +6,13 @@ import {
   DEFAULT_CHART_PRESET,
   MAX_CHART_SPAN_SEC,
 } from "../utils/chartTime";
+import {
+  appendLiveSample,
+  initialSensorHistoryState,
+  mergeSensorSnapshots,
+  reduceTopologyHistory,
+  type SensorHistoryState,
+} from "../utils/sensorHistory";
 import { TimeSeriesChart, type TimeSeriesPoint, type TimeSeriesSeries } from "./TimeSeriesChart";
 
 interface NodeSensorsViewProps {
@@ -24,78 +31,61 @@ const SERIES_COLORS = [
 ];
 
 export function NodeSensorsView({ topo }: NodeSensorsViewProps) {
-  const [liveHistory, setLiveHistory] = useState<SensorSnapshot[]>(() => topo.sensor_history ?? []);
+  // 按 node_id 隔离的传感器历史：切换节点时重置为新节点的 sensor_history，绝不跨节点合并样本
+  const [historyState, setHistoryState] = useState<SensorHistoryState>(() =>
+    initialSensorHistoryState(topo.node_id, topo.sensor_history, Math.floor(Date.now() / 1000))
+  );
+  // 始终指向当前选中的节点，供异步回填回调校验，防止过期响应污染新节点历史
+  const currentNodeIdRef = useRef(topo.node_id);
 
   useEffect(() => {
-    const base = topo.sensor_history ?? [];
-    const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600;
-    setLiveHistory((prev) => {
-      if (base.length === 0) return prev;
-      const byTs = new Map<number, SensorSnapshot>();
-      for (const s of prev) {
-        if (s.ts >= cutoff) byTs.set(s.ts, s);
-      }
-      for (const s of base) {
-        if (s.ts >= cutoff) byTs.set(s.ts, s);
-      }
-      return Array.from(byTs.values())
-        .sort((a, b) => a.ts - b.ts)
-        .slice(-900);
-    });
+    currentNodeIdRef.current = topo.node_id;
+    const nowSec = Math.floor(Date.now() / 1000);
+    setHistoryState((prev) => reduceTopologyHistory(prev, topo.node_id, topo.sensor_history, nowSec));
   }, [topo.node_id, topo.sensor_history]);
 
-  // Hydrate full 24h downsampled temperature history once per selected node
+  // Hydrate full 24h downsampled temperature history once per selected node.
+  // 节点切换/卸载时中止请求；应用结果前再次校验节点，避免过期响应混入。
   useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/v1/nodes/${topo.node_id}/topology?history=24h`)
+    const nodeId = topo.node_id;
+    const controller = new AbortController();
+    fetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/topology?history=24h`, { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled || !data || !Array.isArray(data.sensor_history)) return;
+        if (controller.signal.aborted || currentNodeIdRef.current !== nodeId) return;
+        if (!data || !Array.isArray(data.sensor_history)) return;
         const hist24 = data.sensor_history as SensorSnapshot[];
-        const cutoff = Math.floor(Date.now() / 1000) - 24 * 3600;
-        setLiveHistory((prev) => {
-          const byTs = new Map<number, SensorSnapshot>();
-          for (const s of hist24) {
-            if (s.ts >= cutoff) byTs.set(s.ts, s);
-          }
-          for (const s of prev) {
-            if (s.ts >= cutoff) byTs.set(s.ts, s);
-          }
-          return Array.from(byTs.values())
-            .sort((a, b) => a.ts - b.ts)
-            .slice(-900);
-        });
+        const nowSec = Math.floor(Date.now() / 1000);
+        setHistoryState((prev) => ({
+          ...prev,
+          snapshots: mergeSensorSnapshots(prev.snapshots, hist24, nowSec),
+        }));
       })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+      .catch(() => {}); // AbortError（节点切换/卸载）与网络错误均静默忽略
+    return () => controller.abort();
   }, [topo.node_id]);
 
   useEffect(() => {
-    setLiveHistory((prev) => {
-      const temps: Array<{ name: string; value: number }> = [];
-      const seen = new Set<string>();
-      for (const s of topo.sensors ?? []) {
-        if (s.kind !== "temp" || s.value <= -40 || s.value >= 200 || seen.has(s.name)) continue;
-        seen.add(s.name);
-        temps.push({ name: s.name, value: s.value });
-      }
-      for (const g of topo.gpu_metrics ?? []) {
-        if (g.temp_c <= 0 || g.temp_c >= 200) continue;
-        const label = `GPU#${g.index} ${g.name}`;
-        if (seen.has(label)) continue;
-        seen.add(label);
-        temps.push({ name: label, value: g.temp_c });
-      }
-      if (temps.length === 0) return prev;
-      const ts = topo.collected_at_unix || Math.floor(Date.now() / 1000);
-      const last = prev[prev.length - 1];
-      if (last && last.ts >= ts) return prev;
-      const cutoff = ts - 24 * 3600;
-      return [...prev.filter((p) => p.ts >= cutoff), { ts, temps }].slice(-900);
-    });
+    const temps: Array<{ name: string; value: number }> = [];
+    const seen = new Set<string>();
+    for (const s of topo.sensors ?? []) {
+      if (s.kind !== "temp" || s.value <= -40 || s.value >= 200 || seen.has(s.name)) continue;
+      seen.add(s.name);
+      temps.push({ name: s.name, value: s.value });
+    }
+    for (const g of topo.gpu_metrics ?? []) {
+      if (g.temp_c <= 0 || g.temp_c >= 200) continue;
+      const label = `GPU#${g.index} ${g.name}`;
+      if (seen.has(label)) continue;
+      seen.add(label);
+      temps.push({ name: label, value: g.temp_c });
+    }
+    if (temps.length === 0) return;
+    const ts = topo.collected_at_unix || Math.floor(Date.now() / 1000);
+    setHistoryState((prev) => ({ ...prev, snapshots: appendLiveSample(prev.snapshots, { ts, temps }) }));
   }, [topo.collected_at_unix, topo.sensors, topo.gpu_metrics]);
+
+  const liveHistory = historyState.snapshots;
 
   const series: TimeSeriesSeries[] = useMemo(() => {
     const latestValues = new Map<string, number>();
