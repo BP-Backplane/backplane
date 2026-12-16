@@ -143,13 +143,22 @@ func setConsoleCookie(w http.ResponseWriter, r *http.Request, token string, maxA
 }
 
 func (s *Server) handleConsoleLogin(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Username, Password string }
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		// Remember 为 true 时签会长效会话（30 天），浏览器关闭后仍保持登录。
+		Remember bool `json:"remember"`
+	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "账号请求格式无效")
 		return
 	}
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	token, session, limited := s.cfg.ConsoleAuth.authenticate(strings.TrimSpace(req.Username), req.Password, ip)
+	ttl := consoleSessionTTL
+	if req.Remember {
+		ttl = consoleRememberTTL
+	}
+	token, session, limited := s.cfg.ConsoleAuth.authenticate(strings.TrimSpace(req.Username), req.Password, ip, ttl)
 	if limited {
 		w.Header().Set("Retry-After", "60")
 		writeJSONError(w, http.StatusTooManyRequests, "登录请求过多，请稍后重试")
@@ -160,7 +169,7 @@ func (s *Server) handleConsoleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cfg.ConsoleAuth.logout(requestSessionToken(r))
-	setConsoleCookie(w, r, token, int(consoleSessionTTL.Seconds()))
+	setConsoleCookie(w, r, token, int(ttl.Seconds()))
 	r = r.WithContext(context.WithValue(r.Context(), consoleUserKey{}, session.consoleUser))
 	s.auditRecord(r, AuditCategoryOperations, "console_login", "", session.Username, AuditStatusSuccess, "控制台登录", nil)
 	writeJSON(w, http.StatusOK, session.consoleUser)
