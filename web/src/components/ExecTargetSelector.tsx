@@ -122,6 +122,8 @@ export function ExecTargetSelector({
         onClick={onRefresh}
         disabled={loading}
         title="刷新本机 LXC / Docker 容器列表"
+        aria-label="刷新本机 LXC / Docker 容器列表"
+        aria-busy={loading || undefined}
         className="bp-btn inline-flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-40"
       >
         <RefreshCw className={clsx("h-3.5 w-3.5", loading && "animate-spin")} />

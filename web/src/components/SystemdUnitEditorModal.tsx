@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   AlertCircle,
@@ -288,15 +288,35 @@ export function SystemdUnitEditorModal({
     }
   };
 
+  const titleId = useId();
+
+  // Escape 关闭弹窗；保存进行中时忽略，避免请求返回后状态错乱。
+  useEffect(() => {
+    if (saving) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [saving, onClose]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-xs sm:p-5">
-      <div className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-zinc-700/90 bg-zinc-900 shadow-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-zinc-700/90 bg-zinc-900 shadow-2xl"
+      >
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <FileCode2 className="h-4 w-4 text-sky-400" />
-              <h3 className="font-mono text-sm font-semibold text-zinc-100">{unit}</h3>
+              <h3 id={titleId} className="font-mono text-sm font-semibold text-zinc-100">{unit}</h3>
               {unitInfo && (
                 <span
                   className={clsx(
@@ -336,6 +356,7 @@ export function SystemdUnitEditorModal({
             type="button"
             onClick={onClose}
             className="rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:text-zinc-200"
+            aria-label="关闭"
             title="关闭编辑器"
           >
             <X className="h-4 w-4" />
