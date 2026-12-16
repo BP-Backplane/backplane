@@ -13,7 +13,7 @@ import {
   formatChartClock,
   type ChartRangePreset,
 } from "../utils/chartTime";
-import { computeYStepTicks, niceCeil } from "../utils/chartScale";
+import { bucketAveragePoints, computeYStepTicks, niceCeil } from "../utils/chartScale";
 
 export interface ChartSeriesSpec {
   key: string;
@@ -97,6 +97,12 @@ export function MultiLineChart({
     return data.slice(firstIn, lastIn + 1);
   }, [data, totalPts, domainStart, domainEnd]);
 
+  // 可见窗口内采样点过多时按时间桶取平均，避免 5s 瞬时值连成锯齿
+  const renderData = useMemo(
+    () => bucketAveragePoints(visibleData, series.map((s) => s.key)),
+    [visibleData, series]
+  );
+
   const domainSpan = Math.max(1, domainEnd - domainStart);
   const showDateInTicks = domainSpan > 10 * 3600;
   const showSecInTicks = domainSpan <= 2 * 3600;
@@ -168,7 +174,7 @@ export function MultiLineChart({
 
     let hi = maxY ?? 0;
     if (maxY === undefined) {
-      for (const pt of visibleData) {
+      for (const pt of renderData) {
         for (const s of activeSeries) {
           const v = pt.values[s.key] ?? 0;
           if (v > hi) hi = v;
@@ -204,7 +210,7 @@ export function MultiLineChart({
     });
 
     const lines = activeSeries.map((s) => {
-      const pts = visibleData.map((snap, idx) => {
+      const pts = renderData.map((snap, idx) => {
         const val = snap.values[s.key] ?? 0;
         return { x: xOfTS(snap.ts), y: yOf(val), val, idx };
       });
@@ -214,7 +220,7 @@ export function MultiLineChart({
 
     return { W, H, padL, padR, padT, padB, innerW, innerH, yTicks, xTicks, lines, xOfTS };
   }, [
-    visibleData,
+    renderData,
     activeSeries,
     chartWidth,
     height,
@@ -228,9 +234,9 @@ export function MultiLineChart({
   ]);
 
   const hoveredSnap =
-    hoverIdx !== null && visibleData[hoverIdx]
-      ? visibleData[hoverIdx]
-      : visibleData[visibleData.length - 1] ?? null;
+    hoverIdx !== null && renderData[hoverIdx]
+      ? renderData[hoverIdx]
+      : renderData[renderData.length - 1] ?? null;
 
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
@@ -373,7 +379,7 @@ export function MultiLineChart({
               setIsPanning(false);
             }}
             onMouseMove={(e) => {
-              if (visibleData.length === 0) return;
+              if (renderData.length === 0) return;
               const drag = dragPanRef.current;
               if (drag) {
                 setPreset(null);
@@ -397,7 +403,7 @@ export function MultiLineChart({
               }
               const clamped = Math.max(chart.padL, Math.min(chart.W - chart.padR, relX));
               const targetTS = domainStart + ((clamped - chart.padL) / chart.innerW) * domainSpan;
-              const idx = findNearestIndexByTS(visibleData, targetTS);
+              const idx = findNearestIndexByTS(renderData, targetTS);
               setHoverIdx(idx >= 0 ? idx : null);
             }}
           >
@@ -434,11 +440,11 @@ export function MultiLineChart({
               </text>
             ))}
 
-            {hoverIdx !== null && visibleData[hoverIdx] && (
+            {hoverIdx !== null && renderData[hoverIdx] && (
               <line
-                x1={chart.xOfTS(visibleData[hoverIdx].ts)}
+                x1={chart.xOfTS(renderData[hoverIdx].ts)}
                 y1={chart.padT}
-                x2={chart.xOfTS(visibleData[hoverIdx].ts)}
+                x2={chart.xOfTS(renderData[hoverIdx].ts)}
                 y2={chart.H - chart.padB}
                 stroke="#52525b"
                 strokeWidth={1}
