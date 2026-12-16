@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import {
@@ -13,7 +13,13 @@ import {
   formatChartClock,
   type ChartRangePreset,
 } from "../utils/chartTime";
-import { bucketAveragePoints, computeYStepTicks, niceCeil } from "../utils/chartScale";
+import {
+  bucketAveragePoints,
+  computeYStepTicks,
+  niceCeil,
+  splitSegmentsAtGaps,
+} from "../utils/chartScale";
+import { setChartSyncTs, useChartSync } from "../utils/chartSync";
 
 export interface ChartSeriesSpec {
   key: string;
@@ -37,9 +43,170 @@ interface MultiLineChartProps {
   maxY?: number;
   height?: number;
   showWeek?: boolean;
+  /** 相同 group 的图表共享悬停时间戳（联动十字线），默认不启用。 */
+  syncGroup?: string;
 }
 
-export function MultiLineChart({
+interface ChartPointGeometry {
+  idx: number;
+  x: number;
+  y: number;
+  valid: boolean;
+}
+
+interface ChartLineGeometry {
+  key: string;
+  label: string;
+  color: string;
+  /** 断线分段后的完整 path d；可能为多个子路径拼接 */
+  d: string;
+  pts: ChartPointGeometry[];
+  /** 整条序列只有一个有效点时的圆点位置 */
+  single: { x: number; y: number } | null;
+}
+
+interface ChartGeometry {
+  W: number;
+  H: number;
+  padL: number;
+  padR: number;
+  padT: number;
+  padB: number;
+  innerW: number;
+  innerH: number;
+  yTicks: Array<{ y: number; v: number }>;
+  xTicks: Array<{ x: number; label: string }>;
+  lines: ChartLineGeometry[];
+  xOfTS: (ts: number) => number;
+}
+
+/** 静态层：网格、坐标轴刻度与折线。仅在 chart 几何（数据/宽度/域）变化时重渲染，
+ * 悬停触发的父组件重渲染会被 memo 跳过，不重建路径。 */
+const StaticLayer = memo(function StaticLayer({
+  chart,
+  formatValue,
+}: {
+  chart: ChartGeometry;
+  formatValue: (v: number) => string;
+}) {
+  return (
+    <>
+      {chart.yTicks.map((t, i) => (
+        <g key={i}>
+          <line
+            x1={chart.padL}
+            y1={t.y}
+            x2={chart.W - chart.padR}
+            y2={t.y}
+            stroke="#27272a"
+            strokeDasharray="3 3"
+          />
+          <text
+            x={chart.padL - 8}
+            y={t.y + 4}
+            textAnchor="end"
+            className="fill-zinc-500 text-[10px] tabular-nums"
+          >
+            {formatValue(t.v)}
+          </text>
+        </g>
+      ))}
+
+      {chart.xTicks.map((t, i) => (
+        <text
+          key={i}
+          x={t.x}
+          y={chart.H - 6}
+          textAnchor={i === 0 ? "start" : i === chart.xTicks.length - 1 ? "end" : "middle"}
+          className="fill-zinc-500 text-[10px] tabular-nums"
+        >
+          {t.label}
+        </text>
+      ))}
+
+      {chart.lines.map((line) => (
+        <g key={line.key}>
+          {line.single ? (
+            <circle cx={line.single.x} cy={line.single.y} r={3.5} fill={line.color} />
+          ) : (
+            <path
+              d={line.d}
+              fill="none"
+              stroke={line.color}
+              strokeWidth={2}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
+        </g>
+      ))}
+    </>
+  );
+});
+
+/** 悬停层：十字线与命中点，元素少，随鼠标移动单独重渲染。 */
+function HoverOverlay({
+  chart,
+  hoverTS,
+  hoverIdx,
+}: {
+  chart: ChartGeometry;
+  hoverTS: number | null;
+  hoverIdx: number | null;
+}) {
+  if (hoverTS === null || hoverIdx === null) return null;
+  const x = chart.xOfTS(hoverTS);
+  return (
+    <g>
+      <line x1={x} y1={chart.padT} x2={x} y2={chart.H - chart.padB} stroke="#52525b" strokeWidth={1} />
+      {chart.lines.map((line) => {
+        const p = line.pts[hoverIdx];
+        if (!p || !p.valid) return null;
+        return (
+          <circle
+            key={line.key}
+            cx={p.x}
+            cy={p.y}
+            r={3.5}
+            fill={line.color}
+            stroke="#09090b"
+            strokeWidth={1.5}
+          />
+        );
+      })}
+    </g>
+  );
+}
+
+/** 头部悬停读数行。 */
+const HoverReadout = memo(function HoverReadout({
+  snap,
+  series,
+  showDate,
+  formatValue,
+}: {
+  snap: { ts: number; values: Record<string, number | undefined>; extra?: string } | null;
+  series: ChartSeriesSpec[];
+  showDate: boolean;
+  formatValue: (v: number) => string;
+}) {
+  if (!snap) return null;
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] tabular-nums">
+      <span className="text-zinc-500">{formatChartClock(snap.ts, showDate, true)}</span>
+      {series.map((s) => (
+        <span key={s.key} className="inline-flex items-center gap-1.5 text-zinc-200">
+          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
+          <span className="text-zinc-400">{s.label}:</span>
+          <strong className="font-mono">{formatValue(snap.values[s.key] ?? 0)}</strong>
+        </span>
+      ))}
+      {snap.extra && <span className="text-zinc-400">{snap.extra}</span>}
+    </div>
+  );
+});
+
+function MultiLineChartBase({
   title,
   subtitle,
   series,
@@ -49,6 +216,7 @@ export function MultiLineChart({
   maxY,
   height = 220,
   showWeek = false,
+  syncGroup,
 }: MultiLineChartProps) {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -115,6 +283,18 @@ export function MultiLineChart({
     [series, hidden]
   );
 
+  // 联动悬停：读取同组图表发布的悬停时间戳，高亮本图最近采样点
+  const syncTS = useChartSync(syncGroup);
+  useEffect(() => {
+    if (!syncGroup || renderData.length === 0) return;
+    if (syncTS === null) {
+      setHoverIdx(null);
+      return;
+    }
+    const idx = findNearestIndexByTS(renderData, syncTS);
+    if (idx >= 0) setHoverIdx(idx);
+  }, [syncGroup, syncTS, renderData]);
+
   const applyZoom = (factor: number, anchorRatio = 0.5) => {
     if (totalPts === 0) return;
     const nextSpan = Math.round(domainSpan * factor);
@@ -162,7 +342,7 @@ export function MultiLineChart({
     return () => svg.removeEventListener("wheel", onWheel);
   });
 
-  const chart = useMemo(() => {
+  const chart: ChartGeometry = useMemo(() => {
     const W = Math.max(360, chartWidth);
     const H = height;
     const padL = 64;
@@ -176,7 +356,8 @@ export function MultiLineChart({
     if (maxY === undefined) {
       for (const pt of renderData) {
         for (const s of activeSeries) {
-          const v = pt.values[s.key] ?? 0;
+          const v = pt.values[s.key];
+          if (v === undefined || !Number.isFinite(v)) continue;
           if (v > hi) hi = v;
         }
       }
@@ -209,13 +390,28 @@ export function MultiLineChart({
       };
     });
 
-    const lines = activeSeries.map((s) => {
-      const pts = renderData.map((snap, idx) => {
-        const val = snap.values[s.key] ?? 0;
-        return { x: xOfTS(snap.ts), y: yOf(val), val, idx };
+    // 断线处理：相邻点间隔 > 3x 中位采样间隔或值为 null/NaN 时断开，不跨越离线缺口连线
+    const lines: ChartLineGeometry[] = activeSeries.map((s) => {
+      const pts: ChartPointGeometry[] = renderData.map((snap, idx) => {
+        const v = snap.values[s.key];
+        const valid = v !== undefined && Number.isFinite(v);
+        return { idx, x: xOfTS(snap.ts), y: valid ? yOf(v as number) : 0, valid };
       });
-      const d = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
-      return { ...s, pts, d };
+      const segs = splitSegmentsAtGaps(
+        renderData.map((snap, idx) => ({ ts: snap.ts, value: snap.values[s.key], idx }))
+      );
+      const d = segs
+        .map((seg) =>
+          seg
+            .map((p, i) => `${i === 0 ? "M" : "L"} ${xOfTS(p.ts).toFixed(1)} ${yOf(p.value as number).toFixed(1)}`)
+            .join(" ")
+        )
+        .join(" ");
+      const single =
+        segs.length === 1 && segs[0].length === 1
+          ? { x: xOfTS(segs[0][0].ts), y: yOf(segs[0][0].value as number) }
+          : null;
+      return { key: s.key, label: s.label, color: s.color, d, pts, single };
     });
 
     return { W, H, padL, padR, padT, padB, innerW, innerH, yTicks, xTicks, lines, xOfTS };
@@ -237,6 +433,7 @@ export function MultiLineChart({
     hoverIdx !== null && renderData[hoverIdx]
       ? renderData[hoverIdx]
       : renderData[renderData.length - 1] ?? null;
+  const hoverTS = hoverIdx !== null ? renderData[hoverIdx]?.ts ?? null : null;
 
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
@@ -246,21 +443,12 @@ export function MultiLineChart({
             <span>{title}</span>
             {subtitle && <span className="font-normal text-zinc-500">· {subtitle}</span>}
           </div>
-          {hoveredSnap && (
-            <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] tabular-nums">
-              <span className="text-zinc-500">
-                {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
-              </span>
-              {activeSeries.map((s) => (
-                <span key={s.key} className="inline-flex items-center gap-1.5 text-zinc-200">
-                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
-                  <span className="text-zinc-400">{s.label}:</span>
-                  <strong className="font-mono">{formatValue(hoveredSnap.values[s.key] ?? 0)}</strong>
-                </span>
-              ))}
-              {hoveredSnap.extra && <span className="text-zinc-400">{hoveredSnap.extra}</span>}
-            </div>
-          )}
+          <HoverReadout
+            snap={hoveredSnap}
+            series={activeSeries}
+            showDate={showDateInTicks}
+            formatValue={formatValue}
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -270,7 +458,14 @@ export function MultiLineChart({
               <button
                 key={s.key}
                 type="button"
-                onClick={() => setHidden((prev) => ({ ...prev, [s.key]: !prev[s.key] }))}
+                onClick={() => {
+                  setHidden((prev) => {
+                    const willHide = !prev[s.key];
+                    // 至少保留一条可见序列，否则图表无意义
+                    if (willHide && activeSeries.length <= 1) return prev;
+                    return { ...prev, [s.key]: willHide };
+                  });
+                }}
                 className={clsx(
                   "bp-btn inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[13px]",
                   isHidden
@@ -362,6 +557,7 @@ export function MultiLineChart({
             style={{ height: `${height}px` }}
             onMouseLeave={() => {
               setHoverIdx(null);
+              if (syncGroup) setChartSyncTs(syncGroup, null);
               dragPanRef.current = null;
               setIsPanning(false);
             }}
@@ -404,84 +600,18 @@ export function MultiLineChart({
               const clamped = Math.max(chart.padL, Math.min(chart.W - chart.padR, relX));
               const targetTS = domainStart + ((clamped - chart.padL) / chart.innerW) * domainSpan;
               const idx = findNearestIndexByTS(renderData, targetTS);
-              setHoverIdx(idx >= 0 ? idx : null);
+              if (idx < 0) return;
+              setHoverIdx(idx);
+              if (syncGroup) setChartSyncTs(syncGroup, renderData[idx].ts);
             }}
           >
-            {chart.yTicks.map((t, i) => (
-              <g key={i}>
-                <line
-                  x1={chart.padL}
-                  y1={t.y}
-                  x2={chart.W - chart.padR}
-                  y2={t.y}
-                  stroke="#27272a"
-                  strokeDasharray="3 3"
-                />
-                <text
-                  x={chart.padL - 8}
-                  y={t.y + 4}
-                  textAnchor="end"
-                  className="fill-zinc-500 text-[10px] tabular-nums"
-                >
-                  {formatValue(t.v)}
-                </text>
-              </g>
-            ))}
-
-            {chart.xTicks.map((t, i) => (
-              <text
-                key={i}
-                x={t.x}
-                y={chart.H - 6}
-                textAnchor={i === 0 ? "start" : i === chart.xTicks.length - 1 ? "end" : "middle"}
-                className="fill-zinc-500 text-[10px] tabular-nums"
-              >
-                {t.label}
-              </text>
-            ))}
-
-            {hoverIdx !== null && renderData[hoverIdx] && (
-              <line
-                x1={chart.xOfTS(renderData[hoverIdx].ts)}
-                y1={chart.padT}
-                x2={chart.xOfTS(renderData[hoverIdx].ts)}
-                y2={chart.H - chart.padB}
-                stroke="#52525b"
-                strokeWidth={1}
-              />
-            )}
-
-            {chart.lines.map((line) => (
-              <g key={line.key}>
-                {line.pts.length > 1 && (
-                  <path
-                    d={line.d}
-                    fill="none"
-                    stroke={line.color}
-                    strokeWidth={2}
-                    strokeLinejoin="round"
-                    strokeLinecap="round"
-                  />
-                )}
-                {line.pts.length === 1 && (
-                  <circle cx={line.pts[0].x} cy={line.pts[0].y} r={3.5} fill={line.color} />
-                )}
-                {hoverIdx !== null &&
-                  line.pts[hoverIdx] && (
-                    <circle
-                      cx={line.pts[hoverIdx].x}
-                      cy={line.pts[hoverIdx].y}
-                      r={3.5}
-                      fill={line.color}
-                      stroke="#09090b"
-                      strokeWidth={1.5}
-                    />
-                  )}
-              </g>
-            ))}
+            <StaticLayer chart={chart} formatValue={formatValue} />
+            <HoverOverlay chart={chart} hoverTS={hoverTS} hoverIdx={hoverIdx} />
           </svg>
         )}
       </div>
     </section>
   );
 }
+
+export const MultiLineChart = memo(MultiLineChartBase);
