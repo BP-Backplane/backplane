@@ -45,6 +45,7 @@ import {
   summarizeSaturatedDisks,
 } from "../utils/perf";
 import { CpuCoreHeatmap } from "./CpuCoreHeatmap";
+import { ChartSkeleton, SkeletonBlock, TableSkeleton } from "./Skeleton";
 
 interface NodePerfAnalysisViewProps {
   node: NodeRecord;
@@ -403,8 +404,24 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
       )}
 
       {loading && !report && (
-        <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-6 py-12 text-center text-xs text-zinc-500">
-          正在等待性能分析报告...
+        <div className="space-y-4">
+          <ChartSkeleton heightClass="h-56" />
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            <TableSkeleton rows={6} cols={7} />
+            <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
+              <SkeletonBlock className="h-4 w-1/3" />
+              <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {Array.from({ length: 3 }, (_, i) => (
+                  <div key={i} className="space-y-2">
+                    <SkeletonBlock className="h-3.5 w-2/3" />
+                    <SkeletonBlock className="h-3.5 w-1/2" />
+                    <SkeletonBlock className="h-3.5 w-3/5" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          <TableSkeleton rows={4} cols={5} />
         </div>
       )}
 
