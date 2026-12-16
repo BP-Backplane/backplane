@@ -23,6 +23,8 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 import type {
   AINodeDetailResponse,
   AINodeSummary,
@@ -214,7 +216,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [aiPanelTab, setAIPanelTab] = useState<"services" | "charts">("services");
 
   const fetchData = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, signal?: AbortSignal) => {
       if (forceRefresh) {
         setRefreshing(true);
       }
@@ -222,7 +224,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
         const url = nodeId
           ? `/api/v1/nodes/${encodeURIComponent(nodeId)}/ai${forceRefresh ? "?refresh=1" : ""}`
           : `/api/v1/ai/overview${forceRefresh ? "?refresh=1" : ""}`;
-        const res = await fetch(url);
+        const res = await fetch(url, { signal });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
@@ -235,6 +237,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
           setOverview(data as AIOverviewResponse);
         }
       } catch (err) {
+        if (isAbortError(err)) return;
         if (forceRefresh) {
           toast.error(`刷新 AI 服务失败: ${String(err)}`);
         }
@@ -248,38 +251,32 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
 
   useEffect(() => {
     setLoading(true);
-    void fetchData(false);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void fetchData(false);
-      }
-    }, 15000);
-    return () => window.clearInterval(timer);
   }, [fetchData]);
 
-  // 客户端 IP 请求量（来自 Master AI 反向代理计数，无数据时静默降级）。
-  const fetchIPStats = useCallback(async () => {
-    setIpStatsLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (nodeId) params.set("node_id", nodeId);
-      const res = await fetch(`/api/v1/ai/ip-stats?${params.toString()}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setIpStats((await res.json()) as AIIPStatsResponse);
-    } catch {
-      setIpStats(null);
-    } finally {
-      setIpStatsLoading(false);
-    }
-  }, [nodeId]);
+  // 首次拉取 + 周期轮询：usePolling 立即执行一次；fetchData 随节点变化时中止旧请求并重拉
+  usePolling((signal) => fetchData(false, signal), { intervalMs: 15_000, deps: [fetchData] });
 
-  useEffect(() => {
-    void fetchIPStats();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchIPStats();
-    }, 30000);
-    return () => window.clearInterval(timer);
-  }, [fetchIPStats]);
+  // 客户端 IP 请求量（来自 Master AI 反向代理计数，无数据时静默降级）。
+  const fetchIPStats = useCallback(
+    async (signal?: AbortSignal) => {
+      setIpStatsLoading(true);
+      try {
+        const params = new URLSearchParams();
+        if (nodeId) params.set("node_id", nodeId);
+        const res = await fetch(`/api/v1/ai/ip-stats?${params.toString()}`, { signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        setIpStats((await res.json()) as AIIPStatsResponse);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        setIpStats(null);
+      } finally {
+        setIpStatsLoading(false);
+      }
+    },
+    [nodeId]
+  );
+
+  usePolling((signal) => fetchIPStats(signal), { intervalMs: 30_000, deps: [fetchIPStats] });
 
   const summary: AIOverviewSummary | null = nodeId ? (nodeDetail?.summary ?? null) : (overview?.summary ?? null);
   const services: AIServiceRecord[] = useMemo(

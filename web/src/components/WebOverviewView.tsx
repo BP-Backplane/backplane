@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
@@ -15,7 +15,9 @@ import {
   Zap,
 } from "lucide-react";
 import type { WebOverviewResponse, WebOverviewService } from "../types/backplane";
+import { isAbortError } from "../utils/api";
 import { formatCollectedAt, webSvcStatusBadge, webSvcStatusSourceBadge } from "../utils/webservices";
+import { usePolling } from "../utils/usePolling";
 import {
   WEB_OVERVIEW_KIND_FILTERS,
   WEB_OVERVIEW_STATUS_FILTERS,
@@ -49,13 +51,13 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
   const [keyword, setKeyword] = useState("");
 
   // 接口 404 / 未就绪时静默降级为空态，不弹 toast 不报错
-  const fetchData = useCallback(async (force: boolean) => {
+  const fetchData = useCallback(async (force: boolean, signal?: AbortSignal) => {
     const seq = ++fetchSeqRef.current;
     if (force) setRefreshing(true);
     else setLoading(true);
     try {
       const url = force ? "/api/v1/webservices/overview?refresh=1" : "/api/v1/webservices/overview";
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal });
       if (seq !== fetchSeqRef.current) return;
       if (!resp.ok) {
         setError(`加载 Web 服务总览失败 (HTTP ${resp.status})`);
@@ -67,7 +69,7 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
       setData(normalizeWebOverviewResponse(json as Partial<WebOverviewResponse>));
       setError(null);
     } catch (err) {
-      if (seq === fetchSeqRef.current) setError(String(err));
+      if (seq === fetchSeqRef.current && !isAbortError(err)) setError(String(err));
     } finally {
       if (seq === fetchSeqRef.current) {
         setLoading(false);
@@ -76,14 +78,8 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
     }
   }, []);
 
-  // 挂载时拉取 + 页面可见且非隐藏时 30s 轮询
-  useEffect(() => {
-    void fetchData(false);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchData(false);
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [fetchData]);
+  // 挂载时拉取 + usePolling 周期轮询（hidden 期间跳过，回到前台过期则补跑；卸载时取消 in-flight 请求）
+  usePolling((signal) => fetchData(false, signal), { intervalMs: 30_000 });
 
   const summary = data?.summary;
   const nodes = data?.nodes ?? [];

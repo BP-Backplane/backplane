@@ -33,6 +33,7 @@ import {
   normalizeErrorKind,
   requestBmcPower,
 } from "../utils/bmcProbe";
+import { usePolling } from "../utils/usePolling";
 
 interface SensorMetric {
   name: string;
@@ -130,10 +131,10 @@ export function BmcManagerView() {
     });
   }, []);
 
-  const fetchBMCs = useCallback(async () => {
+  const fetchBMCs = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
-      const res = await fetch("/api/v1/bmc");
+      const res = await fetch("/api/v1/bmc", { signal });
       if (!res.ok) return;
       const data = await res.json();
       const list: BmcDeviceRecord[] = data.bmcs ?? [];
@@ -144,19 +145,14 @@ export function BmcManagerView() {
       setBmcs(list);
       setInspected((prev) => (prev ? list.find((b) => b.ip === prev.ip) ?? prev : null));
     } catch {
-      // ignore transient error
+      // ignore transient error（含组件卸载 / 依赖变化时的 AbortError）
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    fetchBMCs();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchBMCs();
-    }, 20000);
-    return () => window.clearInterval(timer);
-  }, [fetchBMCs]);
+  // 周期轮询：usePolling 管理 hidden 暂停 / 卸载与依赖变化时取消 in-flight 请求
+  usePolling(fetchBMCs, { intervalMs: 20_000 });
 
   useEffect(() => {
     if (!inspected) return;
@@ -654,7 +650,7 @@ export function BmcManagerView() {
           <button
             type="button"
             disabled={loading}
-            onClick={fetchBMCs}
+            onClick={() => void fetchBMCs()}
             className="bp-btn inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
           >
             <RefreshCw className={clsx("h-3.5 w-3.5", loading && "animate-spin")} />

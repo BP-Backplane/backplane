@@ -19,6 +19,8 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 import type {
   CoreCPUStat,
   DiagCategory,
@@ -244,14 +246,14 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
   const [expandedFindingIds, setExpandedFindingIds] = useState<Record<string, boolean>>({});
 
   const fetchReport = useCallback(
-    async (refresh = false, quiet = false) => {
-      if (quiet && (document.hidden || inFlightRef.current || node.status !== "online")) return;
+    async (refresh = false, quiet = false, signal?: AbortSignal) => {
+      if (quiet && (inFlightRef.current || node.status !== "online")) return;
       inFlightRef.current = true;
       if (!quiet) setLoading(true);
       setError(null);
       try {
         const url = `/api/v1/nodes/${encodeURIComponent(node.id)}/perf-analysis${refresh ? "?refresh=1" : ""}`;
-        const resp = await fetch(url);
+        const resp = await fetch(url, { signal });
         const data = await resp.json();
         if (!resp.ok || !data || typeof data !== "object") {
           setError(data?.error || `获取性能分析报告失败 (HTTP ${resp.status})`);
@@ -260,7 +262,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
         setReport(data as PerfAnalysisReport);
         if (refresh) toast.success("已触发实时诊断采集");
       } catch (err) {
-        setError(`请求性能分析异常: ${String(err)}`);
+        if (!isAbortError(err)) setError(`请求性能分析异常: ${String(err)}`);
       } finally {
         inFlightRef.current = false;
         if (!quiet) setLoading(false);
@@ -274,11 +276,12 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
     void fetchReport(false, false);
   }, [fetchReport]);
 
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => void fetchReport(true, true), 5000);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, fetchReport]);
+  // 自动刷新：usePolling 管理周期执行 / hidden 暂停 / 请求取消（离线判定在 fetchReport 内）
+  usePolling((signal) => fetchReport(true, true, signal), {
+    intervalMs: 5000,
+    enabled: autoRefresh,
+    deps: [fetchReport],
+  });
 
   const snapshot = report?.snapshot ?? null;
   const platformSupported = report?.platform_supported ?? false;
