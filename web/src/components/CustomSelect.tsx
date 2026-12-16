@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import clsx from "clsx";
 import { Check, ChevronDown } from "lucide-react";
+import { stepHighlightIndex } from "../utils/a11y";
 
 export interface SelectOption {
   value: string;
@@ -32,9 +33,16 @@ export function CustomSelect({
   const [open, setOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(-1);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const listId = useId();
 
   const selected = options.find((o) => o.value === value);
+  const selectedIdx = options.findIndex((o) => o.value === value);
+
+  const closeAndFocusTrigger = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -45,17 +53,24 @@ export function CustomSelect({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setOpen(false);
+        e.preventDefault();
+        closeAndFocusTrigger();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightIdx((prev) => (prev + 1) % Math.max(1, options.length));
+        setHighlightIdx((prev) => stepHighlightIndex("ArrowDown", prev, options.length));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightIdx((prev) => (prev <= 0 ? Math.max(0, options.length - 1) : prev - 1));
+        setHighlightIdx((prev) => stepHighlightIndex("ArrowUp", prev, options.length));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        setHighlightIdx((prev) => stepHighlightIndex("Home", prev, options.length));
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setHighlightIdx((prev) => stepHighlightIndex("End", prev, options.length));
       } else if (e.key === "Enter" && highlightIdx >= 0 && options[highlightIdx]) {
         e.preventDefault();
         onChange(options[highlightIdx].value);
-        setOpen(false);
+        closeAndFocusTrigger();
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -64,28 +79,40 @@ export function CustomSelect({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, highlightIdx, options, onChange]);
 
   const toggleOpen = () => {
     setOpen((prev) => {
       const next = !prev;
       if (next) {
-        const curIdx = options.findIndex((o) => o.value === value);
-        setHighlightIdx(curIdx >= 0 ? curIdx : 0);
+        setHighlightIdx(selectedIdx >= 0 ? selectedIdx : 0);
       }
       return next;
     });
   };
 
+  // 触发按钮聚焦时支持 Enter / Space / Arrow 打开（原生 button 已覆盖 Enter/Space，
+  // 这里额外补上下箭头以符合 combobox 习惯）。
+  const onTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (open) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      toggleOpen();
+    }
+  };
+
   return (
     <div ref={rootRef} className={clsx("relative inline-block", className)}>
       <button
+        ref={triggerRef}
         type="button"
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listId}
+        aria-controls={open ? listId : undefined}
         onClick={toggleOpen}
+        onKeyDown={onTriggerKeyDown}
         className={clsx(
           "bp-btn flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors outline-none",
           mono && "font-mono",
@@ -107,6 +134,12 @@ export function CustomSelect({
         <div
           id={listId}
           role="listbox"
+          aria-label={ariaLabel}
+          aria-activedescendant={
+            highlightIdx >= 0 && options[highlightIdx]
+              ? `${listId}-opt-${highlightIdx}`
+              : undefined
+          }
           className={clsx(
             "absolute left-0 z-50 mt-1.5 max-h-60 min-w-full overflow-y-auto rounded-xl border border-zinc-800/90 bg-[#16161b]/95 p-1 shadow-xl backdrop-blur-md",
             menuClassName
@@ -116,18 +149,19 @@ export function CustomSelect({
             const isSelected = opt.value === value;
             const isHighlighted = idx === highlightIdx;
             return (
-              <button
+              <div
                 key={opt.value}
-                type="button"
+                id={`${listId}-opt-${idx}`}
                 role="option"
                 aria-selected={isSelected}
+                onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => setHighlightIdx(idx)}
                 onClick={() => {
                   onChange(opt.value);
-                  setOpen(false);
+                  closeAndFocusTrigger();
                 }}
                 className={clsx(
-                  "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
                   mono && "font-mono",
                   isSelected
                     ? "bg-sky-500/15 text-sky-200"
@@ -143,7 +177,7 @@ export function CustomSelect({
                   )}
                 </span>
                 {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />}
-              </button>
+              </div>
             );
           })}
         </div>
