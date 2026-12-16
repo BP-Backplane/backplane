@@ -263,6 +263,11 @@ describe("usePolling", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(fn).toHaveBeenCalledTimes(1);
+    // 手动 refresh 后不应恢复周期轮询
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 
   it("refresh 立即执行且忽略 hidden", async () => {
