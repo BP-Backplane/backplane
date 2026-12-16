@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { LogOut, UserRound } from "lucide-react";
+import { Eye, EyeOff, LogOut, UserRound } from "lucide-react";
+import { toast } from "sonner";
 import { BackplaneLockup } from "./BackplaneLogo";
 
 export type ConsoleRole = "viewer" | "operator" | "admin";
@@ -176,6 +177,40 @@ export function ConsoleAccountMenu() {
   );
 }
 
+/** 带可见性切换的密码输入框。 */
+function PasswordInput({ label, autoComplete, minLength = 12, maxLength = 256 }: {
+  label: string;
+  autoComplete: string;
+  minLength?: number;
+  maxLength?: number;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <input
+        aria-label={label}
+        name={label}
+        type={visible ? "text" : "password"}
+        placeholder={label + (minLength ? `（${minLength} ~ ${maxLength} 字节）` : "")}
+        autoComplete={autoComplete}
+        minLength={minLength}
+        maxLength={maxLength}
+        className={`${inputClass} pr-10`}
+        required
+      />
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={visible ? "隐藏密码" : "显示密码"}
+        onClick={() => setVisible((prev) => !prev)}
+        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-300"
+      >
+        {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+      </button>
+    </div>
+  );
+}
+
 function ChangePasswordDialog({ close }: { close: () => void }) {
   const session = useContext(ConsoleContext);
   const [error, setError] = useState("");
@@ -191,14 +226,25 @@ function ChangePasswordDialog({ close }: { close: () => void }) {
         className="w-full max-w-sm space-y-3 rounded-2xl border border-zinc-800 bg-[#141418] p-5 text-zinc-200"
       >
         <h2 id="console-password-title" className="text-base font-semibold">修改密码</h2>
+        <p className="text-xs leading-relaxed text-zinc-500">
+          修改成功后当前会话立即失效，需要用新密码重新登录。新密码不能与当前密码相同。
+        </p>
         <form
           onSubmit={(event) => {
             event.preventDefault();
             const data = new FormData(event.currentTarget);
+            const current = String(data.get("当前密码") ?? "");
+            const password = String(data.get("新密码") ?? "");
+            const confirm = String(data.get("确认新密码") ?? "");
+            if (password !== confirm) {
+              setError("两次输入的新密码不一致");
+              return;
+            }
             setError("");
             setBusy(true);
-            void consoleRequest("password", "POST", { current_password: data.get("current"), password: data.get("password") })
+            void consoleRequest("password", "POST", { current_password: current, password })
               .then(() => {
+                toast.success("密码已修改，请重新登录");
                 close();
                 clear();
               })
@@ -207,8 +253,9 @@ function ChangePasswordDialog({ close }: { close: () => void }) {
           }}
           className="space-y-2"
         >
-          <input aria-label="当前密码" name="current" type="password" placeholder="当前密码" autoComplete="current-password" className={inputClass} required />
-          <input aria-label="新密码" name="password" type="password" placeholder="新密码（至少 12 字节）" autoComplete="new-password" minLength={12} className={inputClass} required />
+          <PasswordInput label="当前密码" autoComplete="current-password" minLength={1} />
+          <PasswordInput label="新密码" autoComplete="new-password" />
+          <PasswordInput label="确认新密码" autoComplete="new-password" />
           {error && <p role="alert" className="text-sm text-rose-400">{error}</p>}
           <div className="flex justify-end gap-2 pt-1">
             <button type="button" onClick={close} className={buttonClass}>取消</button>
