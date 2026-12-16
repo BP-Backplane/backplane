@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import clsx from "clsx";
 import { KeyRound, Pencil, Plus, ShieldCheck, Trash2, UserPlus, X } from "lucide-react";
+import { toast } from "sonner";
 import { consoleRequest, CONSOLE_ROLE_LABEL, CONSOLE_ROLE_ORDER, useConsoleUser, type ConsoleRole, type ConsoleUser } from "../ConsoleAuth";
 import { CustomSelect } from "../CustomSelect";
 
@@ -96,6 +97,11 @@ export function UsersSection() {
     const username = form.mode === "edit" ? form.user.username : String(data.get("username")).trim();
     const role = String(data.get("role")) as ConsoleRole;
     const password = String(data.get("password") ?? "");
+    const confirm = String(data.get("confirm") ?? "");
+    if (password && password !== confirm) {
+      setFormError("两次输入的密码不一致");
+      return;
+    }
     setFormError("");
     setBusy(true);
     try {
@@ -104,6 +110,7 @@ export function UsersSection() {
         role,
         password,
       });
+      toast.success(form.mode === "edit" ? `账号 ${username} 已保存` : `账号 ${username} 已创建`);
       setForm(null);
       await loadUsers();
     } catch (failure) {
@@ -132,14 +139,21 @@ export function UsersSection() {
     event.preventDefault();
     if (!resetting) return;
     const data = new FormData(event.currentTarget);
+    const password = String(data.get("password") ?? "");
+    const confirm = String(data.get("confirm") ?? "");
+    if (password !== confirm) {
+      setResetError("两次输入的新密码不一致");
+      return;
+    }
     setResetError("");
     setBusy(true);
     try {
       await consoleRequest(`users/${encodeURIComponent(resetting.username)}`, "PUT", {
         username: resetting.username,
         role: resetting.role,
-        password: String(data.get("password") ?? ""),
+        password,
       });
+      toast.success(`${resetting.username} 的密码已重置，该账号现有会话已下线`);
       setResetting(null);
     } catch (failure) {
       setResetError(failure instanceof Error ? failure.message : String(failure));
@@ -279,7 +293,21 @@ export function UsersSection() {
                 type="password"
                 autoComplete="new-password"
                 minLength={12}
-                placeholder={form.mode === "edit" ? "留空表示不修改密码" : "初始密码（至少 12 字节）"}
+                maxLength={256}
+                placeholder={form.mode === "edit" ? "留空表示不修改密码" : "初始密码（12 ~ 256 字节）"}
+                className={INPUT_CLASS}
+                required={form.mode === "create"}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">确认密码</label>
+              <input
+                name="confirm"
+                type="password"
+                autoComplete="new-password"
+                minLength={12}
+                maxLength={256}
+                placeholder="再次输入密码"
                 className={INPUT_CLASS}
                 required={form.mode === "create"}
               />
@@ -342,7 +370,17 @@ export function UsersSection() {
                 autoFocus
                 minLength={12}
                 maxLength={256}
-                placeholder="新密码（至少 12 字节）"
+                placeholder="新密码（12 ~ 256 字节）"
+                className={INPUT_CLASS}
+                required
+              />
+              <input
+                name="confirm"
+                type="password"
+                autoComplete="new-password"
+                minLength={12}
+                maxLength={256}
+                placeholder="确认新密码"
                 className={INPUT_CLASS}
                 required
               />
