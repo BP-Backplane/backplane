@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  KERNEL_LOG_RETENTION_CAP,
   LEVEL_FILTERS,
   canonicalizeLevel,
   countByLevel,
@@ -7,6 +8,7 @@ import {
   levelBadgeText,
   levelBadgeTone,
   matchesLevelFilter,
+  needsKernelLogResync,
   platformOriginLabel,
   resolveEntrySourceFamily,
   sourceBadgeText,
@@ -158,5 +160,35 @@ describe("sourceBadgeText / levelBadge helpers", () => {
     expect(levelBadgeTone("information")).toBe(levelBadgeTone("Information"));
     expect(levelBadgeTone("info")).toBe(levelBadgeTone("info"));
     expect(levelBadgeTone("")).toBe(levelBadgeTone("info"));
+  });
+});
+
+describe("needsKernelLogResync (retention-cap stall detection)", () => {
+  it("exports the default Master retention cap", () => {
+    expect(KERNEL_LOG_RETENTION_CAP).toBe(100000);
+  });
+  it("flags a cursor pinned at the full archive (delta would stay empty forever)", () => {
+    // Master 归档满 100000 条、前端 since_idx 也是 100000：merged[100000:] 恒为空。
+    expect(needsKernelLogResync({ sinceIdx: 100000, total: 100000 })).toBe(true);
+  });
+  it("flags any cursor while the archive sits at the cap (eviction in effect)", () => {
+    expect(needsKernelLogResync({ sinceIdx: 99500, total: 100000 })).toBe(true);
+    expect(needsKernelLogResync({ sinceIdx: 0, total: 100000 })).toBe(true);
+  });
+  it("flags a stale cursor past the archive (eviction/reset shrank it)", () => {
+    expect(needsKernelLogResync({ sinceIdx: 5000, total: 3000 })).toBe(true);
+  });
+  it("stays false while caught up below the cap (incremental still works)", () => {
+    expect(needsKernelLogResync({ sinceIdx: 5000, total: 5000 })).toBe(false);
+    expect(needsKernelLogResync({ sinceIdx: 100, total: 99999 })).toBe(false);
+  });
+  it("honors a custom (e.g. smaller) retention cap", () => {
+    expect(needsKernelLogResync({ sinceIdx: 5000, total: 5000, retentionCap: 5000 })).toBe(true);
+    expect(needsKernelLogResync({ sinceIdx: 4999, total: 5000, retentionCap: 5000 })).toBe(true);
+    expect(needsKernelLogResync({ sinceIdx: 4999, total: 5000, retentionCap: 100000 })).toBe(false);
+  });
+  it("ignores unknown/empty totals (legacy Master or empty archive)", () => {
+    expect(needsKernelLogResync({ sinceIdx: 100000, total: Number.NaN })).toBe(false);
+    expect(needsKernelLogResync({ sinceIdx: 100, total: 0 })).toBe(false);
   });
 });
