@@ -122,3 +122,21 @@ func TestConsoleBootstrapPasswordFileSurvivesRestartUntilChanged(t *testing.T) {
 		t.Fatalf("bootstrap password should be removed after rotation: %v", err)
 	}
 }
+
+func TestConsoleChangeOwnPasswordRejectsSamePassword(t *testing.T) {
+	dir := t.TempDir()
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, session, _ := auth.authenticate("admin", "initial-admin-password", "local")
+	if session == nil {
+		t.Fatal("login failed")
+	}
+	if err := auth.changeOwnPassword(session.consoleUser, "initial-admin-password", "initial-admin-password"); err == nil {
+		t.Fatal("expected rejection when new password equals current")
+	}
+	if _, session2, _ := auth.authenticate("admin", "initial-admin-password", "local"); session2 == nil {
+		t.Fatal("old password should still work after rejected change")
+	}
+}

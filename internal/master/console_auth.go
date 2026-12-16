@@ -193,6 +193,9 @@ func (a *ConsoleAuth) changeOwnPassword(user consoleUser, current, password stri
 	if !exists || subtle.ConstantTimeCompare(consolePasswordHash(current, old.Salt), old.Hash) != 1 {
 		return errors.New("当前密码错误")
 	}
+	if password == current {
+		return errors.New("新密码不能与当前密码相同")
+	}
 	updated := old
 	if err := setConsolePassword(&updated, password); err != nil {
 		return err
