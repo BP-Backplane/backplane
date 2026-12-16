@@ -79,6 +79,46 @@ interface HardwareTwin3DProps {
   onSwitchTo2D?: () => void;
 }
 
+/** 展示类开关快照：用于判断哪些子组/材质需要增量更新。 */
+interface DisplayToggles {
+  lidMode: LidMode;
+  showSilkscreen: boolean;
+  showHeatmap: boolean;
+  showPeerLinks: boolean;
+  showAccHeatsink: boolean;
+  uidActive: boolean;
+}
+
+/**
+ * 场景创建 effect 暴露的增量更新句柄：展示开关与实时指标只触碰对应
+ * 材质/可见性/子组，避免重建 WebGLRenderer、环境贴图与动画循环。
+ */
+interface TwinSceneHandles {
+  syncGpuVisuals: () => void;
+  syncFanSubtitles: () => void;
+  rebuildLid: () => void;
+  rebuildFans: () => void;
+  regenSilkscreenTextures: () => void;
+  rebuildPsus: () => void;
+  rebuildRisers: () => void;
+  rebuildRearIo: () => void;
+  rebuildPeerLinks: () => void;
+  applyAccHeatsinkGeometry: () => void;
+  applyUid: () => void;
+}
+
+/** GPU 温度/利用率/功率与风扇转速的轻量签名：内容不变时跳过增量刷新。 */
+function twinLiveSig(topo: NodeTopologyResponse): string {
+  const metrics = (topo.gpu_metrics ?? [])
+    .map((m) => `${m.index}|${m.name}|${m.temp_c}|${m.util_gpu_pct}|${m.power_w}`)
+    .join(";");
+  const fans = (topo.sensors ?? [])
+    .filter((s) => s.kind === "fan")
+    .map((s) => `${s.name}|${s.value}|${s.unit}`)
+    .join(";");
+  return `${metrics}§${fans}`;
+}
+
 // Vertical offset (scene units) between an SXM2 card model and its heatsink model.
 const ACC_HEATSINK_LIFT = 3.15;
 
@@ -177,6 +217,16 @@ export function HardwareTwin3D({
     payload: InspectablePayload;
   } | null>(null);
 
+  // 切换节点时在同一渲染期内清空上一节点的蓝图与选中态，
+  // 避免旧蓝图泄漏到新节点的首帧。
+  const [prevNodeId, setPrevNodeId] = useState(node.id);
+  if (prevNodeId !== node.id) {
+    setPrevNodeId(node.id);
+    setMatchResp(null);
+    setSelectedItem(null);
+    setHoverInfo(null);
+  }
+
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const camAnimRef = useRef<{
@@ -185,33 +235,97 @@ export function HardwareTwin3D({
     until: number;
   } | null>(null);
 
+  // 场景级可变句柄与最新 props 镜像：展示开关/实时指标通过它们增量更新场景，
+  // 场景创建 effect 不再依赖这些易变值。
+  const sceneHandlesRef = useRef<TwinSceneHandles | null>(null);
+  const nodeRef = useRef(node);
+  nodeRef.current = node;
+  const topoRef = useRef(topo);
+  topoRef.current = topo;
+  const lidModeRef = useRef(lidMode);
+  lidModeRef.current = lidMode;
+  const silkscreenRef = useRef(showSilkscreen);
+  silkscreenRef.current = showSilkscreen;
+  const heatmapRef = useRef(showHeatmap);
+  heatmapRef.current = showHeatmap;
+  const peerLinksRef = useRef(showPeerLinks);
+  peerLinksRef.current = showPeerLinks;
+  const accHeatsinkRef = useRef(showAccHeatsink);
+  accHeatsinkRef.current = showAccHeatsink;
+  const uidActiveRef = useRef(uidActive);
+  uidActiveRef.current = uidActive;
+  const lastDisplayRef = useRef<DisplayToggles | null>(null);
+  const liveSigRef = useRef<string | null>(null);
+
+  // 蓝图请求竞态防护：AbortController + 自增序号，确保慢速的旧节点响应
+  // 不会覆盖新节点的 matchResp / loadingBP 状态。
+  const bpAbortRef = useRef<AbortController | null>(null);
+  const bpSeqRef = useRef(0);
+
   const fetchBlueprint = useCallback(async () => {
+    bpAbortRef.current?.abort();
+    const controller = new AbortController();
+    bpAbortRef.current = controller;
+    const seq = ++bpSeqRef.current;
     setLoadingBP(true);
     try {
-      const res = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}/blueprint`);
-      if (res.ok) {
-        const data: BlueprintMatchResponse = await res.json();
-        setMatchResp(data);
-      }
-    } catch {
+      const res = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}/blueprint`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const data: BlueprintMatchResponse = await res.json();
+      if (seq !== bpSeqRef.current) return; // 过期响应：已有更新的节点请求接管
+      setMatchResp(data);
+    } catch (err) {
+      if ((err as Error | undefined)?.name === "AbortError") return;
       // Fall back cleanly to parametric 3D model
     } finally {
-      setLoadingBP(false);
+      if (seq === bpSeqRef.current) {
+        setLoadingBP(false);
+      }
     }
   }, [node.id]);
 
   useEffect(() => {
-    setSelectedItem(null);
-    setHoverInfo(null);
     void fetchBlueprint();
+    return () => bpAbortRef.current?.abort();
   }, [fetchBlueprint]);
+
+  // 结构签名：仅当 3D 场景实际消费的拓扑内容（节点/元数据/风扇传感器名称、
+  // 主机关键字段）变化时才整体重建场景；gpu_metrics、传感器数值、
+  // collected_at_unix 等易变字段由实时同步 effect 增量更新，
+  // 避免每次轮询都重建整个 WebGL 场景。
+  const twinStructKey = useMemo(() => {
+    const nodeParts = topo.graph.nodes
+      .map((n) => `${n.id}|${n.kind}|${n.name}|${n.status}|${JSON.stringify(n.metadata ?? null)}`)
+      .sort()
+      .join(";");
+    const sensorParts = (topo.sensors ?? [])
+      .map((s) => `${s.kind}|${s.name}`)
+      .join(";");
+    const host = node.host;
+    return [
+      nodeParts,
+      sensorParts,
+      host.hostname,
+      host.cpu_model ?? "",
+      String(host.cpu_cores),
+      host.bmc?.ip ?? "",
+      host.dmi?.sys_vendor ?? "",
+      host.dmi?.product_name ?? "",
+      host.os,
+      host.arch,
+    ].join("§");
+  }, [topo.graph.nodes, topo.sensors, node.host]);
 
   const blueprint = useMemo<HardwareBlueprint3D>(() => {
     if (matchResp?.matched && matchResp.blueprint) {
       return matchResp.blueprint;
     }
-    return buildParametricFallbackBlueprint(node, topo);
-  }, [matchResp, node, topo]);
+    return buildParametricFallbackBlueprint(nodeRef.current, topoRef.current);
+    // 仅在结构签名变化时重算：参数化兜底蓝图内容稳定，避免轮询产生的
+    // 新 node/topo 对象身份反复触发场景重建。
+  }, [matchResp, twinStructKey]);
 
   const handleSyncBlueprints = async () => {
     setSyncing(true);
@@ -330,6 +444,91 @@ export function HardwareTwin3D({
       interactiveMeshes.push(obj);
     };
 
+    // 子组重建（如丝印开关）后就地替换拾取网格，保持 hover/点选行为不变。
+    const replaceInspectable = (
+      oldMesh: THREE.Object3D,
+      newMesh: THREE.Object3D,
+      payload: InspectablePayload
+    ) => {
+      newMesh.userData.inspectable = payload;
+      const idx = interactiveMeshes.indexOf(oldMesh);
+      if (idx >= 0) interactiveMeshes[idx] = newMesh;
+      else interactiveMeshes.push(newMesh);
+    };
+
+    interface GpuSlotRef {
+      faceMat: THREE.MeshStandardMaterial;
+      slotLabel: string;
+      populated: boolean;
+      baseAccent: string;
+      mesh: THREE.Mesh;
+      payload: InspectablePayload;
+      heatPad?: THREE.Mesh;
+      heatPadMat?: THREE.MeshStandardMaterial;
+      heatPadSpec?: { gx: number; gz: number; gw: number; gd: number; y: number };
+      glb?: {
+        card: THREE.Mesh;
+        gx: number;
+        gz: number;
+        gw: number;
+        gd: number;
+        slotBottomY: number;
+        fullHeight: number;
+        cardOnlyHeight: number;
+        hsClone?: THREE.Object3D;
+      };
+    }
+    const gpuSlots: GpuSlotRef[] = [];
+    const populatedCardCenters: THREE.Vector3[] = [];
+
+    // 卡间互联 tubes 放在独立子组：切换开关只重建该组。
+    const peerLinksGroup = new THREE.Group();
+    serverRoot.add(peerLinksGroup);
+    let rebuildPeerLinks: () => void = () => {};
+
+    // GPU 热力图/实时指标增量更新（无加速卡蓝图为 no-op）。
+    let syncGpuVisuals: () => void = () => {};
+    let applyAccHeatsinkGeometry: () => void = () => {};
+
+    const fanModules: Array<{
+      group: THREE.Group;
+      rotor: THREE.Group;
+      hitTarget: THREE.Mesh;
+      payload: InspectablePayload;
+      x: number;
+      y: number;
+      z: number;
+      radius: number;
+      depth: number;
+      label: string;
+      tabColor: string;
+    }> = [];
+
+    const riserSpecs = blueprint.pcie_risers ?? [];
+    const riserModules: Array<{
+      group: THREE.Group;
+      hitTarget: THREE.Mesh;
+      payload: InspectablePayload;
+      riser: (typeof riserSpecs)[number];
+    }> = [];
+
+    type PsuSpec = NonNullable<HardwareBlueprint3D["rear_io"]>["psus"][number];
+    const psuModules: Array<{
+      group: THREE.Group;
+      hitTarget: THREE.Mesh;
+      payload: InspectablePayload;
+      psu: PsuSpec;
+    }> = [];
+
+    let rebuildPsus: () => void = () => {};
+    let rebuildRearIo: () => void = () => {};
+
+    // 加速卡底座丝印贴图目标（存在 sxm/oam 底座时赋值），供丝印开关增量换图。
+    let bbTexTarget: {
+      mat: THREE.MeshStandardMaterial;
+      acc: NonNullable<HardwareBlueprint3D["accelerators"]>;
+    } | null = null;
+
     const accentHex = blueprint.chassis.accent_color || "#38bdf8";
     const metalTex = createBrushedMetalTexture(texPool, "#2b3340", 0.09);
     const darkSteelTex = createBrushedMetalTexture(texPool, "#1d2430", 0.07);
@@ -427,9 +626,9 @@ export function HardwareTwin3D({
 
     // Front + Rear UID Locator LEDs
     const uidMat = new THREE.MeshStandardMaterial({
-      color: uidActive ? 0x38bdf8 : 0x1e3a5f,
-      emissive: new THREE.Color(uidActive ? 0x0ea5e9 : 0x0369a1),
-      emissiveIntensity: uidActive ? 2.0 : 0.35,
+      color: uidActiveRef.current ? 0x38bdf8 : 0x1e3a5f,
+      emissive: new THREE.Color(uidActiveRef.current ? 0x0ea5e9 : 0x0369a1),
+      emissiveIntensity: uidActiveRef.current ? 2.0 : 0.35,
     });
     uidLeds.push(uidMat);
     const frontUid = new THREE.Mesh(new THREE.SphereGeometry(0.032, 12, 12), uidMat);
@@ -439,76 +638,96 @@ export function HardwareTwin3D({
     rearUid.position.set(cw / 2 - 0.16, ch * 0.34, -cd / 2 - 0.02);
     serverRoot.add(rearUid);
 
-    // Chassis top lid / enclosure depending on LidMode
-    if (lidMode === "closed") {
-      const topLid = new THREE.Mesh(
-        new THREE.BoxGeometry(cw, 0.04, cd),
-        new THREE.MeshStandardMaterial({ map: metalTex, metalness: 0.82, roughness: 0.32 })
-      );
-      topLid.position.set(0, ch / 2 - 0.02, 0);
-      serverRoot.add(topLid);
+    // UID 指示灯开关：仅改自发光参数（呼吸相位由动画循环按 ref 实时读取）。
+    const applyUid = () => {
+      const on = uidActiveRef.current;
+      for (const m of uidLeds) {
+        m.color.set(on ? 0x38bdf8 : 0x1e3a5f);
+        m.emissive.set(on ? 0x0ea5e9 : 0x0369a1);
+        m.emissiveIntensity = on ? 2.0 : 0.35;
+      }
+    };
 
-      for (const side of [-1, 1]) {
-        const sw = new THREE.Mesh(
-          new THREE.BoxGeometry(0.04, ch, cd),
+    // Chassis top lid / enclosure：机壳子组独立重建，切换 LidMode/丝印
+    // 不再牵连整个场景（渲染器/环境贴图/其余组件均保持存活）。
+    const lidGroup = new THREE.Group();
+    serverRoot.add(lidGroup);
+
+    const rebuildLid = () => {
+      disposeObject3D(lidGroup);
+      lidGroup.clear();
+      const mode = lidModeRef.current;
+      if (mode === "closed") {
+        const topLid = new THREE.Mesh(
+          new THREE.BoxGeometry(cw, 0.04, cd),
           new THREE.MeshStandardMaterial({ map: metalTex, metalness: 0.82, roughness: 0.32 })
         );
-        sw.position.set(side * (cw / 2 - 0.02), 0, 0);
-        serverRoot.add(sw);
-      }
+        topLid.position.set(0, ch / 2 - 0.02, 0);
+        lidGroup.add(topLid);
 
-      // Rear bulkhead plate behind PSUs/Risers
-      const rearPlate = new THREE.Mesh(
-        new THREE.BoxGeometry(cw, ch, 0.025),
-        new THREE.MeshStandardMaterial({ map: darkSteelTex, metalness: 0.78, roughness: 0.38 })
-      );
-      rearPlate.position.set(0, 0, -cd / 2 + 0.015);
-      serverRoot.add(rearPlate);
+        for (const side of [-1, 1]) {
+          const sw = new THREE.Mesh(
+            new THREE.BoxGeometry(0.04, ch, cd),
+            new THREE.MeshStandardMaterial({ map: metalTex, metalness: 0.82, roughness: 0.32 })
+          );
+          sw.position.set(side * (cw / 2 - 0.02), 0, 0);
+          lidGroup.add(sw);
+        }
 
-      // Chassis model badge printed on top lid
-      if (showSilkscreen) {
-        const lidTag = createSilkscreenTagTexture(texPool, `${blueprint.display_name} · ${blueprint.form_factor}`, {
-          bg: "#161e2c",
-          fg: "#f8fafc",
-          accent: accentHex,
-        });
-        const badge = new THREE.Mesh(
-          new THREE.PlaneGeometry(cw * 0.56, 0.42),
-          new THREE.MeshBasicMaterial({ map: lidTag })
+        // Rear bulkhead plate behind PSUs/Risers
+        const rearPlate = new THREE.Mesh(
+          new THREE.BoxGeometry(cw, ch, 0.025),
+          new THREE.MeshStandardMaterial({ map: darkSteelTex, metalness: 0.78, roughness: 0.38 })
         );
-        badge.rotation.x = -Math.PI / 2;
-        badge.position.set(0, ch / 2 + 0.005, cd * 0.16);
-        serverRoot.add(badge);
-      }
-    } else if (lidMode === "xray") {
-      const shellGeo = new THREE.BoxGeometry(cw, ch, cd);
-      const shellMesh = new THREE.Mesh(
-        shellGeo,
-        new THREE.MeshPhysicalMaterial({
-          color: 0x334155,
-          metalness: 0.2,
-          roughness: 0.12,
-          transparent: true,
-          opacity: 0.14,
-          depthWrite: false,
-        })
-      );
-      serverRoot.add(shellMesh);
+        rearPlate.position.set(0, 0, -cd / 2 + 0.015);
+        lidGroup.add(rearPlate);
 
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(shellGeo),
-        new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.36 })
-      );
-      serverRoot.add(edges);
-    } else {
-      // Open lid mode: side rails/low walls stay visible for spatial framing
-      const wallMat = new THREE.MeshStandardMaterial({ map: darkSteelTex, metalness: 0.78, roughness: 0.38 });
-      for (const side of [-1, 1]) {
-        const sw = new THREE.Mesh(new THREE.BoxGeometry(0.035, ch * 0.55, cd), wallMat);
-        sw.position.set(side * (cw / 2 - 0.018), -ch * 0.22, 0);
-        serverRoot.add(sw);
+        // Chassis model badge printed on top lid
+        if (silkscreenRef.current) {
+          const lidTag = createSilkscreenTagTexture(texPool, `${blueprint.display_name} · ${blueprint.form_factor}`, {
+            bg: "#161e2c",
+            fg: "#f8fafc",
+            accent: accentHex,
+          });
+          const badge = new THREE.Mesh(
+            new THREE.PlaneGeometry(cw * 0.56, 0.42),
+            new THREE.MeshBasicMaterial({ map: lidTag })
+          );
+          badge.rotation.x = -Math.PI / 2;
+          badge.position.set(0, ch / 2 + 0.005, cd * 0.16);
+          lidGroup.add(badge);
+        }
+      } else if (mode === "xray") {
+        const shellGeo = new THREE.BoxGeometry(cw, ch, cd);
+        const shellMesh = new THREE.Mesh(
+          shellGeo,
+          new THREE.MeshPhysicalMaterial({
+            color: 0x334155,
+            metalness: 0.2,
+            roughness: 0.12,
+            transparent: true,
+            opacity: 0.14,
+            depthWrite: false,
+          })
+        );
+        lidGroup.add(shellMesh);
+
+        const edges = new THREE.LineSegments(
+          new THREE.EdgesGeometry(shellGeo),
+          new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.36 })
+        );
+        lidGroup.add(edges);
+      } else {
+        // Open lid mode: side rails/low walls stay visible for spatial framing
+        const wallMat = new THREE.MeshStandardMaterial({ map: darkSteelTex, metalness: 0.78, roughness: 0.38 });
+        for (const side of [-1, 1]) {
+          const sw = new THREE.Mesh(new THREE.BoxGeometry(0.035, ch * 0.55, cd), wallMat);
+          sw.position.set(side * (cw / 2 - 0.018), -ch * 0.22, 0);
+          lidGroup.add(sw);
+        }
       }
-    }
+    };
+    rebuildLid();
 
     // 3. Front Hot-Swap Drive Bays with Textured Caddies & Bay Number Silkscreen
     const drives = topo.graph.nodes
@@ -584,6 +803,7 @@ export function HardwareTwin3D({
               : (fw.y_mm + (r === 0 ? -fw.diameter_mm * 0.54 : fw.diameter_mm * 0.54)) * MM_TO_UNIT;
           const fz = fw.z_mm * MM_TO_UNIT;
           const fanLabel = fw.labels?.[idx] ?? `FAN${idx + 1}`;
+          const tabColor = fw.tab_color || blueprint.chassis.handle_color || accentHex;
 
           const { group: fanGrp, rotor, hitTarget } = buildHotSwapFanModule(texPool, {
             x: fx,
@@ -592,36 +812,102 @@ export function HardwareTwin3D({
             radius,
             depth: fDepth,
             label: fanLabel,
-            tabColor: fw.tab_color || blueprint.chassis.handle_color || accentHex,
-            showSilkscreen,
+            tabColor,
+            showSilkscreen: silkscreenRef.current,
           });
           serverRoot.add(fanGrp);
           spinningFans.push(rotor);
 
           const fSensor = fanSensors[idx % Math.max(1, fanSensors.length)];
-          registerInspectable(hitTarget, {
+          const payload: InspectablePayload = {
             id: `fan-${idx}`,
             kind: "热插拔系统风扇",
             title: fSensor?.name ? `${fanLabel} (${fSensor.name})` : fanLabel,
             subtitle: fSensor ? `${Math.round(fSensor.value)} ${fSensor.unit || "RPM"}` : "高静压双转子风墙模组",
             accent: "#38bdf8",
+          };
+          registerInspectable(hitTarget, payload);
+          fanModules.push({
+            group: fanGrp,
+            rotor,
+            hitTarget,
+            payload,
+            x: fx,
+            y: fy,
+            z: fz,
+            radius,
+            depth: fDepth,
+            label: fanLabel,
+            tabColor,
           });
         }
       }
     }
+
+    // 丝印开关：仅重建风扇模组自身（小几何体），转子与拾取注册就地替换。
+    const rebuildFans = () => {
+      const silk = silkscreenRef.current;
+      fanModules.forEach((fm, idx) => {
+        serverRoot.remove(fm.group);
+        disposeObject3D(fm.group);
+        const { group: fanGrp, rotor, hitTarget } = buildHotSwapFanModule(texPool, {
+          x: fm.x,
+          y: fm.y,
+          z: fm.z,
+          radius: fm.radius,
+          depth: fm.depth,
+          label: fm.label,
+          tabColor: fm.tabColor,
+          showSilkscreen: silk,
+        });
+        serverRoot.add(fanGrp);
+        spinningFans[idx] = rotor;
+        replaceInspectable(fm.hitTarget, hitTarget, fm.payload);
+        fm.group = fanGrp;
+        fm.rotor = rotor;
+        fm.hitTarget = hitTarget;
+      });
+    };
+
+    // 风扇转速为实时传感器数据：随拓扑轮询增量刷新悬停卡副标题。
+    const syncFanSubtitles = () => {
+      const fans = (topoRef.current.sensors ?? []).filter((s) => s.kind === "fan");
+      fanModules.forEach((fm, idx) => {
+        const fSensor = fans[idx % Math.max(1, fans.length)];
+        fm.payload.subtitle = fSensor
+          ? `${Math.round(fSensor.value)} ${fSensor.unit || "RPM"}`
+          : "高静压双转子风墙模组";
+      });
+    };
 
     // 5. High-Res PCB Motherboard Texture + Multi-Part CPUs, Color-Coded DIMMs, Board Features & PCIe Switches
     const mb = blueprint.motherboard;
     const mbW = mb.width_mm * MM_TO_UNIT;
     const mbD = mb.depth_mm * MM_TO_UNIT;
     const mbY = mb.y_mm * MM_TO_UNIT;
-    const pcbTopTex = createMotherboardPCBTexture(texPool, blueprint, showSilkscreen);
+    const pcbTopTex = createMotherboardPCBTexture(texPool, blueprint, silkscreenRef.current);
     const pcbSideMat = new THREE.MeshStandardMaterial({ color: 0x09291f, roughness: 0.65 });
     const pcbTopMat = new THREE.MeshStandardMaterial({
       map: pcbTopTex,
       metalness: 0.28,
       roughness: 0.48,
     });
+
+    // 丝印开关：直接替换 PCB / 加速卡底座贴图，无需重建场景。
+    const regenSilkscreenTextures = () => {
+      const silk = silkscreenRef.current;
+      const oldPcb = pcbTopMat.map;
+      pcbTopMat.map = createMotherboardPCBTexture(texPool, blueprint, silk);
+      pcbTopMat.needsUpdate = true;
+      if (oldPcb) oldPcb.dispose();
+      if (bbTexTarget) {
+        const oldBb = bbTexTarget.mat.map;
+        bbTexTarget.mat.map = createAcceleratorBaseboardTexture(texPool, bbTexTarget.acc, silk);
+        bbTexTarget.mat.needsUpdate = true;
+        if (oldBb) oldBb.dispose();
+      }
+    };
+
     const mbMesh = new THREE.Mesh(new THREE.BoxGeometry(mbW, 0.032, mbD), [
       pcbSideMat,
       pcbSideMat,
@@ -762,12 +1048,47 @@ export function HardwareTwin3D({
     // 6. Accelerators (GPU / NPU Tray + Textured Shrouds + Live Heatmap + 3D Interconnects)
     const gpuNodes = topo.graph.nodes.filter((n) => n.kind === "GPU");
     const gpuMetrics = topo.gpu_metrics ?? [];
+
+    // 热力垫按需创建，由热力图开关控制显隐，颜色随实时温度增量更新。
+    const createHeatPad = (slot: GpuSlotRef, accent: string) => {
+      const spec = slot.heatPadSpec;
+      if (!spec || slot.heatPad) return;
+      const mat = new THREE.MeshStandardMaterial({
+        color: accent,
+        emissive: new THREE.Color(accent),
+        emissiveIntensity: 0.72,
+        roughness: 0.35,
+        metalness: 0.2,
+        transparent: true,
+        opacity: 0.78,
+      });
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(spec.gw * 0.98, 0.016, spec.gd * 0.98), mat);
+      pad.position.set(spec.gx, spec.y, spec.gz);
+      serverRoot.add(pad);
+      slot.heatPad = pad;
+      slot.heatPadMat = mat;
+    };
+
+    // 加速卡散热器开/关：仅切换散热器克隆可见性与卡拾取盒高度，不重建场景。
+    applyAccHeatsinkGeometry = () => {
+      const on = accHeatsinkRef.current;
+      for (const slot of gpuSlots) {
+        if (!slot.glb) continue;
+        if (slot.glb.hsClone) slot.glb.hsClone.visible = on;
+        const h = on ? slot.glb.fullHeight : slot.glb.cardOnlyHeight;
+        slot.glb.card.geometry.dispose();
+        slot.glb.card.geometry = new THREE.BoxGeometry(slot.glb.gw, h, slot.glb.gd);
+        slot.glb.card.position.set(slot.glb.gx, slot.glb.slotBottomY + h / 2, slot.glb.gz);
+      }
+    };
+
     if (blueprint.accelerators) {
       const acc = blueprint.accelerators;
       if (acc.layout === "sxm-baseboard" || acc.layout === "oam-baseboard") {
-        const bbTex = createAcceleratorBaseboardTexture(texPool, acc, showSilkscreen);
+        const bbTex = createAcceleratorBaseboardTexture(texPool, acc, silkscreenRef.current);
         const bbSide = new THREE.MeshStandardMaterial({ color: 0x071b16, roughness: 0.65 });
         const bbTop = new THREE.MeshStandardMaterial({ map: bbTex, metalness: 0.32, roughness: 0.48 });
+        bbTexTarget = { mat: bbTop, acc };
         const bb = new THREE.Mesh(new THREE.BoxGeometry(acc.width_mm * MM_TO_UNIT, 0.042, acc.depth_mm * MM_TO_UNIT), [
           bbSide,
           bbSide,
@@ -781,10 +1102,9 @@ export function HardwareTwin3D({
       }
 
       const mappedSlots = mapGPUsToBlueprintSlots(acc.slots.length, gpuNodes, gpuMetrics);
-      const populatedCardCenters: THREE.Vector3[] = [];
       const accGlbAssetPath = resolveAcceleratorGlbAssetPath(acc);
       const glbSlotTargets: Array<{
-        card: THREE.Mesh;
+        slot: GpuSlotRef;
         trim?: THREE.Mesh;
         gx: number;
         gy: number;
@@ -806,7 +1126,7 @@ export function HardwareTwin3D({
         const gd = slot.depth_mm * MM_TO_UNIT;
 
         const heatAccent =
-          populated && showHeatmap && mapped?.metric
+          populated && heatmapRef.current && mapped?.metric
             ? heatToColor(mapped.metric.temp_c)
             : populated
               ? accentHex
@@ -833,8 +1153,8 @@ export function HardwareTwin3D({
           map: shroudTex,
           metalness: populated ? 0.62 : 0.3,
           roughness: populated ? 0.32 : 0.72,
-          emissive: new THREE.Color(populated && showHeatmap ? heatAccent : "#000000"),
-          emissiveIntensity: populated && showHeatmap ? 0.16 : 0,
+          emissive: new THREE.Color(populated && heatmapRef.current ? heatAccent : "#000000"),
+          emissiveIntensity: populated && heatmapRef.current ? 0.16 : 0,
           transparent: !populated,
           opacity: populated ? 1 : 0.36,
         });
@@ -848,6 +1168,29 @@ export function HardwareTwin3D({
         card.position.set(gx, gy, gz);
         serverRoot.add(card);
 
+        const slotRef: GpuSlotRef = {
+          faceMat,
+          slotLabel: slot.label,
+          populated,
+          baseAccent: accentHex,
+          mesh: card,
+          payload: {
+            id: mapped?.gpuNode?.id ?? `acc-${slot.index}`,
+            kind: populated ? "加速卡 / NPU" : "加速卡空槽",
+            title: `${gpuTitle} · ${slot.label}`,
+            subtitle: mapped?.metric
+              ? `${mapped.metric.temp_c}°C · 算力 ${mapped.metric.util_gpu_pct}% · ${mapped.metric.power_w}W`
+              : populated
+                ? "已识别加速设备"
+                : "可用加速卡扩展槽位",
+            accent: heatAccent,
+            graphNode: mapped?.gpuNode,
+            gpuMetric: mapped?.metric,
+          },
+        };
+        registerInspectable(card, slotRef.payload);
+        gpuSlots.push(slotRef);
+
         let trim: THREE.Mesh | undefined;
         if (populated) {
           // Gold PCIe/OAM edge + copper accent strip
@@ -860,29 +1203,70 @@ export function HardwareTwin3D({
           populatedCardCenters.push(new THREE.Vector3(gx, gy + gh / 2 + 0.06, gz));
 
           if (accGlbAssetPath && slot.orientation === "horizontal") {
-            glbSlotTargets.push({ card, trim, gx, gy, gz, gw, gh, gd, heatAccent });
+            glbSlotTargets.push({ slot: slotRef, trim, gx, gy, gz, gw, gh, gd, heatAccent });
           }
         }
-
-        registerInspectable(card, {
-          id: mapped?.gpuNode?.id ?? `acc-${slot.index}`,
-          kind: populated ? "加速卡 / NPU" : "加速卡空槽",
-          title: `${gpuTitle} · ${slot.label}`,
-          subtitle: mapped?.metric
-            ? `${mapped.metric.temp_c}°C · 算力 ${mapped.metric.util_gpu_pct}% · ${mapped.metric.power_w}W`
-            : populated
-              ? "已识别加速设备"
-              : "可用加速卡扩展槽位",
-          accent: heatAccent,
-          graphNode: mapped?.gpuNode,
-          gpuMetric: mapped?.metric,
-        });
       });
 
+      // 热力图开关与 GPU 实时指标（温度/利用率/功率）共用同一条增量更新路径：
+      // 只换风罩贴图、自发光色、热力垫与悬停卡数据，不重建场景。
+      syncGpuVisuals = () => {
+        const gpuNodesNow = topoRef.current.graph.nodes.filter((n) => n.kind === "GPU");
+        const metricsNow = topoRef.current.gpu_metrics ?? [];
+        const mapped = mapGPUsToBlueprintSlots(gpuSlots.length, gpuNodesNow, metricsNow);
+        const heatOn = heatmapRef.current;
+        gpuSlots.forEach((slot, i) => {
+          const m = mapped[i];
+          const accent =
+            slot.populated && heatOn && m?.metric
+              ? heatToColor(m.metric.temp_c)
+              : slot.populated
+                ? slot.baseAccent
+                : "#475569";
+
+          slot.faceMat.emissive.set(heatOn && slot.populated ? accent : "#000000");
+          slot.faceMat.emissiveIntensity = heatOn && slot.populated ? 0.16 : 0;
+
+          const gpuTitle = m?.metric?.name || m?.gpuNode?.name || slot.slotLabel;
+          const oldTex = slot.faceMat.map;
+          slot.faceMat.map = createGPUShroudTexture(texPool, {
+            slotLabel: slot.slotLabel,
+            modelName: slot.populated ? gpuTitle : "OPEN SLOT",
+            accentHex: accent,
+            tempC: m?.metric?.temp_c,
+            utilPct: m?.metric?.util_gpu_pct,
+            populated: slot.populated,
+          });
+          slot.faceMat.needsUpdate = true;
+          if (oldTex) oldTex.dispose();
+
+          if (slot.heatPadSpec) {
+            if (heatOn) {
+              createHeatPad(slot, accent);
+              if (slot.heatPad) slot.heatPad.visible = true;
+              if (slot.heatPadMat) {
+                slot.heatPadMat.color.set(accent);
+                slot.heatPadMat.emissive.set(accent);
+              }
+            } else if (slot.heatPad) {
+              slot.heatPad.visible = false;
+            }
+          }
+
+          slot.payload.accent = accent;
+          slot.payload.title = `${gpuTitle} · ${slot.slotLabel}`;
+          slot.payload.subtitle = m?.metric
+            ? `${m.metric.temp_c}°C · 算力 ${m.metric.util_gpu_pct}% · ${m.metric.power_w}W`
+            : slot.populated
+              ? "已识别加速设备"
+              : "可用加速卡扩展槽位";
+          slot.payload.gpuMetric = m?.metric;
+        });
+      };
+
+      // 散热器 GLB 始终预加载（buffer 有缓存）；showAccHeatsink 仅切换可见性。
+      const accHeatsinkAssetPath = resolveAcceleratorHeatsinkGlbAssetPath(acc);
       if (accGlbAssetPath && glbSlotTargets.length > 0) {
-        const accHeatsinkAssetPath = showAccHeatsink
-          ? resolveAcceleratorHeatsinkGlbAssetPath(acc)
-          : null;
         const loader = new GLTFLoader();
         const parseGlb = (url: string) =>
           fetchGlbArrayBuffer(url).then(
@@ -921,6 +1305,7 @@ export function HardwareTwin3D({
             const cardBox = new THREE.Box3().setFromObject(cardTemplate);
             const cardSize = cardBox.getSize(new THREE.Vector3());
             const cardCenter = cardBox.getCenter(new THREE.Vector3());
+            const cardOnlyHeight = cardBox.max.y - cardBox.min.y;
             const assembledMaxY = heatsinkTemplate
               ? Math.max(cardBox.max.y, new THREE.Box3().setFromObject(heatsinkTemplate).max.y + ACC_HEATSINK_LIFT)
               : cardBox.max.y;
@@ -934,13 +1319,13 @@ export function HardwareTwin3D({
             });
 
             for (const target of glbSlotTargets) {
-              const oldMat = target.card.material;
+              const oldMat = target.slot.mesh.material;
               if (Array.isArray(oldMat)) {
                 new Set(oldMat).forEach((m) => m.dispose());
               } else if (oldMat) {
                 oldMat.dispose();
               }
-              target.card.material = hitboxMat;
+              target.slot.mesh.material = hitboxMat;
               if (target.trim) {
                 target.trim.visible = false;
               }
@@ -954,19 +1339,17 @@ export function HardwareTwin3D({
               );
 
               const slotBottomY = target.gy - target.gh / 2;
-              const scaledTotalH = Math.max(target.gh, assembledHeight * uniformScale);
-              target.card.geometry.dispose();
-              target.card.geometry = new THREE.BoxGeometry(target.gw, scaledTotalH, target.gd);
-              target.card.position.set(target.gx, slotBottomY + scaledTotalH / 2, target.gz);
 
               const slotPivot = new THREE.Group();
               const cardClone = cardTemplate.clone(true);
               cardClone.position.set(-cardCenter.x, -cardBox.min.y, -cardCenter.z);
               slotPivot.add(cardClone);
 
+              let hsClone: THREE.Object3D | undefined;
               if (heatsinkTemplate) {
-                const hsClone = heatsinkTemplate.clone(true);
+                hsClone = heatsinkTemplate.clone(true);
                 hsClone.position.set(-cardCenter.x, -cardBox.min.y + ACC_HEATSINK_LIFT, -cardCenter.z);
+                hsClone.visible = accHeatsinkRef.current;
                 slotPivot.add(hsClone);
               }
 
@@ -977,28 +1360,38 @@ export function HardwareTwin3D({
               slotPivot.position.set(target.gx, slotBottomY, target.gz);
               serverRoot.add(slotPivot);
 
-              if (showHeatmap) {
-                const heatPad = new THREE.Mesh(
-                  new THREE.BoxGeometry(target.gw * 0.98, 0.016, target.gd * 0.98),
-                  new THREE.MeshStandardMaterial({
-                    color: target.heatAccent,
-                    emissive: new THREE.Color(target.heatAccent),
-                    emissiveIntensity: 0.72,
-                    roughness: 0.35,
-                    metalness: 0.2,
-                    transparent: true,
-                    opacity: 0.78,
-                  })
-                );
-                heatPad.position.set(target.gx, slotBottomY + 0.008, target.gz);
-                serverRoot.add(heatPad);
+              target.slot.glb = {
+                card: target.slot.mesh,
+                gx: target.gx,
+                gz: target.gz,
+                gw: target.gw,
+                gd: target.gd,
+                slotBottomY,
+                fullHeight: Math.max(target.gh, assembledHeight * uniformScale),
+                cardOnlyHeight: Math.max(target.gh, cardOnlyHeight * uniformScale),
+                hsClone,
+              };
+              target.slot.heatPadSpec = {
+                gx: target.gx,
+                gz: target.gz,
+                gw: target.gw,
+                gd: target.gd,
+                y: slotBottomY + 0.008,
+              };
+              if (heatmapRef.current) {
+                createHeatPad(target.slot, target.heatAccent);
               }
             }
+            applyAccHeatsinkGeometry();
           })
           .catch(() => {});
       }
 
-      if (showPeerLinks && populatedCardCenters.length >= 2) {
+      // 卡间互联：tubes 只重建独立的 peerLinksGroup 子组。
+      rebuildPeerLinks = () => {
+        disposeObject3D(peerLinksGroup);
+        peerLinksGroup.clear();
+        if (!peerLinksRef.current || populatedCardCenters.length < 2) return;
         const icKind = acc.interconnect || "pcie-switch";
         const linkColor = icKind === "hccs" ? 0xf59e0b : icKind === "nvlink" ? 0x10b981 : 0x38bdf8;
         const tubeMat = new THREE.MeshStandardMaterial({
@@ -1014,7 +1407,7 @@ export function HardwareTwin3D({
             const swPt = switchCenters[idx % switchCenters.length];
             const mid = pt.clone().lerp(swPt, 0.5).add(new THREE.Vector3(0, 0.36, 0));
             const curve = new THREE.QuadraticBezierCurve3(pt, mid, swPt);
-            serverRoot.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 18, 0.022, 8, false), tubeMat));
+            peerLinksGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 18, 0.022, 8, false), tubeMat));
           });
         } else {
           for (let i = 0; i < populatedCardCenters.length; i++) {
@@ -1023,70 +1416,142 @@ export function HardwareTwin3D({
             const p2 = populatedCardCenters[next];
             const mid = p1.clone().lerp(p2, 0.5).add(new THREE.Vector3(0, 0.24, 0));
             const curve = new THREE.QuadraticBezierCurve3(p1, mid, p2);
-            serverRoot.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.022, 8, false), tubeMat));
+            peerLinksGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.022, 8, false), tubeMat));
 
             if (i + 4 < populatedCardCenters.length) {
               const pOpp = populatedCardCenters[i + 4];
               const oppMid = p1.clone().lerp(pOpp, 0.5).add(new THREE.Vector3(0, 0.36, 0));
               const oppCurve = new THREE.QuadraticBezierCurve3(p1, oppMid, pOpp);
-              serverRoot.add(new THREE.Mesh(new THREE.TubeGeometry(oppCurve, 16, 0.02, 8, false), tubeMat));
+              peerLinksGroup.add(new THREE.Mesh(new THREE.TubeGeometry(oppCurve, 16, 0.02, 8, false), tubeMat));
             }
           }
         }
-      }
+      };
+      rebuildPeerLinks();
     }
 
     // 7. Rear PCIe Riser Cages, Detailed PSUs (IEC C14 + Bail Handles) & Rear I/O Cluster
-    for (const riser of blueprint.pcie_risers ?? []) {
-      const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(texPool, riser, showSilkscreen);
+    for (const riser of riserSpecs) {
+      const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(texPool, riser, silkscreenRef.current);
       serverRoot.add(riserGrp);
-      registerInspectable(hitTarget, {
+      const payload: InspectablePayload = {
         id: riser.id,
         kind: "PCIe Riser 扩展笼",
         title: riser.label,
         subtitle: riser.slot_labels?.join(" · ") || `${riser.slots} 个 PCIe 槽位`,
         accent: "#a78bfa",
-      });
+      };
+      registerInspectable(hitTarget, payload);
+      riserModules.push({ group: riserGrp, hitTarget, payload, riser });
     }
+
+    // 丝印开关：就地重建 Riser 笼模块并替换拾取注册。
+    const rebuildRisers = () => {
+      const silk = silkscreenRef.current;
+      riserModules.forEach((rm) => {
+        serverRoot.remove(rm.group);
+        disposeObject3D(rm.group);
+        const { group: riserGrp, hitTarget } = buildPCIeRiserAssembly(texPool, rm.riser, silk);
+        serverRoot.add(riserGrp);
+        replaceInspectable(rm.hitTarget, hitTarget, rm.payload);
+        rm.group = riserGrp;
+        rm.hitTarget = hitTarget;
+      });
+    };
 
     if (blueprint.rear_io) {
       const rio = blueprint.rear_io;
       const rearZ = -cd / 2;
 
       rio.psus.forEach((psu, idx) => {
-        const { group: psuGrp, hitTarget } = buildPSUModule(texPool, psu, rearZ, grilleTex, showSilkscreen);
+        const { group: psuGrp, hitTarget } = buildPSUModule(texPool, psu, rearZ, grilleTex, silkscreenRef.current);
         serverRoot.add(psuGrp);
-        registerInspectable(hitTarget, {
+        const payload: InspectablePayload = {
           id: `psu-${idx}`,
           kind: "热插拔冗余电源",
           title: `${psu.silkscreen || `PSU${idx + 1}`} · ${psu.label}`,
           subtitle: psu.wattage ? `额定 ${psu.wattage}W · 80PLUS Platinum` : "热插拔 CRPS 电源模块",
           accent: "#10b981",
-        });
+        };
+        registerInspectable(hitTarget, payload);
+        psuModules.push({ group: psuGrp, hitTarget, payload, psu });
       });
 
-      const nicNodes = topo.graph.nodes.filter((n) => n.kind === "NIC");
-      const { group: ioGrp, nicHits, bmcHit } = buildRearIOCluster(texPool, rio, rearZ, nicNodes, showSilkscreen);
-      serverRoot.add(ioGrp);
-      for (const h of nicHits) {
-        registerInspectable(h.mesh, {
-          id: h.nicNode?.id ?? `rear-nic-${h.portIndex}`,
-          kind: "后部物理网口",
-          title: h.nicNode?.name || `NIC Port ${h.portIndex + 1}`,
-          subtitle: String(h.nicNode?.metadata?.speed ?? h.nicNode?.metadata?.model ?? rio.nic_label ?? "以太网口"),
-          accent: "#38bdf8",
-          graphNode: h.nicNode,
+      // 丝印开关：就地重建 PSU 模块并替换拾取注册。
+      rebuildPsus = () => {
+        const silk = silkscreenRef.current;
+        psuModules.forEach((pm) => {
+          serverRoot.remove(pm.group);
+          disposeObject3D(pm.group);
+          const { group: psuGrp, hitTarget } = buildPSUModule(texPool, pm.psu, rearZ, grilleTex, silk);
+          serverRoot.add(psuGrp);
+          replaceInspectable(pm.hitTarget, hitTarget, pm.payload);
+          pm.group = psuGrp;
+          pm.hitTarget = hitTarget;
         });
-      }
-      if (bmcHit) {
-        registerInspectable(bmcHit, {
-          id: "rear-bmc",
-          kind: "带外管理口 (BMC)",
-          title: rio.idrac_or_bmc?.label || "Dedicated BMC",
-          subtitle: node.host.bmc?.ip ? `管理 IP: ${node.host.bmc.ip}` : "1GbE 专用带外管理端口",
-          accent: "#fb7185",
-        });
-      }
+      };
+
+      let rearIoGroup: THREE.Group | null = null;
+      let rearIoHits: Array<{ mesh: THREE.Object3D; payload: InspectablePayload }> = [];
+
+      const buildRearIoModule = () => {
+        const nicNodes = topo.graph.nodes.filter((n) => n.kind === "NIC");
+        const { group: ioGrp, nicHits, bmcHit } = buildRearIOCluster(
+          texPool,
+          rio,
+          rearZ,
+          nicNodes,
+          silkscreenRef.current
+        );
+        serverRoot.add(ioGrp);
+        const hits: Array<{ mesh: THREE.Object3D; payload: InspectablePayload }> = [];
+        for (const h of nicHits) {
+          const payload: InspectablePayload = {
+            id: h.nicNode?.id ?? `rear-nic-${h.portIndex}`,
+            kind: "后部物理网口",
+            title: h.nicNode?.name || `NIC Port ${h.portIndex + 1}`,
+            subtitle: String(h.nicNode?.metadata?.speed ?? h.nicNode?.metadata?.model ?? rio.nic_label ?? "以太网口"),
+            accent: "#38bdf8",
+            graphNode: h.nicNode,
+          };
+          registerInspectable(h.mesh, payload);
+          hits.push({ mesh: h.mesh, payload });
+        }
+        if (bmcHit) {
+          const payload: InspectablePayload = {
+            id: "rear-bmc",
+            kind: "带外管理口 (BMC)",
+            title: rio.idrac_or_bmc?.label || "Dedicated BMC",
+            subtitle: node.host.bmc?.ip ? `管理 IP: ${node.host.bmc.ip}` : "1GbE 专用带外管理端口",
+            accent: "#fb7185",
+          };
+          registerInspectable(bmcHit, payload);
+          hits.push({ mesh: bmcHit, payload });
+        }
+        return { ioGrp, hits };
+      };
+
+      const initialRearIo = buildRearIoModule();
+      rearIoGroup = initialRearIo.ioGrp;
+      rearIoHits = initialRearIo.hits;
+
+      // 丝印开关：重建后部 I/O 集群并就地替换拾取注册。
+      rebuildRearIo = () => {
+        const oldGroup = rearIoGroup;
+        const oldHits = rearIoHits;
+        if (!oldGroup) return;
+        const { ioGrp, hits } = buildRearIoModule();
+        serverRoot.remove(oldGroup);
+        disposeObject3D(oldGroup);
+        for (let i = 0; i < oldHits.length; i++) {
+          const newMesh = hits[i]?.mesh;
+          if (newMesh) {
+            replaceInspectable(oldHits[i].mesh, newMesh, oldHits[i].payload);
+          }
+        }
+        rearIoGroup = ioGrp;
+        rearIoHits = hits;
+      };
     }
 
     // Interactive Raycaster (hover + click-to-inspect while distinguishing orbit drag)
@@ -1164,7 +1629,7 @@ export function HardwareTwin3D({
         f.rotation.z += 0.16;
       }
 
-      if (uidActive) {
+      if (uidActiveRef.current) {
         const pulse = 1.0 + 0.9 * Math.sin(now * 0.01);
         for (const m of uidLeds) {
           m.emissiveIntensity = pulse;
@@ -1176,8 +1641,25 @@ export function HardwareTwin3D({
     };
     rafId = requestAnimationFrame(animate);
 
+    // 暴露增量更新句柄：展示开关与实时指标变化时按需调用，不触发场景重建。
+    sceneHandlesRef.current = {
+      syncGpuVisuals,
+      syncFanSubtitles,
+      rebuildLid,
+      rebuildFans,
+      regenSilkscreenTextures,
+      rebuildPsus,
+      rebuildRisers,
+      rebuildRearIo,
+      rebuildPeerLinks,
+      applyAccHeatsinkGeometry,
+      applyUid,
+    };
+    liveSigRef.current = twinLiveSig(topo);
+
     return () => {
       disposed = true;
+      sceneHandlesRef.current = null;
       cancelAnimationFrame(rafId);
       ro.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
@@ -1192,21 +1674,52 @@ export function HardwareTwin3D({
       disposeObject3D(scene);
       renderer.dispose();
     };
-  }, [
-    blueprint,
-    topo,
-    node.host.hostname,
-    node.host.cpu_model,
-    node.host.cpu_cores,
-    node.host.bmc?.ip,
-    lidMode,
-    showSilkscreen,
-    showAccHeatsink,
-    showHeatmap,
-    showPeerLinks,
-    uidActive,
-    isAppleSocFallback,
-  ]);
+    // 仅在结构性输入变化时重建：蓝图、拓扑结构签名、Apple SoC 兜底切换。
+    // 展示开关（lidMode/丝印/热力图/互联/散热器/UID）与 node/topo 对象身份
+    // 变化不再触发重建，改由 sceneHandlesRef 增量更新。
+  }, [blueprint, twinStructKey, isAppleSocFallback]);
+
+  // 展示开关增量同步：只触碰对应材质/可见性/子组，不重建 WebGLRenderer 与场景。
+  useEffect(() => {
+    const cur: DisplayToggles = {
+      lidMode,
+      showSilkscreen,
+      showHeatmap,
+      showPeerLinks,
+      showAccHeatsink,
+      uidActive,
+    };
+    const prev = lastDisplayRef.current;
+    lastDisplayRef.current = cur;
+    const handles = sceneHandlesRef.current;
+    // 首次运行（或场景尚未创建）时场景构建已按当前开关状态烘焙，无需重复应用。
+    if (!handles || !prev) return;
+    if (prev.lidMode !== cur.lidMode) handles.rebuildLid();
+    if (prev.showSilkscreen !== cur.showSilkscreen) {
+      handles.rebuildFans();
+      handles.regenSilkscreenTextures();
+      handles.rebuildPsus();
+      handles.rebuildRisers();
+      handles.rebuildRearIo();
+      handles.rebuildLid();
+    }
+    if (prev.showHeatmap !== cur.showHeatmap) handles.syncGpuVisuals();
+    if (prev.showPeerLinks !== cur.showPeerLinks) handles.rebuildPeerLinks();
+    if (prev.showAccHeatsink !== cur.showAccHeatsink) handles.applyAccHeatsinkGeometry();
+    if (prev.uidActive !== cur.uidActive) handles.applyUid();
+  }, [lidMode, showSilkscreen, showHeatmap, showPeerLinks, showAccHeatsink, uidActive]);
+
+  // GPU 温度/利用率/功率与风扇转速为实时数据：轮询内容变化时增量刷新，
+  // 内容不变则跳过，避免每次拓扑轮询都重建场景或重绘贴图。
+  useEffect(() => {
+    const handles = sceneHandlesRef.current;
+    if (!handles) return;
+    const sig = twinLiveSig(topo);
+    if (sig === liveSigRef.current) return;
+    liveSigRef.current = sig;
+    handles.syncGpuVisuals();
+    handles.syncFanSubtitles();
+  }, [topo.gpu_metrics, topo.sensors]);
 
   if (isAppleSocFallback) {
     return (
