@@ -1155,7 +1155,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
               <Activity className="h-3.5 w-3.5 text-sky-400" />
               客户端 IP 请求量 ({ipStats.total_ips} 个 IP · 共 {formatCompactCount(ipStats.total_requests)} 次)
             </span>
-            {ipStats.proxy_base ? (
+            {ipStats.proxy_base && ipStats.proxy_enabled !== false ? (
               <span className="text-xs text-zinc-500">
                 代理入口：<code className="font-mono text-zinc-400">{ipStats.proxy_base}</code>
               </span>
@@ -1190,6 +1190,11 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
           ) : null}
           {ipStatsLoading ? <p className="mt-1 text-xs text-zinc-600">刷新中...</p> : null}
         </div>
+      )}
+      {ipStats && ipStats.proxy_enabled === false && (
+        <p className="rounded-lg border border-zinc-800/60 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-500">
+          AI 反向代理已在系统设置中关闭，不再记录客户端 IP 请求量；如需按 IP 归因，请到「系统设置 → AI 反向代理」开启。
+        </p>
       )}
 
       {/* Registered Manual Endpoints summary (if any aren't matched or for management) */}

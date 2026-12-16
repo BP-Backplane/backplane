@@ -81,6 +81,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
 
   const [intervals, setIntervals] = useState<ProbeIntervalsConfig>(DEFAULT_INTERVALS);
   const [retention, setRetention] = useState<RetentionConfig>(DEFAULT_RETENTION);
+  const [aiProxyEnabled, setAIProxyEnabled] = useState(true);
 
   const [updateChannel, setUpdateChannel] = useState<"latest" | "stable">("latest");
   const [repoBaseURL, setRepoBaseURL] = useState("https://git.itouc.cn");
@@ -123,6 +124,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
     setSettingsView(v);
     setIntervals(v.intervals);
     setRetention(v.retention);
+    setAIProxyEnabled(v.ai?.proxy_enabled ?? true);
     setUpdateChannel(v.updates.channel);
     setRepoBaseURL(v.updates.repo_base_url);
     setRepoOwner(v.updates.repo_owner);
@@ -173,6 +175,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
   const buildPayload = (broadcast: boolean) => ({
     intervals,
     retention,
+    ai: { proxy_enabled: aiProxyEnabled },
     updates: {
       channel: updateChannel,
       repo_base_url: repoBaseURL,
@@ -604,6 +607,35 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
                   max={600}
                   onChange={(v) => setIntervals((p) => ({ ...p, perf_cache_ttl_sec: v }))}
                 />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-zinc-200">AI 反向代理（客户端 IP 请求归因）</p>
+                  <p className="mt-0.5 text-[13px] text-zinc-500">
+                    开启后可将客户端 base_url 指向 <code className="font-mono text-zinc-400">/api/v1/ai/proxy/&#123;service_id&#125;</code>
+                    ，由 Master 转发并按来源 IP 计数；关闭后代理入口返回 403，直连推理服务的流量不受影响。保存后即时生效。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={aiProxyEnabled}
+                  onClick={() => setAIProxyEnabled((v) => !v)}
+                  className={clsx(
+                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[13px] transition-colors",
+                    aiProxyEnabled
+                      ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                      : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      "inline-block h-2 w-2 rounded-full",
+                      aiProxyEnabled ? "bg-sky-400" : "bg-zinc-600"
+                    )}
+                  />
+                  {aiProxyEnabled ? "已启用" : "已关闭"}
+                </button>
               </div>
             </div>
           </div>
