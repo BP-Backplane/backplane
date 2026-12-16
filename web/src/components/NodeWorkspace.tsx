@@ -79,7 +79,8 @@ const tabFallback = (
 );
 
 function prefetchNodeTab(tab: NodeTab): void {
-  void tabImportFactories[tab]();
+  // 预取失败（如网络抖动）静默忽略：真正渲染时 lazy() 会再次加载并由 ErrorBoundary 兜底
+  tabImportFactories[tab]().catch(() => undefined);
 }
 
 interface NodeWorkspaceProps {
