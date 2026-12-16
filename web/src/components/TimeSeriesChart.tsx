@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import { Download, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import {
   MIN_CHART_SPAN_SEC,
   findNearestIndexByTS,
@@ -110,6 +110,8 @@ export function TimeSeriesChart({
     moved: boolean;
   } | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  // 光标在图表容器内的像素坐标，用于悬浮 tooltip 与十字准线定位。
+  const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     const el = chartBoxRef.current;
@@ -295,7 +297,7 @@ export function TimeSeriesChart({
       };
     });
 
-    return { W, H, padL, padR, padT, padB, innerW, innerH, lines, yTicks, xTicks, xOfTS };
+    return { W, H, padL, padR, padT, padB, innerW, innerH, lines, yTicks, xTicks, xOfTS, minV, maxV };
   }, [
     visiblePoints,
     activeSeries,
@@ -311,8 +313,27 @@ export function TimeSeriesChart({
     yStep,
   ]);
 
+  const chartMinV = chart.minV;
+  const chartMaxV = chart.maxV;
   const hoveredSnap = hoverIdx !== null && visiblePoints[hoverIdx] ? visiblePoints[hoverIdx] : null;
   const defaultPresetLabel = presets.find((p) => p.id === defaultPresetId)?.label ?? defaultPresetId;
+
+  const yDomainOfChart = () => [chartMinV, chartMaxV] as [number, number];
+  const exportCsv = () => {
+    if (visiblePoints.length === 0) return;
+    const keys = activeSeries.map((s) => s.key);
+    const header = ["time", ...keys].join(",");
+    const rows = visiblePoints.map((p) =>
+      [new Date(p.ts * 1000).toISOString(), ...keys.map((k) => (p.values[k] ?? ""))].join(",")
+    );
+    const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${title.replace(/[^\w\u4e00-\u9fff]+/g, "_")}_${Math.round(domainStart)}-${Math.round(domainEnd)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
@@ -374,10 +395,19 @@ export function TimeSeriesChart({
                 setZoomRange(null);
                 setPreset(defaultPresetId);
               }}
-              title={`重置为近 ${defaultPresetLabel}`}
+              title={`重置为近 ${defaultPresetLabel}（或双击图表）`}
               className="bp-btn rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-35"
             >
               <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={visiblePoints.length === 0}
+              onClick={exportCsv}
+              title="导出当前视窗数据为 CSV"
+              className="bp-btn rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-35"
+            >
+              <Download className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -398,6 +428,7 @@ export function TimeSeriesChart({
               )}
               onMouseLeave={() => {
                 setHoverIdx(null);
+                setCursorPos(null);
                 dragPanRef.current = null;
                 setIsPanning(false);
               }}
@@ -448,6 +479,12 @@ export function TimeSeriesChart({
                 const targetTS = domainStart + ((clamped - chart.padL) / chart.innerW) * domainSpan;
                 const idx = findNearestIndexByTS(visiblePoints, targetTS);
                 setHoverIdx(idx >= 0 ? idx : null);
+                const rect = e.currentTarget.getBoundingClientRect();
+                setCursorPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+              }}
+              onDoubleClick={() => {
+                setZoomRange(null);
+                setPreset(defaultPresetId);
               }}
             >
               {/* Horizontal grid lines */}
@@ -497,6 +534,47 @@ export function TimeSeriesChart({
                 />
               )}
 
+              {/* 水平十字准线：跟随光标 Y，右端显示当前 Y 轴数值 */}
+              {cursorPos && !isPanning && (() => {
+                const rectH = chart.H;
+                const yPx = Math.max(chart.padT, Math.min(rectH - chart.padB, cursorPos.y));
+                const val = (() => {
+                  const scale = (chart.H - chart.padT - chart.padB);
+                  const innerTop = chart.padT;
+                  const [lo, hi] = yDomainOfChart();
+                  return hi - ((yPx - innerTop) / scale) * (hi - lo);
+                })();
+                return (
+                  <g>
+                    <line
+                      x1={chart.padL}
+                      y1={yPx}
+                      x2={chart.W - chart.padR}
+                      y2={yPx}
+                      stroke="#3f3f46"
+                      strokeWidth={1}
+                      strokeDasharray="2 3"
+                    />
+                    <rect
+                      x={2}
+                      y={yPx - 9}
+                      width={chart.padL - 6}
+                      height={18}
+                      rx={4}
+                      fill="#27272a"
+                    />
+                    <text
+                      x={chart.padL - 10}
+                      y={yPx + 4}
+                      textAnchor="end"
+                      className="fill-zinc-200 text-[11px] tabular-nums"
+                    >
+                      {formatYTick(val)}
+                    </text>
+                  </g>
+                );
+              })()}
+
               {/* Series polylines & dots */}
               {chart.lines.map((line) => (
                 <g key={line.key}>
@@ -531,20 +609,33 @@ export function TimeSeriesChart({
               ))}
             </svg>
 
-            {/* Hover tooltip */}
-            {hoveredSnap && (
-              <div className="mt-2 flex flex-wrap gap-3 rounded-lg border border-zinc-800 bg-zinc-950/90 px-3 py-2 text-xs tabular-nums">
-                {activeSeries.map((s) => {
-                  const val = hoveredSnap.values[s.key];
-                  if (val === undefined) return null;
-                  return (
-                    <span key={s.key} className="inline-flex items-center gap-1.5 text-zinc-200">
-                      <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
-                      <span className="text-zinc-400">{s.label}:</span>
-                      <span className="font-mono font-semibold">{formatValue(val)}</span>
-                    </span>
-                  );
-                })}
+            {/* 跟随光标的悬浮 tooltip（Grafana 风格） */}
+            {hoveredSnap && cursorPos && !isPanning && (
+              <div
+                className="pointer-events-none absolute z-10 w-max min-w-40 rounded-lg border border-zinc-700/80 bg-zinc-950/95 px-2.5 py-2 text-xs tabular-nums shadow-xl"
+                style={{
+                  left: Math.min(cursorPos.x + 14, Math.max(8, chartWidth - 190)),
+                  top: Math.max(8, cursorPos.y - 12),
+                }}
+              >
+                <div className="mb-1 font-mono text-[11px] text-zinc-400">
+                  {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
+                </div>
+                <div className="space-y-0.5">
+                  {activeSeries.map((s) => {
+                    const val = hoveredSnap.values[s.key];
+                    if (val === undefined) return null;
+                    return (
+                      <div key={s.key} className="flex items-center justify-between gap-3">
+                        <span className="inline-flex items-center gap-1.5 text-zinc-400">
+                          <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
+                          {s.label}
+                        </span>
+                        <span className="font-mono font-semibold text-zinc-100">{formatValue(val)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
