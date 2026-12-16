@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import {
@@ -356,14 +356,34 @@ export function FileEditorModal({
     });
   }, [effectiveLang, editorMode, wordWrap, file.truncated]);
 
+  const titleId = useId();
+
+  // Escape 关闭弹窗；保存进行中时忽略，避免请求返回后状态错乱。
+  useEffect(() => {
+    if (saving) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [saving, onClose]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex h-[86vh] w-full max-w-6xl flex-col rounded-2xl border border-zinc-800 bg-[#141418] p-4 shadow-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="flex h-[86vh] w-full max-w-6xl flex-col rounded-2xl border border-zinc-800 bg-[#141418] p-4 shadow-2xl"
+      >
         {/* Header */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h3 className="truncate font-mono text-sm font-semibold text-zinc-100">
+              <h3 id={titleId} className="truncate font-mono text-sm font-semibold text-zinc-100">
                 {file.path}
               </h3>
               {isDirty && !file.truncated && (
@@ -394,6 +414,7 @@ export function FileEditorModal({
               <button
                 type="button"
                 onClick={() => handleModeChange("standard")}
+                aria-pressed={editorMode === "standard"}
                 className={clsx(
                   "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors",
                   editorMode === "standard"
@@ -408,6 +429,7 @@ export function FileEditorModal({
               <button
                 type="button"
                 onClick={() => handleModeChange("vim")}
+                aria-pressed={editorMode === "vim"}
                 className={clsx(
                   "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors",
                   editorMode === "vim"
@@ -422,6 +444,7 @@ export function FileEditorModal({
               <button
                 type="button"
                 onClick={() => handleModeChange("plain")}
+                aria-pressed={editorMode === "plain"}
                 className={clsx(
                   "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors",
                   editorMode === "plain"
@@ -452,6 +475,7 @@ export function FileEditorModal({
             <button
               type="button"
               onClick={() => setWordWrap((w) => !w)}
+              aria-pressed={wordWrap}
               className={clsx(
                 "inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[13px] transition-colors",
                 wordWrap
@@ -489,6 +513,7 @@ export function FileEditorModal({
               type="button"
               onClick={onClose}
               className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              aria-label="关闭"
               title="关闭编辑器"
             >
               <X className="h-4 w-4" />

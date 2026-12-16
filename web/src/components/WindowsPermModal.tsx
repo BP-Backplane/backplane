@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import clsx from "clsx";
 import { Loader2, Plus, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import type {
@@ -151,14 +151,34 @@ export function WindowsPermModal({
     { key: "archive", label: "存档", tag: "A" },
   ];
 
+  const titleId = useId();
+
+  // Escape 关闭弹窗；保存进行中（busy）时忽略，避免请求返回后状态错乱。
+  useEffect(() => {
+    if (busy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold text-zinc-100">Windows NTFS 安全与属性</h3>
+              <h3 id={titleId} className="text-sm font-semibold text-zinc-100">Windows NTFS 安全与属性</h3>
               <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-300">
                 {entry.is_dir ? "文件夹" : "文件"}
               </span>
@@ -169,6 +189,7 @@ export function WindowsPermModal({
             type="button"
             disabled={busy}
             onClick={onClose}
+            aria-label="关闭"
             className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
