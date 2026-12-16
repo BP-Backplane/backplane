@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Download, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import {
@@ -6,7 +6,8 @@ import {
   findNearestIndexByTS,
   formatChartClock,
 } from "../utils/chartTime";
-import { bucketAveragePoints, computeYStepTicks } from "../utils/chartScale";
+import { bucketAveragePoints, computeYStepTicks, splitSegmentsAtGaps } from "../utils/chartScale";
+import { setChartSyncTs, useChartSync } from "../utils/chartSync";
 
 export interface TimeSeriesPreset {
   id: string;
@@ -43,6 +44,43 @@ export interface TimeSeriesChartProps {
   defaultMaxActiveSeries?: number;
   height?: number;
   resetKey?: string;
+  /** 相同 group 的图表共享悬停时间戳（联动十字线），默认不启用。 */
+  syncGroup?: string;
+}
+
+interface ChartPointGeometry {
+  idx: number;
+  x: number;
+  y: number;
+  valid: boolean;
+}
+
+interface ChartLineGeometry {
+  key: string;
+  label: string;
+  color: string;
+  /** 断线分段后的完整 path d；可能包含多个子路径 */
+  d: string;
+  pts: ChartPointGeometry[];
+  /** 整条序列只有一个有效点时的圆点位置 */
+  single: { x: number; y: number } | null;
+}
+
+interface ChartGeometry {
+  W: number;
+  H: number;
+  padL: number;
+  padR: number;
+  padT: number;
+  padB: number;
+  innerW: number;
+  innerH: number;
+  lines: ChartLineGeometry[];
+  yTicks: Array<{ v: number; y: number }>;
+  xTicks: Array<{ x: number; label: string }>;
+  xOfTS: (ts: number) => number;
+  minV: number;
+  maxV: number;
 }
 
 function computeDomain(
@@ -78,7 +116,180 @@ function computeDomain(
   return [latestTS - maxSpanSec, latestTS];
 }
 
-export function TimeSeriesChart({
+/** 静态层：网格、坐标轴刻度与折线。memo 保证悬停引起的重渲染不重建路径。 */
+const StaticLayer = memo(function StaticLayer({
+  chart,
+  formatYTick,
+}: {
+  chart: ChartGeometry;
+  formatYTick: (v: number) => string;
+}) {
+  return (
+    <>
+      {/* Horizontal grid lines */}
+      {chart.yTicks.map((t, i) => (
+        <g key={i}>
+          <line
+            x1={chart.padL}
+            y1={t.y}
+            x2={chart.W - chart.padR}
+            y2={t.y}
+            stroke="#27272a"
+            strokeDasharray="3 3"
+          />
+          <text
+            x={chart.padL - 8}
+            y={t.y + 4}
+            textAnchor="end"
+            className="fill-zinc-500 text-[11px] tabular-nums"
+          >
+            {formatYTick(t.v)}
+          </text>
+        </g>
+      ))}
+
+      {/* X-axis timestamps */}
+      {chart.xTicks.map((t, i) => (
+        <text
+          key={i}
+          x={t.x}
+          y={chart.H - 6}
+          textAnchor={i === 0 ? "start" : i === chart.xTicks.length - 1 ? "end" : "middle"}
+          className="fill-zinc-500 text-[11px] tabular-nums"
+        >
+          {t.label}
+        </text>
+      ))}
+
+      {/* Series polylines & dots */}
+      {chart.lines.map((line) => (
+        <g key={line.key}>
+          {line.single ? (
+            <circle cx={line.single.x} cy={line.single.y} r={3.5} fill={line.color} />
+          ) : (
+            <path
+              d={line.d}
+              fill="none"
+              stroke={line.color}
+              strokeWidth={2}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
+        </g>
+      ))}
+    </>
+  );
+});
+
+/** 悬停层：垂直/水平十字线、Y 值气泡与命中点，元素少，随鼠标移动单独重渲染。 */
+function HoverOverlay({
+  chart,
+  hoverTS,
+  hoverIdx,
+  cursorY,
+  formatYTick,
+}: {
+  chart: ChartGeometry;
+  hoverTS: number | null;
+  hoverIdx: number | null;
+  /** 光标 Y（像素）；null 表示不显示水平十字准线 */
+  cursorY: number | null;
+  formatYTick: (v: number) => string;
+}) {
+  const crosshair = (() => {
+    if (cursorY === null) return null;
+    const yPx = Math.max(chart.padT, Math.min(chart.H - chart.padB, cursorY));
+    const val = chart.maxV - ((yPx - chart.padT) / chart.innerH) * (chart.maxV - chart.minV);
+    return (
+      <g>
+        <line
+          x1={chart.padL}
+          y1={yPx}
+          x2={chart.W - chart.padR}
+          y2={yPx}
+          stroke="#3f3f46"
+          strokeWidth={1}
+          strokeDasharray="2 3"
+        />
+        <rect x={2} y={yPx - 9} width={chart.padL - 6} height={18} rx={4} fill="#27272a" />
+        <text x={chart.padL - 10} y={yPx + 4} textAnchor="end" className="fill-zinc-200 text-[11px] tabular-nums">
+          {formatYTick(val)}
+        </text>
+      </g>
+    );
+  })();
+  if (hoverTS === null || hoverIdx === null) return crosshair;
+  const x = chart.xOfTS(hoverTS);
+  return (
+    <g>
+      {crosshair}
+      <line x1={x} y1={chart.padT} x2={x} y2={chart.H - chart.padB} stroke="#52525b" strokeWidth={1} />
+      {chart.lines.map((line) => {
+        const p = line.pts[hoverIdx];
+        if (!p || !p.valid) return null;
+        return (
+          <circle
+            key={line.key}
+            cx={p.x}
+            cy={p.y}
+            r={4}
+            fill={line.color}
+            stroke="#09090b"
+            strokeWidth={1.5}
+          />
+        );
+      })}
+    </g>
+  );
+}
+
+/** 跟随光标的悬浮 tooltip：完整时间戳 + 各序列当前值，自动避让右边缘。 */
+const HoverTooltip = memo(function HoverTooltip({
+  snap,
+  cursorPos,
+  chartWidth,
+  showDate,
+  series,
+  formatValue,
+}: {
+  snap: TimeSeriesPoint | null;
+  cursorPos: { x: number; y: number } | null;
+  chartWidth: number;
+  showDate: boolean;
+  series: TimeSeriesSeries[];
+  formatValue: (v: number) => string;
+}) {
+  if (!snap || !cursorPos) return null;
+  return (
+    <div
+      className="pointer-events-none absolute z-10 w-max min-w-40 rounded-lg border border-zinc-700/80 bg-zinc-950/95 px-2.5 py-2 text-xs tabular-nums shadow-xl"
+      style={{
+        left: Math.min(cursorPos.x + 14, Math.max(8, chartWidth - 190)),
+        top: Math.max(8, cursorPos.y - 12),
+      }}
+    >
+      <div className="mb-1 font-mono text-[11px] text-zinc-400">{formatChartClock(snap.ts, showDate, true)}</div>
+      <div className="space-y-0.5">
+        {series.map((s) => {
+          const val = snap.values[s.key];
+          if (val === undefined) return null;
+          return (
+            <div key={s.key} className="flex items-center justify-between gap-3">
+              <span className="inline-flex items-center gap-1.5 text-zinc-400">
+                <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
+                {s.label}
+              </span>
+              <span className="font-mono font-semibold text-zinc-100">{formatValue(val)}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
+function TimeSeriesChartBase({
   title,
   icon,
   points,
@@ -96,6 +307,7 @@ export function TimeSeriesChart({
   defaultMaxActiveSeries,
   height = 256,
   resetKey,
+  syncGroup,
 }: TimeSeriesChartProps) {
   const [hiddenSeries, setHiddenSeries] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -152,7 +364,10 @@ export function TimeSeriesChart({
           if (idx >= defaultMaxActiveSeries) next[s.key] = true;
         });
       }
-      next[key] = !next[key];
+      const willHide = !next[key];
+      // 至少保留一条可见序列，否则图表无意义
+      if (willHide && series.filter((s) => !next[s.key]).length <= 1) return prev;
+      next[key] = willHide;
       return next;
     });
   };
@@ -187,6 +402,18 @@ export function TimeSeriesChart({
   const canZoomOut = totalPts > 0 && domainSpan < maxSpanSec;
   const canReset = preset !== defaultPresetId || zoomRange !== null;
   const largestPresetId = presets[presets.length - 1]?.id ?? defaultPresetId;
+
+  // 联动悬停：读取同组图表发布的悬停时间戳，高亮本图最近采样点
+  const syncTS = useChartSync(syncGroup);
+  useEffect(() => {
+    if (!syncGroup || renderPoints.length === 0) return;
+    if (syncTS === null) {
+      setHoverIdx(null);
+      return;
+    }
+    const idx = findNearestIndexByTS(renderPoints, syncTS);
+    if (idx >= 0) setHoverIdx(idx);
+  }, [syncGroup, syncTS, renderPoints]);
 
   const zoomAround = (factor: number, anchorRatio = 0.5) => {
     if (totalPts === 0) return;
@@ -235,7 +462,7 @@ export function TimeSeriesChart({
     return () => svg.removeEventListener("wheel", onWheel);
   });
 
-  const chart = useMemo(() => {
+  const chart: ChartGeometry = useMemo(() => {
     const W = chartWidth;
     const H = height;
     const padL = 48;
@@ -277,18 +504,28 @@ export function TimeSeriesChart({
       return padT + innerH - ((clamped - minV) / (maxV - minV)) * innerH;
     };
 
-    const lines = activeSeries.map((s) => {
-      const pts: Array<{ x: number; y: number; val: number; idx: number }> = [];
-      renderPoints.forEach((snap, idx) => {
+    // 断线处理：相邻点间隔 > 3x 中位采样间隔或值为 null/NaN 时断开，不跨越离线缺口连线
+    const lines: ChartLineGeometry[] = activeSeries.map((s) => {
+      const pts: ChartPointGeometry[] = renderPoints.map((snap, idx) => {
         const val = snap.values[s.key];
-        if (val !== undefined && Number.isFinite(val)) {
-          pts.push({ x: xOfTS(snap.ts), y: yOf(val), val, idx });
-        }
+        const valid = val !== undefined && Number.isFinite(val);
+        return { idx, x: xOfTS(snap.ts), y: valid ? yOf(val as number) : 0, valid };
       });
-      const d = pts
-        .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      const segs = splitSegmentsAtGaps(
+        renderPoints.map((snap, idx) => ({ ts: snap.ts, value: snap.values[s.key], idx }))
+      );
+      const d = segs
+        .map((seg) =>
+          seg
+            .map((p, i) => `${i === 0 ? "M" : "L"} ${xOfTS(p.ts).toFixed(1)} ${yOf(p.value as number).toFixed(1)}`)
+            .join(" ")
+        )
         .join(" ");
-      return { key: s.key, label: s.label, color: s.color, pts, d };
+      const single =
+        segs.length === 1 && segs[0].length === 1
+          ? { x: xOfTS(segs[0][0].ts), y: yOf(segs[0][0].value as number) }
+          : null;
+      return { key: s.key, label: s.label, color: s.color, d, pts, single };
     });
 
     // 刻度对齐到 yStep 整数倍：域边界变化时刻度值保持整齐，网格线不随数据漂移
@@ -318,12 +555,10 @@ export function TimeSeriesChart({
     yStep,
   ]);
 
-  const chartMinV = chart.minV;
-  const chartMaxV = chart.maxV;
   const hoveredSnap = hoverIdx !== null && renderPoints[hoverIdx] ? renderPoints[hoverIdx] : null;
+  const hoverTS = hoverIdx !== null ? renderPoints[hoverIdx]?.ts ?? null : null;
   const defaultPresetLabel = presets.find((p) => p.id === defaultPresetId)?.label ?? defaultPresetId;
 
-  const yDomainOfChart = () => [chartMinV, chartMaxV] as [number, number];
   const exportCsv = () => {
     if (visiblePoints.length === 0) return;
     const keys = activeSeries.map((s) => s.key);
@@ -434,6 +669,7 @@ export function TimeSeriesChart({
               onMouseLeave={() => {
                 setHoverIdx(null);
                 setCursorPos(null);
+                if (syncGroup) setChartSyncTs(syncGroup, null);
                 dragPanRef.current = null;
                 setIsPanning(false);
               }}
@@ -483,166 +719,36 @@ export function TimeSeriesChart({
                 const clamped = Math.max(chart.padL, Math.min(chart.W - chart.padR, relX));
                 const targetTS = domainStart + ((clamped - chart.padL) / chart.innerW) * domainSpan;
                 const idx = findNearestIndexByTS(renderPoints, targetTS);
-                setHoverIdx(idx >= 0 ? idx : null);
                 const rect = e.currentTarget.getBoundingClientRect();
                 setCursorPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+                if (idx < 0) return;
+                setHoverIdx(idx);
+                if (syncGroup) setChartSyncTs(syncGroup, renderPoints[idx].ts);
               }}
               onDoubleClick={() => {
                 setZoomRange(null);
                 setPreset(defaultPresetId);
               }}
             >
-              {/* Horizontal grid lines */}
-              {chart.yTicks.map((t, i) => (
-                <g key={i}>
-                  <line
-                    x1={chart.padL}
-                    y1={t.y}
-                    x2={chart.W - chart.padR}
-                    y2={t.y}
-                    stroke="#27272a"
-                    strokeDasharray="3 3"
-                  />
-                  <text
-                    x={chart.padL - 8}
-                    y={t.y + 4}
-                    textAnchor="end"
-                    className="fill-zinc-500 text-[11px] tabular-nums"
-                  >
-                    {formatYTick(t.v)}
-                  </text>
-                </g>
-              ))}
-
-              {/* X-axis timestamps */}
-              {chart.xTicks.map((t, i) => (
-                <text
-                  key={i}
-                  x={t.x}
-                  y={chart.H - 6}
-                  textAnchor={i === 0 ? "start" : i === chart.xTicks.length - 1 ? "end" : "middle"}
-                  className="fill-zinc-500 text-[11px] tabular-nums"
-                >
-                  {t.label}
-                </text>
-              ))}
-
-              {/* Hover vertical guide */}
-              {hoverIdx !== null && renderPoints[hoverIdx] && (
-                <line
-                  x1={chart.xOfTS(renderPoints[hoverIdx].ts)}
-                  y1={chart.padT}
-                  x2={chart.xOfTS(renderPoints[hoverIdx].ts)}
-                  y2={chart.H - chart.padB}
-                  stroke="#52525b"
-                  strokeWidth={1}
-                />
-              )}
-
-              {/* 水平十字准线：跟随光标 Y，右端显示当前 Y 轴数值 */}
-              {cursorPos && !isPanning && (() => {
-                const rectH = chart.H;
-                const yPx = Math.max(chart.padT, Math.min(rectH - chart.padB, cursorPos.y));
-                const val = (() => {
-                  const scale = (chart.H - chart.padT - chart.padB);
-                  const innerTop = chart.padT;
-                  const [lo, hi] = yDomainOfChart();
-                  return hi - ((yPx - innerTop) / scale) * (hi - lo);
-                })();
-                return (
-                  <g>
-                    <line
-                      x1={chart.padL}
-                      y1={yPx}
-                      x2={chart.W - chart.padR}
-                      y2={yPx}
-                      stroke="#3f3f46"
-                      strokeWidth={1}
-                      strokeDasharray="2 3"
-                    />
-                    <rect
-                      x={2}
-                      y={yPx - 9}
-                      width={chart.padL - 6}
-                      height={18}
-                      rx={4}
-                      fill="#27272a"
-                    />
-                    <text
-                      x={chart.padL - 10}
-                      y={yPx + 4}
-                      textAnchor="end"
-                      className="fill-zinc-200 text-[11px] tabular-nums"
-                    >
-                      {formatYTick(val)}
-                    </text>
-                  </g>
-                );
-              })()}
-
-              {/* Series polylines & dots */}
-              {chart.lines.map((line) => (
-                <g key={line.key}>
-                  {line.pts.length > 1 && (
-                    <path
-                      d={line.d}
-                      fill="none"
-                      stroke={line.color}
-                      strokeWidth={2}
-                      strokeLinejoin="round"
-                      strokeLinecap="round"
-                    />
-                  )}
-                  {line.pts.length === 1 && (
-                    <circle cx={line.pts[0].x} cy={line.pts[0].y} r={3.5} fill={line.color} />
-                  )}
-                  {hoverIdx !== null &&
-                    line.pts
-                      .filter((p) => p.idx === hoverIdx)
-                      .map((p) => (
-                        <circle
-                          key={p.idx}
-                          cx={p.x}
-                          cy={p.y}
-                          r={4}
-                          fill={line.color}
-                          stroke="#09090b"
-                          strokeWidth={1.5}
-                        />
-                      ))}
-                </g>
-              ))}
+              <StaticLayer chart={chart} formatYTick={formatYTick} />
+              <HoverOverlay
+                chart={chart}
+                hoverTS={hoverTS}
+                hoverIdx={hoverIdx}
+                cursorY={cursorPos && !isPanning ? cursorPos.y : null}
+                formatYTick={formatYTick}
+              />
             </svg>
 
             {/* 跟随光标的悬浮 tooltip（Grafana 风格） */}
-            {hoveredSnap && cursorPos && !isPanning && (
-              <div
-                className="pointer-events-none absolute z-10 w-max min-w-40 rounded-lg border border-zinc-700/80 bg-zinc-950/95 px-2.5 py-2 text-xs tabular-nums shadow-xl"
-                style={{
-                  left: Math.min(cursorPos.x + 14, Math.max(8, chartWidth - 190)),
-                  top: Math.max(8, cursorPos.y - 12),
-                }}
-              >
-                <div className="mb-1 font-mono text-[11px] text-zinc-400">
-                  {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
-                </div>
-                <div className="space-y-0.5">
-                  {activeSeries.map((s) => {
-                    const val = hoveredSnap.values[s.key];
-                    if (val === undefined) return null;
-                    return (
-                      <div key={s.key} className="flex items-center justify-between gap-3">
-                        <span className="inline-flex items-center gap-1.5 text-zinc-400">
-                          <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
-                          {s.label}
-                        </span>
-                        <span className="font-mono font-semibold text-zinc-100">{formatValue(val)}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+            <HoverTooltip
+              snap={isPanning ? null : hoveredSnap}
+              cursorPos={cursorPos}
+              chartWidth={chartWidth}
+              showDate={showDateInTicks}
+              series={activeSeries}
+              formatValue={formatValue}
+            />
           </div>
 
           {/* Interactive series toggles */}
@@ -675,3 +781,5 @@ export function TimeSeriesChart({
     </section>
   );
 }
+
+export const TimeSeriesChart = memo(TimeSeriesChartBase);
