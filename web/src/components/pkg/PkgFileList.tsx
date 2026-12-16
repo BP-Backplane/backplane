@@ -2,7 +2,7 @@ import clsx from "clsx";
 import { Plus, X } from "lucide-react";
 import type { PkgSourceFile } from "../../types/backplane";
 import { formatBadgeInfo } from "./formatters";
-import { resolveDropInDir } from "./dropIn";
+import { findDropInCollision, resolveDropInDir, resolveNewDropInPath } from "./dropIn";
 
 interface PkgFileListProps {
   files: PkgSourceFile[];
@@ -47,6 +47,10 @@ export function PkgFileList({
   onCreateDropIn,
   onSelectFile,
 }: PkgFileListProps) {
+  const previewPath = newFileOpen
+    ? resolveNewDropInPath(manager, files, newFileName, newFileFormat, allowedNewFormats)
+    : "";
+  const nameCollision = previewPath ? findDropInCollision(previewPath, files) : null;
   return (
     <div className="space-y-2.5 rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3 lg:col-span-4">
       <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2">
@@ -105,6 +109,11 @@ export function PkgFileList({
             spellCheck={false}
             className="w-full rounded border border-zinc-700 bg-zinc-900 p-2 font-mono text-[13px] text-zinc-100 focus:border-sky-500 focus:outline-none"
           />
+          {nameCollision && (
+            <p className="text-[11px] leading-snug text-rose-400">
+              同名文件已存在：{nameCollision.path}。请换个文件名，或在左侧列表中选中该文件直接编辑。
+            </p>
+          )}
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -115,7 +124,7 @@ export function PkgFileList({
             </button>
             <button
               type="button"
-              disabled={savingFile}
+              disabled={savingFile || Boolean(nameCollision)}
               onClick={onCreateDropIn}
               className="rounded bg-sky-600 px-2.5 py-1 text-[13px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
             >
