@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Eye, EyeOff, LogOut, UserRound } from "lucide-react";
+import { Eye, EyeOff, KeyRound, Loader2, LogOut, UserRound, X } from "lucide-react";
 import { toast } from "sonner";
 import { BackplaneLockup } from "./BackplaneLogo";
 
@@ -177,36 +177,40 @@ export function ConsoleAccountMenu() {
   );
 }
 
-/** 带可见性切换的密码输入框。 */
-function PasswordInput({ label, autoComplete, minLength = 12, maxLength = 256 }: {
+/** 带标签与可见性切换的密码输入框（label 同时作为表单字段名）。 */
+function PasswordInput({ label, autoComplete, minLength = 12, maxLength = 256, autoFocus }: {
   label: string;
   autoComplete: string;
   minLength?: number;
   maxLength?: number;
+  autoFocus?: boolean;
 }) {
   const [visible, setVisible] = useState(false);
   return (
-    <div className="relative">
-      <input
-        aria-label={label}
-        name={label}
-        type={visible ? "text" : "password"}
-        placeholder={label + (minLength ? `（${minLength} ~ ${maxLength} 字节）` : "")}
-        autoComplete={autoComplete}
-        minLength={minLength}
-        maxLength={maxLength}
-        className={`${inputClass} pr-10`}
-        required
-      />
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label={visible ? "隐藏密码" : "显示密码"}
-        onClick={() => setVisible((prev) => !prev)}
-        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-300"
-      >
-        {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-      </button>
+    <div>
+      <label className="mb-1 block text-xs font-medium text-zinc-400">{label}</label>
+      <div className="relative">
+        <input
+          name={label}
+          type={visible ? "text" : "password"}
+          placeholder={minLength > 1 ? `${minLength} ~ ${maxLength} 字节` : "当前密码"}
+          autoComplete={autoComplete}
+          minLength={minLength}
+          maxLength={maxLength}
+          autoFocus={autoFocus}
+          className={`${inputClass} pr-10`}
+          required
+        />
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={visible ? "隐藏密码" : "显示密码"}
+          onClick={() => setVisible((prev) => !prev)}
+          className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-300"
+        >
+          {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+        </button>
+      </div>
     </div>
   );
 }
@@ -217,54 +221,84 @@ function ChangePasswordDialog({ close }: { close: () => void }) {
   const [busy, setBusy] = useState(false);
   if (!session) return null;
   const { clear } = session;
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [close]);
+
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-4 backdrop-blur-sm">
-      <section
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+      <form
         role="dialog"
         aria-modal="true"
         aria-labelledby="console-password-title"
-        className="w-full max-w-sm space-y-3 rounded-2xl border border-zinc-800 bg-[#141418] p-5 text-zinc-200"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          const current = String(data.get("当前密码") ?? "");
+          const password = String(data.get("新密码") ?? "");
+          const confirm = String(data.get("确认新密码") ?? "");
+          if (password !== confirm) {
+            setError("两次输入的新密码不一致");
+            return;
+          }
+          setError("");
+          setBusy(true);
+          void consoleRequest("password", "POST", { current_password: current, password })
+            .then(() => {
+              toast.success("密码已修改，请重新登录");
+              close();
+              clear();
+            })
+            .catch((failure) => setError(failure instanceof Error ? failure.message : String(failure)))
+            .finally(() => setBusy(false));
+        }}
+        className="bp-modal w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 text-zinc-200 shadow-2xl"
       >
-        <h2 id="console-password-title" className="text-base font-semibold">修改密码</h2>
-        <p className="text-xs leading-relaxed text-zinc-500">
-          修改成功后当前会话立即失效，需要用新密码重新登录。新密码不能与当前密码相同。
+        <div className="flex items-center justify-between">
+          <h2 id="console-password-title" className="inline-flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <KeyRound className="h-4 w-4 text-sky-400" />
+            修改密码 · {session.user.username}
+          </h2>
+          <button
+            type="button"
+            onClick={close}
+            aria-label="关闭"
+            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <p className="mt-1.5 text-xs leading-relaxed text-zinc-500">
+          修改成功后当前会话立即失效，需要用新密码重新登录；新密码不能与当前密码相同。
         </p>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            const data = new FormData(event.currentTarget);
-            const current = String(data.get("当前密码") ?? "");
-            const password = String(data.get("新密码") ?? "");
-            const confirm = String(data.get("确认新密码") ?? "");
-            if (password !== confirm) {
-              setError("两次输入的新密码不一致");
-              return;
-            }
-            setError("");
-            setBusy(true);
-            void consoleRequest("password", "POST", { current_password: current, password })
-              .then(() => {
-                toast.success("密码已修改，请重新登录");
-                close();
-                clear();
-              })
-              .catch((failure) => setError(failure instanceof Error ? failure.message : String(failure)))
-              .finally(() => setBusy(false));
-          }}
-          className="space-y-2"
-        >
-          <PasswordInput label="当前密码" autoComplete="current-password" minLength={1} />
+        <div className="mt-4 space-y-3">
+          <PasswordInput label="当前密码" autoComplete="current-password" minLength={1} autoFocus />
           <PasswordInput label="新密码" autoComplete="new-password" />
           <PasswordInput label="确认新密码" autoComplete="new-password" />
-          {error && <p role="alert" className="text-sm text-rose-400">{error}</p>}
-          <div className="flex justify-end gap-2 pt-1">
-            <button type="button" onClick={close} className={buttonClass}>取消</button>
-            <button disabled={busy} className="bp-btn rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50">
-              {busy ? "提交中…" : "修改并重新登录"}
-            </button>
-          </div>
-        </form>
-      </section>
+        </div>
+        {error && (
+          <p role="alert" className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            {error}
+          </p>
+        )}
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" onClick={close} className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800">
+            取消
+          </button>
+          <button
+            type="submit"
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {busy ? "提交中…" : "修改并重新登录"}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }
