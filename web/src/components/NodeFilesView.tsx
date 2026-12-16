@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import { toast } from "sonner";
 import type {
@@ -10,6 +10,7 @@ import type {
   WindowsACE,
   WindowsFileAttributes,
 } from "../types/backplane";
+import { isAbortError } from "../utils/api";
 import { sortFileEntries, type FileSortDir, type FileSortKey } from "../utils/fileSort";
 import { useExecTargets } from "./ExecTargetSelector";
 import { WindowsPermModal } from "./WindowsPermModal";
@@ -27,7 +28,6 @@ import {
   isWindowsPermModel,
   joinInCurrentDir,
   sepFromListing,
-  type RunFSCommand,
 } from "./files/types";
 import { useFileUploads } from "./files/useFileUploads";
 import { usePermTarget } from "./files/usePermTarget";
@@ -65,12 +65,13 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
   const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  const runFSCommand = useCallback<RunFSCommand>(
-    async (action, params) => {
+  const runFSCommand = useCallback(
+    async (action: string, params: Record<string, unknown>, signal?: AbortSignal) => {
       const res = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}/command`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, params }),
+        signal,
       });
       const data = await res.json();
       if (!res.ok || !data?.ok) {
@@ -81,17 +82,31 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     [node.id]
   );
 
+  // fs_list 竞态防护：每次请求递增序号并持有独立 AbortController；
+  // 切换节点/目标/目录或卸载时中止旧请求，旧响应按序号作废。
+  const listSeqRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+
   const loadDirectory = useCallback(
     async (reqPath: string, tType = targetType, tID = targetID) => {
       if (!isOnline) return;
+      listAbortRef.current?.abort();
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+      const seq = ++listSeqRef.current;
       setLoading(true);
       setError("");
       try {
-        const data = await runFSCommand("fs_list", {
-          target_type: tType,
-          target_id: tID,
-          path: reqPath,
-        });
+        const data = await runFSCommand(
+          "fs_list",
+          {
+            target_type: tType,
+            target_id: tID,
+            path: reqPath,
+          },
+          controller.signal
+        );
+        if (seq !== listSeqRef.current) return; // 过期响应：已有更新的目录请求
         const result = data?.data?.result as FileListResult | undefined;
         if (result) {
           setListing(result);
@@ -99,9 +114,11 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
           setPathInput(result.path);
         }
       } catch (err) {
+        if (seq !== listSeqRef.current) return;
+        if (isAbortError(err)) return; // 主动取消，不展示错误
         setError(String(err instanceof Error ? err.message : err));
       } finally {
-        setLoading(false);
+        if (seq === listSeqRef.current) setLoading(false);
       }
     },
     [isOnline, runFSCommand, targetType, targetID]
@@ -116,6 +133,11 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     setListing(null);
     setError("");
     void loadDirectory("", "host", "");
+    return () => {
+      // 节点切换/卸载：中止在途列表请求并作废其响应，避免旧节点数据覆盖新视图
+      listAbortRef.current?.abort();
+      listSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.id, isOnline]);
 
@@ -160,6 +182,7 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     nodeId: node.id,
     targetType,
     targetID,
+    dirPath: curPath,
     joinPath: joinInCurrentDirPath,
     refreshDir: () => void loadDirectory(curPath),
   });
