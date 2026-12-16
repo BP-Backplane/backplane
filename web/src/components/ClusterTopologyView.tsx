@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import clsx from "clsx";
 import {
   Network,
@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import type { GraphEdge, GraphNode } from "../types/backplane";
 import { pcbMiterPath } from "../utils/layout";
 import { useDragScroll } from "../utils/useDragScroll";
+import { usePolling } from "../utils/usePolling";
 import { EnrollAgentPanel } from "./EnrollAgentPanel";
 
 interface ClusterTopologyResponse {
@@ -277,15 +278,15 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
     }
   };
 
-  const fetchTopo = useCallback(async () => {
+  const fetchTopo = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
-      const res = await fetch("/api/v1/topology");
+      const res = await fetch("/api/v1/topology", { signal });
       if (!res.ok) return;
       const json: ClusterTopologyResponse = await res.json();
       setData(json);
     } catch {
-      // ignore transient error
+      // ignore transient error（含组件卸载 / 依赖变化时的 AbortError）
     } finally {
       setLoading(false);
     }
@@ -293,13 +294,8 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
 
   const { containerRef, isDragging, dragHandlers } = useDragScroll<HTMLDivElement>(true);
 
-  useEffect(() => {
-    fetchTopo();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchTopo();
-    }, 15000);
-    return () => window.clearInterval(timer);
-  }, [fetchTopo]);
+  // 周期轮询：usePolling 管理 hidden 暂停 / 卸载与依赖变化时取消 in-flight 请求
+  usePolling(fetchTopo, { intervalMs: 15_000 });
 
   const tree = useMemo(() => {
     const nodes = data?.nodes ?? [];
@@ -686,7 +682,7 @@ export function ClusterTopologyView({ onSelectNode }: ClusterTopologyViewProps) 
           </button>
           <button
             type="button"
-            onClick={fetchTopo}
+            onClick={() => void fetchTopo()}
             disabled={loading}
             className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
           >

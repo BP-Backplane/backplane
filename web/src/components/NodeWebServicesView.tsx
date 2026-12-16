@@ -15,6 +15,8 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { isAbortError } from "../utils/api";
+import { usePolling } from "../utils/usePolling";
 import type {
   NodeRecord,
   NodeTopologyResponse,
@@ -78,8 +80,8 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
   const online = node.status === "online";
 
   const fetchMetrics = useCallback(
-    async (quiet = false) => {
-      if (quiet && (document.hidden || inFlightRef.current)) return;
+    async (quiet = false, signal?: AbortSignal) => {
+      if (quiet && inFlightRef.current) return;
       if (!online) {
         setError("主机当前离线，无法采集 Web 服务指标（展示最近一次数据）");
         return;
@@ -88,7 +90,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
       if (!quiet) setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}/webservices-metrics`);
+        const res = await fetch(`/api/v1/nodes/${encodeURIComponent(node.id)}/webservices-metrics`, { signal });
         const payload = await res.json().catch(() => null);
         if (!res.ok || !payload) {
           setError(`采集 Web 服务指标失败 (HTTP ${res.status})`);
@@ -100,7 +102,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
           collected_at_unix: typeof payload.collected_at_unix === "number" ? payload.collected_at_unix : 0,
         });
       } catch (err) {
-        setError(`请求 Web 服务指标异常: ${String(err)}`);
+        if (!isAbortError(err)) setError(`请求 Web 服务指标异常: ${String(err)}`);
       } finally {
         inFlightRef.current = false;
         if (!quiet) setLoading(false);
@@ -128,11 +130,11 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
     void fetchTargets();
   }, [fetchMetrics, fetchTargets]);
 
-  useEffect(() => {
-    if (!autoPoll || !online) return;
-    const timer = window.setInterval(() => void fetchMetrics(true), POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [autoPoll, online, fetchMetrics]);
+  // 自动轮询：usePolling 管理周期执行 / hidden 暂停 / 请求取消
+  usePolling((signal) => fetchMetrics(true, signal), {
+    intervalMs: POLL_INTERVAL_MS,
+    enabled: autoPoll && online,
+  });
 
   const rows = useMemo(() => mergeWebSvcRows(data?.discoveries ?? [], data?.metrics ?? []), [data]);
 
