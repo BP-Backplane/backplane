@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { WebOverviewResponse, WebOverviewService } from "../types/backplane";
 import { isAbortError } from "../utils/api";
+import { SkeletonBlock, SkeletonStatCard, TableSkeleton } from "./Skeleton";
 import { formatCollectedAt, webSvcStatusBadge, webSvcStatusSourceBadge } from "../utils/webservices";
 import { usePolling } from "../utils/usePolling";
 import {
@@ -138,7 +139,14 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
       )}
 
       {/* KPI 卡片 */}
-      {summary && (
+      {loading && data === null ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {Array.from({ length: 5 }, (_, i) => (
+            <SkeletonStatCard key={i} />
+          ))}
+        </div>
+      ) : (
+        summary && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <KpiCard
             icon={<Server className="h-4 w-4 text-sky-400" />}
@@ -183,13 +191,37 @@ export function WebOverviewView({ onOpenNodeWebServices }: WebOverviewViewProps)
             sub="Web 服务活跃连接总数"
           />
         </div>
+      )
       )}
 
-      {/* 加载骨架 */}
+      {/* 加载骨架：矩阵/服务清单占位，与真实布局同尺寸避免跳动 */}
       {loading && data === null && (
-        <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 px-4 py-10 text-center text-sm text-zinc-500">
-          加载中...
-        </div>
+        <>
+          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50">
+            <div className="flex items-center justify-between border-b border-zinc-800/70 px-4 py-2.5">
+              <SkeletonBlock className="h-4 w-28" />
+              <SkeletonBlock className="h-3.5 w-14" />
+            </div>
+            <div className="grid grid-cols-1 gap-2 p-3 md:grid-cols-2 xl:grid-cols-3">
+              {Array.from({ length: 6 }, (_, i) => (
+                <div key={i} className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <SkeletonBlock className="h-4 w-1/2" />
+                    <SkeletonBlock className="h-5 w-12 rounded-full" />
+                  </div>
+                  <SkeletonBlock className="mt-2 h-3.5 w-2/3" />
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50">
+            <div className="flex items-center justify-between border-b border-zinc-800/70 px-4 py-2.5">
+              <SkeletonBlock className="h-4 w-24" />
+              <SkeletonBlock className="h-7 w-40 rounded-lg" />
+            </div>
+            <TableSkeleton rows={6} cols={8} />
+          </div>
+        </>
       )}
 
       {/* 空态：无节点/无服务 */}

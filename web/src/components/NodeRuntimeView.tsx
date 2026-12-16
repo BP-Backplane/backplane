@@ -49,6 +49,7 @@ import {
   type RuntimeEngineFilter,
 } from "../utils/runtime";
 import { isAbortError, postNodeCommand } from "../utils/api";
+import { CardGridSkeleton, SkeletonBlock } from "./Skeleton";
 import { formatCollectedAt } from "../utils/webservices";
 
 /** 实例状态筛选下拉选项（全部 + 归一三态）。 */
@@ -364,11 +365,8 @@ export function NodeRuntimeView({ node }: NodeRuntimeViewProps) {
         </div>
 
         {loading && !list ? (
-          <div className="flex min-h-[80px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950">
-            <span className="flex items-center gap-2 text-xs text-zinc-400">
-              <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-              正在枚举运行时引擎与实例...
-            </span>
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3">
+            <CardGridSkeleton colsClass="grid-cols-2 sm:grid-cols-3 xl:grid-cols-5" rows={5} cardClassName="h-[88px]" />
           </div>
         ) : !list ? (
           <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-6 text-center text-xs text-zinc-500">
@@ -759,9 +757,15 @@ function LogsDrawer({
           {offline ? (
             <div className="px-4 py-8 text-center text-xs text-zinc-500">节点离线，无法拉取容器日志</div>
           ) : loading && !result ? (
-            <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
-              <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-              正在拉取日志...
+            <div className="space-y-2">
+              <SkeletonBlock className="h-3.5 w-11/12" />
+              <SkeletonBlock className="h-3.5 w-4/5" />
+              <SkeletonBlock className="h-3.5 w-10/12" />
+              <SkeletonBlock className="h-3.5 w-3/5" />
+              <SkeletonBlock className="h-3.5 w-11/12" />
+              <SkeletonBlock className="h-3.5 w-2/3" />
+              <SkeletonBlock className="h-3.5 w-9/12" />
+              <SkeletonBlock className="h-3.5 w-10/12" />
             </div>
           ) : !result ? (
             <div className="px-4 py-8 text-center text-xs text-zinc-500">暂无日志数据</div>
