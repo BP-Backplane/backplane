@@ -151,6 +151,7 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   usePolling((signal) => fetchLogs(true, signal), {
     intervalMs: 3000,
     enabled: liveRefresh && node.status === "online",
+    deps: [fetchLogs],
   });
 
   // Resolve the platform family from the node's reported OS, falling back to

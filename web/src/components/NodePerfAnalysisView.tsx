@@ -280,6 +280,7 @@ export function NodePerfAnalysisView({ node }: NodePerfAnalysisViewProps) {
   usePolling((signal) => fetchReport(true, true, signal), {
     intervalMs: 5000,
     enabled: autoRefresh,
+    deps: [fetchReport],
   });
 
   const snapshot = report?.snapshot ?? null;

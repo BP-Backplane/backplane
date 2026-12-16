@@ -251,11 +251,10 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
 
   useEffect(() => {
     setLoading(true);
-    void fetchData(false);
   }, [fetchData]);
 
-  // 周期轮询：usePolling 管理 hidden 暂停 / 依赖变化（切换节点）时取消 in-flight 请求
-  usePolling((signal) => fetchData(false, signal), { intervalMs: 15_000 });
+  // 首次拉取 + 周期轮询：usePolling 立即执行一次；fetchData 随节点变化时中止旧请求并重拉
+  usePolling((signal) => fetchData(false, signal), { intervalMs: 15_000, deps: [fetchData] });
 
   // 客户端 IP 请求量（来自 Master AI 反向代理计数，无数据时静默降级）。
   const fetchIPStats = useCallback(
@@ -277,7 +276,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
     [nodeId]
   );
 
-  usePolling((signal) => fetchIPStats(signal), { intervalMs: 30_000 });
+  usePolling((signal) => fetchIPStats(signal), { intervalMs: 30_000, deps: [fetchIPStats] });
 
   const summary: AIOverviewSummary | null = nodeId ? (nodeDetail?.summary ?? null) : (overview?.summary ?? null);
   const services: AIServiceRecord[] = useMemo(
