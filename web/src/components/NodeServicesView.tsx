@@ -277,14 +277,14 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
       if (!selectedUnit) return;
       await fetchServiceLogs(selectedUnit, true, signal);
     },
-    { intervalMs: 3000, enabled: logLiveRefresh && Boolean(selectedUnit) && node.status === "online" }
+    { intervalMs: 3000, enabled: logLiveRefresh && Boolean(selectedUnit) && node.status === "online", deps: [node.id, selectedUnit] }
   );
 
   usePolling(
     async (signal) => {
       await fetchSnapshot(true, signal);
     },
-    { intervalMs: 5000, enabled: snapLiveRefresh && node.status === "online" }
+    { intervalMs: 5000, enabled: snapLiveRefresh && node.status === "online", deps: [node.id] }
   );
 
   const executeServiceControl = async (unit: string, operation: ServiceControlOp) => {

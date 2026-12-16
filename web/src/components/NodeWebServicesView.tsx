@@ -134,6 +134,7 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
   usePolling((signal) => fetchMetrics(true, signal), {
     intervalMs: POLL_INTERVAL_MS,
     enabled: autoPoll && online,
+    deps: [fetchMetrics],
   });
 
   const rows = useMemo(() => mergeWebSvcRows(data?.discoveries ?? [], data?.metrics ?? []), [data]);
