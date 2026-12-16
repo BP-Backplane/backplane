@@ -27,7 +27,9 @@ const (
 	roleAdmin    consoleRole = "admin"
 
 	consoleSessionTTL = 12 * time.Hour
-	consoleCookie     = "backplane_session"
+	// consoleRememberTTL 是登录时勾选「记住我」后的会话/ Cookie 有效期（30 天）。
+	consoleRememberTTL = 30 * 24 * time.Hour
+	consoleCookie      = "backplane_session"
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
@@ -278,7 +280,7 @@ func (a *ConsoleAuth) allowLogin(ip string) bool {
 	return true
 }
 
-func (a *ConsoleAuth) authenticate(username, password, ip string) (string, *consoleSession, bool) {
+func (a *ConsoleAuth) authenticate(username, password, ip string, ttl time.Duration) (string, *consoleSession, bool) {
 	select {
 	case a.loginSlots <- struct{}{}:
 		defer func() { <-a.loginSlots }()
@@ -315,7 +317,10 @@ func (a *ConsoleAuth) authenticate(username, password, ip string) (string, *cons
 			delete(a.sessions, id)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), consoleSessionTTL)
+	if ttl <= 0 {
+		ttl = consoleSessionTTL
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ttl)
 	session := &consoleSession{consoleUser: latest.consoleUser, ctx: ctx, cancel: cancel}
 	a.sessions[sha256.Sum256([]byte(token))] = session
 	delete(a.attempts, ip)
