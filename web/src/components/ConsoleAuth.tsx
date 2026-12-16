@@ -34,6 +34,25 @@ export async function consoleRequest<T>(path: string, method = "GET", body?: obj
 const inputClass = "w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100";
 const buttonClass = "bp-btn rounded-lg border border-zinc-700 px-3 py-1.5 text-sm text-zinc-200 hover:border-sky-500 disabled:opacity-50";
 
+const REMEMBER_KEY = "backplane_remember_me";
+const USERNAME_KEY = "backplane_last_username";
+
+function readStoredRemember(): boolean {
+  try {
+    return window.localStorage.getItem(REMEMBER_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readStoredUsername(): string {
+  try {
+    return window.localStorage.getItem(USERNAME_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export function ConsoleGate({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<ConsoleUser | null | undefined>(undefined);
   const [error, setError] = useState("");
@@ -64,10 +83,23 @@ export function ConsoleGate({ children }: { children: ReactNode }) {
   const login = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const remember = form.get("remember") === "on";
+    const username = String(form.get("username") ?? "");
     setBusy(true);
     setError("");
     try {
-      setUser(await consoleRequest<ConsoleUser>("login", "POST", { username: form.get("username"), password: form.get("password") }));
+      const account = await consoleRequest<ConsoleUser>("login", "POST", {
+        username,
+        password: form.get("password"),
+        remember,
+      });
+      try {
+        window.localStorage.setItem(REMEMBER_KEY, remember ? "1" : "0");
+        if (remember) window.localStorage.setItem(USERNAME_KEY, username);
+      } catch {
+        // localStorage 不可用时静默降级
+      }
+      setUser(account);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -84,8 +116,12 @@ export function ConsoleGate({ children }: { children: ReactNode }) {
           <button type="button" onClick={() => void refresh()} className={buttonClass}>{error ? "重新连接" : "正在连接…"}</button>
         ) : (
           <form onSubmit={(event) => void login(event)} className="space-y-3">
-            <label className="block space-y-1 text-sm text-zinc-400">用户名<input name="username" autoComplete="username" className={inputClass} required /></label>
+            <label className="block space-y-1 text-sm text-zinc-400">用户名<input name="username" defaultValue={readStoredUsername()} autoComplete="username" className={inputClass} required /></label>
             <label className="block space-y-1 text-sm text-zinc-400">密码<input name="password" type="password" autoComplete="current-password" className={inputClass} required /></label>
+            <label className="flex items-center gap-2 text-sm text-zinc-400">
+              <input type="checkbox" name="remember" defaultChecked={readStoredRemember()} className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-950 accent-sky-500" />
+              记住我（30 天内免登录）
+            </label>
             <button disabled={busy} className="bp-btn w-full rounded-lg bg-sky-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">{busy ? "正在登录…" : "登录"}</button>
           </form>
         )}

@@ -108,7 +108,7 @@ func TestConsoleBootstrapPasswordFileSurvivesRestartUntilChanged(t *testing.T) {
 	if err != nil || again != path {
 		t.Fatalf("reading existing accounts: %q %v", again, err)
 	}
-	_, session, _ := auth.authenticate("admin", strings.TrimSpace(string(raw)), "local")
+	_, session, _ := auth.authenticate("admin", strings.TrimSpace(string(raw)), "local", consoleSessionTTL)
 	if session == nil {
 		t.Fatal("initial admin password unusable after restart")
 	}
@@ -129,14 +129,14 @@ func TestConsoleChangeOwnPasswordRejectsSamePassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, session, _ := auth.authenticate("admin", "initial-admin-password", "local")
+	_, session, _ := auth.authenticate("admin", "initial-admin-password", "local", consoleSessionTTL)
 	if session == nil {
 		t.Fatal("login failed")
 	}
 	if err := auth.changeOwnPassword(session.consoleUser, "initial-admin-password", "initial-admin-password"); err == nil {
 		t.Fatal("expected rejection when new password equals current")
 	}
-	if _, session2, _ := auth.authenticate("admin", "initial-admin-password", "local"); session2 == nil {
+	if _, session2, _ := auth.authenticate("admin", "initial-admin-password", "local", consoleSessionTTL); session2 == nil {
 		t.Fatal("old password should still work after rejected change")
 	}
 }
