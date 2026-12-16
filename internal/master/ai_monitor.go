@@ -367,6 +367,8 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 	var deepSumTPOT, deepCntTPOT float64
 	var deepSumQueue, deepCntQueue float64
 	var deepSumPrefixHit, deepCntPrefixHit float64
+	var deepSumPrefill, deepCntPrefill float64
+	var deepSumE2E, deepCntE2E float64
 	var deepKVOffload, deepPreempt float64
 
 	for _, n := range nodes {
@@ -409,6 +411,10 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 					deepCntQueue += boolCount(svc.Metrics.AvgQueueTimeMs > 0)
 					deepSumPrefixHit += svc.Metrics.PrefixCacheHitRatePct
 					deepCntPrefixHit += boolCount(svc.Metrics.PrefixCacheHitRatePct > 0)
+					deepSumPrefill += svc.Metrics.AvgPrefillMs
+					deepCntPrefill += boolCount(svc.Metrics.AvgPrefillMs > 0)
+					deepSumE2E += svc.Metrics.AvgE2EMs
+					deepCntE2E += boolCount(svc.Metrics.AvgE2EMs > 0)
 					deepKVOffload += svc.Metrics.KVOffloadTokensTotal
 					deepPreempt += svc.Metrics.PreemptionTotal
 				}
@@ -428,6 +434,8 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 		TrainingJobs:          trainingJobs,
 		AvgTTFTMs:             avgOf(deepSumTTFT, deepCntTTFT),
 		AvgTPOTMs:             avgOf(deepSumTPOT, deepCntTPOT),
+		AvgPrefillMs:          avgOf(deepSumPrefill, deepCntPrefill),
+		AvgE2EMs:              avgOf(deepSumE2E, deepCntE2E),
 		AvgQueueTimeMs:        avgOf(deepSumQueue, deepCntQueue),
 		PrefixCacheHitRatePct: avgOf(deepSumPrefixHit, deepCntPrefixHit),
 		KVOffloadTokensTotal:  deepKVOffload,
@@ -476,6 +484,8 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 	var deepSumTPOT, deepCntTPOT float64
 	var deepSumQueue, deepCntQueue float64
 	var deepSumPrefixHit, deepCntPrefixHit float64
+	var deepSumPrefill, deepCntPrefill float64
+	var deepSumE2E, deepCntE2E float64
 	var deepKVOffload, deepPreempt float64
 	for _, svc := range services {
 		if svc.Role == "training" || svc.Engine == "training" {
@@ -508,6 +518,14 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 			if svc.Metrics.PrefixCacheHitRatePct > 0 {
 				deepCntPrefixHit++
 			}
+			deepSumPrefill += svc.Metrics.AvgPrefillMs
+			if svc.Metrics.AvgPrefillMs > 0 {
+				deepCntPrefill++
+			}
+			deepSumE2E += svc.Metrics.AvgE2EMs
+			if svc.Metrics.AvgE2EMs > 0 {
+				deepCntE2E++
+			}
 			deepKVOffload += svc.Metrics.KVOffloadTokensTotal
 			deepPreempt += svc.Metrics.PreemptionTotal
 		}
@@ -519,6 +537,8 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 	}
 	pt.AvgTTFTMs = avgOf(deepSumTTFT, deepCntTTFT)
 	pt.AvgTPOTMs = avgOf(deepSumTPOT, deepCntTPOT)
+	pt.AvgPrefillMs = avgOf(deepSumPrefill, deepCntPrefill)
+	pt.AvgE2EMs = avgOf(deepSumE2E, deepCntE2E)
 	pt.AvgQueueTimeMs = avgOf(deepSumQueue, deepCntQueue)
 	pt.PrefixCacheHitRatePct = avgOf(deepSumPrefixHit, deepCntPrefixHit)
 	pt.KVOffloadTokensTotal = deepKVOffload

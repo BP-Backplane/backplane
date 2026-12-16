@@ -837,6 +837,8 @@ export interface AITrendPoint {
   training_jobs: number;
   avg_ttft_ms?: number;
   avg_tpot_ms?: number;
+  avg_prefill_ms?: number;
+  avg_e2e_ms?: number;
   prefix_cache_hit_rate_pct?: number;
   avg_queue_time_ms?: number;
   kv_offload_tokens_total?: number;
