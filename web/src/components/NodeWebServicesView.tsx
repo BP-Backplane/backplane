@@ -28,6 +28,7 @@ import type {
   WebSvcTargetView,
 } from "../types/backplane";
 import { CustomSelect } from "./CustomSelect";
+import { SkeletonBlock } from "./Skeleton";
 import {
   buildWebSvcTargetPayload,
   commonWebSvcMetrics,
@@ -288,11 +289,21 @@ export function NodeWebServicesView({ node, topo }: NodeWebServicesViewProps) {
 
       {/* 实例卡片列表 */}
       {loading && !data ? (
-        <div className="flex min-h-[200px] items-center justify-center rounded-xl border border-zinc-800/80 bg-zinc-900/50">
-          <div className="flex items-center gap-2.5 text-sm text-zinc-400">
-            <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-            <span>正在发现 Web 服务并采集指标...</span>
-          </div>
+        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+          {Array.from({ length: 4 }, (_, i) => (
+            <div key={i} className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <SkeletonBlock className="h-4 w-1/3" />
+                <SkeletonBlock className="h-5 w-16 rounded-full" />
+              </div>
+              <SkeletonBlock className="mt-2.5 h-3.5 w-3/5" />
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                <SkeletonBlock className="h-10" />
+                <SkeletonBlock className="h-10" />
+                <SkeletonBlock className="h-10" />
+              </div>
+            </div>
+          ))}
         </div>
       ) : filteredRows.length === 0 ? (
         <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 py-12 text-center">
