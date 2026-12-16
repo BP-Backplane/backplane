@@ -361,12 +361,17 @@ function TerminalPane({
   fontSize: number;
   onStateChange: (state: "connecting" | "connected" | "closed") => void;
 }) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const onStateRef = useRef(onStateChange);
   onStateRef.current = onStateChange;
+  // WebSocket onopen 与延迟聚焦定时器都异步触发，而连接 effect 的闭包捕获的是
+  // 挂载时的 active 值；用 ref 实时追踪最新激活状态，供焦点守卫判断。
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
   const sendResize = useCallback((cols: number, rows: number) => {
     const ws = wsRef.current;
@@ -441,7 +446,11 @@ function TerminalPane({
       } catch {
         // ignore
       }
-      term.focus();
+      // WebSocket onopen 可能延迟数十到数百毫秒才触发，期间用户可能已切走标签。
+      // 只有当前激活的 pane 才抢占焦点，后台 pane 静默完成连接。
+      if (activeRef.current) {
+        term.focus();
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -473,6 +482,8 @@ function TerminalPane({
     };
 
     const dataSub = term.onData((d) => {
+      // 后台 pane 若残留焦点（旧浏览器无 inert、焦点意外滞留），按键不得写入其会话。
+      if (!activeRef.current) return;
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "input", data: d }));
       }
@@ -518,25 +529,41 @@ function TerminalPane({
     }
   }, [fontSize]);
 
+  // 切换到激活标签时等一拍布局再 fit 并聚焦；
+  // 失活/卸载时必须取消定时器，否则延迟到点的聚焦会把后台 pane 的键盘抢走。
   useEffect(() => {
-    if (active) {
-      window.setTimeout(() => {
-        try {
-          fitRef.current?.fit();
-          termRef.current?.focus();
-        } catch {
-          // ignore
-        }
-      }, 30);
+    if (!active) return;
+    const timer = window.setTimeout(() => {
+      try {
+        fitRef.current?.fit();
+        termRef.current?.focus();
+      } catch {
+        // ignore
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [active]);
+
+  // 隐藏的 pane 不得持有键盘焦点：若有焦点滞留在本 pane 内（如清屏按钮、
+  // xterm textarea），切走时主动移出，避免按键落入后台终端。
+  useEffect(() => {
+    if (active) return;
+    const root = rootRef.current;
+    const focused = document.activeElement;
+    if (root && focused instanceof Node && root.contains(focused)) {
+      (focused as HTMLElement).blur();
     }
+    termRef.current?.blur();
   }, [active]);
 
   return (
     <div
+      ref={rootRef}
       className={clsx(
         "absolute inset-0 flex flex-col p-2",
         active ? "z-10 opacity-100" : "pointer-events-none z-0 opacity-0"
       )}
+      inert={!active}
     >
       <div className="mb-1 flex items-center justify-end gap-1.5">
         <button
