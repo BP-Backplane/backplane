@@ -230,7 +230,12 @@ func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, api
 
 // handleAIProxy 任意方法 /api/v1/ai/proxy/{service_id}/{path...}：L7 转发到目标 AI 服务
 // 并记录调用方 IP。SSE/流式响应逐块透传（FlushInterval -1）。
+// 受系统设置 ai.proxy_enabled 控制（默认开启），关闭时返回 403 且不记录任何计数。
 func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
+	if !s.aiProxyEnabled.Load() {
+		writeJSONError(w, http.StatusForbidden, "AI 反向代理已在系统设置中关闭（ai.proxy_enabled=false）")
+		return
+	}
 	serviceID := strings.TrimSpace(r.PathValue("service_id"))
 	base, apiKey, _, ok := s.resolveAIServiceEndpoint(serviceID)
 	if !ok {
@@ -328,19 +333,21 @@ func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 	if stats == nil {
 		stats = []protocol.AIIPStat{}
 	}
+	proxyEnabled := s.aiProxyEnabled.Load()
 	proxyBase := ""
-	if serviceID != "" {
+	if serviceID != "" && proxyEnabled {
 		proxyBase = fmt.Sprintf("/api/v1/ai/proxy/%s", serviceID)
 	}
 	writeJSON(w, http.StatusOK, protocol.AIIPStatsResponse{
-		ServiceID: serviceID,
-		NodeID:    nodeID,
-		ProxyBase: proxyBase,
-		Generated: time.Now().Unix(),
-		TotalIPs:  shown,
-		TotalReqs: total,
-		Truncated: truncated,
-		Stats:     stats,
+		ServiceID:    serviceID,
+		NodeID:       nodeID,
+		ProxyBase:    proxyBase,
+		ProxyEnabled: proxyEnabled,
+		Generated:    time.Now().Unix(),
+		TotalIPs:     shown,
+		TotalReqs:    total,
+		Truncated:    truncated,
+		Stats:        stats,
 	})
 }
 

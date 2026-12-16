@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -77,12 +78,21 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		Broadcast   bool  `json:"broadcast"`
 		AutoMigrate *bool `json:"auto_migrate,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	raw, rErr := io.ReadAll(r.Body)
+	if rErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取系统配置请求体失败")
+		return
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "无效的系统配置 JSON: "+err.Error())
 		return
 	}
 
 	prev := s.settingsStore.Get()
+	// 旧版前端提交的 payload 不含 ai 段：沿用当前值，避免误关 AI 反向代理。
+	if !jsonObjectHasKey(raw, "ai") {
+		body.AI = prev.AI
+	}
 	candidate, err := normalizeAndValidateSettings(body.SystemSettings, prev)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())

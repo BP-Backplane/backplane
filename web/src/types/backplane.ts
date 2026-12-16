@@ -743,6 +743,8 @@ export interface AIIPStatsResponse {
   service_id?: string;
   node_id?: string;
   proxy_base?: string;
+  /** 镜像系统设置 ai.proxy_enabled；旧版 Master 不下发该字段时视为开启。 */
+  proxy_enabled?: boolean;
   generated_unix: number;
   total_ips: number;
   total_requests: number;
@@ -1532,11 +1534,17 @@ export interface RetentionConfig {
   alert_max_rows: number;
 }
 
+export interface AISettingsConfig {
+  /** 启用 Master AI 反向代理（/api/v1/ai/proxy/{service_id}）用于 per-IP 请求归因；关闭后代理返回 403。 */
+  proxy_enabled: boolean;
+}
+
 export interface SystemSettingsView {
   intervals: ProbeIntervalsConfig;
   updates: UpdateSettingsView;
   database: DatabaseSettingsView;
   retention: RetentionConfig;
+  ai: AISettingsConfig;
   active_db_driver: "local" | "postgres" | "mysql";
   restart_required: boolean;
 }
