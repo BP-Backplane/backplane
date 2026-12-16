@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -90,6 +91,8 @@ type Server struct {
 	perfCacheTTL time.Duration
 	// aiIPStats 记录 AI 反向代理观察到的 per-IP 请求量（内存 + DataDir JSON 持久化）。
 	aiIPStats *aiIPStatsStore
+	// aiProxyEnabled 镜像 settings.AI.ProxyEnabled，供代理热路径无锁读取（applySettingsToRuntime 更新）。
+	aiProxyEnabled atomic.Bool
 
 	settingsMu        sync.RWMutex
 	settingsStore     *SettingsStore
@@ -152,6 +155,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	}
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
 	s.aiIPStats = newAIIPStatsStore(cfg.DataDir)
+	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)
 	s.loadBMCState()

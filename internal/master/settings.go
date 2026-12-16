@@ -48,6 +48,14 @@ type DatabaseSettingsConfig struct {
 	ConnMaxLifetimeSec int    `json:"conn_max_lifetime_sec"`
 }
 
+// AISettingsConfig toggles optional Master-side AI features.
+type AISettingsConfig struct {
+	// ProxyEnabled controls the L7 reverse proxy (/api/v1/ai/proxy/{service_id}/{path...})
+	// used for per-IP request attribution. When disabled the proxy returns 403 and no
+	// traffic is routed through Master; direct connections to inference engines are unaffected.
+	ProxyEnabled bool `json:"proxy_enabled"`
+}
+
 // RetentionConfig configures automatic pruning limits for metrics, logs, and audits.
 type RetentionConfig struct {
 	MetricsHours int `json:"metrics_hours"`
@@ -63,6 +71,7 @@ type SystemSettings struct {
 	Updates   UpdateSettingsConfig   `json:"updates"`
 	Database  DatabaseSettingsConfig `json:"database"`
 	Retention RetentionConfig        `json:"retention"`
+	AI        AISettingsConfig       `json:"ai"`
 }
 
 // SystemSettingsView is the HTTP-safe redacted settings view returned to UI clients.
@@ -71,6 +80,7 @@ type SystemSettingsView struct {
 	Updates         UpdateSettingsView   `json:"updates"`
 	Database        DatabaseSettingsView `json:"database"`
 	Retention       RetentionConfig      `json:"retention"`
+	AI              AISettingsConfig     `json:"ai"`
 	ActiveDBDriver  string               `json:"active_db_driver"`
 	RestartRequired bool                 `json:"restart_required"`
 }
@@ -153,6 +163,9 @@ func DefaultSystemSettings(hbInterval, hbTimeout time.Duration) SystemSettings {
 			KernelLines:  100000,
 			AuditMaxRows: 2000,
 			AlertMaxRows: 1000,
+		},
+		AI: AISettingsConfig{
+			ProxyEnabled: true,
 		},
 	}
 }
@@ -273,6 +286,15 @@ func normalizeAndValidateSettings(in SystemSettings, prev SystemSettings) (Syste
 	return out, nil
 }
 
+func jsonObjectHasKey(raw []byte, key string) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	_, ok := m[key]
+	return ok
+}
+
 func sanitizeTablePrefix(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -316,6 +338,11 @@ func LoadOrInitSettings(dataDir string, hbInterval, hbTimeout time.Duration) (*S
 	if err == nil && len(raw) > 0 {
 		var saved SystemSettings
 		if jErr := json.Unmarshal(raw, &saved); jErr == nil {
+			// 旧版 settings.json 没有 ai 段，解码后 ProxyEnabled 为 false；
+			// 为避免升级后 AI 反向代理被静默关闭，缺段时沿用默认值。
+			if !jsonObjectHasKey(raw, "ai") {
+				saved.AI = def.AI
+			}
 			if norm, nErr := normalizeAndValidateSettings(saved, def); nErr == nil {
 				st.current = norm
 			}
@@ -362,6 +389,7 @@ func (st *SettingsStore) View(activeDBDriver string) SystemSettingsView {
 			ConnMaxLifetimeSec: cur.Database.ConnMaxLifetimeSec,
 		},
 		Retention:       cur.Retention,
+		AI:              cur.AI,
 		ActiveDBDriver:  activeDBDriver,
 		RestartRequired: cur.Database.Driver != activeDBDriver,
 	}
@@ -406,6 +434,9 @@ func (s *Server) applySettingsToRuntime(cur SystemSettings) {
 	}
 	s.SetWebOverviewCacheTTL(time.Duration(cur.Intervals.WebOverviewCacheTTLSec) * time.Second)
 	s.SetPerfCacheTTLForTest(time.Duration(cur.Intervals.PerfCacheTTLSec) * time.Second)
+
+	// AI 反向代理开关：热生效，无需重启。
+	s.aiProxyEnabled.Store(cur.AI.ProxyEnabled)
 }
 
 func (s *Server) currentAgentIntervals() protocol.AgentIntervalsConfig {

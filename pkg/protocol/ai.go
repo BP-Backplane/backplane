@@ -66,14 +66,17 @@ type AIIPStat struct {
 
 // AIIPStatsResponse is served by GET /api/v1/ai/ip-stats.
 type AIIPStatsResponse struct {
-	ServiceID string     `json:"service_id,omitempty"`
-	NodeID    string     `json:"node_id,omitempty"`
-	ProxyBase string     `json:"proxy_base,omitempty"`
-	Generated int64      `json:"generated_unix"`
-	TotalIPs  int        `json:"total_ips"`
-	TotalReqs uint64     `json:"total_requests"`
-	Truncated bool       `json:"truncated,omitempty"`
-	Stats     []AIIPStat `json:"stats"`
+	ServiceID string `json:"service_id,omitempty"`
+	NodeID    string `json:"node_id,omitempty"`
+	ProxyBase string `json:"proxy_base,omitempty"`
+	// ProxyEnabled mirrors system setting ai.proxy_enabled; when false the proxy entry
+	// (ProxyBase) is withheld and /api/v1/ai/proxy/* answers 403. Historical counters are still returned.
+	ProxyEnabled bool       `json:"proxy_enabled"`
+	Generated    int64      `json:"generated_unix"`
+	TotalIPs     int        `json:"total_ips"`
+	TotalReqs    uint64     `json:"total_requests"`
+	Truncated    bool       `json:"truncated,omitempty"`
+	Stats        []AIIPStat `json:"stats"`
 }
 
 // AIServiceCapabilities tells the UI which remote actions are supported for a given AI service.
