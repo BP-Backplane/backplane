@@ -311,3 +311,107 @@ func TestAIMonitorTrendDeepInferenceFields(t *testing.T) {
 		t.Fatalf("expected summed offload 1000 / preemption 4, got %+v", last)
 	}
 }
+
+func TestAIProxyDisabledBySettings(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	srv := newProxyIPStatsServer(t, t.TempDir(), upstream.URL)
+	srv.AIMonitor().PollAll(context.Background())
+
+	proxyReq := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/ai/proxy/docker:vllm-main/v1/models", nil)
+		req.RemoteAddr = "203.0.113.9:1111"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 默认开启：转发成功并计数。
+	if rec := proxyReq(); rec.Code != http.StatusOK {
+		t.Fatalf("default: expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 关闭开关（模拟 PUT /api/v1/system/settings）。
+	cur := srv.settingsStore.Get()
+	cur.AI.ProxyEnabled = false
+	saved, err := srv.settingsStore.Update(cur)
+	if err != nil {
+		t.Fatalf("update settings: %v", err)
+	}
+	srv.applySettingsToRuntime(saved)
+
+	if rec := proxyReq(); rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled: expected 403, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// ip-stats 仍返回历史计数，但不再暴露代理入口。
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/ai/ip-stats?service_id=docker:vllm-main", nil))
+	var stats protocol.AIIPStatsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if stats.ProxyEnabled || stats.ProxyBase != "" {
+		t.Fatalf("expected proxy disabled in response, got %+v", stats)
+	}
+	if stats.TotalReqs != 1 {
+		t.Fatalf("disabled proxy must not record requests; total=%d", stats.TotalReqs)
+	}
+
+	// 重新开启后恢复。
+	cur.AI.ProxyEnabled = true
+	saved, _ = srv.settingsStore.Update(cur)
+	srv.applySettingsToRuntime(saved)
+	if rec := proxyReq(); rec.Code != http.StatusOK {
+		t.Fatalf("re-enabled: expected 200, got %d", rec.Code)
+	}
+}
+
+func TestPutSettingsWithoutAISectionKeepsProxyEnabled(t *testing.T) {
+	dir := t.TempDir()
+	store, err := LoadOrInitSettings(dir, 0, 0)
+	if err != nil {
+		t.Fatalf("load settings: %v", err)
+	}
+	cur := store.Get()
+	cur.AI.ProxyEnabled = true
+	if _, err := store.Update(cur); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+
+	// 旧版前端 payload：没有 ai 段。
+	body, _ := json.Marshal(map[string]any{
+		"intervals": cur.Intervals,
+		"updates":   cur.Updates,
+		"database":  cur.Database,
+		"retention": cur.Retention,
+	})
+	srv := &Server{settingsStore: store}
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(string(body)))
+	rec := httptest.NewRecorder()
+	srv.handlePutSettings(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !store.Get().AI.ProxyEnabled {
+		t.Fatal("legacy payload without ai section must keep proxy enabled")
+	}
+}
+
+func TestLoadSettingsLegacyFileWithoutAISectionDefaultsEnabled(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"intervals":{"heartbeat_interval_sec":5,"heartbeat_timeout_sec":15,"topology_interval_sec":30,"ai_poll_interval_sec":15,"alert_eval_interval_sec":10,"web_overview_cache_ttl_sec":10,"perf_cache_ttl_sec":60},"updates":{"channel":"latest","repo_base_url":"https://git.itouc.cn","repo_owner":"Backplane","repo_name":"backplane"},"database":{"driver":"local","host":"127.0.0.1","port":5432,"database":"backplane","username":"backplane","ssl_mode":"disable","table_prefix":"bp_","max_open_conns":20,"max_idle_conns":5,"conn_max_lifetime_sec":300},"retention":{"metrics_hours":168,"sensor_hours":24,"kernel_lines":100000,"audit_max_rows":2000,"alert_max_rows":1000}}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadOrInitSettings(dir, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.Get().AI.ProxyEnabled {
+		t.Fatal("legacy settings.json without ai section must default proxy_enabled=true")
+	}
+}
