@@ -13,6 +13,7 @@ import {
   formatChartClock,
   type ChartRangePreset,
 } from "../utils/chartTime";
+import { computeYStepTicks, niceCeil } from "../utils/chartScale";
 
 export interface ChartSeriesSpec {
   key: string;
@@ -174,7 +175,8 @@ export function MultiLineChart({
         }
       }
       if (hi <= minY) hi = minY + 1024;
-      else hi = hi * 1.15;
+      // 量化到离散档位，避免每次采样刷新都按比例重缩放导致折线上下抖动
+      else hi = niceCeil(hi * 1.15);
     }
     const lo = minY;
     const spanY = Math.max(1e-6, hi - lo);
@@ -188,10 +190,10 @@ export function MultiLineChart({
       return padT + innerH - ratio * innerH;
     };
 
-    const yTicks = Array.from({ length: 4 }, (_, i) => {
-      const val = lo + (spanY * i) / 3;
-      return { y: yOf(val), v: val };
-    });
+    const yTicks = computeYStepTicks(lo, hi, niceCeil(spanY / 4)).map((val) => ({
+      y: yOf(val),
+      v: val,
+    }));
 
     const xTicks = Array.from({ length: 5 }, (_, i) => {
       const ts = Math.round(domainStart + (domainSpan * i) / 4);
