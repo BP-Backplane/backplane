@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { RefreshCw } from "lucide-react";
 import type { ExecTarget, ExecTargetType } from "../types/backplane";
@@ -22,30 +22,45 @@ export function useExecTargets(nodeId: string, online: boolean) {
     { type: "host", id: "host", name: "宿主机", engine: "host", status: "running", default: true },
   ]);
   const [loading, setLoading] = useState(false);
+  // 竞态防护：每次刷新递增序号并持有独立 AbortController；
+  // 切换节点或卸载时中止旧请求，旧节点的响应按序号作废。
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const refreshTargets = useCallback(async () => {
     if (!online) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const res = await fetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/command`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "exec_targets_list" }),
+        signal: controller.signal,
       });
       const data = await res.json();
+      if (seq !== reqSeqRef.current) return; // 过期响应：节点已切换
       const list = data?.data?.targets as ExecTarget[] | undefined;
       if (res.ok && data?.ok && Array.isArray(list) && list.length > 0) {
         setTargets(list);
       }
     } catch {
-      // keep existing target list on transient error
+      // keep existing target list on transient error / abort
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, [nodeId, online]);
 
   useEffect(() => {
     void refreshTargets();
+    return () => {
+      // 节点切换/卸载：中止在途请求并作废其响应
+      abortRef.current?.abort();
+      reqSeqRef.current += 1;
+    };
   }, [refreshTargets]);
 
   return { targets, loading, refreshTargets };
