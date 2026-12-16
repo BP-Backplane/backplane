@@ -168,6 +168,9 @@ export function UpdatesSection({
                     {updateCheck.release_name || updateCheck.latest_version}
                   </h4>
                   <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs text-zinc-300">
+                    {updateCheck.channel} 渠道
+                  </span>
+                  <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs text-zinc-300">
                     {updateCheck.has_update ? "有新版本可用" : "已是最新版本"}
                   </span>
                 </div>
