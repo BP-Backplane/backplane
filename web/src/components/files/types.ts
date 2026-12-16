@@ -1,9 +1,39 @@
 import type {
   ExecTargetType,
+  FileEntry,
   FileReadResult,
   WindowsACE,
   WindowsFileAttributes,
 } from "../../types/backplane";
+
+/** 执行目标身份：节点 + 执行目标（类型、ID）。文件操作上下文变化即视为不同身份。 */
+export interface ExecIdentity {
+  nodeId: string;
+  targetType: ExecTargetType;
+  targetID: string;
+}
+
+/** 两个执行目标身份是否完全一致（任一字段不同即视为已切换上下文）。 */
+export function sameExecIdentity(
+  a: ExecIdentity | null | undefined,
+  b: ExecIdentity | null | undefined
+): boolean {
+  if (!a || !b) return !a && !b;
+  return a.nodeId === b.nodeId && a.targetType === b.targetType && a.targetID === b.targetID;
+}
+
+/**
+ * 新建文件重名检查：fs_write 对已存在文件会直接截断覆盖（Agent 端无 create-only
+ * 语义），创建前先对照当前目录列表拒绝重名，避免静默覆盖已有文件。
+ * 同时比对完整路径，覆盖名称中带目录分隔符的情况。
+ */
+export function isNameTakenInEntries(
+  entries: FileEntry[] | undefined,
+  name: string,
+  destPath: string
+): boolean {
+  return (entries ?? []).some((e) => e.name === name || e.path === destPath);
+}
 
 export interface NodeFilesViewProps {
   node: { id: string; status: string };
