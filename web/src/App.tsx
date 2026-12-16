@@ -347,6 +347,8 @@ function ConsoleApp() {
               evt.payload as NonNullable<NodeRecord["last_heartbeat"]>
             );
           } else if (evt.type === "node_online" || evt.type === "node_offline" || evt.type === "host_updated") {
+            // 先落地缓冲中的心跳，避免其在随后的全量重拉之后才 flush、把已离线节点覆盖回 online
+            heartbeatBatcher.flush();
             scheduleFetchNodes();
           } else if (evt.type === "alert_triggered" || evt.type === "alert_resolved") {
             // 告警事件：防抖重拉 firing 计数 + 递增信号通知告警中心重拉；
