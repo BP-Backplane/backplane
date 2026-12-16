@@ -421,7 +421,7 @@ function ConsoleApp() {
       <div className="flex min-w-0 flex-1 flex-col md:py-2 md:pr-2">
         <div className="flex min-w-0 flex-1 flex-col bg-[#131317] md:rounded-2xl md:border md:border-white/[0.07]">
           <header className="sticky top-0 z-30 border-b border-white/[0.06] bg-[#131317]/85 backdrop-blur-md md:rounded-t-2xl">
-            <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
+            <div className="flex h-14 items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
               <div className="flex min-w-0 items-center gap-2.5">
                 <button
                   type="button"
@@ -462,7 +462,7 @@ function ConsoleApp() {
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-2.5 text-xs text-zinc-400 sm:text-sm">
+              <div className="flex shrink-0 items-center gap-1.5 text-xs text-zinc-400 sm:gap-2.5 sm:text-sm">
                 {role === "admin" && <EnrollHostButton onClick={() => setEnrollModalOpen(true)} />}
                 {role === "admin" && (
                   <button

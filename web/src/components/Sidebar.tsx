@@ -85,7 +85,7 @@ export function Sidebar({
 
   const renderNavContent = (isCollapsed: boolean, isMobile = false) => (
     <div className="flex min-h-0 flex-1 flex-col">
-      <nav className="flex flex-col gap-1" aria-label="主导航">
+      <nav className="flex flex-col gap-1 overflow-y-auto" aria-label="主导航">
         {!isCollapsed && (
           <div className="px-3.5 pb-1.5 text-xs font-medium text-zinc-500">
             控制台
@@ -241,7 +241,7 @@ export function Sidebar({
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative z-10 flex w-64 max-w-[78vw] flex-col justify-between border-r border-white/[0.07] bg-[#0d0d10] shadow-2xl">
+          <aside className="relative z-10 flex w-72 max-w-[85vw] flex-col justify-between overflow-y-auto border-r border-white/[0.07] bg-[#0d0d10] pb-[env(safe-area-inset-bottom)] shadow-2xl">
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex h-14 shrink-0 items-center justify-between px-3.5">
                 {renderBrand(true)}
