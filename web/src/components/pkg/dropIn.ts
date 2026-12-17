@@ -24,6 +24,45 @@ export function resolveDropInDir(manager: string, files: PkgSourceFile[]): strin
 }
 
 /**
+ * Resolve the full destination path for a new drop-in file: trims the name,
+ * appends the chosen extension when the name does not already end with one of
+ * the allowed formats, and joins it with the drop-in directory.
+ * Returns an empty string when the trimmed name is empty.
+ */
+export function resolveNewDropInPath(
+  manager: string,
+  files: PkgSourceFile[],
+  rawName: string,
+  format: string,
+  allowedFormats: string[]
+): string {
+  const name = rawName.trim();
+  if (!name) return "";
+  const hasKnownExt = allowedFormats.some((fmt) => name.endsWith(`.${fmt}`));
+  return `${resolveDropInDir(manager, files)}/${hasKnownExt ? name : `${name}.${format}`}`;
+}
+
+/** Normalize a path for collision comparison: collapse repeated slashes and drop trailing ones. */
+function normalizePathForCompare(path: string): string {
+  const collapsed = path.replace(/\/{2,}/g, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+}
+
+/**
+ * Find the existing source file that a new drop-in at targetPath would
+ * silently overwrite, or null when the destination path is free. Comparison
+ * tolerates repeated/trailing slashes so path spelling differences do not
+ * hide a real collision.
+ */
+export function findDropInCollision(
+  targetPath: string,
+  files: PkgSourceFile[]
+): PkgSourceFile | null {
+  const target = normalizePathForCompare(targetPath);
+  return files.find((f) => normalizePathForCompare(f.path) === target) ?? null;
+}
+
+/**
  * Build a default drop-in file content template for a given format.
  */
 export function buildDefaultDropInTemplate(format: string, codename?: string): string {
