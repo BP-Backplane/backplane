@@ -57,6 +57,7 @@ export function AIHistoryPanel({
           yMinFixed={0}
           height={216}
           resetKey={resetKey}
+          defaultAggMode="both"
         />
         <TimeSeriesChart
           title="吞吐趋势（IPT Prefill / Decode）"
@@ -76,6 +77,7 @@ export function AIHistoryPanel({
           yStep={10}
           height={216}
           resetKey={resetKey}
+          defaultAggMode="both"
         />
         <TimeSeriesChart
           title="请求队列与并发"
@@ -95,6 +97,7 @@ export function AIHistoryPanel({
           yStep={2}
           height={216}
           resetKey={resetKey}
+          defaultAggMode="both"
         />
         <TimeSeriesChart
           title="缓存与算力利用率"
@@ -116,6 +119,7 @@ export function AIHistoryPanel({
           yMaxFixed={100}
           height={216}
           resetKey={resetKey}
+          defaultAggMode="both"
         />
       </div>
 
