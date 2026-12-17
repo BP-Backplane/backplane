@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,7 +93,7 @@ func TestSaveServiceUnitFileRollbackOnRestartFailure(t *testing.T) {
 	setupUnitEnv(t, tmp, fragPath, origContent, true)
 
 	newContent := "[Service]\nExecStart=/bin/sleep 200\n"
-	res, err := saveServiceUnitFile(context.Background(), "test-unit.service", newContent, true)
+	res, err := saveServiceUnitFile(context.Background(), "test-unit.service", newContent, true, "")
 	if err == nil {
 		t.Fatalf("expected restart failure, got res=%+v", res)
 	}
@@ -156,7 +158,7 @@ func TestSaveServiceUnitFileConcurrentTransactions(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", contentA, true); err != nil {
+		if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", contentA, true, ""); err != nil {
 			t.Errorf("first save failed: %v", err)
 		}
 		close(firstDone)
@@ -164,7 +166,7 @@ func TestSaveServiceUnitFileConcurrentTransactions(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-firstDone
-		if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", contentB, true); err == nil {
+		if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", contentB, true, ""); err == nil {
 			t.Errorf("second save expected failure")
 		}
 	}()
@@ -195,12 +197,46 @@ func TestSaveServiceUnitFileRollbackUsesIndependentContext(t *testing.T) {
 	defer cancelMain()
 	time.AfterFunc(3*time.Second, cancelMain)
 
-	res, err := saveServiceUnitFile(mainCtx, "test-unit.service", newContent, true)
+	res, err := saveServiceUnitFile(mainCtx, "test-unit.service", newContent, true, "")
 	if err == nil {
 		t.Fatalf("expected failure with expired context, got res=%+v", res)
 	}
 	disk, _ := os.ReadFile(fragPath)
 	if string(disk) != origContent {
 		t.Fatalf("expected rollback to restore original content even with expired ctx, got:\n%s", string(disk))
+	}
+}
+
+// TestSaveServiceUnitFileExpectedSha256 verifies that service_unit_save rejects
+// a stale expected_sha256 before writing (inside the configTxnMu transaction)
+// and succeeds when the hash matches or is omitted.
+func TestSaveServiceUnitFileExpectedSha256(t *testing.T) {
+	tmp := t.TempDir()
+	fragPath := filepath.Join(tmp, "test-unit.service")
+	origContent := "[Unit]\nDescription=Original\n[Service]\n"
+	setupUnitEnv(t, tmp, fragPath, origContent, false)
+
+	shaOf := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+
+	// Omitted sha256 keeps the pre-existing (no-constraint) behavior.
+	first := "[Service]\nExecStart=/bin/sleep 111\n"
+	if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", first, false, ""); err != nil {
+		t.Fatalf("save with omitted sha256 failed: %v", err)
+	}
+
+	// Matching sha256 is accepted.
+	second := "[Service]\nExecStart=/bin/sleep 222\n"
+	if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", second, false, shaOf(first)); err != nil {
+		t.Fatalf("save with matching sha256 failed: %v", err)
+	}
+
+	// Stale sha256 is rejected and the file is untouched.
+	third := "[Service]\nExecStart=/bin/sleep 333\n"
+	if _, err := saveServiceUnitFile(context.Background(), "test-unit.service", third, false, shaOf(origContent)); err == nil {
+		t.Fatalf("expected mismatch rejection for stale expected_sha256")
+	}
+	disk, _ := os.ReadFile(fragPath)
+	if string(disk) != second {
+		t.Fatalf("rejected save must not modify the unit file, got:\n%s", string(disk))
 	}
 }
