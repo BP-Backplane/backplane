@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import clsx from "clsx";
-import { KeyRound, Pencil, Plus, ShieldCheck, Trash2, UserPlus, X } from "lucide-react";
+import { KeyRound, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, UserPlus, X } from "lucide-react";
 import { toast } from "sonner";
 import { consoleRequest, CONSOLE_ROLE_LABEL, CONSOLE_ROLE_ORDER, useConsoleUser, type ConsoleRole, type ConsoleUser } from "../ConsoleAuth";
 import { CustomSelect } from "../CustomSelect";
+import { TableSkeleton } from "../Skeleton";
+import { isAbortError } from "../../utils/api";
 
 const BTN_PRIMARY =
   "bp-btn inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-45";
@@ -19,6 +21,23 @@ const ROLE_BADGE: Record<ConsoleRole, string> = {
   operator: "border-sky-500/40 bg-sky-500/10 text-sky-300",
   viewer: "border-zinc-600 bg-zinc-800/70 text-zinc-300",
 };
+
+/** 顶部角色概览与筛选标签使用的中文角色名（与后端 console role 一一对应）。 */
+const ROLE_LABEL_ZH: Record<ConsoleRole, string> = {
+  admin: "管理员",
+  operator: "运维员",
+  viewer: "只读",
+};
+
+/** 角色权限概览（概览条与筛选区共用）。 */
+const ROLE_GUIDE: Record<ConsoleRole, string> = {
+  admin: "全部权限：系统设置、节点运维、账号与权限管理、升级与重启。",
+  operator: "可查看监控与拓扑，可执行巡检、节点元数据/拓扑维护、服务控制等运维操作；不能修改系统设置与账号。",
+  viewer: "仅可查看监控、拓扑、告警与日志；不能执行任何变更操作。",
+};
+
+/** 概览条与筛选标签的角色展示顺序（管理员 → 运维员 → 只读）。 */
+const ROLE_STRIP_ORDER: ConsoleRole[] = ["admin", "operator", "viewer"];
 
 function RoleBadge({ role }: { role: ConsoleRole }) {
   return (
@@ -63,23 +82,52 @@ export function UsersSection() {
   const [deleteError, setDeleteError] = useState("");
   const [resetting, setResetting] = useState<ConsoleUser | null>(null);
   const [resetError, setResetError] = useState("");
+  const [query, setQuery] = useState("");
+  const [roleFilter, setRoleFilter] = useState<ConsoleRole | "all">("all");
+
+  // 请求序号 + AbortController：卸载或连续快速刷新时，过期响应一律丢弃，避免旧数据覆盖新列表。
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const loadUsers = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadAbortRef.current = ctrl;
+    const seq = ++loadSeqRef.current;
     try {
-      const result = await consoleRequest<{ users: ConsoleUser[] }>("users");
-      setUsers(result.users);
+      const res = await fetch("/api/v1/auth/users", { signal: ctrl.signal });
+      const payload = (await res.json().catch(() => ({}))) as { users?: ConsoleUser[]; error?: string };
+      if (!res.ok) throw new Error(payload.error || `请求失败（HTTP ${res.status}）`);
+      if (seq !== loadSeqRef.current) return;
+      setUsers(payload.users ?? []);
       setLoadError("");
     } catch (failure) {
+      if (seq !== loadSeqRef.current) return;
+      if (isAbortError(failure)) return;
       setLoadError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      if (loadAbortRef.current === ctrl) loadAbortRef.current = null;
     }
   }, []);
 
   useEffect(() => {
     void loadUsers();
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      loadSeqRef.current += 1;
+    };
   }, [loadUsers]);
 
   const isSelf = (u: ConsoleUser) => me != null && u.username === me.username;
   const adminCount = users?.filter((u) => u.role === "admin").length ?? 0;
+  const roleCount = (r: ConsoleRole) => users?.filter((u) => u.role === r).length ?? 0;
+
+  const filteredUsers = (users ?? []).filter((u) => {
+    if (roleFilter !== "all" && u.role !== roleFilter) return false;
+    if (query && !u.username.toLowerCase().includes(query.trim().toLowerCase())) return false;
+    return true;
+  });
 
   const openCreate = () => {
     setFormError("");
@@ -162,6 +210,25 @@ export function UsersSection() {
     }
   };
 
+  // 删除确认 / 重置密码弹窗：非 busy 时支持 Escape 关闭。
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) setConfirmDelete(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [confirmDelete, busy]);
+
+  useEffect(() => {
+    if (!resetting) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) setResetting(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [resetting, busy]);
+
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-4">
@@ -178,6 +245,85 @@ export function UsersSection() {
           </button>
         </div>
 
+        {/* 角色概览与权限说明 */}
+        <div className="rounded-xl border border-zinc-800/70 bg-zinc-950/40 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-zinc-300">
+              共 <span className="font-mono font-semibold text-zinc-100">{users?.length ?? 0}</span> 个账号
+            </span>
+            <span className="text-zinc-500">至少保留一名管理员；密码 12 ~ 256 字节。</span>
+          </div>
+          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {ROLE_STRIP_ORDER.map((r) => (
+              <div key={r} className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className={clsx("inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs font-medium", ROLE_BADGE[r])}>
+                    <ShieldCheck className="h-3 w-3" />
+                    {ROLE_LABEL_ZH[r]}
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-zinc-200">{roleCount(r)}</span>
+                </div>
+                <p className="mt-1.5 text-xs leading-snug text-zinc-500">{ROLE_GUIDE[r]}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 搜索 + 角色筛选 + 手动刷新 */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[12rem] flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="按用户名搜索"
+              aria-label="按用户名搜索"
+              className={clsx(INPUT_CLASS, "pl-8")}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="按角色筛选">
+            <button
+              type="button"
+              aria-pressed={roleFilter === "all"}
+              onClick={() => setRoleFilter("all")}
+              className={clsx(
+                "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                roleFilter === "all"
+                  ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+              )}
+            >
+              全部
+            </button>
+            {ROLE_STRIP_ORDER.map((r) => (
+              <button
+                key={r}
+                type="button"
+                aria-pressed={roleFilter === r}
+                onClick={() => setRoleFilter(r)}
+                className={clsx(
+                  "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                  roleFilter === r
+                    ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                )}
+              >
+                {ROLE_LABEL_ZH[r]}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadUsers()}
+            aria-label="刷新账号列表"
+            className={BTN_SECONDARY}
+          >
+            <RefreshCw className={clsx("h-3.5 w-3.5", users === null && "animate-spin")} />
+            刷新
+          </button>
+        </div>
+
         {loadError ? (
           <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
             加载账号列表失败：{loadError}
@@ -186,7 +332,7 @@ export function UsersSection() {
             </button>
           </div>
         ) : users === null ? (
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-4 text-center text-xs text-zinc-500">正在加载账号列表...</div>
+          <TableSkeleton rows={5} cols={3} />
         ) : (
           <div className="overflow-x-auto rounded-lg border border-zinc-800">
             <table className="w-full text-left text-xs">
@@ -198,12 +344,14 @@ export function UsersSection() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60">
-                {users.length === 0 && (
+                {filteredUsers.length === 0 && (
                   <tr>
-                    <td colSpan={3} className="py-4 text-center text-zinc-500">暂无账号</td>
+                    <td colSpan={3} className="py-4 text-center text-zinc-500">
+                      {users.length === 0 ? "暂无账号" : "无匹配账号"}
+                    </td>
                   </tr>
                 )}
-                {users.map((u) => (
+                {filteredUsers.map((u) => (
                   <tr key={u.username} className="hover:bg-white/[0.02]">
                     <td className="py-2 pl-3 pr-3">
                       <span className="font-mono font-medium text-zinc-200">{u.username}</span>
@@ -327,10 +475,26 @@ export function UsersSection() {
 
       {confirmDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <Trash2 className="h-4 w-4 text-rose-400" />
-              <span>删除账号 {confirmDelete.username}</span>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="users-delete-title"
+            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Trash2 className="h-4 w-4 text-rose-400" />
+                <span id="users-delete-title">删除账号 {confirmDelete.username}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                disabled={busy}
+                onClick={() => setConfirmDelete(null)}
+                className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-45"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">
               该账号将立即失效并被移除{isSelf(confirmDelete) ? "（你当前正以该账号登录）" : ""}。此操作不可撤销，是否确认删除？
@@ -353,10 +517,26 @@ export function UsersSection() {
 
       {resetting && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <KeyRound className="h-4 w-4 text-sky-400" />
-              <span>重置 {resetting.username} 的密码</span>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="users-reset-title"
+            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141418] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <KeyRound className="h-4 w-4 text-sky-400" />
+                <span id="users-reset-title">重置 {resetting.username} 的密码</span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                disabled={busy}
+                onClick={() => setResetting(null)}
+                className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-45"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">设置新密码后该账号现有会话将被强制下线。密码长度须为 12 ~ 256 字节。</p>
             <form
