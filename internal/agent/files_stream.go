@@ -118,7 +118,7 @@ func (c *Client) uploadStream(ctx context.Context, stream io.ReadWriteCloser, in
 			return
 		}
 	}
-	if err := root.MkdirAll(path.Dir(rel)); err != nil {
+	if err := root.MkdirAll(parentOf(root, rel)); err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("创建目标目录失败: %v", err))
 		return
 	}
@@ -187,17 +187,18 @@ func (c *Client) uploadStream(ctx context.Context, stream io.ReadWriteCloser, in
 		return
 	}
 
-	if err := tmp.Chmod(p.mode); err != nil {
-		_ = tmp.Close()
-		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("设置文件权限失败: %v", err))
-		return
-	}
+	// Lchown 会在部分平台上清掉 setuid/setgid/sticky，先落属主再落权限位。
 	if p.apply != nil {
 		if err := p.apply(tmpPath); err != nil {
 			_ = tmp.Close()
 			sendStreamErrorFrame(stream, initial.Seq, err.Error())
 			return
 		}
+	}
+	if err := tmp.Chmod(p.mode); err != nil {
+		_ = tmp.Close()
+		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("设置文件权限失败: %v", err))
+		return
 	}
 	if err := tmp.Close(); err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("落盘关闭文件失败: %v", err))

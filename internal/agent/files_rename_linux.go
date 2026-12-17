@@ -4,7 +4,7 @@ package agent
 
 import (
 	"os"
-	"path"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -33,7 +33,7 @@ func hostRenameat2(oldClean, newClean string) error {
 		return err
 	}
 	defer func() { _ = syscallClose(newFd) }()
-	return containerRenameat2(oldFd, path.Base(oldClean), newFd, path.Base(newClean))
+	return containerRenameat2(oldFd, filepath.Base(oldClean), newFd, filepath.Base(newClean))
 }
 
 func makeFifo(path string, perm os.FileMode) error {

@@ -5,7 +5,7 @@ package agent
 import (
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
@@ -44,8 +44,8 @@ func hostRenameat2(oldClean, newClean string) error {
 		return err
 	}
 	defer func() { _ = syscallClose(newFd) }()
-	oldPath := windows.StringToUTF16Ptr(path.Join(hostParent(oldClean), path.Base(oldClean)))
-	newPath := windows.StringToUTF16Ptr(path.Join(hostParent(newClean), path.Base(newClean)))
+	oldPath := windows.StringToUTF16Ptr(filepath.Join(hostParent(oldClean), filepath.Base(oldClean)))
+	newPath := windows.StringToUTF16Ptr(filepath.Join(hostParent(newClean), filepath.Base(newClean)))
 	if err := windows.MoveFileEx(oldPath, newPath, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
 		return err
 	}
@@ -53,7 +53,7 @@ func hostRenameat2(oldClean, newClean string) error {
 }
 
 func hostParent(rel string) string {
-	dir := path.Dir(rel)
+	dir := filepath.Dir(rel)
 	if dir == "." || dir == "" || dir == "/" {
 		return ""
 	}
