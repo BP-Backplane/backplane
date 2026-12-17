@@ -8,7 +8,7 @@ import type {
   PkgSourcesSnapshot,
 } from "../../types/backplane";
 import { computeHasPendingMirrorChange, detectActiveMirrorBaseline } from "./mirrorHelpers";
-import { resolveDropInDir } from "./dropIn";
+import { findDropInCollision, resolveNewDropInPath } from "./dropIn";
 import { formatManagerBadge } from "./formatters";
 import type { CommandLogState } from "./types";
 
@@ -403,17 +403,27 @@ export function usePkgSources(node: NodeRecord) {
 
   const handleCreateDropIn = async () => {
     if (!isOnline || !snapshot) return;
-    let name = newFileName.trim();
-    if (!name) {
+    const files = snapshot.files ?? [];
+    const targetPath = resolveNewDropInPath(
+      effectiveManager,
+      files,
+      newFileName,
+      newFileFormat,
+      allowedNewFormats
+    );
+    if (!targetPath) {
       toast.error("请输入配置文件名");
       return;
     }
-    const hasKnownExt = allowedNewFormats.some((fmt) => name.endsWith(`.${fmt}`));
-    if (!hasKnownExt) {
-      name = `${name}.${newFileFormat}`;
+    // Block silent overwrite: pkg_sources_save would replace an existing file
+    // at the same path without complaint, so require editing it explicitly.
+    const collision = findDropInCollision(targetPath, files);
+    if (collision) {
+      toast.error(
+        `源文件 ${collision.path} 已存在，不会覆盖；请在左侧列表中选中该文件直接编辑，或换个文件名`
+      );
+      return;
     }
-    const baseDir = resolveDropInDir(effectiveManager, snapshot.files ?? []);
-    const targetPath = `${baseDir}/${name}`;
 
     setSavingFile(true);
     try {
