@@ -622,15 +622,13 @@ func TestDNSRebindingGuard(t *testing.T) {
 
 	var dialedAddr string
 	var dialMu sync.Mutex
-	origDial := alertDialFn
-	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialMu.Lock()
 		dialedAddr = addr
 		dialMu.Unlock()
 		// 把拨号目标改到 httptest 服务器，完成真实往返。
 		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, "127.0.0.1:"+srvPort)
 	}
-	t.Cleanup(func() { alertDialFn = origDial })
 
 	target := WebhookTarget{ID: "w", Name: "n", Kind: WebhookKindGeneric, URL: "http://hook.example.test/hook", Enabled: true}
 	code, _, err := d.TestWebhook(context.Background(), target)
@@ -875,17 +873,14 @@ func TestWebhookRedirectTruncatedAllKinds(t *testing.T) {
 	defer first.Close()
 
 	var dialedRedirect int32
-	origDial := alertDialFn
-	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	d.dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if strings.Contains(addr, "redirect-target") {
 			atomic.AddInt32(&dialedRedirect, 1)
 		}
 		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, strings.TrimPrefix(first.URL, "http://"))
 	}
-	t.Cleanup(func() { alertDialFn = origDial })
-
-	st, _ := newAlertStore("")
-	d := newTestDispatcher(t, st)
 	for _, kind := range []string{WebhookKindGeneric, WebhookKindFeishu, WebhookKindDingtalk, WebhookKindSlack, WebhookKindWeCom} {
 		_, err := d.alertDeliver(context.Background(), WebhookTarget{ID: "r_" + kind, Name: kind, Kind: kind, URL: first.URL + "/hook", Enabled: true}, sampleEvent())
 		if err == nil {
@@ -912,14 +907,12 @@ func TestWebhookRedirectBlacklistedLiteral(t *testing.T) {
 	}
 
 	var metaDials int32
-	origDial := alertDialFn
-	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if strings.HasPrefix(addr, "169.254.169.254") {
 			atomic.AddInt32(&metaDials, 1)
 		}
 		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, strings.TrimPrefix(first.URL, "http://"))
 	}
-	t.Cleanup(func() { alertDialFn = origDial })
 
 	code, _, _ := d.TestWebhook(context.Background(), WebhookTarget{ID: "wm", Name: "m", Kind: WebhookKindGeneric, URL: first.URL + "/hook", Enabled: true})
 	if code != 302 {
@@ -939,14 +932,12 @@ func TestWebhookIPv6DialBracketed(t *testing.T) {
 	}
 	var dialed string
 	var dialMu sync.Mutex
-	origDial := alertDialFn
-	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialMu.Lock()
 		dialed = addr
 		dialMu.Unlock()
 		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, "127.0.0.1:1") // 立即失败，仅捕获拨号地址
 	}
-	t.Cleanup(func() { alertDialFn = origDial })
 
 	_, _ = d.alertDeliver(context.Background(), WebhookTarget{ID: "v6", Name: "v6", Kind: WebhookKindGeneric, URL: "http://hook6.example.test:8443/hook", Enabled: true}, sampleEvent())
 	dialMu.Lock()
