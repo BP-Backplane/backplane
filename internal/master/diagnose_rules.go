@@ -630,7 +630,11 @@ func diagnoseTrends(samples []HostMetricSample) []protocol.DiagFinding {
 	}
 	third := len(samples) / 3
 	firstCPU, lastCPU := avgCPUPct(samples[:third]), avgCPUPct(samples[len(samples)-third:])
-	firstMem, lastMem := avgMemPct(samples[:third]), avgMemPct(samples[len(samples)-third:])
+	// 内存趋势仅统计已采集到内存总量（MemTotalBytes > 0）的心跳样本：总量未知的
+	// 样本 MemUsedPct 恒为 0，混入会把真实占用拉成假 0，制造虚假的"内存使用率
+	// 持续上升"。任一窗口无已采集样本则跳过内存趋势，绝不捏造。
+	firstMem, firstMemN := avgMemPctCollected(samples[:third])
+	lastMem, lastMemN := avgMemPctCollected(samples[len(samples)-third:])
 	if lastCPU-firstCPU >= diagMemTrendRisePct {
 		out = append(out, baseFindingWithAdvice("trend_cpu_rising", "cpu", "info", "CPU 使用率持续上升",
 			fmt.Sprintf("近期 CPU 使用率从 %.1f%% 上升到 %.1f%%（+%.1f 个百分点）。", firstCPU, lastCPU, lastCPU-firstCPU),
@@ -640,7 +644,7 @@ func diagnoseTrends(samples []HostMetricSample) []protocol.DiagFinding {
 			}, nil,
 			[]string{"若为持续增长而非周期性峰值，关注潜在泄漏或负载增长。"}))
 	}
-	if lastMem-firstMem >= diagMemTrendRisePct {
+	if firstMemN > 0 && lastMemN > 0 && lastMem-firstMem >= diagMemTrendRisePct {
 		out = append(out, baseFindingWithAdvice("trend_mem_rising", "memory", "info", "内存使用率持续上升",
 			fmt.Sprintf("近期内存使用率从 %.1f%% 上升到 %.1f%%（+%.1f 个百分点）。", firstMem, lastMem, lastMem-firstMem),
 			[]string{
@@ -663,15 +667,24 @@ func avgCPUPct(samples []HostMetricSample) float64 {
 	return sum / float64(len(samples))
 }
 
-func avgMemPct(samples []HostMetricSample) float64 {
-	if len(samples) == 0 {
-		return 0
-	}
+// avgMemPctCollected averages MemUsedPct over samples that actually carry a
+// memory total (MemTotalBytes > 0). Samples with an unknown total are dropped
+// because their MemUsedPct is always 0; returning the count lets callers tell
+// "uncollected" apart from a genuine 0% usage.
+func avgMemPctCollected(samples []HostMetricSample) (float64, int) {
 	sum := 0.0
+	n := 0
 	for _, s := range samples {
+		if s.MemTotalBytes == 0 {
+			continue
+		}
 		sum += s.MemUsedPct
+		n++
 	}
-	return sum / float64(len(samples))
+	if n == 0 {
+		return 0, 0
+	}
+	return sum / float64(n), n
 }
 
 // ---------------------------------------------------------------------------

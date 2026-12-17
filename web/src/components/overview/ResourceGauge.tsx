@@ -5,10 +5,12 @@ export function ResourceGauge({
   subtitle,
 }: {
   title: string;
-  percent: number;
+  percent: number | null;
   subtitle: string;
 }) {
-  const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+  // percent 为 null 表示未采集（如在线节点尚无有效心跳内存采样），渲染 "—" 而非 0%。
+  const unavailable = percent === null;
+  const clamped = unavailable ? 0 : Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
   const r = 68;
   const cx = 90;
   const cy = 86;
@@ -20,7 +22,7 @@ export function ResourceGauge({
     <div className="flex flex-col items-center justify-center py-1">
       <div className="mb-1 text-sm font-semibold text-zinc-200">{title}</div>
       <div className="relative flex flex-col items-center">
-        <svg viewBox="0 0 180 100" className="h-28 w-48 overflow-visible" aria-label={`${title} ${clamped.toFixed(0)}%`}>
+        <svg viewBox="0 0 180 100" className="h-28 w-48 overflow-visible" aria-label={`${title} ${unavailable ? "未采集" : `${clamped.toFixed(0)}%`}`}>
           {/* Track */}
           <path
             d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
@@ -46,7 +48,7 @@ export function ResourceGauge({
             textAnchor="middle"
             className="fill-zinc-100 text-2xl font-semibold tabular-nums"
           >
-            {clamped >= 10 || clamped === 0 ? `${Math.round(clamped)}%` : `${clamped.toFixed(1)}%`}
+            {unavailable ? "—" : clamped >= 10 || clamped === 0 ? `${Math.round(clamped)}%` : `${clamped.toFixed(1)}%`}
           </text>
         </svg>
       </div>
