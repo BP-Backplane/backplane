@@ -166,6 +166,7 @@ type persistedState struct {
 type FileStore struct {
 	mu                 sync.RWMutex
 	persistMu          sync.Mutex
+	klogMu             map[string]*sync.Mutex
 	filePath           string
 	sensorPath         string
 	metricsPath        string
@@ -199,6 +200,7 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 		metricAcc:       make(map[string]*metricAccumulator),
 		metricRetention: metricRetentionSec,
 		kernelLogs:      make(map[string][]protocol.DmesgEntry),
+		klogMu:          make(map[string]*sync.Mutex),
 	}
 	if dataDir == "" {
 		return fs, nil
@@ -244,42 +246,48 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 // EnsureInitialToken returns an existing valid token or creates a bootstrap token on first startup.
 func (s *FileStore) EnsureInitialToken(preferred string, reusable bool) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := time.Now().UTC()
+	var tokVal string
+	persist := false
 	if preferred != "" {
 		s.state.Tokens[preferred] = &TokenRecord{
 			Token:     preferred,
 			Reusable:  reusable,
 			CreatedAt: now,
 		}
-		return preferred, s.persistLocked()
-	}
-
-	for _, tok := range s.state.Tokens {
-		if tok.ExpiresAt.IsZero() || tok.ExpiresAt.After(now) {
-			return tok.Token, nil
+		tokVal = preferred
+		persist = true
+	} else {
+		for _, tok := range s.state.Tokens {
+			if tok.ExpiresAt.IsZero() || tok.ExpiresAt.After(now) {
+				tokVal = tok.Token
+				break
+			}
+		}
+		if tokVal == "" {
+			generated, err := randomHex(16)
+			if err != nil {
+				s.mu.Unlock()
+				return "", err
+			}
+			tokVal = "bp_" + generated
+			s.state.Tokens[tokVal] = &TokenRecord{
+				Token:     tokVal,
+				Reusable:  reusable,
+				CreatedAt: now,
+			}
+			persist = true
 		}
 	}
-
-	generated, err := randomHex(16)
-	if err != nil {
-		return "", err
-	}
-	tokVal := "bp_" + generated
-	s.state.Tokens[tokVal] = &TokenRecord{
-		Token:     tokVal,
-		Reusable:  reusable,
-		CreatedAt: now,
+	s.mu.Unlock()
+	if !persist {
+		return tokVal, nil
 	}
 	return tokVal, s.persistLocked()
 }
 
 // CreateToken generates and stores a new enrollment token.
 func (s *FileStore) CreateToken(reusable bool, ttl time.Duration) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	generated, err := randomHex(16)
 	if err != nil {
 		return "", err
@@ -293,7 +301,9 @@ func (s *FileStore) CreateToken(reusable bool, ttl time.Duration) (string, error
 	if ttl > 0 {
 		rec.ExpiresAt = now.Add(ttl)
 	}
+	s.mu.Lock()
 	s.state.Tokens[rec.Token] = rec
+	s.mu.Unlock()
 	if err := s.persistLocked(); err != nil {
 		return "", err
 	}
@@ -303,20 +313,24 @@ func (s *FileStore) CreateToken(reusable bool, ttl time.Duration) (string, error
 // ValidateAndConsumeToken checks token validity and removes one-time tokens upon use.
 func (s *FileStore) ValidateAndConsumeToken(token string) (bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	rec, ok := s.state.Tokens[token]
 	if !ok {
+		s.mu.Unlock()
 		return false, nil
 	}
 	now := time.Now().UTC()
 	if !rec.ExpiresAt.IsZero() && rec.ExpiresAt.Before(now) {
 		delete(s.state.Tokens, token)
+		s.mu.Unlock()
 		_ = s.persistLocked()
 		return false, nil
 	}
-	if !rec.Reusable {
+	reusable := rec.Reusable
+	if !reusable {
 		delete(s.state.Tokens, token)
+	}
+	s.mu.Unlock()
+	if !reusable {
 		if err := s.persistLocked(); err != nil {
 			return false, err
 		}
@@ -327,10 +341,9 @@ func (s *FileStore) ValidateAndConsumeToken(token string) (bool, error) {
 // SaveNode inserts or replaces a NodeRecord.
 func (s *FileStore) SaveNode(rec *NodeRecord) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	copyRec := *rec
 	s.state.Nodes[rec.ID] = &copyRec
+	s.mu.Unlock()
 	return s.persistLocked()
 }
 
@@ -417,15 +430,15 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 	recordStatusBucketLocked(rec, now, true)
 	s.recordNodeMetricLocked(nodeID, rec, hb, now.Unix())
 
-	stateData := s.maybeMarshalStateLocked(60 * time.Second)
+	persistState := s.filePath != "" && time.Since(s.lastStatePersist) >= 60*time.Second
 	persistMetrics := s.metricsPath != "" && time.Since(s.lastMetricsPersist) >= time.Minute
 	if persistMetrics {
 		s.lastMetricsPersist = now
 	}
 	s.mu.Unlock()
 
-	if len(stateData) > 0 {
-		_ = s.writeBytesAtomic(s.filePath, stateData)
+	if persistState {
+		_ = s.persistLocked()
 	}
 	if persistMetrics {
 		if err := s.persistMetrics(); err != nil {
@@ -447,12 +460,8 @@ func (s *FileStore) UpdateHost(nodeID string, host protocol.HostSummary) error {
 	}
 	rec.Host = host
 	rec.LastSeen = time.Now().UTC()
-	data, err := s.marshalStateLocked()
 	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return s.writeBytesAtomic(s.filePath, data)
+	return s.persistLocked()
 }
 
 // SaveTopologyReport stores the latest hardware and virtualization topology report for nodeID.
@@ -469,15 +478,15 @@ func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolo
 	rec.LastSeen = time.Now().UTC()
 	s.recordSensorSampleLocked(nodeID, report)
 
-	stateData := s.maybeMarshalStateLocked(60 * time.Second)
-	sensorData := s.maybeMarshalSensorLocked()
+	persistState := s.filePath != "" && time.Since(s.lastStatePersist) >= 60*time.Second
+	persistSensor := s.sensorPath != "" && time.Since(s.lastSensorPersist) >= 120*time.Second
 	s.mu.Unlock()
 
-	if len(stateData) > 0 {
-		_ = s.writeBytesAtomic(s.filePath, stateData)
+	if persistState {
+		_ = s.persistLocked()
 	}
-	if len(sensorData) > 0 {
-		_ = s.writeBytesAtomic(s.sensorPath, sensorData)
+	if persistSensor {
+		_ = s.persistSensorSnapshot()
 	}
 	return nil
 }
@@ -497,12 +506,8 @@ func (s *FileStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, e
 		rec.Meta.Tags = append([]string(nil), meta.Tags...)
 	}
 	view := rec.PublicView()
-	data, err := s.marshalStateLocked()
 	s.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	if err := s.writeBytesAtomic(s.filePath, data); err != nil {
+	if err := s.persistLocked(); err != nil {
 		return nil, err
 	}
 	return &view, nil
@@ -529,6 +534,20 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 	_, hadSensorRecent := s.sensorHistory[nodeID]
 	_, hadMetric := s.metricArchive[nodeID]
 	_, hadMetricRecent := s.metricHistory[nodeID]
+	// Per-node kernel-log lock coordinates deletion with in-flight merges so a
+	// merge that already passed its existence check cannot resurrect the file
+	// after DeleteNode removed it. Created under s.mu, held across the delete.
+	km := s.klogMu[nodeID]
+	if km == nil {
+		km = &sync.Mutex{}
+		s.klogMu[nodeID] = km
+	}
+	s.mu.Unlock()
+
+	km.Lock()
+	defer km.Unlock()
+
+	s.mu.Lock()
 	delete(s.state.Nodes, nodeID)
 	delete(s.state.Topologies, nodeID)
 	delete(s.state.Layouts, nodeID)
@@ -539,27 +558,21 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 	delete(s.metricAcc, nodeID)
 	delete(s.kernelLogs, nodeID)
 	logPath := s.kernelLogFilePath(nodeID)
-	data, err := s.marshalStateLocked()
-	var sensorData []byte
-	if hadSensor || hadSensorRecent {
-		sensorData, _ = json.Marshal(s.sensorArchive)
-	}
 	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
+
 	if logPath != "" {
 		if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove kernel log file: %w", err)
 		}
 	}
-	if err := s.writeBytesAtomic(s.filePath, data); err != nil {
+	if err := s.persistLocked(); err != nil {
 		return err
 	}
-	// Whole-file rewrites keep the archives free of deleted-node entries;
-	// writeBytesAtomic tolerates empty payloads, so a now-empty archive clears the file.
-	if err := s.writeBytesAtomic(s.sensorPath, sensorData); err != nil {
-		return err
+	// Whole-file rewrites keep the archives free of deleted-node entries.
+	if hadSensor || hadSensorRecent {
+		if err := s.persistSensorSnapshot(); err != nil {
+			return err
+		}
 	}
 	if hadMetric || hadMetricRecent {
 		return s.persistMetrics()
@@ -712,18 +725,6 @@ func (s *FileStore) loadSensorArchive() {
 	}
 }
 
-func (s *FileStore) maybeMarshalSensorLocked() []byte {
-	if s.sensorPath == "" || time.Since(s.lastSensorPersist) < 120*time.Second {
-		return nil
-	}
-	data, err := json.Marshal(s.sensorArchive)
-	if err != nil {
-		return nil
-	}
-	s.lastSensorPersist = time.Now()
-	return data
-}
-
 func (s *FileStore) recordNodeMetricLocked(nodeID string, rec *NodeRecord, hb protocol.HeartbeatPayload, nowUnix int64) {
 	ts := hb.TimestampUnix
 	if ts < nowUnix-300 || ts > nowUnix+300 {
@@ -852,8 +853,9 @@ func (s *FileStore) loadMetricsArchive() {
 	}
 }
 
-// persistMetrics locks the file before capturing a snapshot so an older flush
-// cannot restore metrics for a node removed by a more recent write.
+// persistMetrics snapshots the metric archive under s.mu and writes it to
+// metrics_history.json under persistMu. The global lock order is persistMu
+// before s.mu (never the reverse), matching persistLocked/persistSensorSnapshot.
 func (s *FileStore) persistMetrics() error {
 	if s.metricsPath == "" {
 		return nil
@@ -871,17 +873,7 @@ func (s *FileStore) persistMetrics() error {
 
 // Close flushes state and sensor and metric archives synchronously.
 func (s *FileStore) Close() error {
-	s.mu.Lock()
-	stateData, err := s.marshalStateLocked()
-	var sensorData []byte
-	if s.sensorPath != "" {
-		sensorData, _ = json.Marshal(s.sensorArchive)
-	}
-	s.mu.Unlock()
-	if err == nil && len(stateData) > 0 {
-		err = s.writeBytesAtomic(s.filePath, stateData)
-	}
-	return errors.Join(err, s.writeBytesAtomic(s.sensorPath, sensorData), s.persistMetrics())
+	return errors.Join(s.persistLocked(), s.persistSensorSnapshot(), s.persistMetrics())
 }
 
 func (s *FileStore) writeBytesAtomic(path string, data []byte) error {
@@ -974,7 +966,17 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 	copy(existing, existingSrc)
 	logPath := s.kernelLogFilePath(nodeID)
 	logsDir := s.kernelLogsDir
+	// Per-node kernel-log lock; created under s.mu, held across the merge and
+	// disk write so DeleteNode (which takes the same lock) serializes with it.
+	km := s.klogMu[nodeID]
+	if km == nil {
+		km = &sync.Mutex{}
+		s.klogMu[nodeID] = km
+	}
 	s.mu.Unlock()
+
+	km.Lock()
+	defer km.Unlock()
 
 	// Run O(M+K) KMP merge outside s.mu so other API/heartbeat traffic is never blocked.
 	merged := MergeKernelLogEntries(existing, incoming)
@@ -1019,7 +1021,9 @@ func (s *FileStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.Dmesg
 		if err := os.MkdirAll(logsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create kernel logs dir: %w", err)
 		}
-		_ = s.writeBytesAtomic(logPath, diskBytes)
+		if err := s.writeBytesAtomic(logPath, diskBytes); err != nil {
+			return nil, fmt.Errorf("write kernel log file: %w", err)
+		}
 	}
 
 	out := make([]protocol.DmesgEntry, len(merged))
@@ -1126,9 +1130,8 @@ func (s *FileStore) GetTopologyReport(nodeID string) (*protocol.NodeTopologyRepo
 // SaveNodeLayout persists user-edited canvas coordinates and silkscreen labels for a node.
 func (s *FileStore) SaveNodeLayout(nodeID string, layout map[string]NodeLayoutOverride) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if _, ok := s.state.Nodes[nodeID]; !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	copyMap := make(map[string]NodeLayoutOverride, len(layout))
@@ -1136,6 +1139,7 @@ func (s *FileStore) SaveNodeLayout(nodeID string, layout map[string]NodeLayoutOv
 		copyMap[k] = v
 	}
 	s.state.Layouts[nodeID] = copyMap
+	s.mu.Unlock()
 	return s.persistLocked()
 }
 
@@ -1169,12 +1173,8 @@ func (s *FileStore) SetNodeStatus(nodeID string, status graph.NodeStatus) error 
 		rec.LastSeen = now
 	}
 	recordStatusBucketLocked(rec, now, status == graph.StatusOnline)
-	data, err := s.marshalStateLocked()
 	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return s.writeBytesAtomic(s.filePath, data)
+	return s.persistLocked()
 }
 
 // MarkOfflineIfExpired transitions online nodes whose LastSeen precedes cutoff to offline,
@@ -1198,16 +1198,14 @@ func (s *FileStore) MarkOfflineIfExpired(cutoff time.Time) []string {
 			}
 		}
 	}
-	var stateData []byte
-	if len(expired) > 0 {
-		stateData, _ = s.marshalStateLocked()
-	} else if changed {
-		stateData = s.maybeMarshalStateLocked(60 * time.Second)
+	persistState := len(expired) > 0
+	if !persistState && changed {
+		persistState = s.filePath != "" && time.Since(s.lastStatePersist) >= 60*time.Second
 	}
 	s.mu.Unlock()
 
-	if len(stateData) > 0 {
-		_ = s.writeBytesAtomic(s.filePath, stateData)
+	if persistState {
+		_ = s.persistLocked()
 	}
 	return expired
 }
@@ -1239,35 +1237,44 @@ func recordStatusBucketLocked(rec *NodeRecord, ts time.Time, up bool) bool {
 	return true
 }
 
-func (s *FileStore) marshalStateLocked() ([]byte, error) {
-	if s.filePath == "" {
-		return nil, nil
-	}
-	data, err := json.Marshal(s.state)
-	if err != nil {
-		return nil, fmt.Errorf("marshal state: %w", err)
-	}
-	s.lastStatePersist = time.Now()
-	return data, nil
-}
-
-func (s *FileStore) maybeMarshalStateLocked(minInterval time.Duration) []byte {
-	if s.filePath == "" || time.Since(s.lastStatePersist) < minInterval {
-		return nil
-	}
-	data, err := s.marshalStateLocked()
-	if err != nil {
-		return nil
-	}
-	return data
-}
-
+// persistLocked snapshots the full state under s.mu and writes it to state.json
+// under persistMu. The caller must NOT hold s.mu. The global lock order is
+// persistMu before s.mu (never the reverse). Because the snapshot is taken
+// inside persistMu, the last writer to acquire persistMu publishes the newest
+// snapshot, so an older snapshot can never overwrite newer committed state.
 func (s *FileStore) persistLocked() error {
-	data, err := s.marshalStateLocked()
-	if err != nil || len(data) == 0 {
+	if s.filePath == "" {
+		return nil
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	s.lastStatePersist = time.Now()
+	data, err := json.Marshal(s.state)
+	s.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("marshal state: %w", err)
+	}
+	return writeStoreFile(s.filePath, data)
+}
+
+// persistSensorSnapshot snapshots the sensor archive under s.mu and writes it
+// to sensor_history.json under persistMu, following the same lock order as
+// persistLocked.
+func (s *FileStore) persistSensorSnapshot() error {
+	if s.sensorPath == "" {
+		return nil
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.RLock()
+	data, err := json.Marshal(s.sensorArchive)
+	s.mu.RUnlock()
+	if err != nil {
 		return err
 	}
-	return s.writeBytesAtomic(s.filePath, data)
+	s.lastSensorPersist = time.Now()
+	return writeStoreFile(s.sensorPath, data)
 }
 
 // ListManualAIEndpoints returns persisted custom AI endpoints (optionally filtered by nodeID).
@@ -1304,11 +1311,10 @@ func (s *FileStore) GetManualAIEndpoint(id string) (protocol.ManualAIEndpoint, b
 // UpsertManualAIEndpoint creates or updates a custom AI endpoint and persists state.json atomically.
 func (s *FileStore) UpsertManualAIEndpoint(ep protocol.ManualAIEndpoint) (protocol.ManualAIEndpoint, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if ep.ID == "" {
 		suffix, err := randomHex(6)
 		if err != nil {
+			s.mu.Unlock()
 			return protocol.ManualAIEndpoint{}, err
 		}
 		ep.ID = "ai_ep_" + suffix
@@ -1336,6 +1342,7 @@ func (s *FileStore) UpsertManualAIEndpoint(ep protocol.ManualAIEndpoint) (protoc
 		ep.HasKey = ep.APIKey != ""
 		s.state.ManualAIEndpoints = append(s.state.ManualAIEndpoints, ep)
 	}
+	s.mu.Unlock()
 	if err := s.persistLocked(); err != nil {
 		return protocol.ManualAIEndpoint{}, err
 	}
@@ -1345,8 +1352,6 @@ func (s *FileStore) UpsertManualAIEndpoint(ep protocol.ManualAIEndpoint) (protoc
 // DeleteManualAIEndpoint removes a custom AI endpoint by ID and persists state.json atomically.
 func (s *FileStore) DeleteManualAIEndpoint(id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	idx := -1
 	for i := range s.state.ManualAIEndpoints {
 		if s.state.ManualAIEndpoints[i].ID == id {
@@ -1355,9 +1360,11 @@ func (s *FileStore) DeleteManualAIEndpoint(id string) error {
 		}
 	}
 	if idx < 0 {
+		s.mu.Unlock()
 		return fmt.Errorf("未找到指定的 AI 端点 (%s)", id)
 	}
 	s.state.ManualAIEndpoints = append(s.state.ManualAIEndpoints[:idx], s.state.ManualAIEndpoints[idx+1:]...)
+	s.mu.Unlock()
 	return s.persistLocked()
 }
 
