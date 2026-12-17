@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -98,12 +97,11 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		return
 	}
 
-	// 捕获已存在目标文件的权限/属主，rename 后沿用；新文件默认 0644。
+	// 捕获已存在目标文件的权限/属主，rename 后沿用；新文件默认 0644（CreateTemp 默认 0600，需显式 Chmod）。
 	mode := os.FileMode(0o644)
-	uid, gid := -1, -1
-	if info, sErr := os.Stat(rPath); sErr == nil {
-		mode = info.Mode().Perm()
-		uid, gid = int(info.Sys().(*syscall.Stat_t).Uid), int(info.Sys().(*syscall.Stat_t).Gid)
+	origInfo, sErr := os.Stat(rPath)
+	if sErr == nil {
+		mode = origInfo.Mode().Perm()
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(rPath), "."+filepath.Base(rPath)+"-*.tmp")
@@ -151,11 +149,9 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		return
 	}
 
-	if mode != 0o644 {
-		_ = tmp.Chmod(mode)
-	}
-	if uid >= 0 {
-		_ = syscall.Lchown(tmpPath, uid, gid)
+	_ = tmp.Chmod(mode)
+	if origInfo != nil {
+		preserveFileOwnership(origInfo, tmpPath)
 	}
 	if err := tmp.Close(); err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("落盘关闭文件失败: %v", err))
