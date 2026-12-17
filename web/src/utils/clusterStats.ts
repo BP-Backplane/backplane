@@ -19,7 +19,16 @@ export interface ClusterStats {
 }
 
 function isSampled(hb: HeartbeatPayload | undefined): hb is HeartbeatPayload {
-  return hb !== undefined && Number.isFinite(hb.mem_used_bytes) && hb.mem_used_bytes >= 0;
+  // Go 端 NodeRecord.LastHeartbeat 是值结构体，未采集节点序列化为
+  // { timestamp_unix: 0, mem_used_bytes: 0, ... }，不能当作真实 0% 采样；
+  // 真实心跳必有 timestamp_unix > 0（此时 mem_used_bytes: 0 才是真 0%）。
+  return (
+    hb !== undefined &&
+    typeof hb.timestamp_unix === "number" &&
+    hb.timestamp_unix > 0 &&
+    Number.isFinite(hb.mem_used_bytes) &&
+    hb.mem_used_bytes >= 0
+  );
 }
 
 export function computeClusterStats(nodes: NodeRecord[], summary?: Partial<ClusterSummary> | null): ClusterStats {

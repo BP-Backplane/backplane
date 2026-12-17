@@ -122,6 +122,42 @@ describe("computeClusterStats memory scope", () => {
     expect(stats.mem.pct).toBe(0);
   });
 
+  it("Go zero-value LastHeartbeat (timestamp_unix 0, mem_used_bytes 0) is uncollected: pct null", () => {
+    // Go 端 NodeRecord.LastHeartbeat 是值结构体，未采集节点整体序列化为此形态。
+    const stats = computeClusterStats([
+      node({
+        status: "online",
+        host: host({ mem_total_bytes: 8 * 1024 ** 3 }),
+        last_heartbeat: hb({ timestamp_unix: 0, mem_used_bytes: 0 }),
+      }),
+    ]);
+    expect(stats.onlineCount).toBe(1);
+    expect(stats.mem.sampledCount).toBe(0);
+    expect(stats.mem.usedBytes).toBe(0);
+    expect(stats.mem.totalBytes).toBe(0);
+    expect(stats.mem.pct).toBeNull();
+  });
+
+  it("Go zero-value LastHeartbeat mixed with real sample: only sample dilutes nothing, null vs 0", () => {
+    const stats = computeClusterStats([
+      node({
+        id: "zero-hb",
+        status: "online",
+        host: host({ mem_total_bytes: 8 * 1024 ** 3 }),
+        last_heartbeat: hb({ timestamp_unix: 0, mem_used_bytes: 0 }),
+      }),
+      node({
+        id: "real",
+        status: "online",
+        host: host({ mem_total_bytes: 8 * 1024 ** 3 }),
+        last_heartbeat: hb({ timestamp_unix: 1700000000, mem_used_bytes: 0 }),
+      }),
+    ]);
+    expect(stats.mem.sampledCount).toBe(1);
+    expect(stats.mem.totalBytes).toBe(8 * 1024 ** 3);
+    expect(stats.mem.pct).toBe(0);
+  });
+
   it("empty node list", () => {
     const stats = computeClusterStats([]);
     expect(stats.onlineCount).toBe(0);
