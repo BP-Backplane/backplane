@@ -97,15 +97,24 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		return
 	}
 
-	f, err := os.OpenFile(rPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// 捕获已存在目标文件的权限/属主，rename 后沿用；新文件默认 0644（CreateTemp 默认 0600，需显式 Chmod）。
+	mode := os.FileMode(0o644)
+	origInfo, sErr := os.Stat(rPath)
+	if sErr == nil {
+		mode = origInfo.Mode().Perm()
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(rPath), "."+filepath.Base(rPath)+"-*.tmp")
 	if err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("创建目标文件失败: %v", err))
 		return
 	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
 
 	readyFrame, _ := protocol.NewFrame(protocol.FrameAck, initial.Seq, nil)
 	if err := protocol.WriteFrame(stream, readyFrame); err != nil {
-		_ = f.Close()
+		_ = tmp.Close()
 		return
 	}
 
@@ -121,22 +130,35 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 			writeErr = rErr
 			break
 		}
-		n, err := f.Write(chunk)
+		n, wErr := tmp.Write(chunk)
 		written += int64(n)
-		if err != nil {
-			writeErr = err
+		if wErr != nil {
+			writeErr = wErr
 			break
 		}
 	}
 
 	if writeErr != nil {
-		_ = f.Close()
-		_ = os.Remove(rPath)
+		_ = tmp.Close()
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("写入上传流失败: %v", writeErr))
 		return
 	}
-	if err := f.Close(); err != nil {
+	if req.Size > 0 && written != req.Size {
+		_ = tmp.Close()
+		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("上传大小不匹配: 收到 %d 字节，期望 %d 字节", written, req.Size))
+		return
+	}
+
+	_ = tmp.Chmod(mode)
+	if origInfo != nil {
+		preserveFileOwnership(origInfo, tmpPath)
+	}
+	if err := tmp.Close(); err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("落盘关闭文件失败: %v", err))
+		return
+	}
+	if err := os.Rename(tmpPath, rPath); err != nil {
+		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("原子替换目标文件失败: %v", err))
 		return
 	}
 
