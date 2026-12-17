@@ -20,6 +20,18 @@ interface CallRec {
   body?: Record<string, unknown>;
 }
 
+/** 与后端 GET /api/v1/auth/tokens 条目一致。 */
+interface APIToken {
+  id: string;
+  name: string;
+  prefix: string;
+  role: string;
+  created_by: string;
+  created_at_unix: number;
+  expires_at_unix: number;
+  last_used_unix: number;
+}
+
 /** 含两名管理员，避免「最后一名管理员不可删除」干扰常规删除用例。 */
 const fixture: ConsoleUser[] = [
   { username: "root", role: "admin" },
@@ -30,6 +42,7 @@ const fixture: ConsoleUser[] = [
 
 let calls: CallRec[] = [];
 let currentUsers: ConsoleUser[] = fixture;
+let currentTokens: APIToken[] = [];
 let holdUsers = false;
 let heldResolves: Array<(r: FakeRes) => void> = [];
 
@@ -40,6 +53,7 @@ function resJson(obj: unknown, status = 200): FakeRes {
 beforeEach(() => {
   calls = [];
   currentUsers = fixture;
+  currentTokens = [];
   holdUsers = false;
   heldResolves = [];
   vi.stubGlobal(
@@ -59,6 +73,34 @@ beforeEach(() => {
           return Promise.resolve(resJson({ users: currentUsers }));
         }
         return Promise.resolve(resJson({ ok: true }));
+      }
+      if (url.startsWith("/api/v1/auth/tokens")) {
+        calls.push({
+          method,
+          url,
+          body: init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : undefined,
+        });
+        if (method === "GET") return Promise.resolve(resJson({ tokens: currentTokens }));
+        if (method === "POST") {
+          const body = (init?.body ? JSON.parse(init.body as string) : {}) as { name?: string; role?: string };
+          const token: APIToken = {
+            id: "tok-1",
+            name: body.name ?? "",
+            prefix: "bp_pat_tok1abc",
+            role: body.role ?? "viewer",
+            created_by: "root",
+            created_at_unix: 1733000000,
+            expires_at_unix: 0,
+            last_used_unix: 0,
+          };
+          currentTokens = [token];
+          return Promise.resolve(resJson({ token: token, secret: "bp_pat_secret1234567890abcdef" }));
+        }
+        if (method === "DELETE") {
+          const id = url.split("/").pop();
+          currentTokens = currentTokens.filter((t) => id !== t.id);
+          return Promise.resolve(resJson({}, 204));
+        }
       }
       return Promise.resolve(resJson({}));
     })
@@ -202,11 +244,11 @@ describe("UsersSection 角色概览与筛选", () => {
   it("刷新按钮重新拉取账号列表", async () => {
     const v = renderUsers();
     await flush();
-    expect(calls.filter((c) => c.method === "GET")).toHaveLength(1);
+    expect(calls.filter((c) => c.method === "GET" && c.url.includes("/auth/users"))).toHaveLength(1);
 
     clickButton(v.container, "刷新");
     await flush();
-    expect(calls.filter((c) => c.method === "GET")).toHaveLength(2);
+    expect(calls.filter((c) => c.method === "GET" && c.url.includes("/auth/users"))).toHaveLength(2);
     v.unmount();
   });
 
@@ -270,7 +312,7 @@ describe("UsersSection 账号增删改", () => {
     expect(create).toBeDefined();
     expect(create!.body).toMatchObject({ username: "carol", role: "operator" });
     // 创建成功后重新拉取列表
-    expect(calls.filter((c) => c.method === "GET")).toHaveLength(2);
+    expect(calls.filter((c) => c.method === "GET" && c.url.includes("/auth/users"))).toHaveLength(2);
     // 表单关闭
     expect(v.container.textContent).not.toContain("创建账号");
     v.unmount();
@@ -363,6 +405,65 @@ describe("UsersSection 账号增删改", () => {
     const row = v.container.querySelector("tbody tr");
     const delBtn = Array.from(row!.querySelectorAll("button")).find((b) => b.textContent?.trim() === "删除");
     expect(delBtn!.disabled).toBe(true);
+    v.unmount();
+  });
+});
+
+describe("UsersSection API 令牌", () => {
+  it("渲染令牌列表：名称、前缀、角色、创建人、过期时间", async () => {
+    currentTokens = [
+      { id: "tok-1", name: "bpctl", prefix: "bp_pat_bpctl123", role: "operator", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 0 },
+    ];
+    const v = renderUsers();
+    await flush();
+    const text = v.container.textContent ?? "";
+    expect(text).toContain("API 令牌");
+    expect(text).toContain("bpctl");
+    expect(text).toContain("bp_pat_bpctl123...");
+    expect(text).toContain("永久");
+    v.unmount();
+  });
+
+  it("创建令牌：POST /api/v1/auth/tokens 并显示一次性明文横幅", async () => {
+    const v = renderUsers();
+    await flush();
+
+    const nameInput = v.container.querySelector<HTMLInputElement>('input[name="name"]');
+    expect(nameInput).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(nameInput!, "claude-agent");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    submitForm(v.container);
+    await flush();
+
+    const create = calls.find((c) => c.method === "POST" && c.url.endsWith("/auth/tokens"));
+    expect(create).toBeDefined();
+    expect(create!.body).toMatchObject({ name: "claude-agent", role: "viewer", ttl_days: 0 });
+    // 横幅包含横幅文字和明文令牌，仅显示一次的提示
+    const text = v.container.textContent ?? "";
+    expect(text).toContain("bp_pat_secret1234567890abcdef");
+    expect(text).toContain("仅显示一次");
+    v.unmount();
+  });
+
+  it("撤销令牌：行内按钮触发 DELETE /api/v1/auth/tokens/{id}", async () => {
+    currentTokens = [
+      { id: "tok-9", name: "old-key", prefix: "bp_pat_oldkey123", role: "viewer", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 0 },
+    ];
+    const v = renderUsers();
+    await flush();
+
+    const delBtn = buttons(v.container).find((b) => b.textContent?.trim() === "撤销");
+    expect(delBtn).toBeDefined();
+    act(() => delBtn!.click());
+    await flush();
+
+    const del = calls.find((c) => c.method === "DELETE" && c.url.endsWith("/auth/tokens/tok-9"));
+    expect(del).toBeDefined();
+    expect(v.container.textContent).toContain("暂无 API 令牌");
     v.unmount();
   });
 });

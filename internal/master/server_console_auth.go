@@ -1,8 +1,10 @@
 package master
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +25,20 @@ func requestSessionToken(r *http.Request) string {
 		return cookie.Value
 	}
 	return ""
+}
+
+// requestBearerToken 提取 Authorization: Bearer <PAT> 中的个人访问令牌；
+// 仅当令牌带 bp_pat_ 前缀时视为有效候选，其他 Bearer 值不干扰浏览器 Cookie 会话。
+func requestBearerToken(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return ""
+	}
+	value := strings.TrimSpace(auth[len("Bearer "):])
+	if !strings.HasPrefix(value, apiTokenPrefix) {
+		return ""
+	}
+	return value
 }
 
 func secureConsoleRequest(r *http.Request) bool {
@@ -94,7 +110,10 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if (r.Method != http.MethodGet && r.Method != http.MethodHead || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) && !consoleOriginAllowed(r) {
+	// Bearer PAT 请求无浏览器 Cookie 自动携带，天然免疫 CSRF，跳过 Origin 校验；
+	// Cookie 会话请求仍严格校验来源。
+	bearer := s.cfg.ConsoleAuth.authenticateToken(requestBearerToken(r))
+	if bearer == nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) && !consoleOriginAllowed(r) {
 		writeJSONError(w, http.StatusForbidden, "请求来源与控制台地址不符")
 		return
 	}
@@ -102,19 +121,37 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
-	session := s.cfg.ConsoleAuth.session(requestSessionToken(r))
-	if session == nil {
-		writeJSONError(w, http.StatusUnauthorized, "请登录 Backplane 控制台")
-		return
+	user := bearer
+	var session *consoleSession
+	if user == nil {
+		session = s.cfg.ConsoleAuth.session(requestSessionToken(r))
+		if session == nil {
+			writeJSONError(w, http.StatusUnauthorized, "请登录 Backplane 控制台")
+			return
+		}
+		user = &session.consoleUser
 	}
-	if !roleAllows(session.Role, consoleRequiredRole(pattern)) {
+	if !roleAllows(user.Role, consoleRequiredRole(pattern)) {
 		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此操作")
 		return
 	}
-	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), consoleUserKey{}, session.consoleUser))
+	if pattern == "POST /api/v1/nodes/{id}/command" {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+		if err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var cmd protocol.CommandRequest
+			if json.Unmarshal(body, &cmd) == nil && !roleAllows(user.Role, consoleCommandRole(cmd)) {
+				writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
+				return
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), consoleUserKey{}, *user))
 	defer cancel()
-	stop := context.AfterFunc(session.ctx, cancel)
-	defer stop()
+	if session != nil {
+		stop := context.AfterFunc(session.ctx, cancel)
+		defer stop()
+	}
 	s.mux.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -135,6 +172,11 @@ func (s *Server) registerConsoleAuthRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/users", s.handleConsoleUserSave)
 	s.mux.HandleFunc("PUT /api/v1/auth/users/{username}", s.handleConsoleUserSave)
 	s.mux.HandleFunc("DELETE /api/v1/auth/users/{username}", s.handleConsoleUserDelete)
+	s.mux.HandleFunc("GET /api/v1/auth/tokens", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"tokens": s.cfg.ConsoleAuth.listAPITokens()})
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.handleAPITokenCreate)
+	s.mux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.handleAPITokenRevoke)
 }
 
 func setConsoleCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
@@ -228,5 +270,34 @@ func (s *Server) handleConsoleUserDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.auditRecord(r, AuditCategoryOperations, "console_user_delete", "", username, AuditStatusSuccess, "删除控制台账号", nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAPITokenCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string      `json:"name"`
+		Role    consoleRole `json:"role"`
+		TTLDays int         `json:"ttl_days"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "令牌请求格式无效")
+		return
+	}
+	token, secret, err := s.cfg.ConsoleAuth.createAPIToken(requestConsoleUser(r).Username, strings.TrimSpace(req.Name), req.Role, req.TTLDays)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditRecord(r, AuditCategoryOperations, "api_token_create", "", token.ID, AuditStatusSuccess, "创建 API 令牌", map[string]string{"name": token.Name, "role": string(token.Role)})
+	writeJSON(w, http.StatusOK, map[string]any{"token": token.view(), "secret": secret})
+}
+
+func (s *Server) handleAPITokenRevoke(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.cfg.ConsoleAuth.revokeAPIToken(id); err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	s.auditRecord(r, AuditCategoryOperations, "api_token_revoke", "", id, AuditStatusSuccess, "撤销 API 令牌", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
