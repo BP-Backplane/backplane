@@ -110,6 +110,62 @@ func TestApplyMasterUpdateChecksumSuccess(t *testing.T) {
 	}
 }
 
+func TestApplyMasterUpdateCleansTempOnChecksumFailure(t *testing.T) {
+	dir := t.TempDir()
+	agentDir := filepath.Join(dir, "agents")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agent1 := []byte("agent-one-payload")
+	agent2 := []byte("agent-two-payload")
+	masterBytes := []byte("master-payload")
+	// bp-agent-linux-amd64 downloads cleanly; bp-agent-linux-arm64's manifest entry
+	// hashes agent1 so its SHA-256 check fails during the download phase.
+	sums := fmt.Sprintf("%s  bp-agent-linux-amd64\n%s  bp-agent-linux-arm64\n%s  %s\n",
+		hexSHA(agent1), hexSHA(agent1), hexSHA(masterBytes), masterAssetName())
+
+	fake := newFakeGiteaSrv(t, sums, agent1, masterBytes)
+	fake.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/tags/latest"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(giteaRelease{TagName: "v9.9.9", Assets: []giteaReleaseAsset{
+				{Name: "SHA256SUMS.txt", Size: 64, BrowserDownloadURL: fake.URL + "/sums"},
+				{Name: "bp-agent-linux-amd64", Size: int64(len(agent1)), BrowserDownloadURL: fake.URL + "/agent"},
+				{Name: "bp-agent-linux-arm64", Size: int64(len(agent2)), BrowserDownloadURL: fake.URL + "/agent2"},
+				{Name: masterAssetName(), Size: int64(len(masterBytes)), BrowserDownloadURL: fake.URL + "/master"},
+			}})
+		case strings.HasSuffix(r.URL.Path, "/sums"):
+			_, _ = io.WriteString(w, sums)
+		case strings.HasSuffix(r.URL.Path, "/agent"):
+			_, _ = w.Write(agent1)
+		case strings.HasSuffix(r.URL.Path, "/agent2"):
+			_, _ = w.Write(agent2)
+		case strings.HasSuffix(r.URL.Path, "/master"):
+			_, _ = w.Write(masterBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	srv := newUpdateSvr(t, dir)
+	setFakeUpdates(t, srv, fake)
+
+	_, err := srv.ApplyMasterUpdate(context.Background(), "latest")
+	if err == nil {
+		t.Fatal("expected checksum mismatch error")
+	}
+	if !strings.Contains(err.Error(), "SHA-256 校验失败") {
+		t.Fatalf("err = %v", err)
+	}
+	ents, err := os.ReadDir(agentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("agent dir not empty: %+v", ents)
+	}
+}
+
 func TestApplyMasterUpdateMissingManifest(t *testing.T) {
 	dir := t.TempDir()
 	agentDir := filepath.Join(dir, "agents")
