@@ -42,6 +42,8 @@ interface UnitFileData {
 interface SystemdUnitEditorModalProps {
   node: NodeRecord;
   unit: string;
+  /** 节点当前连通状态：离线时禁用远程保存/重启/实机校验并给出提示 */
+  isOnline: boolean;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -84,6 +86,7 @@ function renderValueTone(val: string, kind?: string): string {
 export function SystemdUnitEditorModal({
   node,
   unit,
+  isOnline,
   onClose,
   onSaved,
 }: SystemdUnitEditorModalProps) {
@@ -101,6 +104,9 @@ export function SystemdUnitEditorModal({
   const [verifying, setVerifying] = useState(false);
   const [saving, setSaving] = useState(false);
   const [serverDiags, setServerDiags] = useState<UnitDiagnostic[] | null>(null);
+  // 保存冲突确认：远端内容被外部修改时提示并要求确认，避免静默覆盖
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [pendingSave, setPendingSave] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
@@ -233,7 +239,20 @@ export function SystemdUnitEditorModal({
     }
   };
 
-  const handleSave = async (restart: boolean) => {
+  const fetchRemoteContent = async (): Promise<string> => {
+    const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "service_unit_read", params: { unit } }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `读取远端单元文件失败 (HTTP ${resp.status})`);
+    }
+    return data.data?.unit_file?.content ?? "";
+  };
+
+  const doSave = async (restart: boolean) => {
     const isCore = unit === "bp-agent.service" || unit === "backplaned.service";
     if (restart && isCore) {
       toast.info(`已保存后将触发 ${unit} 重启，节点连接将短暂恢复`);
@@ -265,6 +284,28 @@ export function SystemdUnitEditorModal({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async (restart: boolean) => {
+    if (!isOnline) {
+      toast.error("主机当前离线，保存配置不可用");
+      return;
+    }
+    // 冲突检测：拉取远端当前生效内容与打开编辑器时加载的基线比对；
+    // 外部修改过则提示并要求确认，不静默覆盖。
+    let remoteContent: string;
+    try {
+      remoteContent = await fetchRemoteContent();
+    } catch (err) {
+      toast.error(`保存前读取远端配置失败: ${String(err)}`);
+      return;
+    }
+    if (unitInfo && remoteContent !== unitInfo.content) {
+      setPendingSave(restart);
+      setConflictOpen(true);
+      return;
+    }
+    await doSave(restart);
   };
 
   const filteredTags = useMemo(() => {
@@ -677,7 +718,7 @@ export function SystemdUnitEditorModal({
                   </span>
                   <button
                     type="button"
-                    disabled={verifying}
+                    disabled={verifying || !isOnline}
                     onClick={() => void runServerVerify()}
                     className="bp-btn inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[13px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-40"
                   >
@@ -723,9 +764,38 @@ export function SystemdUnitEditorModal({
         )}
 
         {/* Footer */}
+        {conflictOpen && (
+          <div className="border-t border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs">
+            <div className="flex items-center gap-1.5 font-medium text-amber-300">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              远端单元文件已被外部修改，与打开编辑器时加载的内容不一致；继续保存将用当前草稿覆盖远端内容。
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setConflictOpen(false);
+                  void doSave(pendingSave);
+                }}
+                className="bp-btn rounded-lg border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 font-medium text-amber-200 hover:bg-amber-500/30"
+              >
+                仍要覆盖
+              </button>
+              <button
+                type="button"
+                onClick={() => setConflictOpen(false)}
+                className="bp-btn rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-zinc-300 hover:border-zinc-600"
+              >
+                取消保存
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-900/95 px-4 py-2.5 text-xs">
           <div className="text-[13px] text-zinc-500">
-            保存时自动备份 `.bak`，执行远程 `systemd-analyze verify` 与 `systemctl daemon-reload`
+            {isOnline
+              ? "保存时自动备份 `.bak`，执行远程 `systemd-analyze verify` 与 `systemctl daemon-reload`"
+              : "主机当前离线，远程保存 / 保存并重启 / 实机校验均不可用"}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -751,7 +821,7 @@ export function SystemdUnitEditorModal({
             </button>
             <button
               type="button"
-              disabled={loading || Boolean(loadError) || saving || errorCount > 0}
+              disabled={loading || Boolean(loadError) || saving || errorCount > 0 || !isOnline}
               onClick={() => void handleSave(false)}
               className="bp-btn inline-flex items-center gap-1 rounded-lg border border-blue-500/50 bg-blue-500/20 px-3 py-1.5 font-medium text-blue-200 hover:bg-blue-500/30 disabled:opacity-40"
             >
@@ -760,7 +830,7 @@ export function SystemdUnitEditorModal({
             </button>
             <button
               type="button"
-              disabled={loading || Boolean(loadError) || saving || errorCount > 0}
+              disabled={loading || Boolean(loadError) || saving || errorCount > 0 || !isOnline}
               onClick={() => void handleSave(true)}
               className="bp-btn inline-flex items-center gap-1 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-3 py-1.5 font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
             >
