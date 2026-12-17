@@ -1711,6 +1711,10 @@ func rollbackFileBackups(backups []*fileBackup) error {
 
 // SaveAptSourceFile validates and atomically writes an APT source file, optionally running apt-get update.
 func SaveAptSourceFile(ctx context.Context, env aptEnv, rawPath, content string, runUpdate, rollbackOnError bool) (map[string]any, error) {
+	// Serialize the entire backup -> write -> update -> rollback transaction.
+	beginConfigTxn()
+	defer configTxnMu.Unlock()
+
 	cleanPath, format, err := ValidateAptSourcePath(env.aptDir, rawPath, true)
 	if err != nil {
 		return nil, err
@@ -1796,6 +1800,10 @@ func DeleteAptSourceFile(ctx context.Context, env aptEnv, rawPath string) (map[s
 
 // ApplyMirrorPlan applies a mirror preset or custom mirror across APT source files with optional apt-get update and rollback.
 func ApplyMirrorPlan(ctx context.Context, env aptEnv, req AptMirrorRequest) (map[string]any, error) {
+	// Serialize the entire backup -> write -> update -> rollback transaction.
+	beginConfigTxn()
+	defer configTxnMu.Unlock()
+
 	snap := collectAptSourcesSnapshotWithEnv(ctx, env)
 	plan, err := BuildMirrorPlan(snap, req, env.aptDir)
 	if err != nil {
