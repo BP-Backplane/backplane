@@ -199,6 +199,8 @@ type WebhookDispatcher struct {
 	nowFn func() time.Time
 	// lookupFn DNS 解析注入点（单测 mock DNS 用）；默认 net.Resolver.LookupIPAddr（ctx 感知）。
 	lookupFn func(ctx context.Context, host string) ([]net.IP, error)
+	// dialFn TCP 拨号注入点（单测断言实际拨号 IP 用）；默认 net.Dialer.DialContext。
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	// queue 本投递器独占的有界投递队列（构造时启动 worker，Server.Close 关闭）。
 	queue *alertWebhookQueue
 }
@@ -471,9 +473,10 @@ func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarg
 	return d.doRequest(ctx, req, verifiedIPs, target.Kind == WebhookKindWeCom)
 }
 
-// alertDialFn TCP 拨号函数注入点（单测断言实际拨号 IP 用）；默认 net.Dialer.DialContext。
-// 注：仅供测试替换，生产恒为系统 dialer。
-var alertDialFn func(ctx context.Context, network, addr string) (net.Conn, error) = func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (d *WebhookDispatcher) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.dialFn != nil {
+		return d.dialFn(ctx, network, addr)
+	}
 	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
 }
 
@@ -495,7 +498,7 @@ func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, ve
 			// addr 为 host:port；把 host 替换为首个已校验 IP，端口保持不变。
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
-				return alertDialFn(ctx2, "tcp", addr)
+				return d.dialContext(ctx2, "tcp", addr)
 			}
 			dialIP := net.ParseIP(host)
 			if dialIP == nil {
@@ -507,7 +510,7 @@ func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, ve
 			if v4 := dialIP.To4(); v4 != nil {
 				dialIP = v4
 			}
-			return alertDialFn(ctx2, "tcp", net.JoinHostPort(dialIP.String(), port))
+			return d.dialContext(ctx2, "tcp", net.JoinHostPort(dialIP.String(), port))
 		},
 	}
 	defer client.CloseIdleConnections() // 一次性 Transport，用完释放连接池
