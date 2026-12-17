@@ -710,12 +710,6 @@ func buildZypperMirrorPlan(snap PkgSourcesSnapshot, req PkgMirrorRequest) (*PkgM
 }
 
 func applyZypperMirrorPlan(ctx context.Context, env zypperEnv, req PkgMirrorRequest) (map[string]any, error) {
-	snap := collectZypperSnapshotWithEnv(ctx, env)
-	plan, err := buildZypperMirrorPlan(snap, req)
-	if err != nil {
-		return nil, err
-	}
-
 	updateFn := env.runUpdateFn
 	if updateFn == nil {
 		updateFn = func(c context.Context) (string, int64, error) {
@@ -725,7 +719,10 @@ func applyZypperMirrorPlan(ctx context.Context, env zypperEnv, req PkgMirrorRequ
 
 	return ApplyPkgPlanWithRollback(
 		ctx,
-		plan,
+		func(c context.Context) (*PkgMirrorPlan, error) {
+			snap := collectZypperSnapshotWithEnv(c, env)
+			return buildZypperMirrorPlan(snap, req)
+		},
 		func(path, content string) ([]PkgDiagnostic, error) {
 			if _, pErr := ValidateZypperRepoPath(env.reposDir, path); pErr != nil {
 				return nil, pErr
