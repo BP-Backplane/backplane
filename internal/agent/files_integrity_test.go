@@ -361,36 +361,37 @@ func TestFSDeleteRejectsFilesystemRoots(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 
-	rootResp := handleFSDelete(ctx, protocol.CommandRequest{
-		Action: "fs_delete",
-		Params: map[string]any{"path": "/"},
-	}, nil)
-	if rootResp.OK {
-		t.Fatal("expected rejection for / root delete")
+	// 根拒绝用纯路径校验（isFilesystemRoot），不触碰真实根路径。
+	if !isFilesystemRoot(protocol.TargetHost, "/", "/") {
+		t.Fatal("expected / root to be a filesystem root")
 	}
-	// 普通路径不受影响。
 	sub := filepath.Join(dir, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
+	if isFilesystemRoot(protocol.TargetHost, sub, sub) {
+		t.Fatalf("expected %s not to be a filesystem root", sub)
+	}
+	// 容器 rootfs 根同样是文件系统根。
+	if !isFilesystemRoot(protocol.TargetDocker, "/", "/") {
+		t.Fatal("expected container / root to be a filesystem root")
+	}
+
+	if runtime.GOOS == "windows" {
+		for _, p := range []string{`C:\`, `D:\`, `\`, `C:`, `\\server\share`} {
+			if !isFilesystemRoot(protocol.TargetHost, p, p) {
+				t.Fatalf("expected volume root %s to be rejected", p)
+			}
+		}
+	}
+
+	// 普通路径不受影响，执行真实删除。
 	okResp := handleFSDelete(ctx, protocol.CommandRequest{
 		Action: "fs_delete",
 		Params: map[string]any{"path": sub},
 	}, nil)
 	if !okResp.OK {
 		t.Fatalf("normal delete failed: %s", okResp.Error)
-	}
-
-	if runtime.GOOS == "windows" {
-		for _, p := range []string{`C:\`, `D:\`} {
-			r := handleFSDelete(ctx, protocol.CommandRequest{
-				Action: "fs_delete",
-				Params: map[string]any{"path": p},
-			}, nil)
-			if r.OK {
-				t.Fatalf("expected rejection for volume root %s", p)
-			}
-		}
 	}
 }
 
@@ -544,4 +545,130 @@ func TestFSRootContainerRenameRemoveAll(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, "dst")); !os.IsNotExist(err) {
 		t.Fatalf("dst still exists: %v", err)
 	}
+}
+
+// TestFSContainerRootWriteContainer 验证容器式 os.Root 受限根内的普通写入与覆盖：
+// 写入随机文件、覆盖、再覆盖，内容精确，无临时文件残留。
+func TestFSContainerRootWriteContainer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("os.Root container test")
+	}
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+	fr := &fsRoot{root: root, base: dir}
+
+	// 普通写入。
+	if err := replaceFileAtomic(fr, "data/a.txt", []byte("FIRST")); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "data", "a.txt"))
+	if err != nil || string(got) != "FIRST" {
+		t.Fatalf("a.txt content mismatch: %q err=%v", got, err)
+	}
+
+	// 覆盖。
+	if err := replaceFileAtomic(fr, "data/a.txt", []byte("SECOND")); err != nil {
+		t.Fatalf("overwrite a.txt: %v", err)
+	}
+	got, _ = os.ReadFile(filepath.Join(dir, "data", "a.txt"))
+	if string(got) != "SECOND" {
+		t.Fatalf("overwrite mismatch: %q", got)
+	}
+
+	// 新建子目录文件。
+	if err := replaceFileAtomic(fr, "data/sub/b.txt", []byte("NESTED")); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+	got, _ = os.ReadFile(filepath.Join(dir, "data", "sub", "b.txt"))
+	if string(got) != "NESTED" {
+		t.Fatalf("b.txt mismatch: %q", got)
+	}
+	assertNoTmpFiles(t, dir)
+}
+
+// TestFSContainerRootUploadStreamContainer 验证容器式受限根内的流式上传（新建 + 覆盖）。
+func TestFSContainerRootUploadStreamContainer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("os.Root container stream test")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "up.bin")
+
+	payload := bytes.Repeat([]byte("C"), protocol.StreamChunkSize+321)
+	frame := uploadChunkedTo(t, dir, "up.bin", payload, int64(len(payload)))
+	if frame.Type != protocol.FrameAck {
+		t.Fatalf("expected ack for new upload, got %+v", frame)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("upload content mismatch: got %d want %d err=%v", len(got), len(payload), err)
+	}
+
+	over := []byte("OVERWRITE")
+	frame = uploadChunkedTo(t, dir, "up.bin", over, int64(len(over)))
+	if frame.Type != protocol.FrameAck {
+		t.Fatalf("expected ack for overwrite upload, got %+v", frame)
+	}
+	got, _ = os.ReadFile(target)
+	if !bytes.Equal(got, over) {
+		t.Fatalf("overwrite mismatch: %q", got)
+	}
+	assertNoTmpFiles(t, dir)
+}
+
+// uploadChunkedTo 在 dir 上打开受限根并驱动一次流式上传，写入 payload 后发送哨兵。
+func uploadChunkedTo(t *testing.T, dir, rel string, payload []byte, size int64) *protocol.Frame {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	fr := &fsRoot{root: root, base: dir}
+	c := &Client{}
+	agentConn, clientConn := net.Pipe()
+	reqFrame, err := protocol.NewFrame(protocol.FrameFileUpload, 1, protocol.FileStreamRequest{
+		TargetType: protocol.TargetDocker,
+		TargetID:   "c1",
+		Path:       rel,
+		Size:       size,
+	})
+	if err != nil {
+		t.Fatalf("NewFrame: %v", err)
+	}
+	agentDone := make(chan struct{})
+	go func() {
+		defer close(agentDone)
+		defer func() { _ = agentConn.Close() }()
+		c.handleFileUploadStreamWithRoot(context.Background(), agentConn, reqFrame, fr)
+	}()
+
+	readyFrame, rErr := protocol.ReadFrame(clientConn)
+	if rErr != nil || readyFrame.Type != protocol.FrameAck {
+		_ = clientConn.Close()
+		<-agentDone
+		if rErr != nil {
+			t.Fatalf("read ready frame: %v", rErr)
+		}
+		return readyFrame
+	}
+	for off := 0; off < len(payload); off += protocol.StreamChunkSize {
+		end := min(off+protocol.StreamChunkSize, len(payload))
+		if err := protocol.WriteStreamChunk(clientConn, payload[off:end]); err != nil {
+			t.Fatalf("WriteStreamChunk: %v", err)
+		}
+	}
+	if err := protocol.WriteStreamChunk(clientConn, nil); err != nil {
+		t.Fatalf("sentinel: %v", err)
+	}
+	frame, fErr := protocol.ReadFrame(clientConn)
+	if fErr != nil {
+		t.Fatalf("read final frame: %v", fErr)
+	}
+	_ = clientConn.Close()
+	<-agentDone
+	return frame
 }

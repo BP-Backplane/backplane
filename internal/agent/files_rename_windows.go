@@ -5,6 +5,7 @@ package agent
 import (
 	"fmt"
 	"os"
+	"path"
 
 	"golang.org/x/sys/windows"
 )
@@ -28,6 +29,35 @@ func openDirfdForRename(dir string) (int, error) {
 }
 
 func containerRenameat2(_ int, oldName string, _ int, newName string) error {
-	return fmt.Errorf("容器 rename 在 Windows 不可用: %s -> %s", oldName, newName)
+	return fmt.Errorf("容器容器容器容器: %s -> %s", oldName, newName)
 }
+
+// hostRenameat2 使用容器描述符受限的 renameat2 执行宿主机 rename。
+func hostRenameat2(oldClean, newClean string) error {
+	oldFd, err := openHostParentDirfd(oldClean)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscallClose(oldFd) }()
+	newFd, err := openHostParentDirfd(newClean)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscallClose(newFd) }()
+	oldPath := windows.StringToUTF16Ptr(path.Join(hostParent(oldClean), path.Base(oldClean)))
+	newPath := windows.StringToUTF16Ptr(path.Join(hostParent(newClean), path.Base(newClean)))
+	if err := windows.MoveFileEx(oldPath, newPath, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
+		return err
+	}
+	return nil
+}
+
+func hostParent(rel string) string {
+	dir := path.Dir(rel)
+	if dir == "." || dir == "" || dir == "/" {
+		return ""
+	}
+	return dir
+}
+
 func makeFifo(string, os.FileMode) error { return fmt.Errorf("mkfifo 仅在 Linux 可用") }

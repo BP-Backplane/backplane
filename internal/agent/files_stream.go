@@ -23,17 +23,17 @@ func (c *Client) handleFileDownloadStream(ctx context.Context, stream io.ReadWri
 	if req.TargetType == "" {
 		req.TargetType = protocol.TargetHost
 	}
-	vPath, rPath, err := resolveFSPath(ctx, req.TargetType, req.TargetID, req.Path)
+	// 下载统一走受限根：容器目标在容器 rootfs 描述符内打开，宿主机在绝对路径打开。
+	root, vPath, rel, err := resolveFSRoot(ctx, req.TargetType, req.TargetID, req.Path)
 	if err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, err.Error())
 		return
 	}
-	if rPath == "" {
-		sendStreamErrorFrame(stream, initial.Seq, "无法下载虚拟根目录")
-		return
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
 
-	f, err := os.Open(rPath)
+	f, err := root.OpenFile(rel, os.O_RDONLY, 0)
 	if err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("打开文件失败: %v", err))
 		return
@@ -85,6 +85,26 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		sendStreamErrorFrame(stream, initial.Seq, err.Error())
 		return
 	}
+	c.uploadStream(ctx, stream, initial, root, vPath, rel, req.Size)
+}
+
+// handleFileUploadStreamWithRoot 使用调用方给定的受限根驱动上传，供测试直接注入 os.Root。
+func (c *Client) handleFileUploadStreamWithRoot(ctx context.Context, stream io.ReadWriteCloser, initial *protocol.Frame, root *fsRoot) {
+	var req protocol.FileStreamRequest
+	if err := json.Unmarshal(initial.Payload, &req); err != nil {
+		sendStreamErrorFrame(stream, initial.Seq, "无效的上传请求: "+err.Error())
+		return
+	}
+	p := strings.TrimSpace(req.Path)
+	if p == "" {
+		sendStreamErrorFrame(stream, initial.Seq, "缺少上传目标路径")
+		return
+	}
+	vPath := path.Clean("/" + strings.ReplaceAll(p, "\\", "/"))
+	c.uploadStream(ctx, stream, initial, root, vPath, vPath, req.Size)
+}
+
+func (c *Client) uploadStream(ctx context.Context, stream io.ReadWriteCloser, initial *protocol.Frame, root *fsRoot, vPath, rel string, size int64) {
 	if root.root != nil {
 		defer func() { _ = root.root.Close() }()
 	}
@@ -110,7 +130,7 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		sendStreamErrorFrame(stream, initial.Seq, err.Error())
 		return
 	}
-	tmp, _, tmpReal, err := createTempReplacement(root, rel)
+	tmp, tmpRel, tmpReal, err := createTempReplacement(root, rel)
 	if err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("创建目标文件失败: %v", err))
 		return
@@ -155,9 +175,9 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("写入上传流失败: %v", writeErr))
 		return
 	}
-	if req.Size > 0 && written != req.Size {
+	if size > 0 && written != size {
 		_ = tmp.Close()
-		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("上传大小不匹配: 收到 %d 字节，期望 %d 字节", written, req.Size))
+		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("上传大小不匹配: 收到 %d 字节，期望 %d 字节", written, size))
 		return
 	}
 	// 提交前检查取消状态：已取消的上传不得落盘替换。
@@ -183,8 +203,8 @@ func (c *Client) handleFileUploadStream(ctx context.Context, stream io.ReadWrite
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("落盘关闭文件失败: %v", err))
 		return
 	}
-	relTmp := path.Join(path.Dir(rel), path.Base(tmpPath))
-	if err := root.Rename(relTmp, rel); err != nil {
+	// 用受限根内的相对临时路径 rename，保证容器与宿主机都落在同一根内。
+	if err := root.Rename(tmpRel, rel); err != nil {
 		sendStreamErrorFrame(stream, initial.Seq, fmt.Sprintf("原子替换目标文件失败: %v", err))
 		return
 	}

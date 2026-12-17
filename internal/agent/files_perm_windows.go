@@ -298,7 +298,8 @@ func readWindowsSecurity(vPath, rPath string) (*protocol.WindowsFileSecurity, er
 	}, nil
 }
 
-func inspectTargetPerms(_ context.Context, _ protocol.ExecTargetType, _, vPath, rPath string) (map[string]any, error) {
+func inspectTargetPerms(_ context.Context, _ protocol.ExecTargetType, _ string, root *fsRoot, rel, vPath string) (map[string]any, error) {
+	rPath := root.abs(rel)
 	sec, err := readWindowsSecurity(vPath, rPath)
 	if err != nil {
 		return nil, err
@@ -421,7 +422,7 @@ type winSetPermsPayload struct {
 	Recursive  bool                            `json:"recursive"`
 }
 
-func applyTargetPermsAndOwner(ctx context.Context, _ protocol.ExecTargetType, _, vPath, rPath string, params map[string]any) (int, error) {
+func applyTargetPermsAndOwner(ctx context.Context, _ protocol.ExecTargetType, _ string, root *fsRoot, rel, vPath string, params map[string]any) (int, error) {
 	rawJSON, err := json.Marshal(params)
 	if err != nil {
 		return 0, err
@@ -432,6 +433,7 @@ func applyTargetPermsAndOwner(ctx context.Context, _ protocol.ExecTargetType, _,
 	}
 	_, hasEntries := params["entries"]
 
+	rPath := root.abs(rel)
 	linfo, err := os.Lstat(rPath)
 	if err != nil {
 		return 0, fmt.Errorf("读取目标属性失败: %v", err)
