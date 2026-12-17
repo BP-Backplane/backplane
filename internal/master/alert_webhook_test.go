@@ -343,6 +343,167 @@ func TestDispatchAlertFiltering(t *testing.T) {
 }
 
 // TestTestWebhookStatusCode 同步探测：2xx 成功、5xx 返回真实状态码与错误、耗时非负、ctx 超时透传。
+func TestWebhookBoundedQueueWorkers(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	inflight, maxInflight := 0, 0
+	done := make(chan struct{}, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inflight++
+		if inflight > maxInflight {
+			maxInflight = inflight
+		}
+		mu.Unlock()
+		<-release
+		mu.Lock()
+		inflight--
+		mu.Unlock()
+		done <- struct{}{}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	const targets = 40
+	for i := 0; i < targets; i++ {
+		if _, err := st.UpsertWebhook(WebhookTarget{
+			ID: fmt.Sprintf("wh_b%d", i), Name: fmt.Sprintf("b%d", i),
+			Kind: WebhookKindSlack, URL: fmt.Sprintf("%s/t%d", srv.URL, i), Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 一次性投递 40 个目标：调用方立即返回，8 个 worker 占满，其余排队。
+	start := time.Now()
+	d.DispatchAlert(sampleEvent())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("DispatchAlert 阻塞调用方: %v", elapsed)
+	}
+
+	// 等待 worker 池填满（inflight == worker 数）。
+	deadline := time.After(3 * time.Second)
+	for {
+		mu.Lock()
+		n := inflight
+		mu.Unlock()
+		if n == WebhookDispatchMaxConcurrent {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("worker 未填满：inflight=%d", n)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	mu.Lock()
+	mx := maxInflight
+	mu.Unlock()
+	if mx > WebhookDispatchMaxConcurrent {
+		t.Fatalf("并发投递数超出 worker 池上限: %d > %d", mx, WebhookDispatchMaxConcurrent)
+	}
+
+	// 放行全部，收齐 40 个完成信号。
+	close(release)
+	for i := 0; i < targets; i++ {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("投递未完成：%d/%d", i, targets)
+		}
+	}
+}
+
+// TestWebhookQueueFullNonBlockingDrop 队列满时非阻塞丢弃：超量投递立即返回、
+// 丢弃计数可观测。
+func TestWebhookQueueFullNonBlockingDrop(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_full", Name: "full", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	before := alertWebhookDropped.Load()
+	// 队列容量 + worker 数 + 余量：必然撑满队列触发丢弃。
+	total := webhookQueueCap + WebhookDispatchMaxConcurrent + 50
+	start := time.Now()
+	for i := 0; i < total; i++ {
+		d.DispatchAlert(sampleEvent())
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("队列满时 DispatchAlert 阻塞调用方: %v", elapsed)
+	}
+	if got := alertWebhookDropped.Load(); got <= before {
+		t.Fatalf("未观测到丢弃计数: before=%d after=%d", before, got)
+	}
+	close(release)
+}
+
+// TestWebhookCloseStopsDelivery 关闭生命周期：Close 取消在途投递、worker 退出、
+// 之后新投递不再送达；重新打开后恢复投递。
+func TestWebhookCloseStopsDelivery(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.WriteHeader(200)
+	}))
+	// 清理顺序（LIFO）：先 close(release) 放行阻塞的 handler，再 srv.Close 等待连接排空。
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_c", Name: "c", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	d.DispatchAlert(sampleEvent())
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("投递未进入目标 handler")
+	}
+
+	// Close：取消在途投递（ctx cancel）、排空退出 worker、置空单例。
+	closeAlertWebhookQueue()
+	if webhookQueueInst != nil {
+		t.Fatal("Close 后队列单例未置空")
+	}
+
+	// Close 后新投递不再送达（队列已关闭，直接丢弃）。
+	d.DispatchAlert(sampleEvent())
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-entered:
+		t.Fatal("Close 后仍有新投递")
+	default:
+	}
+
+	// 重新打开：恢复投递能力。
+	reopenAlertWebhookQueueForTest()
+	t.Cleanup(reopenAlertWebhookQueueForTest) // 确保后续测试不受本测试关闭状态影响
+	d.DispatchAlert(sampleEvent())
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reopen 后投递未恢复")
+	}
+}
+
 func TestTestWebhookStatusCode(t *testing.T) {
 	okSrv := newCaptureServer(t, 200)
 	errSrv := newCaptureServer(t, 503)

@@ -334,6 +334,9 @@ func (s *Server) Close() error {
 	s.auditStore = nil
 	s.alertCloseMu.Unlock()
 	var firstErr error
+	// 先停 webhook 投递队列：取消在途 HTTP 投递并排空退出 worker，
+	// 避免 Close 返回后仍有后台 goroutine 访问已置 nil 的 store。
+	closeAlertWebhookQueue()
 	if ev != nil {
 		// ev.Close 内部会执行 alerts.Close()（Stop 之后）。
 		if err := ev.Close(); err != nil {
