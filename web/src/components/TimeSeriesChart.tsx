@@ -589,7 +589,12 @@ function TimeSeriesChartBase({
         return { idx, x: xOfTS(snap.ts), y: valid ? yOf(val as number) : 0, valid };
       });
       const segs = splitSegmentsAtGaps(
-        renderPoints.map((snap, idx) => ({ ts: snap.ts, value: snap.values[s.key], idx }))
+        renderPoints.map((snap, idx) => ({
+          ts: snap.ts,
+          value: snap.values[s.key],
+          idx,
+          gapBefore: snap.gapBefore || Boolean(snap.gapBeforeKeys?.[s.key]),
+        }))
       );
       const d = segs
         .map((seg) =>
@@ -605,7 +610,12 @@ function TimeSeriesChartBase({
       let maxD: string | undefined;
       if (aggMode === "both" && bucketSec > 0) {
         const maxSegs = splitSegmentsAtGaps(
-          renderPoints.map((snap, idx) => ({ ts: snap.ts, value: snap.maxValues?.[s.key], idx }))
+          renderPoints.map((snap, idx) => ({
+            ts: snap.ts,
+            value: snap.maxValues?.[s.key],
+            idx,
+            gapBefore: snap.gapBefore || Boolean(snap.gapBeforeKeys?.[s.key]),
+          }))
         );
         const rawMaxD = maxSegs
           .map((seg) =>

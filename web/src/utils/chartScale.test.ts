@@ -145,6 +145,25 @@ describe("chartScale", () => {
       // 中位 5s，factor 1.2 → 阈值 6s：5→10 正常，10→18 断开，18→23 正常
       expect(splitSegmentsAtGaps(pts, 1.2)).toHaveLength(2);
     });
+
+    it("honors gapBefore as a forced break within the time threshold", () => {
+      // 中位 60s、阈值 180s：无标记时不断线；gapBefore 强制断开
+      const withFlag = [{ ts: 0, value: 1 }, { ts: 60, value: 2, gapBefore: true }];
+      expect(splitSegmentsAtGaps(withFlag).map((s) => s.map((p) => p.ts))).toEqual([[0], [60]]);
+      const withoutFlag = [{ ts: 0, value: 1 }, { ts: 60, value: 2 }];
+      expect(splitSegmentsAtGaps(withoutFlag).map((s) => s.map((p) => p.ts))).toEqual([[0, 60]]);
+    });
+
+    it("gapBefore on an invalid point still closes the previous segment", () => {
+      const pts = [
+        { ts: 0, value: 1 },
+        { ts: 10, value: 2 },
+        { ts: 20, value: null, gapBefore: true },
+        { ts: 30, value: 4 },
+      ];
+      const segs = splitSegmentsAtGaps(pts);
+      expect(segs.map((s) => s.map((p) => p.ts))).toEqual([[0, 10], [30]]);
+    });
   });
 
   describe("bucketAggregatePoints / max & avg", () => {
@@ -195,6 +214,115 @@ describe("chartScale", () => {
         ["a"]
       );
       expect(stats.a).toEqual({ avg: 30, max: 120 });
+    });
+  });
+
+  describe("bucketAggregatePoints / 断线边界保留", () => {
+    it("splits a bucket around an intra-bucket time outage (gapBefore)", () => {
+      // 5s 采样，单个 60s 桶内 10s→50s 出现 40s 离线缺口（> 3×5s 中位阈值）
+      const pts = [0, 5, 10, 50, 55].map((t) => ({ ts: t, values: { a: t } }));
+      const agg = bucketAggregatePoints(pts, ["a"], { bucketSec: 60, aggMode: "both" });
+      expect(agg.points).toHaveLength(2);
+      // 首个子桶沿用桶起始时间，无断线标记
+      expect(agg.points[0].ts).toBe(0);
+      expect(agg.points[0].gapBefore).toBeUndefined();
+      expect(agg.points[0].values.a).toBe(5); // (0+5+10)/3
+      expect(agg.points[0].maxValues?.a).toBe(10);
+      // 缺口后的子桶：ts 取首个采样时间并标记 gapBefore
+      expect(agg.points[1].ts).toBe(50);
+      expect(agg.points[1].gapBefore).toBe(true);
+      expect(agg.points[1].values.a).toBe(52.5); // (50+55)/2
+      expect(agg.points[1].maxValues?.a).toBe(55);
+
+      // 聚合后 splitSegmentsAtGaps 依 gapBefore 断开，绝不桥接缺口
+      const segs = splitSegmentsAtGaps(
+        agg.points.map((p) => ({ ts: p.ts, value: p.values.a, gapBefore: p.gapBefore }))
+      );
+      expect(segs.map((s) => s.map((p) => p.ts))).toEqual([[0], [50]]);
+    });
+
+    it("both/max mode preserves the same outage split for maxD", () => {
+      const pts = [0, 5, 10, 50, 55].map((t) => ({ ts: t, values: { a: t } }));
+      const agg = bucketAggregatePoints(pts, ["a"], { bucketSec: 300, aggMode: "both" });
+      expect(agg.points).toHaveLength(2);
+      const maxSegs = splitSegmentsAtGaps(
+        agg.points.map((p) => ({ ts: p.ts, value: p.maxValues?.a, gapBefore: p.gapBefore }))
+      );
+      expect(maxSegs.map((s) => s.map((p) => p.value))).toEqual([[10], [55]]);
+    });
+
+    it("keeps a cross-bucket outage visible via gapBefore on the next bucket point", () => {
+      // 缺口跨越多个空桶：聚合后相邻点间隔=桶宽，单靠时间阈值会桥接，需 gapBefore 兜底
+      const pts = [0, 5, 1000, 1005].map((t) => ({ ts: t, values: { a: t } }));
+      const agg = bucketAggregatePoints(pts, ["a"], { bucketSec: 60 });
+      expect(agg.points).toHaveLength(2);
+      expect(agg.points[1].gapBefore).toBe(true);
+      const segs = splitSegmentsAtGaps(
+        agg.points.map((p) => ({ ts: p.ts, value: p.values.a, gapBefore: p.gapBefore }))
+      );
+      expect(segs).toHaveLength(2);
+    });
+
+    it("merges a contiguous bucket without gaps into a single point", () => {
+      const pts = [0, 10, 20, 30, 40].map((t) => ({ ts: t, values: { a: t } }));
+      const agg = bucketAggregatePoints(pts, ["a"], { bucketSec: 60 });
+      expect(agg.points).toHaveLength(1);
+      expect(agg.points[0].ts).toBe(0);
+      expect(agg.points[0].values.a).toBe(20);
+      expect(agg.points[0].gapBefore).toBeUndefined();
+      expect(agg.points[0].gapBeforeKeys).toBeUndefined();
+      expect(splitSegmentsAtGaps(agg.points.map((p) => ({ ts: p.ts, value: p.values.a })))).toHaveLength(1);
+    });
+
+    it("marks per-series null/NaN interruption inside a bucket via gapBeforeKeys", () => {
+      // 桶 [120..239]：a 有效(120)→无效(150)→有效(180) 打断；b 全程有效
+      const pts = [
+        { ts: 0, values: { a: 1, b: 10 } },
+        { ts: 60, values: { a: 2, b: 20 } },
+        { ts: 120, values: { a: 3, b: 30 } },
+        { ts: 150, values: { a: undefined, b: 35 } },
+        { ts: 180, values: { a: 4, b: 40 } },
+      ];
+      const agg = bucketAggregatePoints(pts, ["a", "b"], { bucketSec: 120 });
+      // 桶0：ts{0,60}；桶1：ts{120,150,180}（a 在桶内被打断）
+      expect(agg.points).toHaveLength(2);
+      expect(agg.points[0].gapBeforeKeys).toBeUndefined();
+      expect(agg.points[1].gapBeforeKeys).toEqual({ a: true });
+      expect(agg.points[1].values.a).toBe(3.5); // (3+4)/2，无效值不计入
+      expect(agg.points[1].values.b).toBe(35); // (30+35+40)/3
+
+      // 按序列接入 splitSegmentsAtGaps：a 在含打断的桶前断开，b 不受影响
+      const segsA = splitSegmentsAtGaps(
+        agg.points.map((p) => ({ ts: p.ts, value: p.values.a, gapBefore: p.gapBefore || Boolean(p.gapBeforeKeys?.a) }))
+      );
+      expect(segsA.map((s) => s.map((p) => p.ts))).toEqual([[0], [120]]);
+      const segsB = splitSegmentsAtGaps(
+        agg.points.map((p) => ({ ts: p.ts, value: p.values.b, gapBefore: p.gapBefore || Boolean(p.gapBeforeKeys?.b) }))
+      );
+      expect(segsB).toHaveLength(1);
+    });
+
+    it("does not mark gapBeforeKeys when the invalid run is only at the bucket edge", () => {
+      // 桶 [0..59]：a 有效(0)→无效(10)（桶尾无恢复）不构成打断
+      const pts = [
+        { ts: 0, values: { a: 1 } },
+        { ts: 10, values: { a: undefined } },
+        { ts: 60, values: { a: 5 } },
+      ];
+      const agg = bucketAggregatePoints(pts, ["a"], { bucketSec: 60 });
+      expect(agg.points).toHaveLength(2);
+      expect(agg.points[0].gapBeforeKeys).toBeUndefined();
+      expect(agg.points[0].values.a).toBe(1);
+    });
+
+    it("bucketAveragePoints strips gap fields and stays backwards compatible", () => {
+      const pts = [0, 5, 10, 50, 55].map((t) => ({ ts: t, values: { a: t } }));
+      // maxPoints=2 → bucketSec=27.5：桶0 ts{0,5,10}、桶1 ts{50}、桶2 ts{55}
+      const out = bucketAveragePoints(pts, ["a"], 2);
+      expect(out).toHaveLength(3);
+      expect(out[0]).toEqual({ ts: 0, values: { a: 5 } });
+      expect(out[1]).toEqual({ ts: 27.5, values: { a: 50 } });
+      expect(out[2]).toEqual({ ts: 55, values: { a: 55 } });
     });
   });
 });

@@ -464,7 +464,12 @@ function MultiLineChartBase({
         return { idx, x: xOfTS(snap.ts), y: valid ? yOf(v as number) : 0, valid };
       });
       const segs = splitSegmentsAtGaps(
-        renderData.map((snap, idx) => ({ ts: snap.ts, value: snap.values[s.key], idx }))
+        renderData.map((snap, idx) => ({
+          ts: snap.ts,
+          value: snap.values[s.key],
+          idx,
+          gapBefore: snap.gapBefore || Boolean(snap.gapBeforeKeys?.[s.key]),
+        }))
       );
       const d = segs
         .map((seg) =>
@@ -480,7 +485,12 @@ function MultiLineChartBase({
       let maxD: string | undefined;
       if (aggMode === "both" && bucketSec > 0) {
         const maxSegs = splitSegmentsAtGaps(
-          renderData.map((snap, idx) => ({ ts: snap.ts, value: snap.maxValues?.[s.key], idx }))
+          renderData.map((snap, idx) => ({
+            ts: snap.ts,
+            value: snap.maxValues?.[s.key],
+            idx,
+            gapBefore: snap.gapBefore || Boolean(snap.gapBeforeKeys?.[s.key]),
+          }))
         );
         const rawMaxD = maxSegs
           .map((seg) =>
