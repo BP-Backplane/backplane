@@ -57,6 +57,8 @@ export function AIHistoryPanel({
           yMinFixed={0}
           height={216}
           resetKey={resetKey}
+          syncGroup="ai-history"
+          enableCompareToggle
           defaultAggMode="both"
         />
         <TimeSeriesChart
@@ -77,6 +79,7 @@ export function AIHistoryPanel({
           yStep={10}
           height={216}
           resetKey={resetKey}
+          syncGroup="ai-history"
           defaultAggMode="both"
         />
         <TimeSeriesChart
@@ -97,6 +100,7 @@ export function AIHistoryPanel({
           yStep={2}
           height={216}
           resetKey={resetKey}
+          syncGroup="ai-history"
           defaultAggMode="both"
         />
         <TimeSeriesChart
@@ -119,6 +123,7 @@ export function AIHistoryPanel({
           yMaxFixed={100}
           height={216}
           resetKey={resetKey}
+          syncGroup="ai-history"
           defaultAggMode="both"
         />
       </div>
@@ -140,6 +145,7 @@ export function AIHistoryPanel({
         yMinFixed={0}
         height={200}
         resetKey={resetKey}
+        syncGroup="ai-history"
       />
 
       {/* 详细记录：最近采样明细（最新在上） */}
