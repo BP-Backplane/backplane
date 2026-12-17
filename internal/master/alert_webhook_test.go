@@ -727,7 +727,9 @@ func TestWebhookServerClosePausesProducer(t *testing.T) {
 	srv := NewServer(Config{DataDir: dir}, store, hub, log.New(io.Discard, "", 0))
 	t.Cleanup(func() { _ = srv.Close() })
 	srv.webhookDisp.allowPrivateForTest = true
-	srv.alertStore.UpsertWebhook(WebhookTarget{ID: "wh_p", Name: "p", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true})
+	if _, err := srv.alertStore.UpsertWebhook(WebhookTarget{ID: "wh_p", Name: "p", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	q := srv.webhookQ
 	releaseEnqueue := make(chan struct{})
@@ -803,7 +805,9 @@ func TestWebhookShutdownFullQueueBlockedDNS(t *testing.T) {
 			return []net.IP{net.ParseIP("93.184.216.34")}, nil
 		}
 	}
-	st.UpsertWebhook(WebhookTarget{ID: "wh_dns", Name: "dns", Kind: WebhookKindSlack, URL: "http://hook.example.test/hook", Enabled: true})
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_dns", Name: "dns", Kind: WebhookKindSlack, URL: "http://hook.example.test/hook", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	// 灌满队列：worker 取任务后阻塞在 lookupFn（q.ctx 尚未取消）。
 	for i := 0; i < webhookQueueCap+WebhookDispatchMaxConcurrent+10; i++ {
@@ -832,7 +836,9 @@ func TestWebhookConcurrentDispatchInitClose(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 
 	st, _ := newAlertStore("")
-	st.UpsertWebhook(WebhookTarget{ID: "wh_cc", Name: "cc", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true})
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_cc", Name: "cc", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	d := newTestDispatcher(t, st)
 	var wg sync.WaitGroup
