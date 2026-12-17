@@ -19,10 +19,10 @@ func listTargetIdentities(_ context.Context, _ protocol.ExecTargetType, _ string
 	return nil, nil, nil
 }
 
-func inspectTargetPerms(_ context.Context, _ protocol.ExecTargetType, _, _, _ string) (map[string]any, error) {
+func inspectTargetPerms(_ context.Context, _ protocol.ExecTargetType, _ string, _ *fsRoot, _, _ string) (map[string]any, error) {
 	return nil, fmt.Errorf("当前平台暂不支持权限详情读取")
 }
 
-func applyTargetPermsAndOwner(_ context.Context, _ protocol.ExecTargetType, _, _, _ string, _ map[string]any) (int, error) {
+func applyTargetPermsAndOwner(_ context.Context, _ protocol.ExecTargetType, _ string, _ *fsRoot, _, _ string, _ map[string]any) (int, error) {
 	return 0, fmt.Errorf("当前平台暂不支持权限与属主修改")
 }
