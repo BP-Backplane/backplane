@@ -1138,18 +1138,15 @@ func (p *pacmanPkgBackend) previewMirrorWithEnv(ctx context.Context, env pacmanE
 }
 
 func (p *pacmanPkgBackend) applyMirrorWithEnv(ctx context.Context, env pacmanEnv, req PkgMirrorRequest) (map[string]any, error) {
-	snap := p.collectSnapshotWithEnv(ctx, env)
-	plan, err := buildPacmanMirrorPlan(snap, req, env)
-	if err != nil {
-		return nil, err
-	}
 	updateFn := env.runUpdateFn
 	if updateFn == nil {
 		updateFn = p.RunUpdate
 	}
 	return ApplyPkgPlanWithRollback(
 		ctx,
-		plan,
+		func(c context.Context) (*PkgMirrorPlan, error) {
+			return p.previewMirrorWithEnv(c, env, req)
+		},
 		func(path, content string) ([]PkgDiagnostic, error) {
 			_, format, pErr := validatePacmanPath(env, path, true)
 			if pErr != nil {
