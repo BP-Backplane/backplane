@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,10 @@ const (
 	// consoleRememberTTL 是登录时勾选「记住我」后的会话/ Cookie 有效期（30 天）。
 	consoleRememberTTL = 30 * 24 * time.Hour
 	consoleCookie      = "backplane_session"
+
+	// apiTokenPrefix 是个人访问令牌（PAT）的固定前缀，便于与浏览器 Cookie 会话区分。
+	apiTokenPrefix = "bp_pat_"
+	apiTokenFile   = "api_tokens.json"
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
@@ -51,6 +56,48 @@ type consoleSession struct {
 	cancel context.CancelFunc
 }
 
+// apiToken 是磁盘上仅存 sha256 哈希的个人访问令牌记录（明文令牌只在创建响应中返回一次）。
+type apiToken struct {
+	ID        string
+	Hash      [32]byte
+	Name      string
+	Prefix    string
+	Role      consoleRole
+	CreatedBy string
+	CreatedAt int64
+	ExpiresAt int64
+	LastUsed  int64
+}
+
+// apiTokenView 是对外输出的令牌列表条目（不含哈希/明文）。
+type apiTokenView struct {
+	ID        string      `json:"id"`
+	Name      string      `json:"name"`
+	Prefix    string      `json:"prefix"`
+	Role      consoleRole `json:"role"`
+	CreatedBy string      `json:"created_by"`
+	CreatedAt int64       `json:"created_at_unix"`
+	ExpiresAt int64       `json:"expires_at_unix"`
+	LastUsed  int64       `json:"last_used_unix"`
+}
+
+func (t *apiToken) view() apiTokenView {
+	return apiTokenView{ID: t.ID, Name: t.Name, Prefix: t.Prefix, Role: t.Role, CreatedBy: t.CreatedBy, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt, LastUsed: t.LastUsed}
+}
+
+// apiTokenRecord 是 api_tokens.json 的落盘格式。
+type apiTokenRecord struct {
+	ID        string      `json:"id"`
+	Name      string      `json:"name"`
+	Prefix    string      `json:"prefix"`
+	Hash      string      `json:"hash"`
+	Role      consoleRole `json:"role"`
+	CreatedBy string      `json:"created_by"`
+	CreatedAt int64       `json:"created_at_unix"`
+	ExpiresAt int64       `json:"expires_at_unix"`
+	LastUsed  int64       `json:"last_used_unix"`
+}
+
 type loginWindow struct {
 	until time.Time
 	count int
@@ -60,10 +107,12 @@ type loginWindow struct {
 type ConsoleAuth struct {
 	path       string
 	bootstrap  string
+	tokenPath  string
 	mu         sync.Mutex
 	accounts   map[string]consoleAccount
 	sessions   map[[32]byte]*consoleSession
 	attempts   map[string]loginWindow
+	tokens     map[[32]byte]*apiToken
 	loginSlots chan struct{}
 }
 
@@ -75,8 +124,13 @@ func NewConsoleAuth(dataDir, initialPassword string) (*ConsoleAuth, string, erro
 	}
 	a := &ConsoleAuth{
 		path: filepath.Join(dataDir, "console-users.json"), bootstrap: filepath.Join(dataDir, "console-initial-password"),
-		accounts: make(map[string]consoleAccount), sessions: make(map[[32]byte]*consoleSession),
-		attempts: make(map[string]loginWindow), loginSlots: make(chan struct{}, 4),
+		tokenPath: filepath.Join(dataDir, apiTokenFile),
+		accounts:  make(map[string]consoleAccount), sessions: make(map[[32]byte]*consoleSession),
+		attempts: make(map[string]loginWindow), tokens: make(map[[32]byte]*apiToken),
+		loginSlots: make(chan struct{}, 4),
+	}
+	if err := a.loadAPITokenStore(); err != nil {
+		return nil, "", err
 	}
 	raw, err := os.ReadFile(a.path)
 	if err == nil {
@@ -350,4 +404,137 @@ func (a *ConsoleAuth) logout(token string) {
 		session.cancel()
 		delete(a.sessions, id)
 	}
+}
+
+// loadAPITokenStore 读取 <dataDir>/api_tokens.json；文件不存在视为全新安装，
+// 读取/解析失败或记录无效时返回错误且不覆盖原文件。
+func (a *ConsoleAuth) loadAPITokenStore() error {
+	raw, err := os.ReadFile(a.tokenPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("读取 API 令牌文件: %w", err)
+	}
+	var file struct {
+		Tokens []apiTokenRecord `json:"tokens"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return fmt.Errorf("解析 API 令牌文件: %w", err)
+	}
+	seen := make(map[string]bool, len(file.Tokens))
+	for _, rec := range file.Tokens {
+		hash, err := hex.DecodeString(rec.Hash)
+		if err != nil || len(hash) != 32 || rec.ID == "" || !validConsoleRole(rec.Role) || seen[rec.ID] {
+			return errors.New("API 令牌文件包含无效记录")
+		}
+		seen[rec.ID] = true
+		token := &apiToken{ID: rec.ID, Name: rec.Name, Prefix: rec.Prefix, Role: rec.Role, CreatedBy: rec.CreatedBy, CreatedAt: rec.CreatedAt, ExpiresAt: rec.ExpiresAt, LastUsed: rec.LastUsed}
+		copy(token.Hash[:], hash)
+		a.tokens[token.Hash] = token
+	}
+	return nil
+}
+
+func (a *ConsoleAuth) persistAPITokens() error {
+	tokens := make([]apiTokenRecord, 0, len(a.tokens))
+	for _, token := range a.tokens {
+		tokens = append(tokens, apiTokenRecord{ID: token.ID, Name: token.Name, Prefix: token.Prefix, Hash: hex.EncodeToString(token.Hash[:]), Role: token.Role, CreatedBy: token.CreatedBy, CreatedAt: token.CreatedAt, ExpiresAt: token.ExpiresAt, LastUsed: token.LastUsed})
+	}
+	raw, err := json.MarshalIndent(map[string]any{"tokens": tokens}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(a.tokenPath, raw)
+}
+
+// createAPIToken 签发新的个人访问令牌；明文令牌只在返回值中出现一次。
+func (a *ConsoleAuth) createAPIToken(owner, name string, role consoleRole, ttlDays int) (*apiToken, string, error) {
+	if !validConsoleRole(role) || strings.TrimSpace(name) == "" || len(name) > 64 || ttlDays < 0 || ttlDays > 3650 {
+		return nil, "", errors.New("令牌名称、角色或有效期无效")
+	}
+	secret, err := randomHex(32)
+	if err != nil {
+		return nil, "", err
+	}
+	id, err := randomHex(8)
+	if err != nil {
+		return nil, "", err
+	}
+	raw := apiTokenPrefix + secret
+	now := time.Now().Unix()
+	token := &apiToken{ID: id, Hash: sha256.Sum256([]byte(raw)), Name: strings.TrimSpace(name), Prefix: raw[:12], Role: role, CreatedBy: owner, CreatedAt: now}
+	if ttlDays > 0 {
+		token.ExpiresAt = now + int64(ttlDays)*24*3600
+	}
+	a.mu.Lock()
+	a.tokens[token.Hash] = token
+	err = a.persistAPITokens()
+	a.mu.Unlock()
+	if err != nil {
+		a.mu.Lock()
+		delete(a.tokens, token.Hash)
+		a.mu.Unlock()
+		return nil, "", errors.New("保存 API 令牌失败")
+	}
+	return token, raw, nil
+}
+
+func (a *ConsoleAuth) listAPITokens() []apiTokenView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	views := make([]apiTokenView, 0, len(a.tokens))
+	for _, token := range a.tokens {
+		views = append(views, token.view())
+	}
+	slices.SortFunc(views, func(left, right apiTokenView) int {
+		if left.CreatedAt != right.CreatedAt {
+			if left.CreatedAt > right.CreatedAt {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(left.ID, right.ID)
+	})
+	return views
+}
+
+// revokeAPIToken 按令牌 id 撤销个人访问令牌。
+func (a *ConsoleAuth) revokeAPIToken(id string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for hash, token := range a.tokens {
+		if token.ID == id {
+			delete(a.tokens, hash)
+			if err := a.persistAPITokens(); err != nil {
+				return errors.New("保存 API 令牌失败")
+			}
+			return nil
+		}
+	}
+	return errors.New("令牌不存在")
+}
+
+// authenticateToken 校验明文令牌：前缀 + 哈希查找 + 过期检查，
+// 命中后安全更新 last_used_unix（仅内存，不阻塞磁盘 IO）。
+func (a *ConsoleAuth) authenticateToken(raw string) *consoleUser {
+	if !strings.HasPrefix(raw, apiTokenPrefix) || len(raw) != len(apiTokenPrefix)+64 {
+		return nil
+	}
+	hash := sha256.Sum256([]byte(raw))
+	a.mu.Lock()
+	token := a.tokens[hash]
+	if token != nil {
+		now := time.Now().Unix()
+		if token.ExpiresAt != 0 && token.ExpiresAt < now {
+			a.mu.Unlock()
+			return nil
+		}
+		token.LastUsed = now
+	}
+	a.mu.Unlock()
+	if token == nil {
+		return nil
+	}
+	return &consoleUser{Username: token.CreatedBy, Role: token.Role}
 }
