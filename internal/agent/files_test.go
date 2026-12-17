@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -186,6 +187,177 @@ func TestStreamingUploadAndDownloadRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("downloaded payload mismatch: got %d bytes want %d bytes", len(gotBytes), len(payload))
+	}
+}
+
+// uploadChunked 通过 net.Pipe 模拟 Master->Agent 流式上传，写入 payload 后发送 EOF 哨兵。
+// 返回最终 FrameAck（写入成功）或 FrameError。
+func uploadChunked(t *testing.T, destPath string, payload []byte, size int64) *protocol.Frame {
+	t.Helper()
+	c := &Client{}
+	agentConn, clientConn := net.Pipe()
+	reqFrame, err := protocol.NewFrame(protocol.FrameFileUpload, 1, protocol.FileStreamRequest{
+		TargetType: protocol.TargetHost,
+		Path:       destPath,
+		Size:       size,
+	})
+	if err != nil {
+		t.Fatalf("NewFrame: %v", err)
+	}
+	agentDone := make(chan struct{})
+	go func() {
+		defer close(agentDone)
+		defer func() { _ = agentConn.Close() }()
+		c.handleFileUploadStream(context.Background(), agentConn, reqFrame)
+	}()
+
+	readyFrame, rErr := protocol.ReadFrame(clientConn)
+	if rErr != nil || readyFrame.Type != protocol.FrameAck {
+		t.Fatalf("expected FrameAck ready, got frame=%+v err=%v", readyFrame, rErr)
+	}
+	for off := 0; off < len(payload); off += protocol.StreamChunkSize {
+		end := off + protocol.StreamChunkSize
+		if end > len(payload) {
+			end = len(payload)
+		}
+		if err := protocol.WriteStreamChunk(clientConn, payload[off:end]); err != nil {
+			t.Fatalf("WriteStreamChunk: %v", err)
+		}
+	}
+	if err := protocol.WriteStreamChunk(clientConn, nil); err != nil {
+		t.Fatalf("WriteStreamChunk EOF: %v", err)
+	}
+	frame, fErr := protocol.ReadFrame(clientConn)
+	if fErr != nil {
+		t.Fatalf("read final frame: %v", fErr)
+	}
+	_ = clientConn.Close()
+	<-agentDone
+	return frame
+}
+
+func TestStreamingUploadAtomicAtomicRename(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "atomic.bin")
+	payload := bytes.Repeat([]byte("X"), protocol.StreamChunkSize*2+1234)
+
+	// 1. 新文件上传：成功，内容完整，无残留临时文件。
+	frame := uploadChunked(t, target, payload, int64(len(payload)))
+	if frame.Type != protocol.FrameAck {
+		t.Fatalf("expected success ack for new file, got %+v", frame)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("new file content mismatch: got %d want %d bytes", len(got), len(payload))
+	}
+	assertNoTmpFiles(t, dir)
+
+	// 2. 覆盖已有文件：成功，内容替换，无临时文件。
+	overwritePayload := []byte("OVERWRITTEN-CONTENT")
+	frame = uploadChunked(t, target, overwritePayload, int64(len(overwritePayload)))
+	if frame.Type != protocol.FrameAck {
+		t.Fatalf("expected success ack for overwrite, got %+v", frame)
+	}
+	got, err = os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, overwritePayload) {
+		t.Fatalf("overwrite content mismatch: got %q err=%v", got, err)
+	}
+	assertNoTmpFiles(t, dir)
+}
+
+func TestStreamingUploadFailurePreservesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "keepme.bin")
+	original := bytes.Repeat([]byte("ORIGINAL"), 5000)
+	if err := os.WriteFile(target, original, 0o644); err != nil {
+		t.Fatalf("write original: %v", err)
+	}
+
+	// 模拟流中途断开：先写入部分块，然后关闭连接（无 EOF 哨兵），触发读错误。
+	c := &Client{}
+	agentConn, clientConn := net.Pipe()
+	reqFrame, _ := protocol.NewFrame(protocol.FrameFileUpload, 1, protocol.FileStreamRequest{
+		TargetType: protocol.TargetHost,
+		Path:       target,
+		Size:       int64(len(original) + 999),
+	})
+	agentDone := make(chan struct{})
+	go func() {
+		defer close(agentDone)
+		defer func() { _ = agentConn.Close() }()
+		c.handleFileUploadStream(context.Background(), agentConn, reqFrame)
+	}()
+
+	readyFrame, rErr := protocol.ReadFrame(clientConn)
+	if rErr != nil || readyFrame.Type != protocol.FrameAck {
+		t.Fatalf("expected ready ack, got %+v err=%v", readyFrame, rErr)
+	}
+	// 写入一个块后直接断开，不发送 EOF 哨兵。
+	if err := protocol.WriteStreamChunk(clientConn, bytes.Repeat([]byte("JUNK"), 100)); err != nil {
+		t.Fatalf("write partial chunk: %v", err)
+	}
+	_ = clientConn.Close()
+	<-agentDone
+
+	// 原文件必须完整保留。
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target after failure: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("original file truncated/modified after failed upload: got %d want %d bytes", len(got), len(original))
+	}
+	// 临时文件必须被清理。
+	assertNoTmpFiles(t, dir)
+}
+
+func TestStreamingUploadFailureOnNewTargetLeavesNoPartialFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "brandnew.bin")
+
+	c := &Client{}
+	agentConn, clientConn := net.Pipe()
+	reqFrame, _ := protocol.NewFrame(protocol.FrameFileUpload, 1, protocol.FileStreamRequest{
+		TargetType: protocol.TargetHost,
+		Path:       target,
+		Size:       int64(protocol.StreamChunkSize * 4),
+	})
+	agentDone := make(chan struct{})
+	go func() {
+		defer close(agentDone)
+		defer func() { _ = agentConn.Close() }()
+		c.handleFileUploadStream(context.Background(), agentConn, reqFrame)
+	}()
+
+	readyFrame, rErr := protocol.ReadFrame(clientConn)
+	if rErr != nil || readyFrame.Type != protocol.FrameAck {
+		t.Fatalf("expected ready ack, got %+v err=%v", readyFrame, rErr)
+	}
+	if err := protocol.WriteStreamChunk(clientConn, bytes.Repeat([]byte("Z"), protocol.StreamChunkSize)); err != nil {
+		t.Fatalf("write chunk: %v", err)
+	}
+	_ = clientConn.Close()
+	<-agentDone
+
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("expected no partial target file, got err=%v", err)
+	}
+	assertNoTmpFiles(t, dir)
+}
+
+func assertNoTmpFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".tmp" || strings.Contains(e.Name(), "-*.tmp") {
+			t.Fatalf("leftover temp file: %s", e.Name())
+		}
 	}
 }
 
