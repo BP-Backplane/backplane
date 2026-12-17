@@ -74,12 +74,38 @@ func (c *stubConn) Prepare(query string) (driver.Stmt, error) {
 	return &stubStmt{db: c.db, query: query}, nil
 }
 func (c *stubConn) Close() error              { return nil }
-func (c *stubConn) Begin() (driver.Tx, error) { return stubTxImpl{}, nil }
+func (c *stubConn) Begin() (driver.Tx, error) { return c.db.beginTx(), nil }
 
-type stubTxImpl struct{}
+// beginTx snapshots all tables so Rollback can restore the pre-BEGIN state.
+func (d *stubDB) beginTx() *stubTxImpl {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	snap := make(map[string]*stubTable, len(d.tables))
+	for name, tbl := range d.tables {
+		rows := make([][]any, len(tbl.rows))
+		for i, row := range tbl.rows {
+			rows[i] = append([]any(nil), row...)
+		}
+		snap[name] = &stubTable{cols: append([]string(nil), tbl.cols...), rows: rows, autoSeq: tbl.autoSeq}
+	}
+	return &stubTxImpl{db: d, snap: snap}
+}
 
-func (stubTxImpl) Commit() error   { return nil }
-func (stubTxImpl) Rollback() error { return nil }
+type stubTxImpl struct {
+	db   *stubDB
+	snap map[string]*stubTable
+}
+
+func (tx *stubTxImpl) Commit() error { return nil }
+
+func (tx *stubTxImpl) Rollback() error {
+	tx.db.mu.Lock()
+	defer tx.db.mu.Unlock()
+	for name, tbl := range tx.snap {
+		tx.db.tables[name] = tbl
+	}
+	return nil
+}
 
 type stubStmt struct {
 	db    *stubDB
@@ -1017,23 +1043,23 @@ func TestSQLP111HydrationFailuresPreserveTables(t *testing.T) {
 	}
 
 	rules := []AlertRule{{ID: "r1", Name: "CPU", Enabled: true, Type: "cpu", Severity: "warn", Threshold: 90}}
-	if err := repo.replaceAlertRules(ctx, rules); err != nil {
+	if err := repo.replaceAlertRules(ctx, repo.db, rules); err != nil {
 		t.Fatalf("replaceAlertRules: %v", err)
 	}
 	events := []AlertEvent{{ID: "e1", RuleID: "r1", NodeID: "n1", TriggeredAtUnix: 100}}
-	if err := repo.replaceAlertEvents(ctx, events); err != nil {
+	if err := repo.replaceAlertEvents(ctx, repo.db, events); err != nil {
 		t.Fatalf("replaceAlertEvents: %v", err)
 	}
 	hooks := []WebhookTarget{{ID: "w1", Name: "hook", Kind: WebhookKindSlack, URL: "http://hook"}}
-	if err := repo.replaceAlertWebhooks(ctx, hooks); err != nil {
+	if err := repo.replaceAlertWebhooks(ctx, repo.db, hooks); err != nil {
 		t.Fatalf("replaceAlertWebhooks: %v", err)
 	}
 	audits := []AuditEvent{{ID: "a1", TimestampUnix: 5, Summary: "s"}}
-	if err := repo.replaceAuditEvents(ctx, audits); err != nil {
+	if err := repo.replaceAuditEvents(ctx, repo.db, audits); err != nil {
 		t.Fatalf("replaceAuditEvents: %v", err)
 	}
 	ws := map[string][]protocol.WebSvcTargetConfig{"n1": {{ID: "t1", Name: "svc"}}}
-	if err := repo.replaceWebserviceTargets(ctx, ws); err != nil {
+	if err := repo.replaceWebserviceTargets(ctx, repo.db, ws); err != nil {
 		t.Fatalf("replaceWebserviceTargets: %v", err)
 	}
 
@@ -1086,7 +1112,7 @@ func TestSQLP111HydrationFailuresPreserveTables(t *testing.T) {
 	// Nodes hydration failure blocks NewSQLStore entirely.
 	for i := 0; i < 3; i++ {
 		rec := NodeRecord{ID: fmt.Sprintf("n-h%d", i), Secret: "s", Status: graph.StatusOffline}
-		if err := repo.upsertNodeState(ctx, &rec, nil, nil); err != nil {
+		if err := repo.upsertNodeState(ctx, repo.db, &rec, nil, nil); err != nil {
 			t.Fatalf("upsertNodeState: %v", err)
 		}
 	}
@@ -1107,7 +1133,7 @@ func TestSQLP111HydrationFailuresPreserveTables(t *testing.T) {
 	db.clearIterErr("nodes")
 
 	// Reset the rules table to a clean single rule so the final load decodes.
-	if err := repo.replaceAlertRules(ctx, rules); err != nil {
+	if err := repo.replaceAlertRules(ctx, repo.db, rules); err != nil {
 		t.Fatalf("reset rules: %v", err)
 	}
 
@@ -1346,6 +1372,128 @@ func TestSQLP112MigrationRoundTrip(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// P1-13: A mid-migration SQL failure (node, token, metrics, sensor, and
+// kernel-log phases) rolls back the single migration transaction; the
+// pre-existing destination DB rows remain 100% intact after rollback.
+// ---------------------------------------------------------------------------
+
+func TestSQLMigrateMidFailRollbackIntact(t *testing.T) {
+	// Local authoritative source: two nodes, two tokens, two metrics rows, two
+	// sensor rows, and one kernel-log row.
+	dir := t.TempDir()
+	local, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := local.SaveNode(&NodeRecord{ID: "n1", Secret: "s1", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	if err := local.SaveNode(&NodeRecord{ID: "n2", Secret: "s2", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode n2: %v", err)
+	}
+	nowTS := time.Now().Unix()
+	local.mu.Lock()
+	local.metricHistory["n1"] = append(local.metricHistory["n1"], HostMetricSample{TS: nowTS - 3600, CPUPct: 10, MemUsedBytes: 1 << 30, MemTotalBytes: 8 << 30})
+	local.metricHistory["n2"] = append(local.metricHistory["n2"], HostMetricSample{TS: nowTS - 1800, CPUPct: 20, MemUsedBytes: 1 << 30, MemTotalBytes: 8 << 30})
+	local.sensorHistory["n1"] = append(local.sensorHistory["n1"], SensorSnapshot{TimestampUnix: nowTS - 3600, Temps: []SensorPoint{{Name: "core", Value: 55}}})
+	local.sensorHistory["n2"] = append(local.sensorHistory["n2"], SensorSnapshot{TimestampUnix: nowTS - 1800, Temps: []SensorPoint{{Name: "core", Value: 45}}})
+	local.mu.Unlock()
+	if _, err := local.MergeNodeKernelLogs("n1", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "boot"}}); err != nil {
+		t.Fatalf("MergeNodeKernelLogs n1: %v", err)
+	}
+	tok1, err := local.CreateToken(true, 0)
+	if err != nil {
+		t.Fatalf("CreateToken tok1: %v", err)
+	}
+	tok2, err := local.CreateToken(true, 0)
+	if err != nil {
+		t.Fatalf("CreateToken tok2: %v", err)
+	}
+	if err := local.Close(); err != nil {
+		t.Fatalf("Close local: %v", err)
+	}
+
+	db := newStubDB()
+	// Seed the destination with the same local data plus an extra pre-existing
+	// node "n0", token "tok0", and metric/sensor/kernel-log rows; all of these
+	// must remain intact after the rollback phases below.
+	destRepo := newStubSQLRepo(db)
+	if err := destRepo.ensureSchema(context.Background()); err != nil {
+		t.Fatalf("ensureSchema: %v", err)
+	}
+	destRecs := []NodeRecord{
+		{ID: "n0", Secret: "s0", Status: graph.StatusOnline},
+		{ID: "n1", Secret: "s1", Status: graph.StatusOffline},
+		{ID: "n2", Secret: "s2", Status: graph.StatusOffline},
+	}
+	for _, rec := range destRecs {
+		if err := destRepo.upsertNodeState(context.Background(), destRepo.db, &rec, nil, nil); err != nil {
+			t.Fatalf("upsertNodeState %s: %v", rec.ID, err)
+		}
+	}
+	if err := destRepo.upsertMetricsSamples(context.Background(), destRepo.db, "n0", "recent", []HostMetricSample{{TS: nowTS - 7200, CPUPct: 5, MemUsedBytes: 1 << 30, MemTotalBytes: 8 << 30}}); err != nil {
+		t.Fatalf("upsertMetricsSamples n0: %v", err)
+	}
+	if err := destRepo.upsertSensorSamples(context.Background(), destRepo.db, "n0", "recent", []SensorSnapshot{{TimestampUnix: nowTS - 7200}}); err != nil {
+		t.Fatalf("upsertSensorSamples n0: %v", err)
+	}
+	if err := destRepo.appendKernelLogs(context.Background(), destRepo.db, "n0", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
+		t.Fatalf("appendKernelLogs n0: %v", err)
+	}
+	if err := destRepo.upsertToken(context.Background(), destRepo.db, &TokenRecord{Token: "tok0", Reusable: true, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatalf("upsertToken tok0: %v", err)
+	}
+
+	oldOpen := openSQLDB
+	openSQLDB = func(cfg DatabaseSettingsConfig) (*sqlRepo, error) {
+		return newStubSQLRepo(db), nil
+	}
+	defer func() { openSQLDB = oldOpen }()
+
+	srv := NewServer(Config{DataDir: dir}, local, nil, log.New(io.Discard, "", 0))
+
+	// Run the migration several times with a different failure key injected
+	// each time, so the migration hits a different phase on each run.
+	for i, failTable := range []string{"nodes", "tokens", "metrics_samples", "sensor_samples", "kernel_logs"} {
+		db.setFailExec(failTable, errors.New("injected failure on "+failTable))
+		if _, err := srv.MigrateToSQLDatabase(context.Background(), DatabaseSettingsConfig{Driver: "postgres"}); err == nil {
+			t.Fatalf("run %d: expected failure on %s", i, failTable)
+		}
+		db.clearFailExec(failTable)
+	}
+
+	// The migration hit a different phase on each run and the single
+	// transaction rolled back completely each time, so the destination is
+	// exactly as the seed left it: nodes n0/n1/n2, token tok0, and
+	// metric/sensor/kernel-log rows for n0.
+	reloaded := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 168})
+	if _, ok := reloaded.GetNode("n0"); !ok {
+		t.Fatal("SQL node n0 missing after rollback")
+	}
+	if _, ok := reloaded.GetNode("n1"); !ok {
+		t.Fatal("SQL node n1 missing after rollback")
+	}
+	if _, ok := reloaded.GetNode("n2"); !ok {
+		t.Fatal("SQL node n2 missing after rollback")
+	}
+	if ok, err := reloaded.ValidateAndConsumeToken("tok0"); !ok || err != nil {
+		t.Fatalf("SQL token tok0 missing after rollback: ok=%v err=%v", ok, err)
+	}
+	if ok, err := reloaded.ValidateAndConsumeToken(tok1); ok || err != nil {
+		t.Fatalf("SQL token tok1 survived rollback: ok=%v err=%v", ok, err)
+	}
+	if ok, err := reloaded.ValidateAndConsumeToken(tok2); ok || err != nil {
+		t.Fatalf("SQL token tok2 survived rollback: ok=%v err=%v", ok, err)
+	}
+	if got := len(db.tables["metrics_samples"].rows); got != 1 {
+		t.Fatalf("metrics_samples rows changed by failed migration: %d", got)
+	}
+	if got := len(db.tables["kernel_logs"].rows); got != 1 {
+		t.Fatalf("kernel_logs rows changed by failed migration: %d", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // P1-04: schema DDL must stay within the PostgreSQL/MySQL type intersection
 // (SMALLINT for the reusable flag, never TINYINT which PostgreSQL lacks) and
 // create every table for both drivers.
@@ -1535,22 +1683,22 @@ func TestSQLP106MigrationPrunesStaleSQLState(t *testing.T) {
 	}
 	// Seed stale SQL state from an earlier lifetime.
 	staleRec := NodeRecord{ID: "n-stale", Secret: "sec-stale", Status: graph.StatusOffline}
-	if err := repo.upsertNodeState(ctx, &staleRec, nil, nil); err != nil {
+	if err := repo.upsertNodeState(ctx, repo.db, &staleRec, nil, nil); err != nil {
 		t.Fatalf("upsertNodeState stale: %v", err)
 	}
-	if err := repo.upsertToken(ctx, &TokenRecord{Token: "tok-gone", Reusable: false, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+	if err := repo.upsertToken(ctx, repo.db, &TokenRecord{Token: "tok-gone", Reusable: false, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
 		t.Fatalf("upsertToken consumed: %v", err)
 	}
-	if err := repo.upsertMetricsSamples(ctx, "n-stale", "recent", []HostMetricSample{{TS: time.Now().Unix()}}); err != nil {
+	if err := repo.upsertMetricsSamples(ctx, repo.db, "n-stale", "recent", []HostMetricSample{{TS: time.Now().Unix()}}); err != nil {
 		t.Fatalf("upsertMetricsSamples: %v", err)
 	}
-	if err := repo.upsertSensorSamples(ctx, "n-stale", "recent", []SensorSnapshot{{TimestampUnix: time.Now().Unix()}}); err != nil {
+	if err := repo.upsertSensorSamples(ctx, repo.db, "n-stale", "recent", []SensorSnapshot{{TimestampUnix: time.Now().Unix()}}); err != nil {
 		t.Fatalf("upsertSensorSamples: %v", err)
 	}
-	if err := repo.appendKernelLogs(ctx, "n-stale", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
+	if err := repo.appendKernelLogs(ctx, repo.db, "n-stale", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
 		t.Fatalf("appendKernelLogs: %v", err)
 	}
-	if err := repo.upsertAIEndpoint(ctx, protocol.ManualAIEndpoint{ID: "ep-stale", NodeID: "n-stale", Name: "x", Engine: "vllm", URL: "http://x"}); err != nil {
+	if err := repo.upsertAIEndpoint(ctx, repo.db, protocol.ManualAIEndpoint{ID: "ep-stale", NodeID: "n-stale", Name: "x", Engine: "vllm", URL: "http://x"}); err != nil {
 		t.Fatalf("upsertAIEndpoint: %v", err)
 	}
 
@@ -1610,16 +1758,16 @@ func TestSQLP106SQLToSQLRoundTrip(t *testing.T) {
 	}
 	// Seed stale SQL state: a deleted node and a consumed one-time token.
 	staleRec := NodeRecord{ID: "n-stale", Secret: "sec-stale", Status: graph.StatusOffline}
-	if err := repo.upsertNodeState(ctx, &staleRec, nil, nil); err != nil {
+	if err := repo.upsertNodeState(ctx, repo.db, &staleRec, nil, nil); err != nil {
 		t.Fatalf("upsertNodeState stale: %v", err)
 	}
-	if err := repo.upsertToken(ctx, &TokenRecord{Token: "tok-gone", Reusable: false, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+	if err := repo.upsertToken(ctx, repo.db, &TokenRecord{Token: "tok-gone", Reusable: false, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
 		t.Fatalf("upsertToken consumed: %v", err)
 	}
-	if err := repo.upsertMetricsSamples(ctx, "n-stale", "recent", []HostMetricSample{{TS: time.Now().Unix()}}); err != nil {
+	if err := repo.upsertMetricsSamples(ctx, repo.db, "n-stale", "recent", []HostMetricSample{{TS: time.Now().Unix()}}); err != nil {
 		t.Fatalf("upsertMetricsSamples: %v", err)
 	}
-	if err := repo.appendKernelLogs(ctx, "n-stale", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
+	if err := repo.appendKernelLogs(ctx, repo.db, "n-stale", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
 		t.Fatalf("appendKernelLogs: %v", err)
 	}
 
