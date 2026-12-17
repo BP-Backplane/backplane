@@ -60,6 +60,7 @@ func stageAndScheduleAgentUpdate(downloadedTmp string, client *Client) error {
 		exe = resolved
 	}
 	if err := copyFileAtomicUnix(downloadedTmp, exe, 0o755); err != nil {
+		_ = os.Remove(downloadedTmp)
 		return fmt.Errorf("替换可执行文件失败 (%s): %w", exe, err)
 	}
 	_ = os.Remove(downloadedTmp)
