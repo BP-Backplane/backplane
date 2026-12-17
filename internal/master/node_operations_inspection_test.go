@@ -83,7 +83,7 @@ func TestSummarizeInspection(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := summarizeInspection(c.check, c.resp); got != c.want {
+			if got := summarizeInspection(c.check, c.resp, nil).message; got != c.want {
 				t.Fatalf("summarizeInspection(%q) = %q, want %q", c.check, got, c.want)
 			}
 		})

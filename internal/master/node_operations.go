@@ -17,16 +17,26 @@ import (
 )
 
 type nodeOperationResult struct {
-	NodeID  string `json:"node_id"`
-	Name    string `json:"name"`
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
+	NodeID   string                  `json:"node_id"`
+	Name     string                  `json:"name"`
+	Status   string                  `json:"status"`
+	Message  string                  `json:"message,omitempty"`
+	Severity string                  `json:"severity,omitempty"`
+	Findings []nodeInspectionFinding `json:"findings,omitempty"`
+}
+
+type nodeInspectionFinding struct {
+	Check    string `json:"check"`
+	Severity string `json:"severity"`
+	Summary  string `json:"summary"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Group string `json:"group"`
-		Check string `json:"check"`
+		Group  string   `json:"group"`
+		Check  string   `json:"check"`
+		Checks []string `json:"checks"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	decoder.DisallowUnknownFields()
@@ -34,17 +44,24 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "巡检请求格式无效")
 		return
 	}
-	var action string
-	switch request.Check {
-	case "services":
-		action = "services_snapshot"
-	case "disks":
-		action = "disk_smart"
-	case "kernel":
-		action = "dmesg_errors"
-	default:
-		writeJSONError(w, http.StatusBadRequest, "请选择服务、磁盘或内核日志巡检")
-		return
+	// Merge legacy single `check` with the optional `checks` list, keeping order and deduping.
+	var checks []string
+	seen := map[string]bool{}
+	for _, check := range append(append([]string{}, request.Checks...), request.Check) {
+		check = strings.TrimSpace(check)
+		if check == "" || seen[check] {
+			continue
+		}
+		seen[check] = true
+		checks = append(checks, check)
+	}
+	for _, check := range checks {
+		switch check {
+		case "services", "disks", "kernel":
+		default:
+			writeJSONError(w, http.StatusBadRequest, "请选择服务、磁盘或内核日志巡检")
+			return
+		}
 	}
 	group := strings.TrimSpace(request.Group)
 	if group == "" {
@@ -61,23 +78,54 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "分组中没有节点")
 		return
 	}
-	success := streamNodeOperations(w, r.Context(), nodes, 6, func(ctx context.Context, node NodeRecord) (string, string) {
+	success := streamNodeOperations(w, r.Context(), nodes, 6, func(ctx context.Context, node NodeRecord) nodeOperationResult {
 		if node.Status != graph.StatusOnline || s.executor == nil || !s.executor.HasSession(node.ID) {
-			return "offline", "节点离线"
+			return nodeOperationResult{Status: "offline", Severity: "offline", Message: "节点离线"}
 		}
-		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		defer cancel()
-		resp, err := s.executor.ExecuteCommand(ctx, node.ID, protocol.CommandRequest{Action: action})
-		if err != nil {
-			return "failed", err.Error()
+		var (
+			mu       sync.Mutex
+			findings []nodeInspectionFinding
+			messages []string
+			outcomes []inspectionOutcome
+			wg       sync.WaitGroup
+		)
+		for _, check := range checks {
+			wg.Add(1)
+			go func(check string) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				defer cancel()
+				resp, err := s.executor.ExecuteCommand(ctx, node.ID, protocol.CommandRequest{Action: inspectionAction(check)})
+				outcome := summarizeInspection(check, resp, err)
+				mu.Lock()
+				findings = append(findings, outcome.findings...)
+				messages = append(messages, outcome.message)
+				outcomes = append(outcomes, outcome)
+				mu.Unlock()
+			}(check)
 		}
-		if resp == nil {
-			return "failed", "节点未返回巡检结果"
+		wg.Wait()
+		severity := "ok"
+		for _, finding := range findings {
+			if finding.Severity == "critical" {
+				severity = "critical"
+				break
+			}
+			if finding.Severity == "warning" && severity == "ok" {
+				severity = "warning"
+			}
 		}
-		if !resp.OK {
-			return "failed", resp.Error
+		status := "success"
+		for _, outcome := range outcomes {
+			if outcome.failed {
+				status = "failed"
+				if severity == "ok" {
+					severity = "error"
+				}
+				break
+			}
 		}
-		return "success", summarizeInspection(request.Check, resp)
+		return nodeOperationResult{Status: status, Severity: severity, Message: strings.Join(messages, "\n"), Findings: findings}
 	})
 	status := AuditStatusSuccess
 	if success != len(nodes) {
@@ -89,7 +137,7 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 		})
 }
 
-func streamNodeOperations(w http.ResponseWriter, parent context.Context, nodes []NodeRecord, concurrency int, run func(context.Context, NodeRecord) (string, string)) int {
+func streamNodeOperations(w http.ResponseWriter, parent context.Context, nodes []NodeRecord, concurrency int, run func(context.Context, NodeRecord) nodeOperationResult) int {
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -116,17 +164,19 @@ func streamNodeOperations(w http.ResponseWriter, parent context.Context, nodes [
 				if ctx.Err() != nil {
 					return
 				}
-				status, message := run(ctx, node)
+				result := run(ctx, node)
 				name := strings.TrimSpace(node.Meta.Alias)
 				if name == "" {
 					name = node.Host.Hostname
 				}
-				runes := []rune(message)
+				runes := []rune(result.Message)
 				if len(runes) > 6000 {
-					message = string(runes[:6000]) + "…"
+					result.Message = string(runes[:6000]) + "…"
 				}
+				result.NodeID = node.ID
+				result.Name = name
 				select {
-				case results <- nodeOperationResult{NodeID: node.ID, Name: name, Status: status, Message: message}:
+				case results <- result:
 				case <-ctx.Done():
 					return
 				}
@@ -154,46 +204,80 @@ func streamNodeOperations(w http.ResponseWriter, parent context.Context, nodes [
 	return success
 }
 
-func summarizeInspection(check string, resp *protocol.CommandResponse) string {
-	if check == "kernel" {
-		if strings.TrimSpace(resp.Output) == "" {
-			return "近期未发现内核错误"
-		}
-		return resp.Output
+type inspectionOutcome struct {
+	failed   bool
+	message  string
+	findings []nodeInspectionFinding
+}
+
+func inspectionAction(check string) string {
+	switch check {
+	case "services":
+		return "services_snapshot"
+	case "disks":
+		return "disk_smart"
+	default:
+		return "dmesg_errors"
 	}
-	if check == "services" {
+}
+
+func summarizeInspection(check string, resp *protocol.CommandResponse, err error) inspectionOutcome {
+	if err != nil {
+		return inspectionOutcome{failed: true, message: "巡检命令执行失败：" + err.Error()}
+	}
+	if resp == nil {
+		return inspectionOutcome{failed: true, message: "节点未返回巡检结果"}
+	}
+	if !resp.OK {
+		return inspectionOutcome{failed: true, message: resp.Error}
+	}
+	switch check {
+	case "kernel":
+		if strings.TrimSpace(resp.Output) == "" {
+			return inspectionOutcome{message: "近期未发现内核错误"}
+		}
+		return inspectionOutcome{
+			message:  resp.Output,
+			findings: []nodeInspectionFinding{{Check: "kernel", Severity: "warning", Summary: "发现内核错误日志", Detail: resp.Output}},
+		}
+	case "services":
 		var units []struct {
 			Name        string `json:"name"`
 			ActiveState string `json:"active_state"`
 		}
-		raw, err := json.Marshal(resp.Data["services"])
-		if err == nil && json.Unmarshal(raw, &units) == nil && units != nil {
+		raw, rawErr := json.Marshal(resp.Data["services"])
+		if rawErr == nil && json.Unmarshal(raw, &units) == nil && units != nil {
 			var failed []string
+			var findings []nodeInspectionFinding
 			for _, unit := range units {
 				if unit.ActiveState == "failed" {
 					failed = append(failed, unit.Name)
+					findings = append(findings, nodeInspectionFinding{Check: "services", Severity: "warning", Summary: unit.Name + " 服务状态异常", Detail: unit.ActiveState})
 				}
 			}
 			if len(failed) > 0 {
-				return fmt.Sprintf("%d 个服务，%d 个失败：%s", len(units), len(failed), strings.Join(failed, "、"))
+				return inspectionOutcome{message: fmt.Sprintf("%d 个服务，%d 个失败：%s", len(units), len(failed), strings.Join(failed, "、")), findings: findings}
 			}
-			return fmt.Sprintf("%d 个服务，未发现失败状态", len(units))
+			return inspectionOutcome{message: fmt.Sprintf("%d 个服务，未发现失败状态", len(units))}
 		}
-	}
-	if check == "disks" {
+	case "disks":
 		var report topology.DiskManagementReport
-		raw, err := json.Marshal(resp.Data["disk_management"])
-		if err == nil && json.Unmarshal(raw, &report) == nil && len(report.PhysicalDisks) > 0 {
+		raw, rawErr := json.Marshal(resp.Data["disk_management"])
+		if rawErr == nil && json.Unmarshal(raw, &report) == nil && len(report.PhysicalDisks) > 0 {
 			lines := make([]string, 0, len(report.PhysicalDisks))
+			var findings []nodeInspectionFinding
 			for _, disk := range report.PhysicalDisks {
 				line := strings.TrimSpace(disk.Device + " " + disk.HealthStatus)
 				if disk.TempC > 0 {
 					line += fmt.Sprintf(" · %d°C", disk.TempC)
 				}
 				lines = append(lines, line)
+				if health := strings.TrimSpace(disk.HealthStatus); health != "" && !strings.EqualFold(health, "OK") && !strings.EqualFold(health, "PASSED") && !strings.EqualFold(health, "HEALTHY") {
+					findings = append(findings, nodeInspectionFinding{Check: "disks", Severity: "warning", Summary: disk.Device + " 健康状态异常：" + health})
+				}
 			}
-			return strings.Join(lines, "\n")
+			return inspectionOutcome{message: strings.Join(lines, "\n"), findings: findings}
 		}
 	}
-	return resp.Output
+	return inspectionOutcome{message: resp.Output}
 }
