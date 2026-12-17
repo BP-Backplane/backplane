@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
+  Columns2,
   Loader2,
   Plus,
   RefreshCw,
@@ -36,6 +37,8 @@ import {
   AIServiceTrendCharts,
 } from "./ai/AIPanels";
 import { AIServiceCard } from "./ai/AIServiceCard";
+import { AIComparePanel } from "./ai/AIComparePanel";
+import { AI_COMPARE_MAX, serviceCompareKey } from "../utils/aiCompare";
 import { AIHistoryPanel } from "./ai/AIHistoryPanel";
 import { AIPStatsPanel, AIManualEndpointsPanel } from "./ai/AISidePanels";
 
@@ -77,6 +80,10 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [ipStats, setIpStats] = useState<AIIPStatsResponse | null>(null);
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
   const [aiPanelTab, setAIPanelTab] = useState<"services" | "charts">("services");
+
+  // F-05 并排对比：对比模式开关与选中服务 key（serviceCompareKey = node:id）
+  const [compareMode, setCompareMode] = useState(false);
+  const [selectedCompareKeys, setSelectedCompareKeys] = useState<string[]>([]);
 
   // onDetailChange 常是父组件每次渲染新建的内联闭包（如 NodeWorkspace）；经 ref 透传，
   // 使 fetchData 身份不随回调变化，避免 usePolling deps 重建导致"响应→父组件 setState→
@@ -265,6 +272,14 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
     });
   }, [services, categoryFilter, engineFilter, searchQuery]);
 
+  const toggleCompare = (key: string) => {
+    setSelectedCompareKeys((prev) => {
+      if (prev.includes(key)) return prev.filter((k) => key !== k);
+      if (prev.length >= AI_COMPARE_MAX) return prev; // 已达上限，达上限时 UI 上复选框已禁用
+      return [...prev, key];
+    });
+  };
+
   const handleCopy = (id: string, text: string) => {
     void navigator.clipboard.writeText(text);
     setCopiedId(id);
@@ -361,6 +376,20 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
         <div className="flex items-center gap-2">
           <button
             type="button"
+            aria-pressed={compareMode}
+            onClick={() => setCompareMode((v) => !v)}
+            className={clsx(
+              "bp-btn inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium",
+              compareMode
+                ? "border-sky-400/60 bg-sky-500/20 text-sky-200"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+            )}
+          >
+            <Columns2 className="h-3.5 w-3.5" />
+            对比{selectedCompareKeys.length > 0 ? ` (${selectedCompareKeys.length})` : ""}
+          </button>
+          <button
+            type="button"
             onClick={() => setAddEndpointOpen(true)}
             className="bp-btn inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20"
           >
@@ -439,6 +468,25 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
             onSearchChange={setSearchQuery}
           />
 
+          {/* F-05 并排对比：模式提示条 + 选中服务并排表格（缺失 — / 估算 ~） */}
+          {compareMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/5 px-3 py-2 text-xs text-sky-200">
+              <span>
+                对比模式：在下方服务卡片勾选 2–6 个服务进行并排对比（已选 {selectedCompareKeys.length}/{AI_COMPARE_MAX}）
+              </span>
+              {selectedCompareKeys.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedCompareKeys([])}
+                  className="rounded border border-sky-500/35 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/15"
+                >
+                  清空选择
+                </button>
+              )}
+            </div>
+          )}
+          {compareMode && <AIComparePanel services={filteredServices} selectedKeys={selectedCompareKeys} />}
+
           {/* Services Cards */}
           {filteredServices.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-6 py-12 text-center">
@@ -460,25 +508,53 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredServices.map((svc) => (
-                <AIServiceCard
-                  key={`${svc.node_id}-${svc.id}`}
-                  svc={svc}
-                  showNodeLink={!nodeId}
-                  copiedId={copiedId}
-                  cmdExpanded={!!expandedCmdIds[svc.id]}
-                  onCopy={handleCopy}
-                  onToggleCmd={() =>
-                    setExpandedCmdIds((prev) => ({ ...prev, [svc.id]: !prev[svc.id] }))
-                  }
-                  onBenchmark={setBenchmarkTarget}
-                  onManageModels={setOllamaTarget}
-                  onLogs={setLogsTarget}
-                  onControl={(service, operation) => setControlConfirm({ service, operation })}
-                  onDeleteManual={(manualId, name) => void deleteManualEndpoint(manualId, name)}
-                  onSelectNode={(id) => onSelectNode?.(id, "ai")}
-                />
-              ))}
+              {filteredServices.map((svc) => {
+                const compareKey = serviceCompareKey(svc);
+                const checked = selectedCompareKeys.includes(compareKey);
+                const atLimit = !checked && selectedCompareKeys.length >= AI_COMPARE_MAX;
+                return (
+                  <div key={`${svc.node_id}-${svc.id}`} className="space-y-1.5">
+                    {compareMode && (
+                      <label
+                        className={clsx(
+                          "inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors",
+                          checked
+                            ? "border-sky-400/60 bg-sky-500/15 text-sky-200"
+                            : atLimit
+                              ? "cursor-not-allowed border-zinc-800 bg-zinc-900 text-zinc-600"
+                              : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-sky-500/40 hover:text-sky-300"
+                        )}
+                        title={atLimit ? `最多对比 ${AI_COMPARE_MAX} 个服务` : undefined}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={atLimit}
+                          onChange={() => toggleCompare(compareKey)}
+                          className="h-3.5 w-3.5 accent-sky-400"
+                        />
+                        加入对比
+                      </label>
+                    )}
+                    <AIServiceCard
+                      svc={svc}
+                      showNodeLink={!nodeId}
+                      copiedId={copiedId}
+                      cmdExpanded={!!expandedCmdIds[svc.id]}
+                      onCopy={handleCopy}
+                      onToggleCmd={() =>
+                        setExpandedCmdIds((prev) => ({ ...prev, [svc.id]: !prev[svc.id] }))
+                      }
+                      onBenchmark={setBenchmarkTarget}
+                      onManageModels={setOllamaTarget}
+                      onLogs={setLogsTarget}
+                      onControl={(service, operation) => setControlConfirm({ service, operation })}
+                      onDeleteManual={(manualId, name) => void deleteManualEndpoint(manualId, name)}
+                      onSelectNode={(id) => onSelectNode?.(id, "ai")}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
 
