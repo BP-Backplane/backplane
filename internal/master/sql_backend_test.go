@@ -1344,3 +1344,343 @@ func TestSQLP112MigrationRoundTrip(t *testing.T) {
 		t.Fatal("final local metric history truncated")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// P1-04: schema DDL must stay within the PostgreSQL/MySQL type intersection
+// (SMALLINT for the reusable flag, never TINYINT which PostgreSQL lacks) and
+// create every table for both drivers.
+// ---------------------------------------------------------------------------
+
+func TestSQLP104SchemaDDLDriverCompat(t *testing.T) {
+	for _, driver := range []string{"postgres", "mysql"} {
+		db := newStubDB()
+		repo := &sqlRepo{db: sql.OpenDB(db.connector()), driver: driver}
+		ctx := context.Background()
+		if err := repo.ensureSchema(ctx); err != nil {
+			t.Fatalf("ensureSchema(%s): %v", driver, err)
+		}
+		joined := strings.Join(repo.schemaDDLs(), "\n")
+		upper := strings.ToUpper(joined)
+		if strings.Contains(upper, "TINYINT") {
+			t.Fatalf("schema for %s uses TINYINT (unsupported by PostgreSQL)", driver)
+		}
+		if !strings.Contains(upper, "SMALLINT") {
+			t.Fatalf("schema for %s missing SMALLINT", driver)
+		}
+		if !strings.Contains(joined, "reusable SMALLINT") {
+			t.Fatalf("tokens.reusable is not SMALLINT for %s:\n%s", driver, joined)
+		}
+		for _, tbl := range []string{"nodes", "tokens", "ai_endpoints", "metrics_samples", "sensor_samples", "kernel_logs", "alert_rules", "alert_events", "alert_webhooks", "audit_events", "webservices_targets"} {
+			if _, ok := db.tables[tbl]; !ok {
+				t.Fatalf("table %s missing for driver %s", tbl, driver)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1-05: DeleteNode serializes with in-flight async flushes via a per-node
+// lifecycle lock plus a deletion tombstone, so late flushes are rejected and
+// cannot resurrect a deleted node or its rows.
+// ---------------------------------------------------------------------------
+
+func TestSQLP105DeleteNodeRejectsLateSensorFlush(t *testing.T) {
+	db := newStubDB()
+	st := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 24, SensorHours: 24})
+	if err := st.SaveNode(&NodeRecord{ID: "n-r", Secret: "sec", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	st.mem.mu.Lock()
+	st.mem.sensorHistory["n-r"] = []SensorSnapshot{{TimestampUnix: time.Now().Unix(), Temps: []SensorPoint{{Name: "core", Value: 50}}}}
+	st.mem.mu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	oldGate := sqlTestFlushGate
+	sqlTestFlushGate = func(nodeID string) {
+		if nodeID != "n-r" {
+			return
+		}
+		close(entered)
+		<-release
+	}
+	defer func() { sqlTestFlushGate = oldGate }()
+
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		st.flushNodeSensorsToSQL("n-r")
+	}()
+	<-entered
+
+	if err := st.DeleteNode("n-r"); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	close(release)
+	<-flushDone
+
+	if _, ok := st.GetNode("n-r"); ok {
+		t.Fatal("node resurrected in memory after late sensor flush")
+	}
+	reloaded := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 24})
+	if _, ok := reloaded.GetNode("n-r"); ok {
+		t.Fatal("deleted node resurrected in SQL after late sensor flush")
+	}
+	if rows := db.tables["sensor_samples"].rows; len(rows) != 0 {
+		t.Fatalf("late sensor flush wrote %d rows", len(rows))
+	}
+}
+
+func TestSQLP105DeleteNodeRejectsLateMetricsFlush(t *testing.T) {
+	db := newStubDB()
+	st := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 24})
+	if err := st.SaveNode(&NodeRecord{ID: "n-m", Secret: "sec", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	st.mem.mu.Lock()
+	st.mem.metricHistory["n-m"] = []HostMetricSample{{TS: time.Now().Unix(), CPUPct: 10, MemUsedBytes: 1 << 30, MemTotalBytes: 8 << 30}}
+	st.mem.mu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	oldGate := sqlTestFlushGate
+	sqlTestFlushGate = func(nodeID string) {
+		if nodeID != "n-m" {
+			return
+		}
+		close(entered)
+		<-release
+	}
+	defer func() { sqlTestFlushGate = oldGate }()
+
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		st.flushNodeMetricsToSQL("n-m")
+	}()
+	<-entered
+
+	if err := st.DeleteNode("n-m"); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	close(release)
+	<-flushDone
+
+	if _, ok := st.GetNode("n-m"); ok {
+		t.Fatal("node resurrected in memory after late metrics flush")
+	}
+	reloaded := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 24})
+	if _, ok := reloaded.GetNode("n-m"); ok {
+		t.Fatal("deleted node resurrected in SQL after late metrics flush")
+	}
+	if rows := db.tables["metrics_samples"].rows; len(rows) != 0 {
+		t.Fatalf("late metrics flush wrote %d rows", len(rows))
+	}
+}
+
+func TestSQLP105DeleteNodeRejectsLateKernelLogFlush(t *testing.T) {
+	db := newStubDB()
+	st := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 24, KernelLines: 1000})
+	if err := st.SaveNode(&NodeRecord{ID: "n-k", Secret: "sec", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	oldGate := sqlTestFlushGate
+	sqlTestFlushGate = func(nodeID string) {
+		if nodeID != "n-k" {
+			return
+		}
+		close(entered)
+		<-release
+	}
+	defer func() { sqlTestFlushGate = oldGate }()
+
+	if _, err := st.MergeNodeKernelLogs("n-k", []protocol.DmesgEntry{{Level: "info", Time: "t1", Message: "m"}}); err != nil {
+		t.Fatalf("MergeNodeKernelLogs: %v", err)
+	}
+	<-entered
+
+	if err := st.DeleteNode("n-k"); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	close(release)
+	st.flushWg.Wait()
+
+	if _, ok := st.GetNode("n-k"); ok {
+		t.Fatal("node resurrected in memory after late kernel log flush")
+	}
+	reloaded := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 24})
+	if _, ok := reloaded.GetNode("n-k"); ok {
+		t.Fatal("deleted node resurrected in SQL after late kernel log flush")
+	}
+	if rows := db.tables["kernel_logs"].rows; len(rows) != 0 {
+		t.Fatalf("late kernel log flush wrote %d rows", len(rows))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1-06: migrating into a non-empty SQL DB prunes stale rows (deleted nodes,
+// consumed tokens, orphaned samples) so a SQL -> Local -> SQL round trip never
+// resurrects them.
+// ---------------------------------------------------------------------------
+
+func TestSQLP106MigrationPrunesStaleSQLState(t *testing.T) {
+	db := newStubDB()
+	repo := newStubSQLRepo(db)
+	ctx := context.Background()
+	if err := repo.ensureSchema(ctx); err != nil {
+		t.Fatalf("ensureSchema: %v", err)
+	}
+	// Seed stale SQL state from an earlier lifetime.
+	staleRec := NodeRecord{ID: "n-stale", Secret: "sec-stale", Status: graph.StatusOffline}
+	if err := repo.upsertNodeState(ctx, &staleRec, nil, nil); err != nil {
+		t.Fatalf("upsertNodeState stale: %v", err)
+	}
+	if err := repo.upsertToken(ctx, &TokenRecord{Token: "tok-gone", Reusable: false, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatalf("upsertToken consumed: %v", err)
+	}
+	if err := repo.upsertMetricsSamples(ctx, "n-stale", "recent", []HostMetricSample{{TS: time.Now().Unix()}}); err != nil {
+		t.Fatalf("upsertMetricsSamples: %v", err)
+	}
+	if err := repo.upsertSensorSamples(ctx, "n-stale", "recent", []SensorSnapshot{{TimestampUnix: time.Now().Unix()}}); err != nil {
+		t.Fatalf("upsertSensorSamples: %v", err)
+	}
+	if err := repo.appendKernelLogs(ctx, "n-stale", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
+		t.Fatalf("appendKernelLogs: %v", err)
+	}
+	if err := repo.upsertAIEndpoint(ctx, protocol.ManualAIEndpoint{ID: "ep-stale", NodeID: "n-stale", Name: "x", Engine: "vllm", URL: "http://x"}); err != nil {
+		t.Fatalf("upsertAIEndpoint: %v", err)
+	}
+
+	// Local authoritative source: only n-new plus one live token.
+	dir := t.TempDir()
+	local, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := local.SaveNode(&NodeRecord{ID: "n-new", Secret: "sec-new", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode n-new: %v", err)
+	}
+	liveTok, err := local.CreateToken(true, 0)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := local.Close(); err != nil {
+		t.Fatalf("Close local: %v", err)
+	}
+
+	oldOpen := openSQLDB
+	openSQLDB = func(cfg DatabaseSettingsConfig) (*sqlRepo, error) { return newStubSQLRepo(db), nil }
+	defer func() { openSQLDB = oldOpen }()
+
+	srv := NewServer(Config{DataDir: dir}, local, nil, log.New(io.Discard, "", 0))
+	if _, err := srv.MigrateToSQLDatabase(ctx, DatabaseSettingsConfig{Driver: "postgres"}); err != nil {
+		t.Fatalf("MigrateToSQLDatabase: %v", err)
+	}
+
+	reloaded := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 168})
+	if _, ok := reloaded.GetNode("n-stale"); ok {
+		t.Fatal("stale SQL node survived migration")
+	}
+	if _, ok := reloaded.GetNode("n-new"); !ok {
+		t.Fatal("n-new missing after migration")
+	}
+	if ok, _ := reloaded.ValidateAndConsumeToken("tok-gone"); ok {
+		t.Fatal("consumed token resurrected after migration")
+	}
+	if ok, err := reloaded.ValidateAndConsumeToken(liveTok); !ok || err != nil {
+		t.Fatalf("live token lost: ok=%v err=%v", ok, err)
+	}
+	if len(reloaded.GetNodeMetricsHistory("n-stale", 0)) != 0 {
+		t.Fatal("stale metrics survived migration")
+	}
+	if eps := reloaded.ListManualAIEndpoints(""); len(eps) != 0 {
+		t.Fatalf("stale AI endpoints survived: %+v", eps)
+	}
+}
+
+func TestSQLP106SQLToSQLRoundTrip(t *testing.T) {
+	db := newStubDB()
+	repo := newStubSQLRepo(db)
+	ctx := context.Background()
+	if err := repo.ensureSchema(ctx); err != nil {
+		t.Fatalf("ensureSchema: %v", err)
+	}
+	// Seed stale SQL state: a deleted node and a consumed one-time token.
+	staleRec := NodeRecord{ID: "n-stale", Secret: "sec-stale", Status: graph.StatusOffline}
+	if err := repo.upsertNodeState(ctx, &staleRec, nil, nil); err != nil {
+		t.Fatalf("upsertNodeState stale: %v", err)
+	}
+	if err := repo.upsertToken(ctx, &TokenRecord{Token: "tok-gone", Reusable: false, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatalf("upsertToken consumed: %v", err)
+	}
+	if err := repo.upsertMetricsSamples(ctx, "n-stale", "recent", []HostMetricSample{{TS: time.Now().Unix()}}); err != nil {
+		t.Fatalf("upsertMetricsSamples: %v", err)
+	}
+	if err := repo.appendKernelLogs(ctx, "n-stale", []protocol.DmesgEntry{{Level: "info", Time: "t0", Message: "old"}}, 1000); err != nil {
+		t.Fatalf("appendKernelLogs: %v", err)
+	}
+
+	// Local source with a fresh node.
+	dir := t.TempDir()
+	local, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := local.SaveNode(&NodeRecord{ID: "n-new", Secret: "sec-new", Status: graph.StatusOffline}); err != nil {
+		t.Fatalf("SaveNode n-new: %v", err)
+	}
+	liveTok, err := local.CreateToken(true, 0)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := local.Close(); err != nil {
+		t.Fatalf("Close local: %v", err)
+	}
+
+	oldOpen := openSQLDB
+	openSQLDB = func(cfg DatabaseSettingsConfig) (*sqlRepo, error) { return newStubSQLRepo(db), nil }
+	defer func() { openSQLDB = oldOpen }()
+
+	srv := NewServer(Config{DataDir: dir}, local, nil, log.New(io.Discard, "", 0))
+	if _, err := srv.MigrateToSQLDatabase(ctx, DatabaseSettingsConfig{Driver: "postgres"}); err != nil {
+		t.Fatalf("MigrateToSQLDatabase: %v", err)
+	}
+	reloaded := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 168})
+
+	// SQL -> Local.
+	dir2 := t.TempDir()
+	srv2 := NewServer(Config{DataDir: dir2}, reloaded, nil, log.New(io.Discard, "", 0))
+	if _, err := srv2.MigrateActiveStoresToLocal(dir2); err != nil {
+		t.Fatalf("MigrateActiveStoresToLocal: %v", err)
+	}
+
+	// Local -> back into the same SQL DB.
+	local2, err := NewFileStore(dir2)
+	if err != nil {
+		t.Fatalf("NewFileStore dir2: %v", err)
+	}
+	srv3 := NewServer(Config{DataDir: dir2}, local2, nil, log.New(io.Discard, "", 0))
+	if _, err := srv3.MigrateToSQLDatabase(ctx, DatabaseSettingsConfig{Driver: "postgres"}); err != nil {
+		t.Fatalf("second MigrateToSQLDatabase: %v", err)
+	}
+
+	reloaded2 := newStubSQLStore(t, db, RetentionConfig{MetricsHours: 168})
+	if _, ok := reloaded2.GetNode("n-stale"); ok {
+		t.Fatal("stale node resurrected after SQL->Local->SQL round trip")
+	}
+	if _, ok := reloaded2.GetNode("n-new"); !ok {
+		t.Fatal("n-new missing after round trip")
+	}
+	if ok, _ := reloaded2.ValidateAndConsumeToken("tok-gone"); ok {
+		t.Fatal("consumed token resurrected after round trip")
+	}
+	if ok, err := reloaded2.ValidateAndConsumeToken(liveTok); !ok || err != nil {
+		t.Fatalf("live token lost after round trip: ok=%v err=%v", ok, err)
+	}
+	if len(reloaded2.GetNodeMetricsHistory("n-stale", 0)) != 0 {
+		t.Fatal("stale metrics resurrected after round trip")
+	}
+}
