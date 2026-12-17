@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { bucketAveragePoints, computeYStepTicks, niceCeil, splitSegmentsAtGaps } from "./chartScale";
+import {
+  bucketAggregatePoints,
+  bucketAveragePoints,
+  computeWindowSeriesStats,
+  computeYStepTicks,
+  formatBucketLabel,
+  niceCeil,
+  resolveBucketSec,
+  splitSegmentsAtGaps,
+} from "./chartScale";
 
 describe("chartScale", () => {
   it("niceCeil rounds up to discrete nice levels", () => {
@@ -135,6 +144,57 @@ describe("chartScale", () => {
       const pts = [0, 5, 10, 18, 23].map((t) => at(t, 1));
       // 中位 5s，factor 1.2 → 阈值 6s：5→10 正常，10→18 断开，18→23 正常
       expect(splitSegmentsAtGaps(pts, 1.2)).toHaveLength(2);
+    });
+  });
+
+  describe("bucketAggregatePoints / max & avg", () => {
+    it("computes both avgValues and maxValues per bucket and switches primary values by aggMode", () => {
+      // 两个 60s 桶：[0..59] 有 0, 0, 120 -> avg=40, max=120；[60..119] 有 10, 20 -> avg=15, max=20
+      const pts = [
+        { ts: 0, values: { a: 0 } },
+        { ts: 20, values: { a: 0 } },
+        { ts: 40, values: { a: 120 } },
+        { ts: 60, values: { a: 10 } },
+        { ts: 90, values: { a: 20 } },
+      ];
+      const both = bucketAggregatePoints(pts, ["a"], { bucketSec: 60, aggMode: "both" });
+      expect(both.bucketSec).toBe(60);
+      expect(both.points).toHaveLength(2);
+      expect(both.points[0].values.a).toBeCloseTo(40);
+      expect(both.points[0].avgValues?.a).toBeCloseTo(40);
+      expect(both.points[0].maxValues?.a).toBe(120);
+      expect(both.points[1].values.a).toBeCloseTo(15);
+      expect(both.points[1].maxValues?.a).toBe(20);
+
+      const maxOnly = bucketAggregatePoints(pts, ["a"], { bucketSec: 60, aggMode: "max" });
+      expect(maxOnly.points[0].values.a).toBe(120);
+      expect(maxOnly.points[1].values.a).toBe(20);
+    });
+
+    it("resolves auto bucket granularity for bursty both/max modes even below 480 points", () => {
+      // 30 分钟 5s 采样共 360 个点（<= 480）
+      const pts = Array.from({ length: 360 }, (_, i) => ({ ts: i * 5 }));
+      expect(resolveBucketSec("auto", pts, 1800, "avg")).toBe(0);
+      expect(resolveBucketSec("auto", pts, 1800, "both")).toBe(30);
+      expect(resolveBucketSec("auto", pts, 1800, "max")).toBe(30);
+      expect(resolveBucketSec(300, pts, 1800, "avg")).toBe(300);
+      expect(resolveBucketSec("raw", pts, 1800, "both")).toBe(0);
+    });
+
+    it("formats bucket labels and computes window series stats preserving true peak", () => {
+      expect(formatBucketLabel(0)).toBe("原始");
+      expect(formatBucketLabel(30)).toBe("30s");
+      expect(formatBucketLabel(300)).toBe("5m");
+      expect(formatBucketLabel(3600)).toBe("1h");
+
+      const stats = computeWindowSeriesStats(
+        [
+          { values: { a: 40 }, avgValues: { a: 40 }, maxValues: { a: 120 } },
+          { values: { a: 20 }, avgValues: { a: 20 }, maxValues: { a: 30 } },
+        ],
+        ["a"]
+      );
+      expect(stats.a).toEqual({ avg: 30, max: 120 });
     });
   });
 });
