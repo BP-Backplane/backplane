@@ -863,3 +863,63 @@ func TestEvaluatorFireRuleLockedRespectsDedup(t *testing.T) {
 		t.Fatal("去重命中时也应标记活跃，便于后续恢复")
 	}
 }
+
+// TestEvaluatorAckDuringOngoingBreach 校验评估器侧 ACK 生命周期闭环：
+// 活跃 breach 内手动 ack 后，评估器重评且 Detail 变化不会重新创建 firing 事件
+// （不重复广播 alert_triggered），事件保持 acked；条件恢复时该 acked 事件
+// 恰好 resolve 一次（广播 + 投递）。
+func TestEvaluatorAckDuringOngoingOngoing(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, st := newTestEvaluator(t, base)
+	defer func() { _ = ev.Close() }()
+
+	ms.addNode(onlineNode("n1"))
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+
+	// 触发（活跃，firing）。
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
+		t.Fatalf("触发广播/投递异常: %d/%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+	firingEvents, _ := st.ListEvents(AlertStatusFiring)
+	if len(firingEvents) != 1 {
+		t.Fatalf("触发后 firing 数 = %d, 期望 1", len(firingEvents))
+	}
+	evt := firingEvents[0]
+
+	// 手动 ack。
+	if err := st.AckEvent(evt.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 同一活跃 breach 内评估器重评且 Detail 变化：不重新创建 firing 事件，不重复广播。
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 5, CPUPct: 97}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("活跃 breach 内 Detail 变化不应重复广播 alert_triggered: triggered=%d", rec.count("alert_triggered"))
+	}
+	afterEvents, _ := st.ListEvents("")
+	if len(afterEvents) != 1 || afterEvents[0].Status != AlertStatusAcked || afterEvents[0].ID != evt.ID {
+		t.Fatalf("Detail 变化后事件未保持 acked: %+v", afterEvents)
+	}
+
+	// 条件恢复：该 acked 事件恰好 resolve 一次（广播 + 投递）。
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 10, CPUPct: 20}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 || rec.dispatchedCount() != 2 {
+		t.Fatalf("恢复广播/投递异常: resolved=%d dispatched=%d", rec.count("alert_resolved"), rec.dispatchedCount())
+	}
+	finalEvents, _ := st.ListEvents("")
+	if len(finalEvents) != 1 || finalEvents[0].Status != AlertStatusResolved || finalEvents[0].ID != evt.ID {
+		t.Fatalf("恢复后事件状态异常: %+v", finalEvents)
+	}
+}
