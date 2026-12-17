@@ -509,6 +509,49 @@ func TestDiagnoseTooFewHeartbeatsNoTrend(t *testing.T) {
 	}
 }
 
+func mkMetricSample(memTotal uint64, pct float64) HostMetricSample {
+	return HostMetricSample{TS: 0, CPUPct: 10, MemUsedPct: pct, MemTotalBytes: memTotal}
+}
+
+func TestDiagnoseMemTrendExcludesUncollectedSamplesFromMean(t *testing.T) {
+	// 零值心跳样本（MemTotalBytes 未知）MemUsedPct 恒为 0，不得拉低内存趋势均值。
+	samples := []HostMetricSample{
+		mkMetricSample(8<<30, 20), mkMetricSample(8<<30, 21), mkMetricSample(8<<30, 22),
+		mkMetricSample(8<<30, 80), mkMetricSample(8<<30, 82), mkMetricSample(8<<30, 84),
+		mkMetricSample(8<<30, 88), mkMetricSample(0, 0), mkMetricSample(0, 0),
+	}
+	fs, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", RecentHeartbeats: samples})
+	f := findingByID(fs, "trend_mem_rising")
+	if f == nil {
+		t.Fatalf("expected trend_mem_rising, got %+v", fs)
+	}
+	// 后段窗口 (88, 0, 0) 中仅 88 已采集：均值应为 88.0，混入零值会错报 29.3 并压掉趋势。
+	if !contains(f.Evidence[1], "后段均值=88.0") {
+		t.Fatalf("uncollected samples must be excluded from mean: %v", f.Evidence)
+	}
+}
+
+func TestDiagnoseMemTrendSkippedWhenWindowUncollected(t *testing.T) {
+	// 后段窗口全为未采集（零值）样本：跳过内存趋势，绝不捏造。
+	samples := []HostMetricSample{
+		mkMetricSample(8 << 30, 30), mkMetricSample(8<<30, 31), mkMetricSample(8<<30, 32),
+		mkMetricSample(0, 0), mkMetricSample(0, 0), mkMetricSample(0, 0),
+	}
+	fs, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", RecentHeartbeats: samples})
+	if findingByID(fs, "trend_mem_rising") != nil {
+		t.Fatalf("must skip memory trend when last window uncollected: %+v", fs)
+	}
+	// 前段窗口全为未采集样本：同样跳过，不制造从假 0 起步的上升趋势。
+	samples2 := []HostMetricSample{
+		mkMetricSample(0, 0), mkMetricSample(0, 0), mkMetricSample(0, 0),
+		mkMetricSample(8 << 30, 88), mkMetricSample(8<<30, 90), mkMetricSample(8<<30, 92),
+	}
+	fs2, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", RecentHeartbeats: samples2})
+	if findingByID(fs2, "trend_mem_rising") != nil {
+		t.Fatalf("must skip memory trend when first window uncollected: %+v", fs2)
+	}
+}
+
 func TestDiagnoseEvidenceAlwaysNonEmptyAndReal(t *testing.T) {
 	snap := healthySnapshot()
 	snap.AggregateCPU.BusyPct = 99
