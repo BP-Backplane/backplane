@@ -17,7 +17,15 @@ import {
   type ChartAggMode,
   type ChartBucketGranularity,
 } from "../utils/chartScale";
-import { setChartSyncTs, useChartSync } from "../utils/chartSync";
+import {
+  setChartSyncPaused,
+  setChartSyncRange,
+  setChartSyncTs,
+  useChartSync,
+  useChartSyncPaused,
+  useChartSyncRange,
+} from "../utils/chartSync";
+import { buildPreviousWindow, type WindowPoint } from "../utils/chartCompare";
 
 export interface TimeSeriesPreset {
   id: string;
@@ -60,6 +68,10 @@ export interface TimeSeriesChartProps {
   defaultAggMode?: ChartAggMode;
   /** 默认时间桶粒度，默认 auto。 */
   defaultGranularity?: ChartBucketGranularity;
+  /** 暂停/恢复：暂停时冻结当前视窗数据，新采样不移动视窗，直到恢复。 */
+  paused?: boolean;
+  /** 是否显示「对比上一周期」切换按钮（通常配合暂停使用）。 */
+  enableCompareToggle?: boolean;
 }
 
 interface ChartPointGeometry {
@@ -77,6 +89,8 @@ interface ChartLineGeometry {
   d: string;
   /** 双显模式（均+峰）下峰值包络虚线 path d */
   maxD?: string;
+  /** 对比上一周期：previous 窗口等宽虚线 path d（previous 前移一个窗口宽度） */
+  cmpD?: string;
   pts: ChartPointGeometry[];
   /** 整条序列只有一个有效点时的圆点位置 */
   single: { x: number; y: number } | null;
@@ -180,6 +194,18 @@ const StaticLayer = memo(function StaticLayer({
       {/* Series polylines & dots */}
       {chart.lines.map((line) => (
         <g key={line.key}>
+          {line.cmpD && (
+            <path
+              d={line.cmpD}
+              fill="none"
+              stroke={line.color}
+              strokeWidth={1.25}
+              strokeDasharray="5 3"
+              strokeOpacity={0.45}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
           {line.maxD && (
             <path
               d={line.maxD}
@@ -282,6 +308,8 @@ const HoverTooltip = memo(function HoverTooltip({
   formatValue,
   aggMode,
   bucketSec,
+  compareOn,
+  prevSnap,
 }: {
   snap: AggregatedPoint<TimeSeriesPoint> | null;
   cursorPos: { x: number; y: number } | null;
@@ -291,6 +319,8 @@ const HoverTooltip = memo(function HoverTooltip({
   formatValue: (v: number) => string;
   aggMode: ChartAggMode;
   bucketSec: number;
+  compareOn: boolean;
+  prevSnap: WindowPoint | null;
 }) {
   if (!snap || !cursorPos) return null;
   const bucketed = bucketSec > 0 && Boolean(snap.maxValues);
@@ -342,6 +372,30 @@ const HoverTooltip = memo(function HoverTooltip({
             </div>
           );
         })}
+        {compareOn && prevSnap && (
+          <div className="mt-1 space-y-0.5 border-t border-zinc-800/80 pt-1">
+            {series.map((s) => {
+              const cur = snap.values[s.key];
+              const prev = prevSnap.values[s.key];
+              if (cur === undefined || prev === undefined) return null;
+              const d = cur - prev;
+              return (
+                <div key={s.key} className="flex items-center justify-between gap-3">
+                  <span className="text-zinc-500">Δ {s.label}</span>
+                  <span
+                    className={clsx(
+                      "font-mono text-[11px]",
+                      d >= 0 ? "text-rose-300" : "text-emerald-300"
+                    )}
+                  >
+                    {d >= 0 ? "+" : ""}
+                    {formatValue(d)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -368,6 +422,8 @@ function TimeSeriesChartBase({
   syncGroup,
   defaultAggMode = "avg",
   defaultGranularity = "auto",
+  paused = false,
+  enableCompareToggle = false,
 }: TimeSeriesChartProps) {
   const [hiddenSeries, setHiddenSeries] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -387,6 +443,13 @@ function TimeSeriesChartBase({
   const [isPanning, setIsPanning] = useState(false);
   // 光标在图表容器内的像素坐标，用于悬浮 tooltip 与十字准线定位。
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const [pausedInternal, setPausedInternal] = useState(false);
+  const [compareOn, setCompareOn] = useState(false);
+  const frozenPointsRef = useRef<TimeSeriesPoint[] | null>(null);
+  // 联动缩放范围与暂停标志（同组联动）。
+  const syncRange = useChartSyncRange(syncGroup);
+  const syncPaused = useChartSyncPaused(syncGroup);
+  const isPaused = paused || pausedInternal || syncPaused;
 
   useEffect(() => {
     const el = chartBoxRef.current;
@@ -406,7 +469,39 @@ function TimeSeriesChartBase({
     setHoverIdx(null);
     setZoomRange(null);
     setPreset(defaultPresetId);
-  }, [resetKey, defaultPresetId]);
+    if (syncGroup) {
+      setChartSyncRange(syncGroup, null);
+      setChartSyncTs(syncGroup, null);
+    }
+  }, [resetKey, defaultPresetId, syncGroup]);
+
+  // 同组缩放联动：读取同组发布的缩放范围并应用（null 表示恢复默认 preset）。
+  useEffect(() => {
+    if (!syncGroup) return;
+    setZoomRange(syncRange);
+    setPreset(syncRange === null ? defaultPresetId : null);
+  }, [syncGroup, syncRange, defaultPresetId]);
+
+  // 暂停快照隔离：暂停时冻结当前 points；恢复后清空快照，跟随最新 live 数据。
+  useEffect(() => {
+    if (isPaused) {
+      if (frozenPointsRef.current === null) frozenPointsRef.current = points;
+    } else {
+      frozenPointsRef.current = null;
+    }
+  }, [isPaused, points]);
+  const displayPoints = isPaused && frozenPointsRef.current !== null ? frozenPointsRef.current : points;
+
+  const publishZoomRange = (range: [number, number] | null) => {
+    setZoomRange(range);
+    if (syncGroup) setChartSyncRange(syncGroup, range);
+  };
+
+  const togglePause = () => {
+    const next = !isPaused;
+    setPausedInternal(next);
+    if (syncGroup) setChartSyncPaused(syncGroup, next);
+  };
 
   const activeSeries = useMemo(() => {
     const hasManual = Object.keys(hiddenSeries).length > 0;
@@ -434,8 +529,8 @@ function TimeSeriesChartBase({
     });
   };
 
-  const totalPts = points.length;
-  const latestTS = totalPts > 0 ? points[totalPts - 1].ts : 0;
+  const totalPts = displayPoints.length;
+  const latestTS = totalPts > 0 ? displayPoints[totalPts - 1].ts : 0;
 
   const [domainStart, domainEnd] = useMemo(
     () => computeDomain(latestTS, preset, presets, zoomRange, minSpanSec, maxSpanSec),
@@ -444,13 +539,13 @@ function TimeSeriesChartBase({
 
   const visiblePoints = useMemo(() => {
     if (totalPts === 0) return [];
-    let firstIn = points.findIndex((p) => p.ts >= domainStart);
+    let firstIn = displayPoints.findIndex((p) => p.ts >= domainStart);
     if (firstIn < 0) firstIn = totalPts - 1;
     else if (firstIn > 0) firstIn -= 1;
     let lastIn = totalPts - 1;
-    while (lastIn > firstIn && points[lastIn].ts > domainEnd) lastIn--;
-    return points.slice(firstIn, lastIn + 1);
-  }, [points, totalPts, domainStart, domainEnd]);
+    while (lastIn > firstIn && displayPoints[lastIn].ts > domainEnd) lastIn--;
+    return displayPoints.slice(firstIn, lastIn + 1);
+  }, [displayPoints, totalPts, domainStart, domainEnd]);
 
   const domainSpan = Math.max(1, domainEnd - domainStart);
 
@@ -464,6 +559,12 @@ function TimeSeriesChartBase({
   const windowStats = useMemo(
     () => computeWindowSeriesStats(renderPoints, series.map((s) => s.key)),
     [renderPoints, series]
+  );
+
+  // 对比上一周期：previous 等长窗口（ts 前移一个窗口宽度，与当前逐点同相对时间对齐）。
+  const comparePoints = useMemo(
+    () => (compareOn ? buildPreviousWindow(displayPoints) : []),
+    [compareOn, displayPoints]
   );
 
   const showDateInTicks = domainSpan > 10 * 3600;
@@ -488,7 +589,7 @@ function TimeSeriesChartBase({
     if (totalPts === 0) return;
     const nextSpan = Math.round(domainSpan * factor);
     if (nextSpan >= maxSpanSec) {
-      setZoomRange(null);
+      publishZoomRange(null);
       setPreset(largestPresetId);
       return;
     }
@@ -506,7 +607,7 @@ function TimeSeriesChartBase({
       newStart = minAllowed;
     }
     setPreset(null);
-    setZoomRange([newStart, Math.min(latestTS, newEnd)]);
+    publishZoomRange([newStart, Math.min(latestTS, newEnd)]);
   };
 
   useEffect(() => {
@@ -626,7 +727,25 @@ function TimeSeriesChartBase({
           .join(" ");
         if (rawMaxD) maxD = rawMaxD;
       }
-      return { key: s.key, label: s.label, color: s.color, d, maxD, pts, single };
+      let cmpD: string | undefined;
+      if (comparePoints.length > 0) {
+        const cmpSegs = splitSegmentsAtGaps(
+          comparePoints.map((cp, idx) => ({
+            ts: cp.ts,
+            value: cp.values[s.key],
+            idx,
+          }))
+        );
+        const rawCmpD = cmpSegs
+          .map((seg) =>
+            seg
+              .map((p, i) => `${i === 0 ? "M" : "L"} ${xOfTS(p.ts).toFixed(1)} ${yOf(p.value as number).toFixed(1)}`)
+              .join(" ")
+          )
+          .join(" ");
+        if (rawCmpD) cmpD = rawCmpD;
+      }
+      return { key: s.key, label: s.label, color: s.color, d, maxD, cmpD, pts, single };
     });
 
     // 刻度对齐到 yStep 整数倍：域边界变化时刻度值保持整齐，网格线不随数据漂移
@@ -656,10 +775,16 @@ function TimeSeriesChartBase({
     yStep,
     aggMode,
     bucketSec,
+    comparePoints,
   ]);
 
   const hoveredSnap = hoverIdx !== null && renderPoints[hoverIdx] ? renderPoints[hoverIdx] : null;
   const hoverTS = hoverIdx !== null ? renderPoints[hoverIdx]?.ts ?? null : null;
+  const hoverPrevSnap = useMemo(() => {
+    if (!hoveredSnap) return null;
+    const i = findNearestIndexByTS(displayPoints, hoveredSnap.ts);
+    return i >= 0 ? comparePoints[i] ?? null : null;
+  }, [hoveredSnap, displayPoints, comparePoints]);
   const defaultPresetLabel = presets.find((p) => p.id === defaultPresetId)?.label ?? defaultPresetId;
 
   const exportCsv = () => {
@@ -690,6 +815,46 @@ function TimeSeriesChartBase({
           {hoveredSnap && (
             <span className="text-xs text-zinc-300 tabular-nums">
               {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={togglePause}
+            title={isPaused ? "恢复实时刷新" : "暂停实时刷新（冻结当前视窗）"}
+            className={clsx(
+              "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-xs transition-colors",
+              isPaused
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+            )}
+          >
+            {isPaused ? "恢复" : "暂停"}
+          </button>
+          {enableCompareToggle && (
+            <button
+              type="button"
+              onClick={() => setCompareOn((v) => !v)}
+              title="叠加上一周期等长窗口（虚线）并显示差值"
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-xs transition-colors",
+                compareOn
+                  ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              对比上一周期
+            </button>
+          )}
+          {isPaused && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+              已暂停
+              <button
+                type="button"
+                onClick={togglePause}
+                className="rounded bg-amber-500/20 px-1.5 py-px text-[11px] text-amber-200 hover:bg-amber-500/30"
+              >
+                恢复
+              </button>
             </span>
           )}
           <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5" title="时间桶聚合：均值 / 峰值 / 均+峰（虚线为峰值包络）">
@@ -783,8 +948,9 @@ function TimeSeriesChartBase({
               type="button"
               disabled={!canReset}
               onClick={() => {
-                setZoomRange(null);
+                publishZoomRange(null);
                 setPreset(defaultPresetId);
+                if (syncGroup) setChartSyncTs(syncGroup, null);
               }}
               title={`重置为近 ${defaultPresetLabel}（或双击图表）`}
               className="bp-btn rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-35"
@@ -901,6 +1067,8 @@ function TimeSeriesChartBase({
               formatValue={formatValue}
               aggMode={aggMode}
               bucketSec={bucketSec}
+              compareOn={compareOn}
+              prevSnap={hoverPrevSnap}
             />
           </div>
 
