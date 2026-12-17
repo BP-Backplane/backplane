@@ -49,7 +49,7 @@ function RoleBadge({ role }: { role: ConsoleRole }) {
 }
 
 /** 隐藏的原生 select 承载表单值，CustomSelect 提供深色主题下拉外观。 */
-function RoleSelect({ name, defaultRole }: { name: string; defaultRole: ConsoleRole }) {
+function RoleSelect({ name, defaultRole, ariaLabel = "角色" }: { name: string; defaultRole: ConsoleRole; ariaLabel?: string }) {
   const [role, setRole] = useState<ConsoleRole>(defaultRole);
   return (
     <div className="relative">
@@ -59,7 +59,7 @@ function RoleSelect({ name, defaultRole }: { name: string; defaultRole: ConsoleR
         ))}
       </select>
       <CustomSelect
-        ariaLabel="角色"
+        ariaLabel={ariaLabel}
         className="w-full"
         value={role}
         options={CONSOLE_ROLE_ORDER.map((r) => ({ value: r, label: CONSOLE_ROLE_LABEL[r] }))}
@@ -70,6 +70,199 @@ function RoleSelect({ name, defaultRole }: { name: string; defaultRole: ConsoleR
 }
 
 type UserFormState = { mode: "create" } | { mode: "edit"; user: ConsoleUser };
+
+/** 后端对外输出的 API 令牌条目（GET /api/v1/auth/tokens）。 */
+type APIToken = {
+  id: string;
+  name: string;
+  prefix: string;
+  role: ConsoleRole;
+  created_by: string;
+  created_at_unix: number;
+  expires_at_unix: number;
+  last_used_unix: number;
+};
+
+const TOKEN_TTL_OPTIONS = [
+  { value: "0", label: "永久" },
+  { value: "7", label: "7天" },
+  { value: "30", label: "30天" },
+  { value: "90", label: "90天" },
+];
+
+function formatUnix(ts: number): string {
+  if (!ts) return "从未";
+  return new Date(ts * 1000).toLocaleString();
+}
+
+/** API 令牌（PAT）管理卡片：创建表单 + 一次性明文横幅 + 令牌列表。 */
+function ApiTokensCard() {
+  const [tokens, setTokens] = useState<APIToken[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const loadTokens = useCallback(async () => {
+    try {
+      const res = await consoleRequest<{ tokens?: APIToken[] }>("tokens");
+      setTokens(res.tokens ?? []);
+      setLoadError("");
+    } catch (failure) {
+      setLoadError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTokens();
+  }, [loadTokens]);
+
+  const createToken = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const name = String(data.get("name") ?? "").trim();
+    const role = String(data.get("token-role")) as ConsoleRole;
+    const ttlDays = Number(data.get("ttl_days") ?? 0);
+    setFormError("");
+    setBusy(true);
+    try {
+      const res = await consoleRequest<{ token: APIToken; secret: string }>("tokens", "POST", { name, role, ttl_days: ttlDays });
+      setSecret(res.secret);
+      setCopied(false);
+      await loadTokens();
+    } catch (failure) {
+      setFormError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeToken = async (token: APIToken) => {
+    setBusy(true);
+    setFormError("");
+    try {
+      await consoleRequest(`tokens/${encodeURIComponent(token.id)}`, "DELETE");
+      await loadTokens();
+    } catch (failure) {
+      setFormError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copySecret = async () => {
+    if (!secret) return;
+    try {
+      await navigator.clipboard.writeText(secret);
+      setCopied(true);
+    } catch {
+      setFormError("复制失败，请手动选中复制");
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4 space-y-4">
+      <div>
+        <h3 className="text-sm font-semibold text-zinc-100">API 令牌（供 CLI / AI Agent 调用）</h3>
+        <p className="mt-0.5 text-xs text-zinc-400">
+          个人访问令牌（PAT），CLI 与 AI Agent 通过 <code className="rounded border border-zinc-800 bg-zinc-950 px-1 py-0.5 font-mono text-[11px]">Authorization: Bearer bp_pat_...</code> 调用控制台 API。
+        </p>
+      </div>
+
+      {secret && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-emerald-300">令牌已创建，明文仅显示一次，请立即复制保存。</span>
+            <button type="button" onClick={copySecret} className={BTN_SECONDARY}>
+              {copied ? "已复制" : "复制"}
+            </button>
+          </div>
+          <code className="block break-all rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-emerald-200">{secret}</code>
+        </div>
+      )}
+
+      <form onSubmit={(e) => void createToken(e)} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+        <div>
+          <label className="mb-1 block text-xs font-medium text-zinc-400">名称</label>
+          <input name="name" autoComplete="off" placeholder="例如：bpctl / claude-agent" className={INPUT_CLASS} required />
+        </div>
+        <div>
+          <label className="mb-1 block text-xs font-medium text-zinc-400">角色</label>
+          <RoleSelect name="token-role" defaultRole="viewer" ariaLabel="令牌角色" />
+        </div>
+        <div>
+          <label className="mb-1 block text-xs font-medium text-zinc-400">有效期</label>
+          <select name="ttl_days" className={INPUT_CLASS} defaultValue="0">
+            {TOKEN_TTL_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>
+        </div>
+        <div className="flex items-end justify-end">
+          <button type="submit" disabled={busy} className={BTN_PRIMARY}>
+            {busy ? "创建中…" : "创建令牌"}
+          </button>
+        </div>
+        {formError && (
+          <p role="alert" className="text-xs text-rose-400 sm:col-span-4">{formError}</p>
+        )}
+      </form>
+
+      {loadError ? (
+        <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          加载 API 令牌列表失败：{loadError}
+          <button type="button" onClick={() => void loadTokens()} className="ml-2 underline hover:text-rose-200">
+            重试
+          </button>
+        </div>
+      ) : tokens === null ? (
+        <TableSkeleton rows={2} cols={6} />
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-zinc-800">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-zinc-800 bg-zinc-950/70 text-[13px] text-zinc-400">
+              <tr>
+                <th className="py-2 pl-3 pr-3">名称</th>
+                <th className="py-2 pr-3">前缀</th>
+                <th className="py-2 pr-3">角色</th>
+                <th className="py-2 pr-3">创建人</th>
+                <th className="py-2 pr-3">过期时间</th>
+                <th className="py-2 pr-3">最近使用</th>
+                <th className="py-2 pr-3 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-800/60">
+              {tokens.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-4 text-center text-zinc-500">暂无 API 令牌</td>
+                </tr>
+              )}
+              {tokens.map((t) => (
+                <tr key={t.id} className="hover:bg-white/[0.02]">
+                  <td className="py-2 pl-3 pr-3"><span className="font-medium text-zinc-200">{t.name}</span></td>
+                  <td className="py-2 pr-3"><span className="font-mono text-zinc-400">{t.prefix}...</span></td>
+                  <td className="py-2 pr-3"><RoleBadge role={t.role} /></td>
+                  <td className="py-2 pr-3"><span className="text-zinc-300">{t.created_by}</span></td>
+                  <td className="py-2 pr-3 text-zinc-400">{t.expires_at_unix ? formatUnix(t.expires_at_unix) : "永久"}</td>
+                  <td className="py-2 pr-3 text-zinc-400">{formatUnix(t.last_used_unix)}</td>
+                  <td className="py-2 pr-3">
+                    <div className="flex justify-end">
+                      <button type="button" disabled={busy} onClick={() => void revokeToken(t)} className={BTN_DANGER}>
+                        <Trash2 className="h-3 w-3" />
+                        撤销
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function UsersSection() {
   const me = useConsoleUser();
@@ -409,6 +602,8 @@ export function UsersSection() {
           </div>
         )}
       </div>
+
+      <ApiTokensCard />
 
       {form && (
         <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-4">
