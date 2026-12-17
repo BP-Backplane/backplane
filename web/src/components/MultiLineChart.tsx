@@ -25,7 +25,8 @@ import {
   type ChartAggMode,
   type ChartBucketGranularity,
 } from "../utils/chartScale";
-import { setChartSyncTs, useChartSync } from "../utils/chartSync";
+import { setChartSyncTs, setChartSyncPaused, setChartSyncRange, useChartSync, useChartSyncPaused, useChartSyncRange } from "../utils/chartSync";
+import { buildPreviousWindow, type WindowPoint } from "../utils/chartCompare";
 
 export interface ChartSeriesSpec {
   key: string;
@@ -55,6 +56,10 @@ interface MultiLineChartProps {
   defaultAggMode?: ChartAggMode;
   /** 默认时间桶粒度，默认 auto。 */
   defaultGranularity?: ChartBucketGranularity;
+  /** 暂停/恢复：暂停时冻结当前视窗数据，新采样不移动视窗，直到恢复。 */
+  paused?: boolean;
+  /** 是否显示「对比上一周期」切换按钮（通常配合暂停使用）。 */
+  enableCompareToggle?: boolean;
 }
 
 interface ChartPointGeometry {
@@ -72,6 +77,8 @@ interface ChartLineGeometry {
   d: string;
   /** 双显模式（均+峰）下峰值包络虚线 path d */
   maxD?: string;
+  /** 对比上一周期：previous 窗口等宽虚线 path d */
+  cmpD?: string;
   pts: ChartPointGeometry[];
   /** 整条序列只有一个有效点时的圆点位置 */
   single: { x: number; y: number } | null;
@@ -138,6 +145,18 @@ const StaticLayer = memo(function StaticLayer({
 
       {chart.lines.map((line) => (
         <g key={line.key}>
+          {line.cmpD && (
+            <path
+              d={line.cmpD}
+              fill="none"
+              stroke={line.color}
+              strokeWidth={1.25}
+              strokeDasharray="5 3"
+              strokeOpacity={0.45}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
           {line.maxD && (
             <path
               d={line.maxD}
@@ -210,6 +229,8 @@ const HoverReadout = memo(function HoverReadout({
   formatValue,
   aggMode,
   bucketSec,
+  compareOn,
+  prevSnap,
 }: {
   snap: AggregatedPoint<{ ts: number; values: Record<string, number | undefined>; extra?: string }> | null;
   series: ChartSeriesSpec[];
@@ -217,6 +238,8 @@ const HoverReadout = memo(function HoverReadout({
   formatValue: (v: number) => string;
   aggMode: ChartAggMode;
   bucketSec: number;
+  compareOn: boolean;
+  prevSnap: WindowPoint | null;
 }) {
   if (!snap) return null;
   const bucketed = bucketSec > 0 && Boolean(snap.maxValues);
@@ -231,6 +254,9 @@ const HoverReadout = memo(function HoverReadout({
       {series.map((s) => {
         const avgVal = snap.avgValues?.[s.key];
         const maxVal = snap.maxValues?.[s.key];
+        const prevVal = compareOn && prevSnap ? prevSnap.values[s.key] : undefined;
+        const curVal = snap.values[s.key];
+        const delta = curVal !== undefined && prevVal !== undefined ? curVal - prevVal : null;
         return (
           <span key={s.key} className="inline-flex items-center gap-1.5 text-zinc-200">
             <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
@@ -249,6 +275,12 @@ const HoverReadout = memo(function HoverReadout({
               )
             ) : (
               <strong className="font-mono">{formatValue(snap.values[s.key] ?? 0)}</strong>
+            )}
+            {delta !== null && (
+              <span className={clsx("font-mono text-[11px]", delta >= 0 ? "text-rose-300" : "text-emerald-300")}>
+                Δ {delta >= 0 ? "+" : ""}
+                {formatValue(delta)}
+              </span>
             )}
           </span>
         );
@@ -271,6 +303,8 @@ function MultiLineChartBase({
   syncGroup,
   defaultAggMode = "avg",
   defaultGranularity = "auto",
+  paused = false,
+  enableCompareToggle = false,
 }: MultiLineChartProps) {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -287,6 +321,38 @@ function MultiLineChartBase({
     origStart: number;
     origEnd: number;
   } | null>(null);
+  const [pausedInternal, setPausedInternal] = useState(false);
+  const [compareOn, setCompareOn] = useState(false);
+  const frozenDataRef = useRef<ChartDataPoint[] | null>(null);
+  const syncRange = useChartSyncRange(syncGroup);
+  const syncPaused = useChartSyncPaused(syncGroup);
+  const isPaused = paused || pausedInternal || syncPaused;
+
+  useEffect(() => {
+    if (!syncGroup) return;
+    setCustomRange(syncRange);
+    setPreset(syncRange === null ? DEFAULT_CHART_PRESET : null);
+  }, [syncGroup, syncRange]);
+
+  useEffect(() => {
+    if (isPaused) {
+      if (frozenDataRef.current === null) frozenDataRef.current = data;
+    } else {
+      frozenDataRef.current = null;
+    }
+  }, [isPaused, data]);
+  const displayData = isPaused && frozenDataRef.current !== null ? frozenDataRef.current : data;
+
+  const publishCustomRange = (range: [number, number] | null) => {
+    setCustomRange(range);
+    if (syncGroup) setChartSyncRange(syncGroup, range);
+  };
+
+  const togglePause = () => {
+    const next = !isPaused;
+    setPausedInternal(next);
+    if (syncGroup) setChartSyncPaused(syncGroup, next);
+  };
 
   useEffect(() => {
     const el = boxRef.current;
@@ -302,8 +368,8 @@ function MultiLineChartBase({
   }, [data.length]);
 
   const maxSpan = showWeek ? HOST_METRIC_SPAN_SEC : MAX_CHART_SPAN_SEC;
-  const totalPts = data.length;
-  const latestTS = totalPts > 0 ? data[totalPts - 1].ts : 0;
+  const totalPts = displayData.length;
+  const latestTS = totalPts > 0 ? displayData[totalPts - 1].ts : 0;
 
   const [domainStart, domainEnd] = useMemo(
     () => computeTimeDomain(latestTS, preset, customRange, maxSpan),
@@ -313,13 +379,13 @@ function MultiLineChartBase({
   const visibleData = useMemo(() => {
     if (totalPts === 0) return [];
     // Include one boundary sample just before domainStart so lines enter cleanly from left edge.
-    let firstIn = data.findIndex((p) => p.ts >= domainStart);
+    let firstIn = displayData.findIndex((p) => p.ts >= domainStart);
     if (firstIn < 0) firstIn = totalPts - 1;
     else if (firstIn > 0) firstIn -= 1;
     let lastIn = totalPts - 1;
-    while (lastIn > firstIn && data[lastIn].ts > domainEnd) lastIn--;
-    return data.slice(firstIn, lastIn + 1);
-  }, [data, totalPts, domainStart, domainEnd]);
+    while (lastIn > firstIn && displayData[lastIn].ts > domainEnd) lastIn--;
+    return displayData.slice(firstIn, lastIn + 1);
+  }, [displayData, totalPts, domainStart, domainEnd]);
 
   const domainSpan = Math.max(1, domainEnd - domainStart);
 
@@ -333,6 +399,12 @@ function MultiLineChartBase({
   const windowStats = useMemo(
     () => computeWindowSeriesStats(renderData, series.map((s) => s.key)),
     [renderData, series]
+  );
+
+  // 对比上一周期：previous 等长窗口（ts 前移一个窗口宽度，与当前逐点同相对时间对齐）。
+  const comparePoints = useMemo(
+    () => (compareOn ? buildPreviousWindow(displayData) : []),
+    [compareOn, displayData]
   );
 
   const showDateInTicks = domainSpan > 10 * 3600;
@@ -362,7 +434,7 @@ function MultiLineChartBase({
     if (totalPts === 0) return;
     const nextSpan = Math.round(domainSpan * factor);
     if (nextSpan >= maxSpan) {
-      setCustomRange(null);
+      publishCustomRange(null);
       setPreset(showWeek ? "7d" : "24h");
       return;
     }
@@ -380,7 +452,7 @@ function MultiLineChartBase({
       nextS = minAllowed;
     }
     setPreset(null);
-    setCustomRange([nextS, Math.min(latestTS, nextE)]);
+    publishCustomRange([nextS, Math.min(latestTS, nextE)]);
   };
 
   useEffect(() => {
@@ -501,7 +573,25 @@ function MultiLineChartBase({
           .join(" ");
         if (rawMaxD) maxD = rawMaxD;
       }
-      return { key: s.key, label: s.label, color: s.color, d, maxD, pts, single };
+      let cmpD: string | undefined;
+      if (comparePoints.length > 0) {
+        const cmpSegs = splitSegmentsAtGaps(
+          comparePoints.map((cp, idx) => ({
+            ts: cp.ts,
+            value: cp.values[s.key],
+            idx,
+          }))
+        );
+        const rawCmpD = cmpSegs
+          .map((seg) =>
+            seg
+              .map((p, i) => `${i === 0 ? "M" : "L"} ${xOfTS(p.ts).toFixed(1)} ${yOf(p.value as number).toFixed(1)}`)
+              .join(" ")
+          )
+          .join(" ");
+        if (rawCmpD) cmpD = rawCmpD;
+      }
+      return { key: s.key, label: s.label, color: s.color, d, maxD, cmpD, pts, single };
     });
 
     return { W, H, padL, padR, padT, padB, innerW, innerH, yTicks, xTicks, lines, xOfTS };
@@ -519,6 +609,7 @@ function MultiLineChartBase({
     showSecInTicks,
     aggMode,
     bucketSec,
+    comparePoints,
   ]);
 
   const hoveredSnap =
@@ -526,6 +617,11 @@ function MultiLineChartBase({
       ? renderData[hoverIdx]
       : renderData[renderData.length - 1] ?? null;
   const hoverTS = hoverIdx !== null ? renderData[hoverIdx]?.ts ?? null : null;
+  const hoverPrevSnap = useMemo(() => {
+    if (!hoveredSnap) return null;
+    const i = findNearestIndexByTS(displayData, hoveredSnap.ts);
+    return i >= 0 ? comparePoints[i] ?? null : null;
+  }, [hoveredSnap, displayData, comparePoints]);
 
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
@@ -542,6 +638,8 @@ function MultiLineChartBase({
             formatValue={formatValue}
             aggMode={aggMode}
             bucketSec={bucketSec}
+            compareOn={compareOn}
+            prevSnap={hoverPrevSnap}
           />
         </div>
 
@@ -632,6 +730,47 @@ function MultiLineChartBase({
             ))}
           </div>
 
+          <button
+            type="button"
+            onClick={togglePause}
+            title={isPaused ? "恢复实时刷新" : "暂停实时刷新（冻结当前视窗）"}
+            className={clsx(
+              "bp-btn inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs transition-colors",
+              isPaused
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+            )}
+          >
+            {isPaused ? "恢复" : "暂停"}
+          </button>
+          {enableCompareToggle && (
+            <button
+              type="button"
+              onClick={() => setCompareOn((v) => !v)}
+              title="叠加上一周期等长窗口（虚线）并显示差值"
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs transition-colors",
+                compareOn
+                  ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              对比上一周期
+            </button>
+          )}
+          {isPaused && (
+            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+              已暂停
+              <button
+                type="button"
+                onClick={togglePause}
+                className="rounded bg-amber-500/20 px-1.5 py-px text-[11px] text-amber-200 hover:bg-amber-500/30"
+              >
+                恢复
+              </button>
+            </span>
+          )}
+
           <div className="ml-1 inline-flex items-center rounded border border-zinc-800 bg-zinc-950 p-0.5">
             {(showWeek ? HOST_METRIC_PRESETS : CHART_RANGE_PRESETS).map((r) => (
               <button
@@ -677,8 +816,9 @@ function MultiLineChartBase({
                 <button
                   type="button"
                   onClick={() => {
-                    setCustomRange(null);
+                    publishCustomRange(null);
                     setPreset(DEFAULT_CHART_PRESET);
+                    if (syncGroup) setChartSyncTs(syncGroup, null);
                   }}
                   title="重置为近 15 分钟"
                   className="bp-btn rounded border border-zinc-800 bg-zinc-950 p-1 text-zinc-400 hover:text-zinc-200"
@@ -732,7 +872,7 @@ function MultiLineChartBase({
                 const dx = e.clientX - drag.startX;
                 const span = drag.origEnd - drag.origStart;
                 const dt = Math.round((-dx / Math.max(1, chart.innerW)) * span);
-                setCustomRange([drag.origStart + dt, drag.origEnd + dt]);
+                publishCustomRange([drag.origStart + dt, drag.origEnd + dt]);
                 return;
               }
               const svg = e.currentTarget;
