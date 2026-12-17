@@ -105,6 +105,11 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
   const [logAutoScroll, setLogAutoScroll] = useState(true);
   const snapInFlightRef = useRef(false);
   const logsInFlightRef = useRef(false);
+  // 始终指向最新的 fetchSnapshot：节点切换重置 effect 只依赖 node.id，
+  // 通过 ref 调用，避免 fetchSnapshot 因连通性切换换身份而触发重置、卸载编辑器弹窗。
+  const fetchSnapshotRef = useRef<(quiet?: boolean, signal?: AbortSignal) => Promise<void>>(
+    async () => {}
+  );
   // 服务快照 latest-wins 防护：单调递增序号标识最新一次请求；controller 中止上一次在途请求
   const snapReqSeqRef = useRef(0);
   const snapAbortRef = useRef<AbortController | null>(null);
@@ -192,6 +197,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     },
     [node.id, node.status]
   );
+  fetchSnapshotRef.current = fetchSnapshot;
 
   // 指标历史：每 5 分钟拉取一次，切换节点（deps 变化）时中止旧请求
   useEffect(() => {
@@ -293,6 +299,8 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     [logLines, node.id, node.status]
   );
 
+  // 节点切换/卸载时重置全部面板状态并拉取新快照；只依赖 node.id，
+  // 同节点连通性切换（瞬断）不重置 editingUnit 与未保存草稿。
   useEffect(() => {
     setSnapshot(null);
     setSelectedUnit(null);
@@ -300,8 +308,24 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     setLogEntries([]);
     setLogLiveRefresh(false);
     setSnapLiveRefresh(false);
+    void fetchSnapshotRef.current(false);
+  }, [node.id]);
+
+  // 连通性切换（同节点）：中止在途快照/日志请求并作废旧序号，防止迟到的离线期响应
+  // 覆盖当前快照状态；重连后立即刷新快照。
+  const statusRef = useRef(node.status);
+  useEffect(() => {
+    if (node.status === statusRef.current) return;
+    statusRef.current = node.status;
+    snapAbortRef.current?.abort();
+    snapAbortRef.current = null;
+    snapReqSeqRef.current += 1;
+    logsAbortRef.current?.abort();
+    logsAbortRef.current = null;
+    logsReqSeqRef.current += 1;
+    // 离线时 fetchSnapshot 仅写入离线提示，不触碰快照
     void fetchSnapshot(false);
-  }, [fetchSnapshot]);
+  }, [node.status, fetchSnapshot]);
 
   // 切换节点或卸载时中止在途快照请求，并作废旧序号，防止迟到响应写入状态
   useEffect(() => {
@@ -1050,6 +1074,7 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
         <SystemdUnitEditorModal
           node={node}
           unit={editingUnit}
+          isOnline={online}
           onClose={() => setEditingUnit(null)}
           onSaved={() => {
             window.setTimeout(() => {
