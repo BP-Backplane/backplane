@@ -102,6 +102,7 @@ export function AIServiceTrendCharts({
         yMaxFixed={100}
         height={216}
         resetKey={resetKey}
+        defaultAggMode="both"
       />
       <TimeSeriesChart
         title="推理吞吐变化趋势"
@@ -121,6 +122,7 @@ export function AIServiceTrendCharts({
         yStep={10}
         height={216}
         resetKey={resetKey}
+        defaultAggMode="both"
       />
     </div>
   );

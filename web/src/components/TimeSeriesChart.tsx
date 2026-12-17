@@ -6,7 +6,17 @@ import {
   findNearestIndexByTS,
   formatChartClock,
 } from "../utils/chartTime";
-import { bucketAveragePoints, computeYStepTicks, splitSegmentsAtGaps } from "../utils/chartScale";
+import {
+  bucketAggregatePoints,
+  computeWindowSeriesStats,
+  computeYStepTicks,
+  formatBucketLabel,
+  resolveBucketSec,
+  splitSegmentsAtGaps,
+  type AggregatedPoint,
+  type ChartAggMode,
+  type ChartBucketGranularity,
+} from "../utils/chartScale";
 import { setChartSyncTs, useChartSync } from "../utils/chartSync";
 
 export interface TimeSeriesPreset {
@@ -46,6 +56,10 @@ export interface TimeSeriesChartProps {
   resetKey?: string;
   /** 相同 group 的图表共享悬停时间戳（联动十字线），默认不启用。 */
   syncGroup?: string;
+  /** 默认聚合方式（avg 均值 / max 峰值 / both 均+峰），默认 avg。 */
+  defaultAggMode?: ChartAggMode;
+  /** 默认时间桶粒度，默认 auto。 */
+  defaultGranularity?: ChartBucketGranularity;
 }
 
 interface ChartPointGeometry {
@@ -61,6 +75,8 @@ interface ChartLineGeometry {
   color: string;
   /** 断线分段后的完整 path d；可能包含多个子路径 */
   d: string;
+  /** 双显模式（均+峰）下峰值包络虚线 path d */
+  maxD?: string;
   pts: ChartPointGeometry[];
   /** 整条序列只有一个有效点时的圆点位置 */
   single: { x: number; y: number } | null;
@@ -164,6 +180,18 @@ const StaticLayer = memo(function StaticLayer({
       {/* Series polylines & dots */}
       {chart.lines.map((line) => (
         <g key={line.key}>
+          {line.maxD && (
+            <path
+              d={line.maxD}
+              fill="none"
+              stroke={line.color}
+              strokeWidth={1.25}
+              strokeDasharray="4 3"
+              strokeOpacity={0.55}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
           {line.single ? (
             <circle cx={line.single.x} cy={line.single.y} r={3.5} fill={line.color} />
           ) : (
@@ -244,7 +272,7 @@ function HoverOverlay({
   );
 }
 
-/** 跟随光标的悬浮 tooltip：完整时间戳 + 各序列当前值，自动避让右边缘。 */
+/** 跟随光标的悬浮 tooltip：完整时间戳 + 各序列当前值（含桶均值/峰值），自动避让右边缘。 */
 const HoverTooltip = memo(function HoverTooltip({
   snap,
   cursorPos,
@@ -252,35 +280,65 @@ const HoverTooltip = memo(function HoverTooltip({
   showDate,
   series,
   formatValue,
+  aggMode,
+  bucketSec,
 }: {
-  snap: TimeSeriesPoint | null;
+  snap: AggregatedPoint<TimeSeriesPoint> | null;
   cursorPos: { x: number; y: number } | null;
   chartWidth: number;
   showDate: boolean;
   series: TimeSeriesSeries[];
   formatValue: (v: number) => string;
+  aggMode: ChartAggMode;
+  bucketSec: number;
 }) {
   if (!snap || !cursorPos) return null;
+  const bucketed = bucketSec > 0 && Boolean(snap.maxValues);
   return (
     <div
-      className="pointer-events-none absolute z-10 w-max min-w-40 rounded-lg border border-zinc-700/80 bg-zinc-950/95 px-2.5 py-2 text-xs tabular-nums shadow-xl"
+      className="pointer-events-none absolute z-10 w-max min-w-44 rounded-lg border border-zinc-700/80 bg-zinc-950/95 px-2.5 py-2 text-xs tabular-nums shadow-xl"
       style={{
-        left: Math.min(cursorPos.x + 14, Math.max(8, chartWidth - 190)),
+        left: Math.min(cursorPos.x + 14, Math.max(8, chartWidth - 220)),
         top: Math.max(8, cursorPos.y - 12),
       }}
     >
-      <div className="mb-1 font-mono text-[11px] text-zinc-400">{formatChartClock(snap.ts, showDate, true)}</div>
+      <div className="mb-1 flex items-center justify-between gap-2 font-mono text-[11px] text-zinc-400">
+        <span>{formatChartClock(snap.ts, showDate, true)}</span>
+        {bucketed && (
+          <span className="rounded bg-zinc-800/80 px-1 py-px text-[10px] text-zinc-300">
+            {formatBucketLabel(bucketSec)} 桶
+          </span>
+        )}
+      </div>
       <div className="space-y-0.5">
         {series.map((s) => {
           const val = snap.values[s.key];
           if (val === undefined) return null;
+          const avgVal = snap.avgValues?.[s.key];
+          const maxVal = snap.maxValues?.[s.key];
           return (
             <div key={s.key} className="flex items-center justify-between gap-3">
               <span className="inline-flex items-center gap-1.5 text-zinc-400">
                 <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
                 {s.label}
               </span>
-              <span className="font-mono font-semibold text-zinc-100">{formatValue(val)}</span>
+              <span className="font-mono font-semibold text-zinc-100">
+                {bucketed && avgVal !== undefined && maxVal !== undefined ? (
+                  aggMode === "max" ? (
+                    <>
+                      <span>峰 {formatValue(maxVal)}</span>
+                      <span className="ml-1.5 font-normal text-zinc-400">均 {formatValue(avgVal)}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>均 {formatValue(avgVal)}</span>
+                      <span className="ml-1.5 font-normal text-amber-300/90">峰 {formatValue(maxVal)}</span>
+                    </>
+                  )
+                ) : (
+                  formatValue(val)
+                )}
+              </span>
             </div>
           );
         })}
@@ -308,6 +366,8 @@ function TimeSeriesChartBase({
   height = 256,
   resetKey,
   syncGroup,
+  defaultAggMode = "avg",
+  defaultGranularity = "auto",
 }: TimeSeriesChartProps) {
   const [hiddenSeries, setHiddenSeries] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -316,6 +376,8 @@ function TimeSeriesChartBase({
   const [chartWidth, setChartWidth] = useState(640);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [preset, setPreset] = useState<string | null>(defaultPresetId);
+  const [aggMode, setAggMode] = useState<ChartAggMode>(defaultAggMode);
+  const [granularity, setGranularity] = useState<ChartBucketGranularity>(defaultGranularity);
   const dragPanRef = useRef<{
     startX: number;
     origStart: number;
@@ -390,13 +452,20 @@ function TimeSeriesChartBase({
     return points.slice(firstIn, lastIn + 1);
   }, [points, totalPts, domainStart, domainEnd]);
 
-  // 可见窗口内采样点过多时按时间桶取平均，避免 5s 瞬时值连成锯齿
-  const renderPoints = useMemo(
-    () => bucketAveragePoints(visiblePoints, series.map((s) => s.key)),
-    [visiblePoints, series]
+  const domainSpan = Math.max(1, domainEnd - domainStart);
+
+  // 按粒度与聚合模式分桶（同时产出 avgValues 与 maxValues，便于间歇突发曲线对比均/峰）
+  const { points: renderPoints, bucketSec } = useMemo(() => {
+    const keys = series.map((s) => s.key);
+    const sec = resolveBucketSec(granularity, visiblePoints, domainSpan, aggMode);
+    return bucketAggregatePoints(visiblePoints, keys, { bucketSec: sec, aggMode });
+  }, [visiblePoints, series, granularity, domainSpan, aggMode]);
+
+  const windowStats = useMemo(
+    () => computeWindowSeriesStats(renderPoints, series.map((s) => s.key)),
+    [renderPoints, series]
   );
 
-  const domainSpan = Math.max(1, domainEnd - domainStart);
   const showDateInTicks = domainSpan > 10 * 3600;
   const showSecInTicks = domainSpan <= 2 * 3600;
   const canZoomOut = totalPts > 0 && domainSpan < maxSpanSec;
@@ -477,9 +546,17 @@ function TimeSeriesChartBase({
     for (const snap of renderPoints) {
       for (const s of activeSeries) {
         const val = snap.values[s.key];
-        if (val === undefined || !Number.isFinite(val)) continue;
-        if (val < minV) minV = val;
-        if (val > maxV) maxV = val;
+        if (val !== undefined && Number.isFinite(val)) {
+          if (val < minV) minV = val;
+          if (val > maxV) maxV = val;
+        }
+        if (aggMode === "both") {
+          const mx = snap.maxValues?.[s.key];
+          if (mx !== undefined && Number.isFinite(mx)) {
+            if (mx < minV) minV = mx;
+            if (mx > maxV) maxV = mx;
+          }
+        }
       }
     }
 
@@ -525,7 +602,21 @@ function TimeSeriesChartBase({
         segs.length === 1 && segs[0].length === 1
           ? { x: xOfTS(segs[0][0].ts), y: yOf(segs[0][0].value as number) }
           : null;
-      return { key: s.key, label: s.label, color: s.color, d, pts, single };
+      let maxD: string | undefined;
+      if (aggMode === "both" && bucketSec > 0) {
+        const maxSegs = splitSegmentsAtGaps(
+          renderPoints.map((snap, idx) => ({ ts: snap.ts, value: snap.maxValues?.[s.key], idx }))
+        );
+        const rawMaxD = maxSegs
+          .map((seg) =>
+            seg
+              .map((p, i) => `${i === 0 ? "M" : "L"} ${xOfTS(p.ts).toFixed(1)} ${yOf(p.value as number).toFixed(1)}`)
+              .join(" ")
+          )
+          .join(" ");
+        if (rawMaxD) maxD = rawMaxD;
+      }
+      return { key: s.key, label: s.label, color: s.color, d, maxD, pts, single };
     });
 
     // 刻度对齐到 yStep 整数倍：域边界变化时刻度值保持整齐，网格线不随数据漂移
@@ -553,6 +644,8 @@ function TimeSeriesChartBase({
     yMinFixed,
     yMaxFixed,
     yStep,
+    aggMode,
+    bucketSec,
   ]);
 
   const hoveredSnap = hoverIdx !== null && renderPoints[hoverIdx] ? renderPoints[hoverIdx] : null;
@@ -589,6 +682,54 @@ function TimeSeriesChartBase({
               {formatChartClock(hoveredSnap.ts, showDateInTicks, true)}
             </span>
           )}
+          <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5" title="时间桶聚合：均值 / 峰值 / 均+峰（虚线为峰值包络）">
+            {(
+              [
+                { id: "avg", label: "均值" },
+                { id: "max", label: "峰值" },
+                { id: "both", label: "均+峰" },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setAggMode(m.id)}
+                className={clsx(
+                  "rounded px-1.5 py-0.5 text-xs transition-colors",
+                  aggMode === m.id
+                    ? "bg-amber-500/20 text-amber-200"
+                    : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+          <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5" title="采样聚合粒度">
+            {(
+              [
+                { id: "auto", label: bucketSec > 0 && granularity === "auto" ? `自动·${formatBucketLabel(bucketSec)}` : "自动" },
+                { id: 60, label: "1m" },
+                { id: 300, label: "5m" },
+                { id: 900, label: "15m" },
+                { id: "raw", label: "原始" },
+              ] as const
+            ).map((g) => (
+              <button
+                key={String(g.id)}
+                type="button"
+                onClick={() => setGranularity(g.id)}
+                className={clsx(
+                  "rounded px-1.5 py-0.5 text-xs transition-colors",
+                  granularity === g.id
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
           <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5">
             {presets.map((r) => (
               <button
@@ -748,6 +889,8 @@ function TimeSeriesChartBase({
               showDate={showDateInTicks}
               series={activeSeries}
               formatValue={formatValue}
+              aggMode={aggMode}
+              bucketSec={bucketSec}
             />
           </div>
 
@@ -755,6 +898,7 @@ function TimeSeriesChartBase({
           <div className="mt-3 flex flex-wrap gap-1.5">
             {series.map((s) => {
               const active = activeSeries.some((a) => a.key === s.key);
+              const st = windowStats[s.key];
               return (
                 <button
                   key={s.key}
@@ -772,6 +916,11 @@ function TimeSeriesChartBase({
                     style={{ backgroundColor: active ? s.color : "#52525b" }}
                   />
                   <span>{s.label}</span>
+                  {active && st && (
+                    <span className="ml-0.5 font-mono text-[11px] text-zinc-400 tabular-nums">
+                      均 {formatValue(st.avg)} · 峰 {formatValue(st.max)}
+                    </span>
+                  )}
                 </button>
               );
             })}
