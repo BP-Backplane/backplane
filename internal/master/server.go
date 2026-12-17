@@ -66,6 +66,9 @@ type Server struct {
 	applianceMu    sync.RWMutex
 	applianceCache map[string]map[string]any
 	bmcAuth        bmcPersistedState
+	// bmcLoadFailed 为 true 表示 bmc_credentials.json 曾读取/解析失败（文件不存在除外），
+	// 此时所有 saveBMCStateLocked 一律失败，直到管理员显式保存凭据成功后清除。
+	bmcLoadFailed bool
 	// wsTargets 持久化各节点 Web 服务目标配置（含只写凭据，凭据永不回显）。
 	wsTargets *webservicesTargetStore
 	// webOverview 全集群 Web 服务总览的聚合状态（短 TTL 缓存 + 单飞）。
