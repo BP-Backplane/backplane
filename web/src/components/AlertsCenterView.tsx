@@ -18,6 +18,7 @@ import {
   type RuleDraftInput,
 } from "../utils/alerts";
 import { EventsSection } from "./alerts/EventsSection";
+import { IncidentDrawer } from "./alerts/IncidentDrawer";
 import { RuleEditModal, RulesSection } from "./alerts/RulesSection";
 import { WebhookEditModal, WebhooksSection } from "./alerts/WebhooksSection";
 import { useConsoleRole } from "./ConsoleAuth";
@@ -60,6 +61,8 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [filter, setFilter] = useState(EMPTY_ALERT_FILTER);
   const [ackPendingIds, setAckPendingIds] = useState<Set<string>>(new Set());
+  // F-02：当前打开详情抽屉的事件（null 表示未打开）
+  const [selectedEvent, setSelectedEvent] = useState<AlertEvent | null>(null);
 
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [rulesLoading, setRulesLoading] = useState(false);
@@ -443,6 +446,7 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           onAck={role === "viewer" ? undefined : (e) => void handleAck(e)}
           onAckAll={role === "viewer" ? undefined : () => void handleAckAllFiring()}
           firingTotal={counts.firing}
+          onOpenEvent={setSelectedEvent}
         />
       )}
 
@@ -484,6 +488,14 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           existing={editingWebhook === "new" ? null : editingWebhook}
           onClose={() => setEditingWebhook(null)}
           onSave={handleSaveWebhook}
+        />
+      )}
+
+      {selectedEvent && (
+        <IncidentDrawer
+          event={selectedEvent}
+          events={events}
+          onClose={() => setSelectedEvent(null)}
         />
       )}
     </div>
