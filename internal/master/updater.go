@@ -221,30 +221,48 @@ func (s *Server) fetchReleaseForChannel(ctx context.Context, cfg UpdateSettingsC
 
 	shaMap := make(map[string]string)
 	for _, a := range rel.Assets {
-		if a.Name == "SHA256SUMS.txt" {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.BrowserDownloadURL, nil)
-			if err != nil {
+		if a.Name != "SHA256SUMS.txt" {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.BrowserDownloadURL, nil)
+		if err != nil {
+			return nil, nil, fmt.Errorf("请求校验和清单失败: %w", err)
+		}
+		if strings.TrimSpace(cfg.ReleaseToken) != "" {
+			req.Header.Set("Authorization", "token "+strings.TrimSpace(cfg.ReleaseToken))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, fmt.Errorf("下载校验和清单失败: %w", err)
+		}
+		if resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			return nil, nil, fmt.Errorf("下载校验和清单失败: HTTP %d", resp.StatusCode)
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		_ = resp.Body.Close()
+		if rErr != nil {
+			return nil, nil, fmt.Errorf("读取校验和清单失败: %w", rErr)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
 				continue
 			}
-			if strings.TrimSpace(cfg.ReleaseToken) != "" {
-				req.Header.Set("Authorization", "token "+strings.TrimSpace(cfg.ReleaseToken))
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				return nil, nil, fmt.Errorf("校验和清单格式错误: %q", line)
 			}
-			resp, err := client.Do(req)
-			if err == nil && resp.StatusCode < 300 {
-				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-				for _, line := range strings.Split(string(raw), "\n") {
-					fields := strings.Fields(line)
-					if len(fields) >= 2 {
-						fname := filepath.Base(fields[1])
-						shaMap[fname] = strings.ToLower(fields[0])
-					}
-				}
+			sum := strings.ToLower(fields[0])
+			if len(sum) != 64 {
+				return nil, nil, fmt.Errorf("校验和清单校验值非法: %q", line)
 			}
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+			if _, dErr := hex.DecodeString(sum); dErr != nil {
+				return nil, nil, fmt.Errorf("校验和清单校验值非法: %q", line)
 			}
-			break
+			shaMap[filepath.Base(fields[1])] = sum
 		}
+		break
 	}
 
 	return &rel, shaMap, nil
@@ -376,7 +394,32 @@ func (s *Server) CheckForUpdates(ctx context.Context, channelOverride string) (*
 	}, nil
 }
 
+// validUpdateAssetName 校验 Release 资产文件名：仅允许无路径分隔符的普通文件名，
+// 拒绝空名、路径穿越（..）、绝对路径、控制字符，防止替换到非预期位置。
+func validUpdateAssetName(name string) bool {
+	if name == "" || len(name) > 255 {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return false
+	}
+	if name == "." || strings.HasPrefix(name, "..") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// downloadAssetVerified 下载资产到临时文件，强制校验 SHA-256 后原子落盘。
+// expectedSHA 缺失或非法直接报错（fail closed），不做未校验放行。
 func downloadAssetVerified(ctx context.Context, client *http.Client, token, url, expectedSHA, destPath string, mode os.FileMode) (string, error) {
+	if strings.TrimSpace(expectedSHA) == "" {
+		return "", fmt.Errorf("缺少 SHA-256 校验值，拒绝应用未校验的更新: %s", filepath.Base(destPath))
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
@@ -423,7 +466,7 @@ func downloadAssetVerified(ctx context.Context, client *http.Client, token, url,
 	}
 
 	actual := hex.EncodeToString(h.Sum(nil))
-	if expectedSHA != "" && !strings.EqualFold(actual, expectedSHA) {
+	if !strings.EqualFold(actual, strings.ToLower(strings.TrimSpace(expectedSHA))) {
 		return "", fmt.Errorf("SHA-256 校验失败: got=%s want=%s", actual, expectedSHA)
 	}
 	if err := os.Rename(tmpName, destPath); err != nil {
@@ -453,46 +496,98 @@ func (s *Server) ApplyMasterUpdate(ctx context.Context, channelOverride string) 
 	client := &http.Client{Timeout: 120 * time.Second}
 	token := settings.Updates.ReleaseToken
 
-	// 1. Sync all bp-agent-* binaries into Master's hosted agent binary directory
+	// 1. 收集目标资产：全部 bp-agent-* 二进制 + Master 二进制。
+	// 每项都必须在 SHA256SUMS.txt 清单里有合法的 64 位十六进制条目，
+	// 缺失/非法直接报错（fail closed），不允许带病进入下载阶段。
 	agentDir := s.effectiveAgentBinDir()
-	var synced []string
-	if agentDir != "" {
-		for _, a := range rel.Assets {
-			if !strings.HasPrefix(a.Name, "bp-agent-") || strings.HasSuffix(a.Name, ".sha256") {
-				continue
-			}
-			dest := filepath.Join(agentDir, a.Name)
-			sum, dErr := downloadAssetVerified(ctx, client, token, a.BrowserDownloadURL, shaMap[a.Name], dest, 0o755)
-			if dErr != nil {
-				return nil, fmt.Errorf("下载并校验 %s 失败: %w", a.Name, dErr)
-			}
-			_ = writeFileAtomic(dest+".sha256", []byte(fmt.Sprintf("%s  %s\n", sum, a.Name)))
-			synced = append(synced, a.Name)
+	type stagedUpdate struct {
+		assetName string
+		url       string
+		sha       string
+		dest      string
+		mode      os.FileMode
+		tmpName   string
+	}
+	var staged []stagedUpdate
+	var masterAsset *giteaReleaseAsset
+	masterAssetName := fmt.Sprintf("backplaned-%s-%s", runtime.GOOS, runtime.GOARCH)
+	for i := range rel.Assets {
+		a := rel.Assets[i]
+		isAgent := strings.HasPrefix(a.Name, "bp-agent-") && !strings.HasSuffix(a.Name, ".sha256")
+		isMaster := a.Name == masterAssetName
+		if !isAgent && !isMaster {
+			continue
 		}
+		if !validUpdateAssetName(a.Name) {
+			return nil, fmt.Errorf("资产文件名非法: %q", a.Name)
+		}
+		sum := strings.ToLower(strings.TrimSpace(shaMap[a.Name]))
+		if sum == "" {
+			return nil, fmt.Errorf("校验和清单缺少资产条目: %s", a.Name)
+		}
+		if _, dErr := hex.DecodeString(sum); dErr != nil {
+			return nil, fmt.Errorf("校验和清单校验值非法: %s=%s", a.Name, sum)
+		}
+		var dest string
+		if isMaster {
+			exe, eErr := os.Executable()
+			if eErr != nil {
+				return nil, fmt.Errorf("定位 Master 可执行文件失败: %w", eErr)
+			}
+			if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+				exe = resolved
+			}
+			masterAsset = &rel.Assets[i]
+			dest = exe
+		} else {
+			if agentDir == "" {
+				continue // 未配置 Agent 目录时保持原行为：跳过 Agent 包
+			}
+			dest = filepath.Join(agentDir, a.Name)
+		}
+		dir := filepath.Dir(dest)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+		tmp, err := os.CreateTemp(dir, ".bp-upd-*")
+		if err != nil {
+			return nil, err
+		}
+		tmpName := tmp.Name()
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpName)
+			return nil, err
+		}
+		if _, dErr := downloadAssetVerified(ctx, client, token, a.BrowserDownloadURL, sum, tmpName, 0o755); dErr != nil {
+			_ = os.Remove(tmpName)
+			return nil, fmt.Errorf("下载并校验 %s 失败: %w", a.Name, dErr)
+		}
+		staged = append(staged, stagedUpdate{assetName: a.Name, url: a.BrowserDownloadURL, sha: sum, dest: dest, mode: 0o755, tmpName: tmpName})
+	}
+	// 清理未发布的残留临时文件（发布成功后 rename 已带走，Remove 无害）。
+	defer func() {
+		for _, su := range staged {
+			_ = os.Remove(su.tmpName)
+		}
+	}()
+
+	// 2. 发布：逐个原子替换（临时文件与目标同目录，保证原子 rename），
+	// Agent 二进制随后写 .sha256 sidecar；全部发布完成后再安排 Master 重启。
+	var synced []string
+	for _, su := range staged {
+		if err := os.Rename(su.tmpName, su.dest); err != nil {
+			return nil, fmt.Errorf("发布 %s 失败: %w", su.assetName, err)
+		}
+		if !strings.HasPrefix(su.assetName, "bp-agent-") {
+			continue
+		}
+		_ = writeFileAtomic(su.dest+".sha256", []byte(fmt.Sprintf("%s  %s\n", su.sha, su.assetName)))
+		synced = append(synced, su.assetName)
 	}
 
-	// 2. Locate and replace Master binary itself
-	masterAssetName := fmt.Sprintf("backplaned-%s-%s", runtime.GOOS, runtime.GOARCH)
-	var masterAsset *giteaReleaseAsset
-	for i := range rel.Assets {
-		if rel.Assets[i].Name == masterAssetName {
-			masterAsset = &rel.Assets[i]
-			break
-		}
-	}
 	masterUpdated := false
 	restartPending := false
 	if masterAsset != nil {
-		exe, eErr := os.Executable()
-		if eErr != nil {
-			return nil, fmt.Errorf("定位 Master 可执行文件失败: %w", eErr)
-		}
-		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
-			exe = resolved
-		}
-		if _, dErr := downloadAssetVerified(ctx, client, token, masterAsset.BrowserDownloadURL, shaMap[masterAsset.Name], exe, 0o755); dErr != nil {
-			return nil, fmt.Errorf("更新 Master 二进制 (%s) 失败: %w", masterAssetName, dErr)
-		}
 		masterUpdated = true
 		if s.cfg.RestartFn != nil {
 			restartPending = true
