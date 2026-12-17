@@ -77,8 +77,11 @@ type Server struct {
 	auditStore *AuditStore
 	// 告警中心三件套：alertStore 为 nil 表示初始化降级（相关告警 handler 一律 500）；
 	// webhookDisp/alertEval 仅在 alertStore 非 nil 时创建，节点删除级联清理依赖二者非 nil。
+	// webhookQ 为本 Server 独占的 webhook 投递队列（与 webhookDisp.queue 同一对象），
+	// Close 时先停 alertEval（生产者）再关闭 webhookQ，杜绝关闭后新入队。
 	alertStore   *AlertStore
 	webhookDisp  *WebhookDispatcher
+	webhookQ     *alertWebhookQueue
 	alertEval    *AlertEvaluator
 	alertCloseMu sync.Mutex
 	alertClosed  bool
@@ -105,8 +108,6 @@ type Server struct {
 
 // NewServer constructs a configured Master HTTP handler.
 func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...*EventBroadcaster) *Server {
-	// 新建 Server 时重新开启全局 webhook 投递队列，避免上一轮 Server.Close 后遗留关闭状态影响后续测试或重启实例
-	reopenAlertWebhookQueueForTest()
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 5 * time.Second
 	}
@@ -190,6 +191,7 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 	s.alertStore = alerts
 	s.webhookDisp = newWebhookDispatcher(alerts)
 	s.webhookDisp.smtp = s.cfg.AlertSMTP
+	s.webhookQ = s.webhookDisp.queue
 	s.alertEval = newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events)
 	s.alertEval.hardwareExecutor = func() CommandExecutor { return s.executor }
 }
@@ -316,8 +318,9 @@ func (s *Server) AlertEvaluator() *AlertEvaluator {
 	return s.alertEval
 }
 
-// Close 优雅关闭告警与审计子系统：先停评估循环（内部含 AlertStore 落盘 Close），
-// 再把 alertStore 置 nil 使并发中的告警 handler 走 500 降级路径而非触碰已关闭的 store；
+// Close 优雅关闭告警与审计子系统：先停评估循环（生产者，内部含 AlertStore 落盘 Close），
+// 再关闭本 Server 独占的 webhook 投递队列（取消在途投递、排空积压、退出 worker），
+// 最后把 alertStore 置 nil 使并发中的告警 handler 走 500 降级路径而非触碰已关闭的 store；
 // 同一路径内对称关闭 auditStore（置 nil 与 handleListAuditEvents 的加锁读对称，
 // 落盘 Close 在锁外执行，只关一次）。幂等安全：重复调用直接返回。
 func (s *Server) Close() error {
@@ -329,6 +332,8 @@ func (s *Server) Close() error {
 	s.alertClosed = true
 	ev := s.alertEval
 	s.alertEval = nil
+	q := s.webhookQ
+	s.webhookQ = nil
 	// alertStore/auditStore 置 nil 与 requireAlertStore/handleListAuditEvents 的加锁读对称（必须在锁内）；
 	// 各自的落盘 Close() 仍在锁外执行，保持 store 生命周期晚于业务停止的语义。
 	s.alertStore = nil
@@ -336,14 +341,17 @@ func (s *Server) Close() error {
 	s.auditStore = nil
 	s.alertCloseMu.Unlock()
 	var firstErr error
-	// 先停 webhook 投递队列：取消在途 HTTP 投递并排空退出 worker，
-	// 避免 Close 返回后仍有后台 goroutine 访问已置 nil 的 store。
-	closeAlertWebhookQueue()
 	if ev != nil {
 		// ev.Close 内部会执行 alerts.Close()（Stop 之后）。
+		// 先停评估循环，确保其后不再有 DispatchAlert 入队。
 		if err := ev.Close(); err != nil {
 			firstErr = err
 		}
+	}
+	if q != nil {
+		// 队列关闭：取消在途 HTTP 投递、丢弃剩余积压、等待全部 worker 退出，
+		// 避免 Close 返回后仍有后台 goroutine 访问已置 nil 的 store。
+		q.close()
 	}
 	if auditStore != nil {
 		// 审计落盘失败仅记日志，绝不覆盖/中断告警侧的关闭结果（best-effort）。

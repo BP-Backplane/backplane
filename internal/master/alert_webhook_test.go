@@ -11,12 +11,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -478,10 +480,10 @@ func TestWebhookCloseStopsDelivery(t *testing.T) {
 		t.Fatal("投递未进入目标 handler")
 	}
 
-	// Close：取消在途投递（ctx cancel）、排空退出 worker、置空单例。
-	closeAlertWebhookQueue()
-	if webhookQueueInst != nil {
-		t.Fatal("Close 后队列单例未置空")
+	// Close：取消在途投递（ctx cancel）、排空退出 worker、拒绝新入队。
+	d.queue.close()
+	if !d.queue.closed {
+		t.Fatal("Close 后队列未置为 closed")
 	}
 
 	// Close 后新投递不再送达（队列已关闭，直接丢弃）。
@@ -493,14 +495,13 @@ func TestWebhookCloseStopsDelivery(t *testing.T) {
 	default:
 	}
 
-	// 重新打开：恢复投递能力。
-	reopenAlertWebhookQueueForTest()
-	t.Cleanup(reopenAlertWebhookQueueForTest) // 确保后续测试不受本测试关闭状态影响
+	// 换用新队列：恢复投递能力。
+	d.queue = newAlertWebhookQueue()
 	d.DispatchAlert(sampleEvent())
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("reopen 后投递未恢复")
+		t.Fatal("换新队列后投递未恢复")
 	}
 }
 
@@ -569,7 +570,9 @@ func TestSSRFBlocklist(t *testing.T) {
 
 	// 任意端口放行（M2 意图）：注入 lookupFn 避免真实 DNS，断言非默认端口不报错。
 	dFake := d0()
-	dFake.lookupFn = func(host string) ([]net.IP, error) { return []net.IP{net.ParseIP("93.184.216.34")}, nil }
+	dFake.lookupFn = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
 	for _, raw := range []string{
 		"http://example.com/hook",       // 默认端口
 		"https://example.com:8443/hook", // 非默认端口
@@ -601,7 +604,7 @@ func TestDNSRebindingGuard(t *testing.T) {
 	d := newWebhookDispatcher(st)
 	verified := net.ParseIP("93.184.216.34") // 公网，黑名单不命中
 	lookupCalls := 0
-	d.lookupFn = func(host string) ([]net.IP, error) {
+	d.lookupFn = func(_ context.Context, _ string) ([]net.IP, error) {
 		lookupCalls++
 		return []net.IP{verified}, nil
 	}
@@ -669,5 +672,287 @@ func TestWebhookMatchesEvent(t *testing.T) {
 		if got := webhookMatchesEvent(c.target, c.ev); got != c.want {
 			t.Fatalf("case %d: got %v want %v (%+v)", i, got, c.want, c.target)
 		}
+	}
+}
+
+// ---------------- 生命周期 / 关闭安全（P1-01） ----------------
+
+// TestWebhookQueueCloseEnqueueBarrier 确定性屏障：生产者取得队列引用后暂停，
+// close 在其间完成，随后生产者入队必须安全落到已关闭队列（返回 false，不 panic）。
+func TestWebhookQueueCloseEnqueueBarrier(t *testing.T) {
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	q := d.queue
+
+	releaseEnqueue := make(chan struct{})
+	acquired := make(chan struct{})
+	result := make(chan bool, 1)
+	go func() {
+		close(acquired)
+		<-releaseEnqueue // 暂停在「取得队列之后、入队之前」
+		result <- q.enqueue(&alertWebhookTask{
+			disp:   d,
+			target: WebhookTarget{ID: "wh_b", Name: "b", Kind: WebhookKindSlack, URL: "http://hook.example.test/hook", Enabled: true},
+			ev:     sampleEvent(),
+		})
+	}()
+	<-acquired
+	q.close() // 关闭与生产者入队交错
+	close(releaseEnqueue)
+	if got := <-result; got {
+		t.Fatal("close 后 enqueue 应返回 false（队列已关闭）")
+	}
+	// 重复 close 幂等，不再 panic。
+	q.close()
+}
+
+// TestWebhookServerClosePausesProducer Server 级确定性屏障：生产者取得队列后暂停，
+// srv.Close() 在其间完成，随后生产者入队安全拒绝，全程不 panic。
+func TestWebhookServerClosePausesProducer(t *testing.T) {
+	releaseUpstream := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-releaseUpstream
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(releaseUpstream) })
+
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub := NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := NewServer(Config{DataDir: dir}, store, hub, log.New(io.Discard, "", 0))
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.webhookDisp.allowPrivateForTest = true
+	if _, err := srv.alertStore.UpsertWebhook(WebhookTarget{ID: "wh_p", Name: "p", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	q := srv.webhookQ
+	releaseEnqueue := make(chan struct{})
+	acquired := make(chan struct{})
+	result := make(chan bool, 1)
+	go func() {
+		close(acquired)
+		<-releaseEnqueue
+		result <- q.enqueue(&alertWebhookTask{
+			disp:   srv.webhookDisp,
+			target: WebhookTarget{ID: "wh_p", Name: "p", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true},
+			ev:     sampleEvent(),
+		})
+	}()
+	<-acquired
+	_ = srv.Close() // 关闭队列，生产者仍暂停在取得队列与入队之间
+	close(releaseEnqueue)
+	if got := <-result; got {
+		t.Fatal("Server.Close 后 enqueue 应被拒绝")
+	}
+	if srv.webhookQ != nil {
+		t.Fatal("Close 后 srv.webhookQ 应置空")
+	}
+}
+
+// TestWebhookTwoServersIndependent 两个并发 Server 实例各持独立队列，互不干扰：
+// 关闭其一不影响另一者的队列与投递能力。
+func TestWebhookTwoServersIndependent(t *testing.T) {
+	mk := func() *Server {
+		t.Helper()
+		dir := t.TempDir()
+		store, err := NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("NewFileStore: %v", err)
+		}
+		hub := NewHub(store, log.New(io.Discard, "", 0))
+		t.Cleanup(hub.CloseAll)
+		srv := NewServer(Config{DataDir: dir}, store, hub, log.New(io.Discard, "", 0))
+		t.Cleanup(func() { _ = srv.Close() })
+		return srv
+	}
+	s1, s2 := mk(), mk()
+	if s1.webhookQ == s2.webhookQ {
+		t.Fatal("两个 Server 不得共享 webhook 队列")
+	}
+	_ = s1.Close()
+	if s1.webhookQ != nil {
+		t.Fatal("已关闭 Server 的 webhookQ 应置空")
+	}
+	if s2.webhookQ == nil || s2.webhookQ.closed {
+		t.Fatalf("关闭 s1 不应影响 s2: q=%+v closed=%v", s2.webhookQ, s2.webhookQ != nil && s2.webhookQ.closed)
+	}
+	if !s2.webhookQ.enqueue(&alertWebhookTask{
+		disp:   s2.webhookDisp,
+		target: WebhookTarget{ID: "wh_2", Name: "2", Kind: WebhookKindSlack, URL: "http://hook.example.test/hook", Enabled: true},
+		ev:     sampleEvent(),
+	}) {
+		t.Fatal("s2 队列在 s1 关闭后仍应可入队")
+	}
+}
+
+// TestWebhookShutdownFullQueueBlockedDNS 队列已满且 DNS 解析阻塞（worker 卡在
+// lookupFn）时，Close 取消 ctx 使解析立即返回，worker 排空退出，关闭在有界时间内完成。
+func TestWebhookShutdownFullQueueBlockedDNS(t *testing.T) {
+	releaseDNS := make(chan struct{})
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	d.lookupFn = func(ctx context.Context, _ string) ([]net.IP, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-releaseDNS:
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_dns", Name: "dns", Kind: WebhookKindSlack, URL: "http://hook.example.test/hook", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 灌满队列：worker 取任务后阻塞在 lookupFn（q.ctx 尚未取消）。
+	for i := 0; i < webhookQueueCap+WebhookDispatchMaxConcurrent+10; i++ {
+		d.DispatchAlert(sampleEvent())
+	}
+
+	done := make(chan struct{})
+	go func() { d.queue.close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("队列满 + DNS 阻塞时 Close 未在 5s 内完成")
+	}
+	close(releaseDNS)
+}
+
+// TestWebhookConcurrentDispatchInitClose 并发投递 + 并发初始化 + 重复关闭同一队列，
+// 配合 -race 验证无 send-on-closed-channel、无数据竞争。
+func TestWebhookConcurrentDispatchInitClose(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(release) })
+
+	st, _ := newAlertStore("")
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_cc", Name: "cc", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	d := newTestDispatcher(t, st)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 500; j++ {
+				d.DispatchAlert(sampleEvent())
+			}
+		}()
+	}
+	// 并发重复关闭同一队列（幂等）+ 并发新建独立队列并关闭（初始化路径）。
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); d.queue.close() }()
+	}
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); newAlertWebhookQueue().close() }()
+	}
+	wg.Wait()
+	d.queue.close()
+}
+
+// ---------------- 重定向 / IPv6（P1-02） ----------------
+
+// TestWebhookRedirectTruncatedAllKinds 所有渠道一律截断 3xx：首跳 302 后不跟随，
+// 重定向目标主机零拨号。
+func TestWebhookRedirectTruncatedAllKinds(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://redirect-target.example.invalid/escaped", http.StatusFound)
+	}))
+	defer first.Close()
+
+	var dialedRedirect int32
+	origDial := alertDialFn
+	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.Contains(addr, "redirect-target") {
+			atomic.AddInt32(&dialedRedirect, 1)
+		}
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, strings.TrimPrefix(first.URL, "http://"))
+	}
+	t.Cleanup(func() { alertDialFn = origDial })
+
+	st, _ := newAlertStore("")
+	d := newTestDispatcher(t, st)
+	for _, kind := range []string{WebhookKindGeneric, WebhookKindFeishu, WebhookKindDingtalk, WebhookKindSlack, WebhookKindWeCom} {
+		_, err := d.alertDeliver(context.Background(), WebhookTarget{ID: "r_" + kind, Name: kind, Kind: kind, URL: first.URL + "/hook", Enabled: true}, sampleEvent())
+		if err == nil {
+			t.Fatalf("kind %s: 302 截断后应返回非 2xx 错误", kind)
+		}
+	}
+	if n := atomic.LoadInt32(&dialedRedirect); n != 0 {
+		t.Fatalf("重定向目标被拨号 %d 次，期望 0", n)
+	}
+}
+
+// TestWebhookRedirectBlacklistedLiteral 首跳放行后 302 指向黑名单字面量 IP
+// （云元数据），截断后元数据地址零拨号，重定向无法绕过网络策略。
+func TestWebhookRedirectBlacklistedLiteral(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+	}))
+	defer first.Close()
+
+	st, _ := newAlertStore("")
+	d := newWebhookDispatcher(st)
+	d.lookupFn = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+
+	var metaDials int32
+	origDial := alertDialFn
+	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.HasPrefix(addr, "169.254.169.254") {
+			atomic.AddInt32(&metaDials, 1)
+		}
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, strings.TrimPrefix(first.URL, "http://"))
+	}
+	t.Cleanup(func() { alertDialFn = origDial })
+
+	code, _, _ := d.TestWebhook(context.Background(), WebhookTarget{ID: "wm", Name: "m", Kind: WebhookKindGeneric, URL: first.URL + "/hook", Enabled: true})
+	if code != 302 {
+		t.Fatalf("期望截断后的 302，实际 %d", code)
+	}
+	if n := atomic.LoadInt32(&metaDials); n != 0 {
+		t.Fatalf("元数据 IP 经重定向被拨号 %d 次，期望 0", n)
+	}
+}
+
+// TestWebhookIPv6DialBracketed 已校验 IPv6 目标用 net.JoinHostPort 拨号（方括号包裹）。
+func TestWebhookIPv6DialBracketed(t *testing.T) {
+	st, _ := newAlertStore("")
+	d := newWebhookDispatcher(st)
+	d.lookupFn = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("2001:db8::1")}, nil
+	}
+	var dialed string
+	var dialMu sync.Mutex
+	origDial := alertDialFn
+	alertDialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialMu.Lock()
+		dialed = addr
+		dialMu.Unlock()
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, "127.0.0.1:1") // 立即失败，仅捕获拨号地址
+	}
+	t.Cleanup(func() { alertDialFn = origDial })
+
+	_, _ = d.alertDeliver(context.Background(), WebhookTarget{ID: "v6", Name: "v6", Kind: WebhookKindGeneric, URL: "http://hook6.example.test:8443/hook", Enabled: true}, sampleEvent())
+	dialMu.Lock()
+	got := dialed
+	dialMu.Unlock()
+	if got != "[2001:db8::1]:8443" {
+		t.Fatalf("IPv6 拨号地址 = %q, 期望 %q", got, "[2001:db8::1]:8443")
 	}
 }
