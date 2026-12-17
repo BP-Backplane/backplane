@@ -509,6 +509,13 @@ func (s *Server) ApplyMasterUpdate(ctx context.Context, channelOverride string) 
 		tmpName   string
 	}
 	var staged []stagedUpdate
+	// 在任何下载/校验失败路径上都必须清理已落盘的 .bp-upd-* 临时文件，
+	// 因此在进入下载循环前就注册 defer，让 staged 闭包随阶段递增逐步纳入每个临时文件。
+	defer func() {
+		for _, su := range staged {
+			_ = os.Remove(su.tmpName)
+		}
+	}()
 	var masterAsset *giteaReleaseAsset
 	masterAssetName := fmt.Sprintf("backplaned-%s-%s", runtime.GOOS, runtime.GOARCH)
 	for i := range rel.Assets {
@@ -564,12 +571,6 @@ func (s *Server) ApplyMasterUpdate(ctx context.Context, channelOverride string) 
 		}
 		staged = append(staged, stagedUpdate{assetName: a.Name, url: a.BrowserDownloadURL, sha: sum, dest: dest, mode: 0o755, tmpName: tmpName})
 	}
-	// 清理未发布的残留临时文件（发布成功后 rename 已带走，Remove 无害）。
-	defer func() {
-		for _, su := range staged {
-			_ = os.Remove(su.tmpName)
-		}
-	}()
 
 	// 2. 发布：逐个原子替换（临时文件与目标同目录，保证原子 rename），
 	// Agent 二进制随后写 .sha256 sidecar；全部发布完成后再安排 Master 重启。
