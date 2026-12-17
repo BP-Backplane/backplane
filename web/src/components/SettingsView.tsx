@@ -36,6 +36,18 @@ import { useUpdatesState } from "./settings/useUpdatesState";
 
 type SettingsSection = "intervals" | "nodes" | "updates" | "database" | "users" | "system";
 
+const SETTINGS_SECTIONS: SettingsSection[] = ["intervals", "nodes", "updates", "database", "users", "system"];
+
+/** 从 URL ?tab= 读取当前设置分区；非法值回退 intervals，非管理员访问 users 同样回退。 */
+function readSectionFromURL(admin: boolean): SettingsSection {
+  const t = new URLSearchParams(window.location.search).get("tab");
+  if (t && (SETTINGS_SECTIONS as string[]).includes(t)) {
+    if (t === "users" && !admin) return "intervals";
+    return t as SettingsSection;
+  }
+  return "intervals";
+}
+
 interface SettingsViewProps {
   nodes?: NodeRecord[];
   onNodeMetaSaved?: (updated: NodeRecord) => void;
@@ -45,7 +57,7 @@ interface SettingsViewProps {
 export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: SettingsViewProps) {
   const role = useConsoleRole();
   const isAdmin = role === "admin";
-  const [section, setSection] = useState<SettingsSection>("intervals");
+  const [section, setSection] = useState<SettingsSection>(() => readSectionFromURL(isAdmin));
   const [loading, setLoading] = useState(true);
   const [settingsView, setSettingsView] = useState<SystemSettingsView | null>(null);
   /** 首次设置加载失败的原因；失败时禁止用默认值渲染可编辑表单并保存全量配置。 */
@@ -273,6 +285,28 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
     { id: "system", label: "Master 状态与重启", icon: Server },
   ];
 
+  // URL 同步：挂载与 popstate（前进/后退）时按 ?tab= 读取当前分区；非管理员不可进入 users。
+  useEffect(() => {
+    const onPopState = () => setSection(readSectionFromURL(isAdmin));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (section === "users" && !isAdmin) setSection("intervals");
+  }, [section, isAdmin]);
+
+  const selectSection = (id: SettingsSection) => {
+    setSection(id);
+    const url = new URL(window.location.href);
+    if (id === "intervals") {
+      url.searchParams.delete("tab");
+    } else {
+      url.searchParams.set("tab", id);
+    }
+    window.history.pushState(null, "", url.toString());
+  };
+
   if (loading && !settingsView) {
     return (
       <div className="flex h-64 items-center justify-center rounded-xl border border-zinc-800/80 bg-zinc-900/50 text-xs text-zinc-400">
@@ -352,7 +386,7 @@ export function SettingsView({ nodes = [], onNodeMetaSaved, onNodeDeleted }: Set
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setSection(t.id)}
+                onClick={() => selectSection(t.id)}
                 className={clsx(
                   "inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition-colors",
                   active

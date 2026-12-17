@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SystemInfo, SystemSettingsView, UpdateCheckResult } from "../types/backplane";
+import { ConsoleGate } from "./ConsoleAuth";
 import { SettingsView } from "./SettingsView";
 
 // React 19 的 act 需要该环境标记，否则 react-dom 会告警。
@@ -111,6 +112,8 @@ const infoOk: FakeRes = { ok: true, status: 200, json: async () => infoFixture }
 let settingsMode: "ok" | "fail" = "fail";
 let settingsGetCount = 0;
 let checkCalls: CapturedCheck[] = [];
+/** 控制 ConsoleGate 会话端点返回的角色（用于测试非管理员回退）。 */
+let sessionRole = "admin";
 
 /** 冲刷微任务/宏任务队列，让 fetch 响应链与 setState 全部落地。 */
 async function flush() {
@@ -152,6 +155,8 @@ beforeEach(() => {
   settingsMode = "fail";
   settingsGetCount = 0;
   checkCalls = [];
+  sessionRole = "admin";
+  window.history.replaceState(null, "", "/");
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
@@ -169,6 +174,12 @@ beforeEach(() => {
         return new Promise<FakeRes>((resolve) => {
           checkCalls.push({ url, resolve });
         });
+      }
+      if (url.startsWith("/api/v1/auth/session")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ username: "tester", role: sessionRole }) });
+      }
+      if (url.startsWith("/api/v1/auth/users")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ users: [] }) });
       }
       return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
     })
@@ -281,6 +292,89 @@ describe("SettingsView 升级渠道一致性", () => {
 
     expect(v.container.textContent).toContain("v2.0.0-stable");
     expect(v.container.textContent).not.toContain("v9.9.9-latest");
+    v.unmount();
+  });
+});
+
+describe("SettingsView 二级页 URL 同步", () => {
+  function renderWrapped() {
+    const container = document.createElement("div");
+    let root: Root | null = createRoot(container);
+    act(() => {
+      root!.render(createElement(ConsoleGate, null, createElement(SettingsView)));
+    });
+    return {
+      container,
+      unmount() {
+        act(() => root?.unmount());
+        root = null;
+      },
+    };
+  }
+
+  it("管理员：?tab=users 初始化到用户与权限，切换分区时 pushState 更新 URL", async () => {
+    settingsMode = "ok";
+    window.history.replaceState(null, "", "/?tab=users");
+    const v = renderSettings();
+    await flush();
+
+    // 初始即渲染用户与权限分区（UsersSection 的控制台账号标题）
+    expect(v.container.textContent).toContain("控制台账号");
+    expect(window.location.search).toContain("tab=users");
+
+    // 点击「节点管理」分区：pushState 应把 tab 更新为 nodes
+    clickButton(v.container, "节点管理");
+    await flush();
+    expect(window.location.search).toContain("tab=nodes");
+    expect(v.container.textContent).toContain("暂无已注册节点");
+    expect(v.container.textContent).not.toContain("控制台账号");
+    v.unmount();
+  });
+
+  it("管理员：默认分区（探测与采集间隔）点击后移除 tab 参数", async () => {
+    settingsMode = "ok";
+    window.history.replaceState(null, "", "/?tab=users");
+    const v = renderSettings();
+    await flush();
+    // 从 users 切回 intervals：应移除 tab 参数
+    clickButton(v.container, "探测与采集间隔");
+    await flush();
+    expect(window.location.search).not.toContain("tab");
+    expect(v.container.textContent).toContain("节点链路与采集周期");
+    v.unmount();
+  });
+
+  it("popstate（前进/后退）按 URL 重新读取分区", async () => {
+    settingsMode = "ok";
+    window.history.replaceState(null, "", "/?tab=users");
+    const v = renderSettings();
+    await flush();
+    expect(v.container.textContent).toContain("控制台账号");
+
+    // 先改 URL 再派发 popstate，模拟浏览器后退/前进
+    window.history.pushState(null, "", "/?tab=database");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("持久化数据库后端");
+    expect(v.container.textContent).not.toContain("控制台账号");
+    v.unmount();
+  });
+
+  it("非管理员：?tab=users 安全回退到 intervals，且不显示用户与权限入口", async () => {
+    settingsMode = "ok";
+    sessionRole = "viewer";
+    window.history.replaceState(null, "", "/?tab=users");
+    const v = renderWrapped();
+    await flush();
+    await flush();
+
+    // 导航中不存在「用户与权限」，也不渲染用户分区
+    expect(textButtons(v.container)).not.toContain("用户与权限");
+    expect(v.container.textContent).not.toContain("控制台账号");
+    // 回退到默认分区
+    expect(v.container.textContent).toContain("节点链路与采集周期");
     v.unmount();
   });
 });
