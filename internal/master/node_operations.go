@@ -177,8 +177,12 @@ func streamNodeOperations(w http.ResponseWriter, parent context.Context, nodes [
 				result.Name = name
 				select {
 				case results <- result:
-				case <-ctx.Done():
-					return
+				default:
+					select {
+					case results <- result:
+					case <-ctx.Done():
+						return
+					}
 				}
 			}
 		}()
