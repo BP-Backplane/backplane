@@ -497,7 +497,8 @@ func handleServiceUnitSave(ctx context.Context, req protocol.CommandRequest, _ *
 	}
 	content, _ := req.Params["content"].(string)
 	restart, _ := req.Params["restart"].(bool)
-	res, err := saveServiceUnitFile(ctx, unit, content, restart)
+	expectedSha256, _ := req.Params["expected_sha256"].(string)
+	res, err := saveServiceUnitFile(ctx, unit, content, restart, expectedSha256)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error(), Data: res}
 	}
