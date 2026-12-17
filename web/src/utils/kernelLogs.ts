@@ -204,3 +204,45 @@ export function sourceBadgeText(entry: Pick<DmesgEntry, "source">): string {
   if (!s) return ""; // legacy agent: no badge, header explains default source
   return s;
 }
+
+// ---------------------------------------------------------------------------
+// Archive cursor / resync helpers (P1-11).
+//
+// Master keeps at most `retention.kernel_lines` (default 100000) merged kernel
+// log entries per node; once the archive is full, every new entry evicts the
+// oldest one and `total` stops advancing. Delta requests are answered with
+// `merged[since_idx:]`, so once the view cursor catches up with a full archive
+// (since_idx >= total) the delta stays empty forever and live refresh silently
+// stalls. Detect that state and re-sync the whole (bounded) archive instead.
+// ---------------------------------------------------------------------------
+
+/** Default Master-side kernel log archive cap (settings.retention.kernel_lines). */
+export const KERNEL_LOG_RETENTION_CAP = 100000;
+
+export interface KernelLogResyncCheck {
+  /** Cursor sent as `since_idx` (= number of entries the view currently holds). */
+  sinceIdx: number;
+  /** Archive size reported by Master in the dmesg_logs response (`total`). */
+  total: number;
+  /** Configured retention cap; defaults to KERNEL_LOG_RETENTION_CAP. */
+  retentionCap?: number;
+}
+
+/**
+ * Whether the incremental cursor has stalled and a bounded full resync
+ * (`since_idx = 0`; Master then returns the whole archive trimmed to the cap)
+ * is required:
+ * - `total` unknown/empty (legacy Master, or empty archive): keep the legacy
+ *   behavior, no resync.
+ * - `sinceIdx > total`: the cursor is past the archive (old entries were
+ *   evicted or the archive was reset); stored indices are stale.
+ * - `total >= cap`: the archive sits at the retention cap, so eviction is in
+ *   effect and the delta window stays empty once caught up; resync to keep
+ *   new entries flowing and expired ones gone.
+ */
+export function needsKernelLogResync(check: KernelLogResyncCheck): boolean {
+  const cap = check.retentionCap ?? KERNEL_LOG_RETENTION_CAP;
+  if (!Number.isFinite(check.total) || check.total <= 0) return false;
+  if (check.sinceIdx > check.total) return true;
+  return check.total >= cap;
+}

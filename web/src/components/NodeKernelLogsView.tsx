@@ -17,12 +17,14 @@ import { usePolling } from "../utils/usePolling";
 import type { DmesgEntry, NodeRecord, NodeTopologyResponse } from "../types/backplane";
 import { copyTextToClipboard } from "../utils/thermal";
 import {
+  KERNEL_LOG_RETENTION_CAP,
   LEVEL_FILTERS,
   countByLevel,
   detectKernelLogFamily,
   levelBadgeText,
   levelBadgeTone,
   matchesLevelFilter,
+  needsKernelLogResync,
   platformOriginLabel,
   resolveEntrySourceFamily,
   sourceBadgeText,
@@ -48,10 +50,31 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
   const entriesCountRef = useRef(0);
   const inFlightRef = useRef(false);
   const requestSeqRef = useRef(0);
+  const retentionCapRef = useRef(KERNEL_LOG_RETENTION_CAP);
 
   useEffect(() => {
     entriesCountRef.current = entries.length;
   }, [entries.length]);
+
+  // 保留上限是 Master 全局配置（settings.retention.kernel_lines，默认 100000）。
+  // 挂载时尽力拉取一次，让停滞检测在非默认（如更小）上限下同样生效；失败则沿用默认值。
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/v1/system/settings")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        const cap = Number(
+          (json as { retention?: { kernel_lines?: number } } | null)?.retention?.kernel_lines
+        );
+        if (!cancelled && Number.isFinite(cap) && cap > 0) {
+          retentionCapRef.current = cap;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const fetchLogs = useCallback(
     async (silent = false, signal?: AbortSignal) => {
@@ -89,15 +112,17 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
           }
           return;
         }
-        const resp = await fetch(`/api/v1/nodes/${node.id}/command`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "dmesg_logs",
-            params: { limit: 0, since_idx: sinceIdx },
-          }),
-          signal,
-        });
+        const postDmesg = (since: number) =>
+          fetch(`/api/v1/nodes/${node.id}/command`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "dmesg_logs",
+              params: { limit: 0, since_idx: since },
+            }),
+            signal,
+          });
+        const resp = await postDmesg(sinceIdx);
         if (seq !== requestSeqRef.current) return;
         const json = await resp.json();
         if (seq !== requestSeqRef.current) return;
@@ -119,6 +144,26 @@ export function NodeKernelLogsView({ node, topo }: NodeKernelLogsViewProps) {
               entriesCountRef.current = next.length;
               return next;
             });
+          } else if (
+            needsKernelLogResync({
+              sinceIdx,
+              total: Number(json.data?.total),
+              retentionCap: retentionCapRef.current,
+            })
+          ) {
+            // Master 归档已达保留上限（或游标已越过归档总量）：增量窗口
+            // merged[since_idx:] 恒为空，实时刷新会静默停滞。做一次有界全量
+            // 重同步（since_idx=0 → Master 返回按上限截断的完整归档），整体
+            // 替换 entries，让新日志继续出现、过期条目随之消失。
+            const resyncResp = await postDmesg(0);
+            if (seq !== requestSeqRef.current) return;
+            const resyncJson = await resyncResp.json();
+            if (seq !== requestSeqRef.current) return;
+            if (resyncResp.ok && resyncJson.ok) {
+              const resyncList = (resyncJson.data?.entries as DmesgEntry[] | undefined) ?? [];
+              entriesCountRef.current = resyncList.length;
+              setEntries(resyncList);
+            }
           }
         } else {
           entriesCountRef.current = list.length;
