@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -23,6 +24,7 @@ func init() {
 	registerCommand("fs_list", handleFSList)
 	registerCommand("fs_read", handleFSRead)
 	registerCommand("fs_write", handleFSWrite)
+	registerCommand("fs_create", handleFSCreate)
 	registerCommand("fs_mkdir", handleFSMkdir)
 	registerCommand("fs_rename", handleFSRename)
 	registerCommand("fs_delete", handleFSDelete)
@@ -34,6 +36,7 @@ func init() {
 	registerTimeout("fs_list", 20*time.Second)
 	registerTimeout("fs_read", 20*time.Second)
 	registerTimeout("fs_write", 20*time.Second)
+	registerTimeout("fs_create", 20*time.Second)
 	registerTimeout("fs_delete", 60*time.Second)
 	registerTimeout("fs_get_perms", 20*time.Second)
 	registerTimeout("fs_set_perms", 120*time.Second)
@@ -141,10 +144,11 @@ func handleFSList(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 	targetType, targetID := parseTargetParams(req.Params)
 	rawPath, _ := req.Params["path"].(string)
 
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
+	rPath := root.abs(rel)
 
 	sep := "/"
 	permModel := "unix"
@@ -185,7 +189,7 @@ func handleFSList(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 		roots = []string{"/"}
 	}
 
-	dirEntries, err := os.ReadDir(rPath)
+	dirEntries, err := root.ReadDir(rel)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取目录失败: %v", err)}
 	}
@@ -261,15 +265,15 @@ func handleFSRead(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 	if strings.TrimSpace(rawPath) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少文件路径"}
 	}
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rPath == "" {
-		return protocol.CommandResponse{OK: false, Error: "无法读取虚拟根目录"}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
 
-	fi, err := os.Stat(rPath)
+	fi, err := root.Stat(rel)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("读取文件信息失败: %v", err)}
 	}
@@ -277,7 +281,7 @@ func handleFSRead(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 		return protocol.CommandResponse{OK: false, Error: "目标是一个目录，无法作为文本打开"}
 	}
 
-	f, err := os.Open(rPath)
+	f, err := root.OpenFile(rel, os.O_RDONLY, 0)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("打开文件失败: %v", err)}
 	}
@@ -329,35 +333,69 @@ func handleFSRead(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 func handleFSWrite(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
 	targetType, targetID := parseTargetParams(req.Params)
 	rawPath, _ := req.Params["path"].(string)
-	content, _ := req.Params["content"].(string)
+	content, hasContent := req.Params["content"].(string)
 	if strings.TrimSpace(rawPath) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少保存路径"}
 	}
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	// content 缺失或非字符串一律拒绝，绝不按空串静默截断已有文件。
+	if !hasContent {
+		return protocol.CommandResponse{OK: false, Error: "缺少保存内容（content 必须为字符串）"}
+	}
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rPath == "" {
-		return protocol.CommandResponse{OK: false, Error: "无效的文件路径"}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
 
-	mode := os.FileMode(0o644)
-	if info, sErr := os.Stat(rPath); sErr == nil {
-		if info.IsDir() {
-			return protocol.CommandResponse{OK: false, Error: "目标路径是目录，无法覆盖写入"}
-		}
-		mode = info.Mode().Perm()
-	} else if err := os.MkdirAll(filepath.Dir(rPath), 0o755); err != nil {
-		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("创建父目录失败: %v", err)}
-	}
-
-	if err := os.WriteFile(rPath, []byte(content), mode); err != nil {
-		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("写入文件失败: %v", err)}
+	// 与流式上传一致的原子替换：临时文件 + 权限/属主/安全元数据沿用 + rename。
+	if err := replaceFileAtomic(root, rel, []byte(content)); err != nil {
+		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
 	return protocol.CommandResponse{
 		OK:     true,
 		Output: fmt.Sprintf("已保存 %s (%d 字节)", vPath, len(content)),
 	}
+}
+
+// handleFSCreate 以 O_CREATE|O_EXCL 排他创建新文件：并发或重名时仅一个写入者成功，
+// 不会截断已有文件。content 可选（缺省为空文件）。
+func handleFSCreate(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
+	targetType, targetID := parseTargetParams(req.Params)
+	rawPath, _ := req.Params["path"].(string)
+	content, _ := req.Params["content"].(string)
+	if strings.TrimSpace(rawPath) == "" {
+		return protocol.CommandResponse{OK: false, Error: "缺少创建路径"}
+	}
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
+	if err != nil {
+		return protocol.CommandResponse{OK: false, Error: err.Error()}
+	}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
+	}
+	if err := root.MkdirAll(path.Dir(rel)); err != nil {
+		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("创建父目录失败: %v", err)}
+	}
+	f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if os.IsExist(err) {
+			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("文件已存在: %s", vPath)}
+		}
+		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("创建文件失败: %v", err)}
+	}
+	if content != "" {
+		if _, wErr := f.WriteString(content); wErr != nil {
+			_ = f.Close()
+			_ = root.Remove(rel)
+			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("写入文件失败: %v", wErr)}
+		}
+	}
+	if err := f.Close(); err != nil {
+		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("落盘关闭文件失败: %v", err)}
+	}
+	return protocol.CommandResponse{OK: true, Output: fmt.Sprintf("已创建 %s", vPath)}
 }
 
 func handleFSMkdir(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
@@ -366,14 +404,14 @@ func handleFSMkdir(ctx context.Context, req protocol.CommandRequest, _ *CommandC
 	if strings.TrimSpace(rawPath) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少目录路径"}
 	}
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rPath == "" {
-		return protocol.CommandResponse{OK: false, Error: "无效的目录路径"}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
-	if err := os.MkdirAll(rPath, 0o755); err != nil {
+	if err := root.MkdirAll(rel); err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("创建目录失败: %v", err)}
 	}
 	return protocol.CommandResponse{OK: true, Output: fmt.Sprintf("已创建目录 %s", vPath)}
@@ -386,21 +424,40 @@ func handleFSRename(ctx context.Context, req protocol.CommandRequest, _ *Command
 	if strings.TrimSpace(oldRaw) == "" || strings.TrimSpace(newRaw) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少原路径或新路径"}
 	}
-	vOld, rOld, err := resolveFSPath(ctx, targetType, targetID, oldRaw)
+	root, vOld, relOld, err := resolveFSRoot(ctx, targetType, targetID, oldRaw)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	vNew, rNew, err := resolveFSPath(ctx, targetType, targetID, newRaw)
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
+	}
+	_, vNew, relNew, err := resolveFSRoot(ctx, targetType, targetID, newRaw)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rOld == "" || rNew == "" {
-		return protocol.CommandResponse{OK: false, Error: "无效的重命名路径"}
-	}
-	if err := os.Rename(rOld, rNew); err != nil {
+	if err := root.Rename(relOld, relNew); err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("重命名失败: %v", err)}
 	}
 	return protocol.CommandResponse{OK: true, Output: fmt.Sprintf("已重命名 %s -> %s", vOld, vNew)}
+}
+
+// isFilesystemRoot 判断解析后的目标是否为文件系统/卷根目录：
+// 宿主机 Unix 的 "/"、Windows 的 C:\ 等盘符根、容器 rootfs 根（vPath "/"）。
+// 这类目标一旦 RemoveAll 即整卷/整容器清空，必须在 Agent 边界拒绝。
+func isFilesystemRoot(targetType protocol.ExecTargetType, vPath, rPath string) bool {
+	if targetType == protocol.TargetHost {
+		if runtime.GOOS == "windows" {
+			return isWindowsVolumeRoot(rPath)
+		}
+		return rPath == "/"
+	}
+	return vPath == "/"
+}
+
+var windowsVolumeRootRe = regexp.MustCompile(`^(\\\\[?.]\\)?[A-Za-z]:[\\]*$`)
+
+func isWindowsVolumeRoot(p string) bool {
+	return windowsVolumeRootRe.MatchString(p)
 }
 
 func handleFSDelete(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
@@ -409,14 +466,18 @@ func handleFSDelete(ctx context.Context, req protocol.CommandRequest, _ *Command
 	if strings.TrimSpace(rawPath) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少删除路径"}
 	}
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rPath == "" {
-		return protocol.CommandResponse{OK: false, Error: "无法删除虚拟根目录"}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
-	if err := os.RemoveAll(rPath); err != nil {
+	rPath := root.abs(rel)
+	if isFilesystemRoot(targetType, vPath, rPath) {
+		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("拒绝删除文件系统/卷根目录: %s", vPath)}
+	}
+	if err := root.RemoveAll(rel); err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("删除失败: %v", err)}
 	}
 	return protocol.CommandResponse{OK: true, Output: fmt.Sprintf("已删除 %s", vPath)}

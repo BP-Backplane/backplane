@@ -14,4 +14,8 @@ func fileOwnerGroup(_ os.FileInfo) (string, string) {
 	return "", ""
 }
 
-func preserveFileOwnership(_ os.FileInfo, _ string) {}
+func statUIDGID(_ os.FileInfo) (int, int, bool) { return 0, 0, false }
+
+func captureTargetSecurity(_ os.FileInfo, _ *fsRoot, _ string) (func(string) error, error) {
+	return nil, nil
+}
