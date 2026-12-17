@@ -76,12 +76,21 @@ export type AggregatedPoint<T extends { ts: number; values: Record<string, numbe
     values: Record<string, number | undefined>;
     avgValues?: Record<string, number | undefined>;
     maxValues?: Record<string, number | undefined>;
+    /** 聚合后该点起始处存在原始断线边界（桶内原始时间缺口，或跨桶缺口落在此点），折线应在此前断开 */
+    gapBefore?: boolean;
+    /** 逐序列的桶内无效值（null/undefined/NaN）打断标记：该序列在此点前需断开 */
+    gapBeforeKeys?: Record<string, boolean>;
   };
 
 /**
  * 按时间桶聚合采样点，同时计算每桶各序列的算术平均（avgValues）与最大值（maxValues）。
  * - aggMode === "max" 时主序列 values 取桶内最大值；
  * - 其他模式主序列 values 取桶内平均值（与旧行为一致）。
+ *
+ * 断线边界保留：桶内原始采样间隔超过 gapFactor 倍中位原始间隔（默认 3 倍）时，
+ * 该桶按缺口拆分为多个子桶（后续子桶 ts 取其首个采样时间并标记 gapBefore），
+ * 避免粗粒度聚合把离线缺口抹平；桶内某序列出现 有效→无效→有效 的打断时标记
+ * gapBeforeKeys[key]，供 splitSegmentsAtGaps 在对应序列上断开折线。
  */
 export function bucketAggregatePoints<
   T extends { ts: number; values: Record<string, number | undefined> },
@@ -92,6 +101,7 @@ export function bucketAggregatePoints<
     maxPoints?: number;
     bucketSec?: number;
     aggMode?: ChartAggMode;
+    gapFactor?: number;
   } = {}
 ): { points: Array<AggregatedPoint<T>>; bucketSec: number } {
   const maxPoints = options.maxPoints ?? CHART_MAX_RENDER_POINTS;
@@ -110,48 +120,96 @@ export function bucketAggregatePoints<
         : 0;
   if (bucketSec <= 0) return { points, bucketSec: 0 };
 
+  // 原始采样中位间隔 → 缺口阈值：原始间隔超过该值的相邻采样视为离线缺口
+  const gapFactor = options.gapFactor ?? 3;
+  const rawDts: number[] = [];
+  for (let i = 1; i < points.length; i++) rawDts.push(points[i].ts - points[i - 1].ts);
+  const sortedRaw = [...rawDts].sort((a, b) => a - b);
+  const medianRawDt =
+    sortedRaw.length === 0
+      ? 0
+      : sortedRaw.length % 2 === 1
+        ? sortedRaw[(sortedRaw.length - 1) / 2]
+        : (sortedRaw[sortedRaw.length / 2 - 1] + sortedRaw[sortedRaw.length / 2]) / 2;
+  const rawGapSec = medianRawDt > 0 ? medianRawDt * gapFactor : Infinity;
+
   const alignedFirst = Math.floor(firstTS / bucketSec) * bucketSec;
   const lastBucket = Math.max(0, Math.floor((lastTS - alignedFirst) / bucketSec));
-  const buckets: Array<{
+
+  interface BucketRun {
     first: T;
     ts: number;
     sums: Record<string, number>;
     counts: Record<string, number>;
     maxs: Record<string, number>;
+    gapBefore: boolean;
+  }
+  // 每个时间桶内的子桶（run）列表：桶内原始缺口处拆分
+  const bucketRuns: Array<BucketRun[]> = [];
+  // 每桶每序列的 有效/无效 状态：检测桶内 有效→无效→有效 打断
+  const keyState: Array<{
+    seenValid: Record<string, boolean>;
+    inGap: Record<string, boolean>;
+    afterGap: Record<string, boolean>;
   }> = [];
 
+  let prev: T | null = null;
   for (const p of points) {
     const bi = Math.max(0, Math.min(lastBucket, Math.floor((p.ts - alignedFirst) / bucketSec)));
-    let b = buckets[bi];
-    if (!b) {
-      buckets[bi] = b = {
+    let runs = bucketRuns[bi];
+    if (!runs) bucketRuns[bi] = runs = [];
+    let run = runs[runs.length - 1];
+    const gapBefore = prev !== null && p.ts - prev.ts > rawGapSec;
+    if (!run || gapBefore) {
+      run = {
         first: p,
-        ts: alignedFirst + bi * bucketSec,
+        // 桶内首个子桶沿用桶起始时间（向后兼容）；缺口后的子桶用其首个采样时间，保证断点在 x 轴上可见
+        ts: runs.length === 0 ? alignedFirst + bi * bucketSec : p.ts,
         sums: {},
         counts: {},
         maxs: {},
+        gapBefore,
       };
+      runs.push(run);
     }
+    let ks = keyState[bi];
+    if (!ks) keyState[bi] = ks = { seenValid: {}, inGap: {}, afterGap: {} };
     for (const k of keys) {
       const v = p.values[k];
       if (v !== undefined && Number.isFinite(v)) {
-        b.sums[k] = (b.sums[k] ?? 0) + v;
-        b.counts[k] = (b.counts[k] ?? 0) + 1;
-        b.maxs[k] = b.maxs[k] === undefined ? v : Math.max(b.maxs[k], v);
+        run.sums[k] = (run.sums[k] ?? 0) + v;
+        run.counts[k] = (run.counts[k] ?? 0) + 1;
+        run.maxs[k] = run.maxs[k] === undefined ? v : Math.max(run.maxs[k], v);
+        if (ks.inGap[k]) ks.afterGap[k] = true;
+        ks.seenValid[k] = true;
+      } else if (ks.seenValid[k]) {
+        ks.inGap[k] = true;
       }
     }
+    prev = p;
   }
 
-  const out = buckets
-    .filter((b): b is NonNullable<typeof b> => Boolean(b))
-    .map((b) => {
+  const out: Array<AggregatedPoint<T>> = [];
+  for (let bi = 0; bi <= lastBucket; bi++) {
+    const runs = bucketRuns[bi];
+    if (!runs) continue;
+    const ks = keyState[bi];
+    let gapBeforeKeys: Record<string, boolean> | undefined;
+    if (ks) {
+      for (const k of keys) {
+        if (ks.seenValid[k] && ks.inGap[k] && ks.afterGap[k]) {
+          gapBeforeKeys = { ...gapBeforeKeys, [k]: true };
+        }
+      }
+    }
+    for (const run of runs) {
       const avgValues: Record<string, number | undefined> = {};
       const maxValues: Record<string, number | undefined> = {};
       const values: Record<string, number | undefined> = {};
       for (const k of keys) {
-        if (b.counts[k]) {
-          const avg = b.sums[k] / b.counts[k];
-          const mx = b.maxs[k];
+        if (run.counts[k]) {
+          const avg = run.sums[k] / run.counts[k];
+          const mx = run.maxs[k];
           avgValues[k] = avg;
           maxValues[k] = mx;
           values[k] = aggMode === "max" ? mx : avg;
@@ -161,9 +219,18 @@ export function bucketAggregatePoints<
           values[k] = undefined;
         }
       }
-      const { values: _dropped, ts: _ts, ...rest } = b.first;
-      return { ...rest, ts: b.ts, values, avgValues, maxValues };
-    });
+      const { values: _dropped, ts: _ts, ...rest } = run.first;
+      out.push({
+        ...rest,
+        ts: run.ts,
+        values,
+        avgValues,
+        maxValues,
+        ...(run.gapBefore ? { gapBefore: true } : {}),
+        ...(gapBeforeKeys ? { gapBeforeKeys } : {}),
+      });
+    }
+  }
 
   return { points: out, bucketSec };
 }
@@ -180,9 +247,9 @@ export function bucketAveragePoints<
 ): Array<Omit<T, "values" | "ts"> & { ts: number; values: Record<string, number | undefined> }> {
   const res = bucketAggregatePoints(points, keys, { maxPoints, aggMode: "avg" });
   if (res.bucketSec === 0) return points;
-  return res.points.map(({ avgValues: _avg, maxValues: _max, ...rest }) => rest) as Array<
-    Omit<T, "values" | "ts"> & { ts: number; values: Record<string, number | undefined> }
-  >;
+  return res.points.map(
+    ({ avgValues: _avg, maxValues: _max, gapBefore: _gap, gapBeforeKeys: _gapKeys, ...rest }) => rest
+  ) as Array<Omit<T, "values" | "ts"> & { ts: number; values: Record<string, number | undefined> }>;
 }
 
 /** 计算可见窗口内各序列的整体均值与峰值（基于底层点或已聚合点）。 */
@@ -220,13 +287,16 @@ export function computeWindowSeriesStats(
 export interface SegPoint {
   ts: number;
   value: number | null | undefined;
+  /** 聚合点携带的原始断线边界：为 true 时在此点前强制断开（即使时间间隔未超阈值） */
+  gapBefore?: boolean;
 }
 
 /**
  * 将采样点按“断线规则”切分为若干连续线段：
  * - 值为 null / undefined / NaN 的点视为无效，前后断开；
- * - 相邻两点间隔超过 gapFactor 倍中位采样间隔（默认 3 倍）时断开（如离线缺口）。
- * 中位间隔为 0（全部同 ts）时不做时间断线，仅按无效值断开。
+ * - 相邻两点间隔超过 gapFactor 倍中位采样间隔（默认 3 倍）时断开（如离线缺口）；
+ * - 点携带 gapBefore === true 时（聚合保留了原始断线边界）在此点前强制断开。
+ * 中位间隔为 0（全部同 ts）时不做时间断线，仅按无效值与 gapBefore 断开。
  * 返回线段数组，每个线段内至少 1 个点，按原顺序排列。
  */
 export function splitSegmentsAtGaps<T extends SegPoint>(points: T[], gapFactor = 3): T[][] {
@@ -245,6 +315,10 @@ export function splitSegmentsAtGaps<T extends SegPoint>(points: T[], gapFactor =
   const segments: T[][] = [];
   let cur: T[] = [];
   for (const p of points) {
+    if (cur.length > 0 && p.gapBefore) {
+      segments.push(cur);
+      cur = [];
+    }
     if (p.value === null || p.value === undefined || !Number.isFinite(p.value)) {
       if (cur.length > 0) segments.push(cur);
       cur = [];
