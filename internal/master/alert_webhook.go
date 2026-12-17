@@ -4,18 +4,21 @@ package master
 // SSRF 防护、异步并发投递与同步探测（TestWebhook）。
 //
 // 设计要点：
-//   - 投递前解析 URL host 的 DNS（net.LookupIP，IPv4+IPv6），任一解析结果命中
-//     回环/link-local/私网段即拒绝（默认策略）；allowPrivateForTest 白名单跳过私网拦截，
-//     仅供 httptest 单测真实 HTTP 往返使用，仍拒绝非 http/https scheme；
+//   - 投递前解析 URL host 的 DNS（net.Resolver.LookupIPAddr，IPv4+IPv6，ctx 感知），
+//     任一解析结果命中回环/link-local/私网段即拒绝（默认策略）；
+//     allowPrivateForTest 白名单跳过私网拦截，仅供 httptest 单测真实 HTTP 往返使用，
+//     仍拒绝非 http/https scheme；
 //   - 防 DNS rebinding：校验阶段解析出的已放行 IP 列表直接注入 doRequest 的
 //     自定义 Transport.DialContext 闭包，连接时直连已校验 IP 不再二次解析，
 //     消除「校验时解析」与「连接时解析」之间的 TOCTOU 窗口（M1 修复）；
+//     所有渠道一律禁用重定向（CheckRedirect 截断 3xx），杜绝重定向目标绕过
+//     SSRF 校验/直连策略；字面量 IP 直连回退已收紧为仅在校验通过的 IP 集合内拨号；
 //   - 本轮不做失败重试队列：投递失败仅 fmt.Printf 记日志；告警事件量级有 1000 上限，
 //     丢一次投递可由下次触发/人工处理兜底；
-//   - DispatchAlert 异步：全局单例有界队列（webhookQueueCap）+ 固定 worker 池
-//     （webhookWorkerCount，即原 WebhookDispatchMaxConcurrent）；队列满时非阻塞丢弃
-//     并打印丢弃告警，调用方绝不阻塞、绝不无限堆 goroutine；
-//   - closeAlertWebhookPool：取消在途投递并排空队列退出 worker，供 Server.Close 接线；
+//   - DispatchAlert 异步：Server 独占的有界队列（webhookQueueCap）+ 固定 worker 池
+//     （WebhookDispatchMaxConcurrent）；队列满时非阻塞丢弃并打印丢弃告警，
+//     调用方绝不阻塞、绝不无限堆 goroutine；队列由 Server.Close 关闭，
+//     关闭后新投递直接丢弃，关闭与入队经同一把锁同步，杜绝向已关闭 channel 发送；
 //   - TestWebhook 同步投递一次探测，4xx/5xx 也返回实际 status_code 并附错误。
 
 import (
@@ -96,10 +99,13 @@ const WebhookDispatchMaxConcurrent = 8
 // 超出即非阻塞丢弃（告警场景宁可丢投递也不无限堆 goroutine/内存）。
 const webhookQueueCap = 1024
 
-// alertWebhookQueue 全局单例有界投递队列 + 固定 worker 池。
-// closeAlertWebhookQueue 取消在途投递并排空队列退出全部 worker 后置空单例，
-// 之后不再接收新投递（reopenAlertWebhookQueueForTest 可重新打开）。
+// alertWebhookQueue Server 独占的有界投递队列 + 固定 worker 池。
+// mu 同步 admission 与 closure：enqueue 持锁检查 closed 后非阻塞发送，
+// close 在同一把锁内置位 closed 后才取消在途投递、关闭 channel 并等待 worker 退出，
+// 杜绝「向已关闭 channel 发送」与「关闭后仍创建 worker」。
 type alertWebhookQueue struct {
+	mu     sync.Mutex
+	closed bool
 	tasks  chan *alertWebhookTask // 有界任务队列
 	ctx    context.Context        // 取消信号：Close 时取消，in-flight HTTP 投递立即失败
 	cancel context.CancelFunc
@@ -113,36 +119,25 @@ type alertWebhookTask struct {
 	ev     AlertEvent
 }
 
-var (
-	webhookQueueMu     sync.Mutex
-	webhookQueueInst   *alertWebhookQueue
-	webhookQueueClosed atomic.Bool
-)
-
-// getAlertWebhookQueue 惰性初始化全局队列（含 worker 池）；Close 后返回 nil，
-// reopenAlertWebhookQueueForTest 可重新打开。
-func getAlertWebhookQueue() *alertWebhookQueue {
-	if webhookQueueClosed.Load() {
-		return nil
+// newAlertWebhookQueue 构造队列并启动固定 worker 池；归单个 Server 独占，
+// 不得跨 Server 共享（避免多实例互相取消/泄漏 worker）。
+func newAlertWebhookQueue() *alertWebhookQueue {
+	ctx, cancel := context.WithCancel(context.Background())
+	q := &alertWebhookQueue{tasks: make(chan *alertWebhookTask, webhookQueueCap), ctx: ctx, cancel: cancel}
+	for i := 0; i < WebhookDispatchMaxConcurrent; i++ {
+		q.wg.Add(1)
+		go q.run()
 	}
-	webhookQueueMu.Lock()
-	defer webhookQueueMu.Unlock()
-	if webhookQueueInst == nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		q := &alertWebhookQueue{tasks: make(chan *alertWebhookTask, webhookQueueCap), ctx: ctx, cancel: cancel}
-		for i := 0; i < WebhookDispatchMaxConcurrent; i++ {
-			q.wg.Add(1)
-			go q.run()
-		}
-		webhookQueueInst = q
-	}
-	return webhookQueueInst
+	return q
 }
 
-// run 是单个 worker 主循环：从队列取任务逐次投递，队列关闭后退出。
+// run 是单个 worker 主循环：从队列取任务逐次投递，队列关闭后退出（剩余积压直接丢弃）。
 func (q *alertWebhookQueue) run() {
 	defer q.wg.Done()
 	for task := range q.tasks {
+		if q.ctx.Err() != nil {
+			break // 关闭已取消：剩余积压不再投递
+		}
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -156,8 +151,14 @@ func (q *alertWebhookQueue) run() {
 	}
 }
 
-// enqueue 非阻塞入队：队列满或已关闭直接丢弃（返回 false），调用方绝不阻塞。
+// enqueue 非阻塞 admission：队列满或已关闭直接丢弃（返回 false），调用方绝不阻塞。
+// 与 close 共用同一把锁，保证关闭后不再有任何发送。
 func (q *alertWebhookQueue) enqueue(task *alertWebhookTask) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false
+	}
 	select {
 	case q.tasks <- task:
 		return true
@@ -166,28 +167,18 @@ func (q *alertWebhookQueue) enqueue(task *alertWebhookTask) bool {
 	}
 }
 
-// closeAlertWebhookQueue 取消全部在途投递并排空队列、退出全部 worker；
-// 之后 getAlertWebhookQueue 返回 nil（不再接收新投递），直至 reopen。供 Server.Close 接线。
-func closeAlertWebhookQueue() {
-	webhookQueueMu.Lock()
-	webhookQueueClosed.Store(true)
-	q := webhookQueueInst
-	webhookQueueInst = nil
-	webhookQueueMu.Unlock()
-	if q == nil {
+// close 取消全部在途投递、排空队列并退出全部 worker；幂等。供 Server.Close 接线。
+func (q *alertWebhookQueue) close() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
 		return
 	}
+	q.closed = true
+	q.mu.Unlock()
 	q.cancel()
 	close(q.tasks)
 	q.wg.Wait()
-}
-
-// reopenAlertWebhookQueueForTest 重新打开已关闭的队列（单测恢复投递能力用）。
-func reopenAlertWebhookQueueForTest() {
-	webhookQueueMu.Lock()
-	webhookQueueClosed.Store(false)
-	webhookQueueInst = nil
-	webhookQueueMu.Unlock()
 }
 
 // alertWebhookDropped 累计因队列满被丢弃的投递任务数（可观测指标，单测断言用）。
@@ -206,31 +197,50 @@ type WebhookDispatcher struct {
 	allowedCIDRs []*net.IPNet
 	// nowFn 时间注入点（钉钉/飞书签名需要毫秒时间戳）；默认 time.Now。
 	nowFn func() time.Time
-	// lookupFn DNS 解析注入点（单测 mock DNS 用）；默认 net.LookupIP。
-	lookupFn func(host string) ([]net.IP, error)
+	// lookupFn DNS 解析注入点（单测 mock DNS 用）；默认 net.Resolver.LookupIPAddr（ctx 感知）。
+	lookupFn func(ctx context.Context, host string) ([]net.IP, error)
+	// queue 本投递器独占的有界投递队列（构造时启动 worker，Server.Close 关闭）。
+	queue *alertWebhookQueue
 }
 
 // alertWebhookSignatureHeaderKey 把 generic 渠道签名密钥从渲染中间态传递到
 // 投递阶段的临时 header key（仅包内使用，发出前必须删除，绝不外泄到请求头）。
 const alertWebhookSignatureHeaderKey = "X-Backplane-Signature-key"
 
-// newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步投递走全局有界队列 + 固定 worker 池。
+// newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步投递走独占有界队列 + 固定 worker 池。
 func newWebhookDispatcher(store *AlertStore) *WebhookDispatcher {
 	return &WebhookDispatcher{
-		store:    store,
-		client:   &http.Client{Timeout: 5 * time.Second},
-		nowFn:    time.Now,
-		lookupFn: net.LookupIP,
+		store:  store,
+		client: &http.Client{Timeout: 5 * time.Second},
+		nowFn:  time.Now,
+		lookupFn: func(ctx context.Context, host string) ([]net.IP, error) {
+			var r net.Resolver
+			addrs, err := r.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			ips := make([]net.IP, 0, len(addrs))
+			for _, a := range addrs {
+				ips = append(ips, a.IP)
+			}
+			return ips, nil
+		},
+		queue: newAlertWebhookQueue(),
 	}
 }
 
-// webhookTargetAllowed 校验目标 URL：scheme 必须 http/https；默认拒绝解析结果命中
+// webhookTargetAllowed 校验目标 URL（无 ctx 场景，等价于 context.Background()）。
+func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, []net.IP, error) {
+	return d.webhookTargetAllowedCtx(context.Background(), rawURL)
+}
+
+// webhookTargetAllowedCtx 校验目标 URL：scheme 必须 http/https；默认拒绝解析结果命中
 // SSRF 黑名单的目标（allowPrivateForTest 或命中 allowedCIDRs 白名单时跳过）。
 // 返回可投递的 *url.URL、已通过黑名单校验的解析 IP 列表（供 dialer 直连防
-// DNS rebinding）或错误。
+// DNS rebinding）或错误。DNS 解析使用 ctx 感知的 LookupIPAddr，可被取消。
 // 注：不限制端口——任意端口放行（SSRF 黑名单已兜底内网/保留地址，
 // 端口白名单无安全增益且妨碍合法自建端口 webhook）。
-func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, []net.IP, error) {
+func (d *WebhookDispatcher) webhookTargetAllowedCtx(ctx context.Context, rawURL string) (*url.URL, []net.IP, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Webhook URL 解析失败: %w", err) //nolint:staticcheck // ST1005: 以专有名词 Webhook 开头
@@ -241,7 +251,7 @@ func (d *WebhookDispatcher) webhookTargetAllowed(rawURL string) (*url.URL, []net
 	if u.Hostname() == "" {
 		return nil, nil, fmt.Errorf("Webhook URL 缺少主机名") //nolint:staticcheck // ST1005: 以专有名词 Webhook 开头
 	}
-	ips, err := d.lookupFn(u.Hostname())
+	ips, err := d.lookupFn(ctx, u.Hostname())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -413,13 +423,17 @@ func (d *WebhookDispatcher) renderWebhookMessage(ev AlertEvent, target WebhookTa
 // 返回 HTTP 状态码；2xx 返回 nil 错误，非 2xx 返回附带 body 摘要的错误。
 // ctx 透传给 http.NewRequestWithContext（支持 TestWebhook 的 ctx 超时）。
 func (d *WebhookDispatcher) alertDeliver(ctx context.Context, target WebhookTarget, ev AlertEvent) (int, error) {
+	// 已取消的任务（关闭后排空的积压/上游超时）直接跳过，不再进入 DNS 解析与投递。
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if target.Kind == WebhookKindEmail {
 		if err := d.smtp.deliver(ctx, target.Email, d.renderWebhookMessage(ev, target)); err != nil {
 			return 0, err
 		}
 		return http.StatusNoContent, nil
 	}
-	_, verifiedIPs, err := d.webhookTargetAllowed(target.URL)
+	_, verifiedIPs, err := d.webhookTargetAllowedCtx(ctx, target.URL)
 	if err != nil {
 		return 0, err
 	}
@@ -469,25 +483,31 @@ var alertDialFn func(ctx context.Context, network, addr string) (net.Conn, error
 // 已通过 SSRF 校验的 IP 列表直接拨号，杜绝「校验时解析」与「连接时解析」两次
 // DNS 之间被翻转的 TOCTOU 窗口。URL 中的原始 host:port 保持交给 TLS SNI/
 // Host 头（DialContext 收到的 address 仍是 host:port，只替换拨号 IP）。
+// 重定向：所有渠道一律截断 3xx（ErrUseLastResponse），重定向目标不参与投递，
+// 无法绕过校验阶段的 SSRF 黑名单与直连策略；字面量 IP 目标直接拨该 IP
+// （已在校验阶段过黑名单），主机名目标只拨已校验 IP 集合中的首个。
 func (d *WebhookDispatcher) doRequest(ctx context.Context, req *http.Request, verifiedIPs []net.IP, wecom bool) (int, error) {
 	client := *d.client // 复制超时配置
-	if wecom {
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Transport = &http.Transport{
 		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }, // 不走代理，确保直连已校验 IP
 		DialContext: func(ctx2 context.Context, _, addr string) (net.Conn, error) {
 			// addr 为 host:port；把 host 替换为首个已校验 IP，端口保持不变。
 			host, port, err := net.SplitHostPort(addr)
-			if err != nil || len(verifiedIPs) == 0 || net.ParseIP(host) != nil {
-				// 字面量 IP 目标或非预期 addr：回退系统 dialer（字面量 IP 已在校验阶段处理过）。
+			if err != nil {
 				return alertDialFn(ctx2, "tcp", addr)
 			}
-			dialIP := verifiedIPs[0]
+			dialIP := net.ParseIP(host)
+			if dialIP == nil {
+				if len(verifiedIPs) == 0 {
+					return nil, fmt.Errorf("Webhook 目标 %s 无已校验 IP，拒绝拨号", host) //nolint:staticcheck // ST1005: 以专有名词 Webhook 开头
+				}
+				dialIP = verifiedIPs[0]
+			}
 			if v4 := dialIP.To4(); v4 != nil {
 				dialIP = v4
 			}
-			return alertDialFn(ctx2, "tcp", dialIP.String()+":"+port)
+			return alertDialFn(ctx2, "tcp", net.JoinHostPort(dialIP.String(), port))
 		},
 	}
 	defer client.CloseIdleConnections() // 一次性 Transport，用完释放连接池
@@ -543,17 +563,17 @@ func webhookMatchesEvent(t WebhookTarget, ev AlertEvent) bool {
 	return false
 }
 
-// DispatchAlert 异步投递事件到全部匹配目标：全部匹配目标一次性入全局有界队列
+// DispatchAlert 异步投递事件到全部匹配目标：全部匹配目标一次性入本投递器独占有界队列
 // （容量 webhookQueueCap，worker 池固定 WebhookDispatchMaxConcurrent 个），
-// 调用方立即返回；队列满时非阻塞丢弃并计数告警（alertWebhookDropped）。
+// 调用方立即返回；队列满或已关闭时非阻塞丢弃并计数告警（alertWebhookDropped）。
 // 投递失败仅记日志不重试（本轮无重试队列）。store 为 nil 时静默跳过（纯单测场景）。
 func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 	if d == nil || d.store == nil {
 		return
 	}
-	q := getAlertWebhookQueue()
+	q := d.queue
 	if q == nil {
-		return // 队列已关闭：丢弃新投递
+		return // 队列未初始化/已关闭：丢弃新投递
 	}
 	dropped := 0
 	for _, t := range d.store.ListWebhooksInternal() {
