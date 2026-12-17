@@ -1,8 +1,10 @@
 package master
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -183,6 +185,101 @@ func TestAIProxyForwardsAndRecordsClientIP(t *testing.T) {
 	}
 	if svcMap["203.0.113.7"].Requests != 1 || svcMap["198.51.100.9"].Requests != 1 {
 		t.Fatalf("unexpected persisted counts: %+v", svcMap)
+	}
+}
+
+// TestAIProxySessionIsolation 验证 AI 反向代理的会话隔离：
+//  1. Backplane 控制台会话 Cookie（consoleCookie，path=/）绝不泄漏给上游，
+//     同头内其他 Cookie 原样保留，全部为控制台 Cookie 时整个 Cookie 头剔除；
+//  2. 上游 Set-Cookie / Set-Cookie2 被剥掉，不会写入浏览器；
+//  3. SSE/流式响应逐块透传，Authorization 直通（快照端点未配 APIKey）。
+func TestAIProxySessionIsolation(t *testing.T) {
+	var (
+		gotCookies []string
+		gotAuth    string
+	)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCookies = r.Header.Values("Cookie")
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Set-Cookie", "backplane_session=stolen; Path=/; HttpOnly")
+		w.Header().Add("Set-Cookie", "other=abc; Path=/")
+		w.Header().Add("Set-Cookie2", "legacy=1; Path=/")
+		if strings.Contains(r.URL.Path, "chat") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintln(w, "data: one")
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = fmt.Fprintln(w, "data: two")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	srv := newProxyIPStatsServer(t, t.TempDir(), upstream.URL)
+	srv.AIMonitor().PollAll(context.Background())
+
+	// 1. 仅带控制台会话 Cookie 的请求：上游必须收不到任何 Cookie 头。
+	only := httptest.NewRequest(http.MethodGet, "/api/v1/ai/proxy/docker:vllm-main/v1/models", nil)
+	only.RemoteAddr = "203.0.113.30:43210"
+	only.AddCookie(&http.Cookie{Name: consoleCookie, Value: strings.Repeat("a", 64)})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, only)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(gotCookies) != 0 {
+		t.Fatalf("console session cookie leaked upstream, got %q", gotCookies)
+	}
+
+	// 2. 真实客户端走完整 HTTP 链路：控制台 Cookie + 其他 Cookie、Authorization 直通、
+	//    上游 Set-Cookie 被剥、SSE 第一块必须在上游阻塞期间到达。
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	streamReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/ai/proxy/docker:vllm-main/v1/chat/completions?stream=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamReq.AddCookie(&http.Cookie{Name: consoleCookie, Value: strings.Repeat("a", 64)})
+	streamReq.AddCookie(&http.Cookie{Name: "upstream_pref", Value: "keep"})
+	streamReq.Header.Set("Authorization", "Bearer sk-client-key")
+	resp, err := ts.Client().Do(streamReq)
+	if err != nil {
+		t.Fatalf("stream proxy request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status=%d", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || scanner.Text() != "data: one" {
+		t.Fatalf("expected first SSE chunk before upstream released, got err=%v", scanner.Err())
+	}
+	close(release)
+	if !scanner.Scan() || scanner.Text() != "data: two" {
+		t.Fatalf("expected second SSE chunk, got err=%v", scanner.Err())
+	}
+	for _, line := range gotCookies {
+		if strings.Contains(line, consoleCookie+"=") {
+			t.Fatalf("console session cookie forwarded upstream: %q", gotCookies)
+		}
+	}
+	if len(gotCookies) != 1 || gotCookies[0] != "upstream_pref=keep" {
+		t.Fatalf("expected only upstream_pref cookie upstream, got %q", gotCookies)
+	}
+	if gotAuth != "Bearer sk-client-key" {
+		t.Fatalf("expected Authorization passthrough, got %q", gotAuth)
+	}
+	if vals := resp.Header.Values("Set-Cookie"); len(vals) != 0 {
+		t.Fatalf("upstream Set-Cookie leaked to browser: %q", vals)
+	}
+	if vals := resp.Header.Values("Set-Cookie2"); len(vals) != 0 {
+		t.Fatalf("upstream Set-Cookie2 leaked to browser: %q", vals)
+	}
+	if len(resp.Cookies()) != 0 {
+		t.Fatalf("browser got cookies: %q", resp.Cookies())
 	}
 }
 
