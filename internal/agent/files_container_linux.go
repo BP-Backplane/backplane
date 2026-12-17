@@ -15,24 +15,32 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
-func resolveContainerFSPath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (string, string, error) {
+// containerRootBase 返回目标容器 rootfs 的宿主机绝对路径（procfs 入口）。
+func containerRootBase(ctx context.Context, targetType protocol.ExecTargetType, targetID string) (string, error) {
 	pid, err := lookupContainerInitPID(ctx, targetType, strings.TrimSpace(targetID))
+	if err != nil {
+		return "", err
+	}
+	if pid <= 0 {
+		return "", fmt.Errorf("容器 %s 当前未运行，无法直接读写 rootfs", targetID)
+	}
+	rootBase := fmt.Sprintf("/proc/%d/root", pid)
+	if _, statErr := os.Stat(rootBase); statErr != nil {
+		return "", fmt.Errorf("访问容器 rootfs 失败 (%s): %v", rootBase, statErr)
+	}
+	return rootBase, nil
+}
+
+func resolveContainerFSPath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (string, string, error) {
+	rootBase, err := containerRootBase(ctx, targetType, targetID)
 	if err != nil {
 		return "", "", err
 	}
-	if pid <= 0 {
-		return "", "", fmt.Errorf("容器 %s 当前未运行，无法直接读写 rootfs", targetID)
-	}
-
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		p = "/"
 	}
 	vPath := path.Clean("/" + strings.ReplaceAll(p, "\\", "/"))
-	rootBase := fmt.Sprintf("/proc/%d/root", pid)
-	if _, statErr := os.Stat(rootBase); statErr != nil {
-		return "", "", fmt.Errorf("访问容器 rootfs 失败 (%s): %v", rootBase, statErr)
-	}
 	if vPath == "/" {
 		return "/", rootBase, nil
 	}

@@ -298,6 +298,16 @@ func (s *Server) handleNodeFileUpload(w http.ResponseWriter, r *http.Request) {
 						destPath = "/" + part.FileName()
 					}
 				}
+				// 以实际 file part 的长度为准：multipart 整体 ContentLength 含边界与其他
+				// 分片，直接沿用会让 Agent 端大小校验误拒。part 头部声明了
+				// Content-Length 时使用它，否则用 -1（未知长度），由 P1-03 的
+				// 显式结束哨兵保证完整性。
+				expectedSize = -1
+				if clHeader := strings.TrimSpace(part.Header.Get("Content-Length")); clHeader != "" {
+					if partSize, pErr := strconv.ParseInt(clHeader, 10, 64); pErr == nil && partSize >= 0 {
+						expectedSize = partSize
+					}
+				}
 				filePart = part
 				break
 			}

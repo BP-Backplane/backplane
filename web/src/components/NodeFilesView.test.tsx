@@ -14,10 +14,11 @@ vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
 
-// 编辑器打桩：跳过 codemirror 真实挂载，暴露保存按钮用于断言 fs_write 身份绑定。
+// 编辑器打桩：跳过 codemirror 真实挂载，暴露保存/弄脏按钮用于断言 fs_write 身份绑定
+// 与草稿保留。stub 内部维护 draft state，模拟真实编辑器的草稿生命周期。
 // 注意：本测试文件与 FileEditorModal 同目录（components/），路径为 ./ 而非 files/ 内的 ../。
 vi.mock("./FileEditorModal", async () => {
-  const { createElement: ce } = await import("react");
+  const { createElement: ce, useState } = await import("react");
   return {
     FileEditorModal: ({
       file,
@@ -25,13 +26,16 @@ vi.mock("./FileEditorModal", async () => {
     }: {
       file: { path: string; content: string };
       onSave: (content: string) => Promise<boolean>;
-    }) =>
-      ce(
+    }) => {
+      const [draft, setDraft] = useState(file.content);
+      return ce(
         "div",
-        { "data-testid": "editor-stub" },
+        { "data-testid": "editor-stub", "data-draft": draft },
         ce("span", null, `${file.path}:${file.content}`),
-        ce("button", { type: "button", onClick: () => void onSave("saved-content") }, "stub-save")
-      ),
+        ce("button", { type: "button", onClick: () => setDraft(`${file.content}-dirty`) }, "stub-dirty"),
+        ce("button", { type: "button", onClick: () => void onSave(draft) }, "stub-save")
+      );
+    },
   };
 });
 
@@ -449,7 +453,7 @@ describe("NodeFilesView 执行目标身份绑定（P1-01）", () => {
       target_type: "host",
       target_id: "",
       path: "/a-file",
-      content: "saved-content",
+      content: "host-content",
     });
 
     // 保存成功后的目录刷新跟随当前视图（lxc）
@@ -559,14 +563,14 @@ describe("NodeFilesView 新建文件防覆盖（P1-02）", () => {
     act(() => submit!.click());
   }
 
-  it("重名时拒绝创建：不发送 fs_write，避免静默截断已有文件", async () => {
+  it("重名时拒绝创建：不发送 fs_create，避免静默截断已有文件", async () => {
     const v = await mountWithExistingAFile();
     openNewFileModal(v);
     setNewFileNameValue(v, "a.txt");
     submitNewFileForm(v);
     await flush();
 
-    expect(calls.filter((c) => c.action === "fs_write")).toHaveLength(0);
+    expect(calls.filter((c) => c.action === "fs_create")).toHaveLength(0);
     expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("a.txt"));
   });
 
@@ -576,12 +580,12 @@ describe("NodeFilesView 新建文件防覆盖（P1-02）", () => {
     setNewFileNameValue(v, "a.txt");
     submitNewFileForm(v);
     await flush();
-    expect(calls.filter((c) => c.action === "fs_write")).toHaveLength(0);
+    expect(calls.filter((c) => c.action === "fs_create")).toHaveLength(0);
 
-    // 同一弹窗中改为不重名名称后提交成功
+    // 同一弹窗中改为不重名名称后提交成功：使用排他创建命令 fs_create
     setNewFileNameValue(v, "b.txt");
     submitNewFileForm(v);
-    const writeCall = fsCall("fs_write");
+    const writeCall = fsCall("fs_create");
     expect(writeCall.params).toEqual({
       target_type: "host",
       target_id: "",
@@ -592,5 +596,131 @@ describe("NodeFilesView 新建文件防覆盖（P1-02）", () => {
     await flushUntilText(v.container, "/b.txt:");
     expect(toast.success).toHaveBeenCalledWith("已创建文件 b.txt");
     expect(v.container.textContent).toContain("/b.txt:");
+  });
+});
+describe("NodeFilesView 编辑器草稿与重连（P1-06）", () => {
+  it("脏草稿跨 online→offline→online 保留，离线保存被拦截，重连触发冲突检查", async () => {
+    const { v } = await mountWithHostAndLxc();
+    clickRowButton(v, "a-file");
+    const readCall = fsCall("fs_read");
+    act(() => readCall.resolve(readRes("/a-file", "host-content")));
+    await flushUntilText(v.container, "/a-file:host-content");
+
+    // 弄脏草稿
+    const dirtyBtn = Array.from(v.container.querySelectorAll("button")).find(
+      (b) => b.textContent === "stub-dirty"
+    );
+    expect(dirtyBtn).not.toBeUndefined();
+    act(() => dirtyBtn!.click());
+    expect(
+      v.container.querySelector('[data-testid="editor-stub"]')?.getAttribute("data-draft")
+    ).toBe("host-content-dirty");
+
+    // 离线：编辑器保持打开，草稿保留
+    v.setNode({ ...node("node-a"), status: "offline" });
+    await flush();
+    expect(v.container.textContent).toContain("节点当前离线");
+    let stub = v.container.querySelector('[data-testid="editor-stub"]');
+    expect(stub).not.toBeNull();
+    expect(stub!.getAttribute("data-draft")).toBe("host-content-dirty");
+
+    // 离线保存被拦截：不发送 fs_write
+    const saveBtn = Array.from(v.container.querySelectorAll("button")).find(
+      (b) => b.textContent === "stub-save"
+    );
+    expect(saveBtn).not.toBeUndefined();
+    act(() => saveBtn!.click());
+    await flush();
+    expect(calls.filter((c) => c.action === "fs_write")).toHaveLength(0);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("离线"));
+
+    // 回到在线：草稿保留，重连发起 fs_read 冲突检查
+    v.setNode(node("node-a"));
+    await flush();
+    stub = v.container.querySelector('[data-testid="editor-stub"]');
+    expect(stub).not.toBeNull();
+    expect(stub!.getAttribute("data-draft")).toBe("host-content-dirty");
+    const reads = calls.filter((c) => c.action === "fs_read");
+    const conflictRead = reads[reads.length - 1];
+    expect(conflictRead.params).toMatchObject({ target_type: "host", path: "/a-file" });
+
+    // 远端内容一致：不提示冲突
+    act(() => conflictRead.resolve(readRes("/a-file", "host-content")));
+    await flush();
+    expect(v.container.textContent).not.toContain("离线期间已被修改");
+  });
+
+  it("重连时远端内容变化则提示冲突，草稿不被覆盖", async () => {
+    const { v } = await mountWithHostAndLxc();
+    clickRowButton(v, "a-file");
+    act(() => fsCall("fs_read").resolve(readRes("/a-file", "old-content")));
+    await flushUntilText(v.container, "/a-file:old-content");
+
+    v.setNode({ ...node("node-a"), status: "offline" });
+    await flush();
+    v.setNode(node("node-a"));
+    await flush();
+    const reads = calls.filter((c) => c.action === "fs_read");
+    act(() => reads[reads.length - 1].resolve(readRes("/a-file", "remote-changed")));
+    await flush();
+
+    expect(toast.info).toHaveBeenCalledWith(expect.stringContaining("离线期间已被修改"));
+    // 草稿/展示内容仍是打开时的版本
+    expect(v.container.textContent).toContain("/a-file:old-content");
+    expect(
+      v.container.querySelector('[data-testid="editor-stub"]')?.getAttribute("data-draft")
+    ).toBe("old-content");
+  });
+
+  it("Windows 盘符根条目不渲染删除按钮，普通条目保留", async () => {
+    const v = renderView(node("node-a"));
+    const targetsCall = calls.find((c) => c.action === "exec_targets_list")!;
+    const list = fsListCalls()[0];
+    act(() => {
+      targetsCall.resolve(targetsOk);
+      list.resolve({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          data: {
+            result: {
+              target_type: "host",
+              path: "/",
+              separator: "\\",
+              perm_model: "windows",
+              roots: ["C:\\"],
+              entries: [
+                {
+                  name: "C:\\",
+                  path: "C:\\",
+                  size: 0,
+                  mode: "d----",
+                  mode_octal: "",
+                  win_attrs: "-",
+                  mod_time_unix: 0,
+                  is_dir: true,
+                },
+                {
+                  name: "data",
+                  path: "C:\\data",
+                  size: 1,
+                  mode: "d----",
+                  mode_octal: "",
+                  mod_time_unix: 0,
+                  is_dir: true,
+                },
+              ],
+            },
+          },
+        }),
+      });
+    });
+    await flush();
+
+    const rows = Array.from(v.container.querySelectorAll("tbody tr"));
+    expect(rows).toHaveLength(2);
+    const delCount = (row: Element) => row.querySelectorAll('button[title="删除"]').length;
+    expect(delCount(rows[0])).toBe(0);
+    expect(delCount(rows[1])).toBe(1);
   });
 });

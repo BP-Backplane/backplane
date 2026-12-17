@@ -22,9 +22,20 @@ export function sameExecIdentity(
   return a.nodeId === b.nodeId && a.targetType === b.targetType && a.targetID === b.targetID;
 }
 
+// Windows 盘符/卷根：C:\、C:、\\?\C:\、\\.\C:\ 等。Agent 端对这类路径的
+// fs_delete 直接拒绝，前端同步隐藏删除入口，避免用户点了才报错。
+const WINDOWS_VOLUME_ROOT_RE = /^(\\\\[?.]\\)?[A-Za-z]:[\\/]*$/;
+
+/** 判断路径是否为文件系统/卷根目录（Unix "/" 或 Windows 盘符根）。 */
+export function isRootFilePath(p: string): boolean {
+  const s = (p ?? "").trim();
+  if (s === "" || s === "/" || s === "\\") return true;
+  return WINDOWS_VOLUME_ROOT_RE.test(s);
+}
+
 /**
- * 新建文件重名检查：fs_write 对已存在文件会直接截断覆盖（Agent 端无 create-only
- * 语义），创建前先对照当前目录列表拒绝重名，避免静默覆盖已有文件。
+ * 新建文件重名预检：对照当前目录列表拒绝重名（列表可能过期，仅作 UX 预检）。
+ * 最终以 Agent 端 fs_create 的 O_CREATE|O_EXCL 排他创建语义为准，不会截断已有文件。
  * 同时比对完整路径，覆盖名称中带目录分隔符的情况。
  */
 export function isNameTakenInEntries(

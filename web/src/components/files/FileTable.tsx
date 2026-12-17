@@ -14,6 +14,7 @@ import type { FileEntry, FileListResult } from "../../types/backplane";
 import type { FileSortDir, FileSortKey } from "../../utils/fileSort";
 import { formatBytes } from "../../utils/thermal";
 import { SortableHeader } from "./SortableHeader";
+import { isRootFilePath } from "./types";
 
 export function FileTable({
   isOnline,
@@ -229,14 +230,17 @@ export function FileTable({
                       >
                         <Shield className="h-3.5 w-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onDelete(entry)}
-                        className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-rose-400"
-                        title="删除"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {/* 文件系统/卷根目录（如 Windows 盘符 C:\）不提供删除入口，Agent 端也会拒绝。 */}
+                      {!isRootFilePath(entry.path) && (
+                        <button
+                          type="button"
+                          onClick={() => onDelete(entry)}
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-rose-400"
+                          title="删除"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>

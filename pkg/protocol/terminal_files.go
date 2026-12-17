@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -150,7 +151,14 @@ type FileStreamMeta struct {
 // StreamChunkSize defines the maximum chunk length used by chunked unlimited file uploads.
 const StreamChunkSize = 256 * 1024
 
-// WriteStreamChunk writes a 4-byte length-prefixed binary chunk (n=0 signals EOF).
+// ErrStreamEnd is the explicit sentinel returned by ReadStreamChunk when the
+// sender writes the 0-length end-of-stream marker. It is deliberately distinct
+// from io.EOF so callers can tell a confirmed completion apart from a
+// premature transport disconnect (which surfaces as io.EOF on the header read
+// and must be treated as a failed transfer).
+var ErrStreamEnd = errors.New("stream end sentinel")
+
+// WriteStreamChunk writes a 4-byte length-prefixed binary chunk (n=0 signals the end-of-stream sentinel).
 func WriteStreamChunk(w io.Writer, data []byte) error {
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
@@ -165,7 +173,8 @@ func WriteStreamChunk(w io.Writer, data []byte) error {
 }
 
 // ReadStreamChunk reads a 4-byte length-prefixed binary chunk into buf (growing if needed, max StreamChunkSize*4).
-// Returns (0, io.EOF) on the 0-length end sentinel.
+// Returns ErrStreamEnd on the explicit 0-length end sentinel; io.EOF on a transport
+// disconnect before the next chunk header; io.ErrUnexpectedEOF on a truncated chunk body.
 func ReadStreamChunk(r io.Reader, scratch []byte) ([]byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -173,7 +182,7 @@ func ReadStreamChunk(r io.Reader, scratch []byte) ([]byte, error) {
 	}
 	n := int(binary.BigEndian.Uint32(hdr[:]))
 	if n == 0 {
-		return nil, io.EOF
+		return nil, ErrStreamEnd
 	}
 	if n > MaxFrameSize {
 		return nil, fmt.Errorf("stream chunk %d exceeds max frame", n)
@@ -184,11 +193,13 @@ func ReadStreamChunk(r io.Reader, scratch []byte) ([]byte, error) {
 		scratch = scratch[:n]
 	}
 	if _, err := io.ReadFull(r, scratch); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return scratch, nil
 }
-
 
 // WindowsFileAttributes captures standard DOS/NTFS file attribute flags.
 type WindowsFileAttributes struct {
