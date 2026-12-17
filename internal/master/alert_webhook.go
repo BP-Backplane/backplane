@@ -12,7 +12,10 @@ package master
 //     消除「校验时解析」与「连接时解析」之间的 TOCTOU 窗口（M1 修复）；
 //   - 本轮不做失败重试队列：投递失败仅 fmt.Printf 记日志；告警事件量级有 1000 上限，
 //     丢一次投递可由下次触发/人工处理兜底；
-//   - DispatchAlert 异步：每目标一 goroutine，semaphore 有界并发（默认 8），不阻塞调用方；
+//   - DispatchAlert 异步：全局单例有界队列（webhookQueueCap）+ 固定 worker 池
+//     （webhookWorkerCount，即原 WebhookDispatchMaxConcurrent）；队列满时非阻塞丢弃
+//     并打印丢弃告警，调用方绝不阻塞、绝不无限堆 goroutine；
+//   - closeAlertWebhookPool：取消在途投递并排空队列退出 worker，供 Server.Close 接线；
 //   - TestWebhook 同步投递一次探测，4xx/5xx 也返回实际 status_code 并附错误。
 
 import (
@@ -30,6 +33,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -84,8 +89,109 @@ func alertBlockedIP(ips []net.IP) string {
 	return ""
 }
 
-// WebhookDispatchMaxConcurrent 异步投递的有界并发上限（semaphore 容量）。
+// WebhookDispatchMaxConcurrent 异步投递的有界并发上限（worker 池固定 worker 数）。
 const WebhookDispatchMaxConcurrent = 8
+
+// webhookQueueCap 有界投递队列容量：worker 全部阻塞时最多积压这么多待投递任务，
+// 超出即非阻塞丢弃（告警场景宁可丢投递也不无限堆 goroutine/内存）。
+const webhookQueueCap = 1024
+
+// alertWebhookQueue 全局单例有界投递队列 + 固定 worker 池。
+// closeAlertWebhookQueue 取消在途投递并排空队列退出全部 worker 后置空单例，
+// 之后不再接收新投递（reopenAlertWebhookQueueForTest 可重新打开）。
+type alertWebhookQueue struct {
+	tasks  chan *alertWebhookTask // 有界任务队列
+	ctx    context.Context        // 取消信号：Close 时取消，in-flight HTTP 投递立即失败
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // 跟踪全部 worker，Close 时等待退出
+}
+
+// alertWebhookTask 一次待投递：目标 + 事件 + 投递器（闭包携带，worker 直接复用）。
+type alertWebhookTask struct {
+	disp   *WebhookDispatcher
+	target WebhookTarget
+	ev     AlertEvent
+}
+
+var (
+	webhookQueueMu     sync.Mutex
+	webhookQueueInst   *alertWebhookQueue
+	webhookQueueClosed atomic.Bool
+)
+
+// getAlertWebhookQueue 惰性初始化全局队列（含 worker 池）；Close 后返回 nil，
+// reopenAlertWebhookQueueForTest 可重新打开。
+func getAlertWebhookQueue() *alertWebhookQueue {
+	if webhookQueueClosed.Load() {
+		return nil
+	}
+	webhookQueueMu.Lock()
+	defer webhookQueueMu.Unlock()
+	if webhookQueueInst == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		q := &alertWebhookQueue{tasks: make(chan *alertWebhookTask, webhookQueueCap), ctx: ctx, cancel: cancel}
+		for i := 0; i < WebhookDispatchMaxConcurrent; i++ {
+			q.wg.Add(1)
+			go q.run()
+		}
+		webhookQueueInst = q
+	}
+	return webhookQueueInst
+}
+
+// run 是单个 worker 主循环：从队列取任务逐次投递，队列关闭后退出。
+func (q *alertWebhookQueue) run() {
+	defer q.wg.Done()
+	for task := range q.tasks {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Printf("alert webhook panic: target=%s event=%s: %v\n", task.target.ID, task.ev.ID, r)
+				}
+			}()
+			if code, err := task.disp.alertDeliver(q.ctx, task.target, task.ev); err != nil {
+				fmt.Printf("alert webhook dispatch failed: target=%s(%s) event=%s status=%d: %v\n", task.target.ID, task.target.Name, task.ev.ID, code, err)
+			}
+		}()
+	}
+}
+
+// enqueue 非阻塞入队：队列满或已关闭直接丢弃（返回 false），调用方绝不阻塞。
+func (q *alertWebhookQueue) enqueue(task *alertWebhookTask) bool {
+	select {
+	case q.tasks <- task:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeAlertWebhookQueue 取消全部在途投递并排空队列、退出全部 worker；
+// 之后 getAlertWebhookQueue 返回 nil（不再接收新投递），直至 reopen。供 Server.Close 接线。
+func closeAlertWebhookQueue() {
+	webhookQueueMu.Lock()
+	webhookQueueClosed.Store(true)
+	q := webhookQueueInst
+	webhookQueueInst = nil
+	webhookQueueMu.Unlock()
+	if q == nil {
+		return
+	}
+	q.cancel()
+	close(q.tasks)
+	q.wg.Wait()
+}
+
+// reopenAlertWebhookQueueForTest 重新打开已关闭的队列（单测恢复投递能力用）。
+func reopenAlertWebhookQueueForTest() {
+	webhookQueueMu.Lock()
+	webhookQueueClosed.Store(false)
+	webhookQueueInst = nil
+	webhookQueueMu.Unlock()
+}
+
+// alertWebhookDropped 累计因队列满被丢弃的投递任务数（可观测指标，单测断言用）。
+var alertWebhookDropped atomic.Int64
 
 // WebhookDispatcher 负责把 AlertEvent 投递到已配置的 Webhook 目标。
 type WebhookDispatcher struct {
@@ -102,20 +208,17 @@ type WebhookDispatcher struct {
 	nowFn func() time.Time
 	// lookupFn DNS 解析注入点（单测 mock DNS 用）；默认 net.LookupIP。
 	lookupFn func(host string) ([]net.IP, error)
-
-	sem chan struct{} // 异步投递并发闸门
 }
 
 // alertWebhookSignatureHeaderKey 把 generic 渠道签名密钥从渲染中间态传递到
 // 投递阶段的临时 header key（仅包内使用，发出前必须删除，绝不外泄到请求头）。
 const alertWebhookSignatureHeaderKey = "X-Backplane-Signature-key"
 
-// newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步并发上限 8。
+// newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步投递走全局有界队列 + 固定 worker 池。
 func newWebhookDispatcher(store *AlertStore) *WebhookDispatcher {
 	return &WebhookDispatcher{
 		store:    store,
 		client:   &http.Client{Timeout: 5 * time.Second},
-		sem:      make(chan struct{}, WebhookDispatchMaxConcurrent),
 		nowFn:    time.Now,
 		lookupFn: net.LookupIP,
 	}
@@ -440,33 +543,32 @@ func webhookMatchesEvent(t WebhookTarget, ev AlertEvent) bool {
 	return false
 }
 
-// DispatchAlert 异步投递事件到全部匹配目标：每目标一 goroutine，
-// semaphore（容量 WebhookDispatchMaxConcurrent）限流，调用方立即返回。
+// DispatchAlert 异步投递事件到全部匹配目标：全部匹配目标一次性入全局有界队列
+// （容量 webhookQueueCap，worker 池固定 WebhookDispatchMaxConcurrent 个），
+// 调用方立即返回；队列满时非阻塞丢弃并计数告警（alertWebhookDropped）。
 // 投递失败仅记日志不重试（本轮无重试队列）。store 为 nil 时静默跳过（纯单测场景）。
 func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 	if d == nil || d.store == nil {
 		return
 	}
-	var targets []WebhookTarget
-	for _, t := range d.store.ListWebhooksInternal() {
-		if webhookMatchesEvent(t, ev) {
-			targets = append(targets, t)
-		}
+	q := getAlertWebhookQueue()
+	if q == nil {
+		return // 队列已关闭：丢弃新投递
 	}
-	for _, t := range targets {
-		tgt := t
-		go func() {
-			d.sem <- struct{}{} // 异步 goroutine 内获取并发名额，调用方不被满额阻塞
-			defer func() { <-d.sem }()
-			defer func() {
-				if r := recover(); r != nil {
-					fmt.Printf("alert webhook panic: target=%s event=%s: %v\n", tgt.ID, ev.ID, r)
-				}
-			}()
-			if code, err := d.alertDeliver(context.Background(), tgt, ev); err != nil {
-				fmt.Printf("alert webhook dispatch failed: target=%s(%s) event=%s status=%d: %v\n", tgt.ID, tgt.Name, ev.ID, code, err)
-			}
-		}()
+	dropped := 0
+	for _, t := range d.store.ListWebhooksInternal() {
+		if !webhookMatchesEvent(t, ev) {
+			continue
+		}
+		if q.enqueue(&alertWebhookTask{disp: d, target: t, ev: ev}) {
+			continue
+		}
+		dropped++
+	}
+	if dropped > 0 {
+		n := alertWebhookDropped.Add(int64(dropped))
+		fmt.Printf("alert webhook queue full (%d/%d buffered): dropped %d pending deliveries (total dropped %d)\n",
+			webhookQueueCap-dropped, webhookQueueCap, dropped, n)
 	}
 }
 
