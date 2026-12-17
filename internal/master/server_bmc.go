@@ -460,11 +460,22 @@ func (s *Server) loadBMCState() {
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
+		if os.IsNotExist(err) {
+			// First-ever start with no bmc_credentials.json: clean empty state.
+			return
+		}
+		s.logger.Printf("warning: failed to read %s: %v", p, err)
+		s.applianceMu.Lock()
+		s.bmcLoadFailed = true
+		s.applianceMu.Unlock()
 		return
 	}
 	var loaded bmcPersistedState
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		s.logger.Printf("warning: failed to parse %s: %v", p, err)
+		s.applianceMu.Lock()
+		s.bmcLoadFailed = true
+		s.applianceMu.Unlock()
 		return
 	}
 	s.applianceMu.Lock()
@@ -485,6 +496,9 @@ func (s *Server) saveBMCStateLocked() error {
 	p := s.bmcStatePath()
 	if p == "" {
 		return nil
+	}
+	if s.bmcLoadFailed {
+		return fmt.Errorf("bmc_credentials.json load failed: refusing auto-persist overwrite")
 	}
 	raw, err := json.MarshalIndent(s.bmcAuth, "", "  ")
 	if err != nil {
@@ -600,6 +614,9 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存凭证失败: %v", err))
 		return
 	}
+	// 显式管理员凭据更新即代表明确的替换意图：落盘成功后清除加载失败标记，
+	// 恢复探测链路的自动持久化。（applianceMu 已在函数入口持有）
+	s.bmcLoadFailed = false
 
 	// 审计埋点（bmc_power 分类）：红线——绝不记录明文密码，仅记录是否携带/清除密码。
 	auditTarget := targetIP
