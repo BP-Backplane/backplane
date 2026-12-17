@@ -76,16 +76,48 @@ type AlertEvaluator struct {
 }
 
 // newAlertEvaluator 构造评估器（disp/bc 可为 nil，分别表示不做 Webhook 投递/不广播）。
+// 构造时从 AlertStore 重建活跃评估态：store 中持久化的每条 firing 事件对应一个
+// (node, rule) 的活跃告警，若不重建，重启后该告警的活跃标记丢失——条件已恢复时
+// 永远不会 resolve（事件永久悬挂），条件仍超阈时 fireRuleLocked 去重路径虽不新建事件，
+// 却会重复广播/投递初始触发通知。
 func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatcher, bc AlertEventPublisher) *AlertEvaluator {
-	return &AlertEvaluator{
-		store:  store,
-		alerts: alerts,
-		disp:   disp,
-		bc:     bc,
-		nowFn:  time.Now,
-		state:      make(map[string]map[string]*alertRuleState),
-		done:       make(chan struct{}),
-		reloadCh:   make(chan time.Duration, 1),
+	ev := &AlertEvaluator{
+		store:    store,
+		alerts:   alerts,
+		disp:     disp,
+		bc:       bc,
+		nowFn:    time.Now,
+		state:    make(map[string]map[string]*alertRuleState),
+		done:     make(chan struct{}),
+		reloadCh: make(chan time.Duration, 1),
+	}
+	if alerts != nil {
+		ev.rehydrateFromStoreLocked(alerts)
+	}
+	return ev
+}
+
+// rehydrateFromStoreLocked 用 store 中持久化的 firing 事件重建评估内存态。
+// 同一 (rule, node) 理论上至多一条 firing（TriggerEvent 去重），若持久化文件中有
+// 历史残留多条，取 TriggeredAtUnix 最新一条。lastNotifyTS 取事件触发时间（冷却基准），
+// lastDetail 取事件 Detail（避免活跃期无谓的 Detail 刷新写盘）。
+func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
+	events, _ := alerts.ListEvents(AlertStatusFiring)
+	for i := len(events) - 1; i >= 0; i-- { // 倒序遍历：时间升序，最新事件最后写入覆盖残留
+		e := events[i]
+		ns, ok := ev.state[e.NodeID]
+		if !ok {
+			ns = make(map[string]*alertRuleState)
+			ev.state[e.NodeID] = ns
+		}
+		st := ns[e.RuleID]
+		if st == nil {
+			st = &alertRuleState{}
+			ns[e.RuleID] = st
+		}
+		st.activeEvent = true
+		st.lastNotifyTS = e.TriggeredAtUnix
+		st.lastDetail = e.Detail
 	}
 }
 
@@ -440,24 +472,34 @@ func (ev *AlertEvaluator) checkRAIDDegraded(rule AlertRule, node NodeRecord, _ i
 var alertKernelBadLevels = map[string]bool{"emerg": true, "alert": true, "crit": true, "err": true}
 
 // checkKernelAlert：内核日志尾部 50 条含 err 级以上条目，或拓扑 KernelAlerts 非空即超阈。
-// 事件去重按 (rule, node) 由 TriggerEvent 保证；无日志且无拓扑 dataOK=false。
+// 事件去重按 (rule, node) 由 TriggerEvent 保证；日志尾部与拓扑都缺失 dataOK=false。
+// 任一数据源存在即为有效观测：日志尾部存在（无论有无异常条目）或拓扑报告存在
+// （无论有无 KernelAlerts）都视为已完成判定，健康时正常恢复，不因另一源缺失而悬挂。
 func (ev *AlertEvaluator) checkKernelAlert(rule AlertRule, node NodeRecord, _ int64) alertCheckResult {
+	hasLogTail := false
 	logs := ev.store.GetNodeKernelLogs(node.ID)
-	var bad []string
-	if len(logs) > alertKernelLogTail {
-		logs = logs[len(logs)-alertKernelLogTail:]
+	if len(logs) > 0 {
+		hasLogTail = true
+		if len(logs) > alertKernelLogTail {
+			logs = logs[len(logs)-alertKernelLogTail:]
+		}
 	}
+	var bad []string
 	for _, e := range logs {
 		if alertKernelBadLevels[strings.ToLower(strings.TrimSpace(e.Level))] {
 			bad = append(bad, fmt.Sprintf("[%s] %s", e.Level, e.Message))
 		}
 	}
+	rep, hasTopology := ev.store.GetTopologyReport(node.ID)
 	var alerts []string
-	if rep, ok := ev.store.GetTopologyReport(node.ID); ok {
+	if hasTopology {
 		alerts = rep.KernelAlerts
 	}
-	if len(bad) == 0 && len(alerts) == 0 {
+	if !hasLogTail && !hasTopology {
 		return alertCheckResult{}
+	}
+	if len(bad) == 0 && len(alerts) == 0 {
+		return alertCheckResult{dataOK: true}
 	}
 	var parts []string
 	if len(bad) > 0 {
@@ -478,7 +520,7 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	if title == "" {
 		title = rule.Type
 	}
-	event, _, err := ev.alerts.TriggerEvent(rule, node.ID, hostname, title, res.detail, nowTS)
+	event, created, err := ev.alerts.TriggerEvent(rule, node.ID, hostname, title, res.detail, nowTS)
 	if err != nil {
 		fmt.Printf("alert evaluator: 触发事件持久化失败 rule=%s node=%s: %v\n", rule.ID, node.ID, err)
 		return
@@ -486,6 +528,11 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	st.activeEvent = true
 	st.lastNotifyTS = nowTS
 	st.lastDetail = res.detail
+	if !created {
+		// store 已存在同 (rule, node) 的 firing 事件（如重启重建态前的遗留事件）：
+		// 初始触发通知已在之前发出，不重复广播/投递。
+		return
+	}
 	if ev.bc != nil {
 		ev.bc.Publish("alert_triggered", node.ID, event)
 	}
