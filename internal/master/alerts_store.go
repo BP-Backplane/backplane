@@ -125,9 +125,16 @@ func (st *AlertStore) loadRules() error {
 }
 
 // loadEvents 加载事件历史；文件缺失/为空/解析失败均视为空历史（不阻断启动）。
+// 读文件失败时区分 os.ErrNotExist（文件确实不存在，静默空历史）与其他错误（打印告警，避免静默吞掉）。
 func (st *AlertStore) loadEvents() {
 	raw, err := os.ReadFile(st.historyPath)
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Printf("warning: failed to read %s: %v\n", st.historyPath, err)
+		}
+		return
+	}
+	if len(raw) == 0 {
 		return
 	}
 	var saved []AlertEvent
@@ -139,9 +146,16 @@ func (st *AlertStore) loadEvents() {
 }
 
 // loadWebhooks 加载 Webhook 配置；文件缺失/为空/解析失败均视为空列表（不阻断启动）。
+// 读文件失败时区分 os.ErrNotExist（静默空列表）与其他错误（打印告警）。
 func (st *AlertStore) loadWebhooks() {
 	raw, err := os.ReadFile(st.webhooksPath)
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Printf("warning: failed to read %s: %v\n", st.webhooksPath, err)
+		}
+		return
+	}
+	if len(raw) == 0 {
 		return
 	}
 	var saved []WebhookTarget
@@ -320,8 +334,9 @@ func cloneAlertEvents(list []AlertEvent) []AlertEvent {
 }
 
 // TriggerEvent 触发一条告警事件（同 (RuleID, NodeID) 去重）：
-//   - 若已存在相同 (RuleID, NodeID) 且状态为 firing 的未决事件，不新建，
-//     仅刷新其 Detail/Title/Hostname/Severity 与 TriggeredAtUnix（第二个返回值 false 表示去重）；
+//   - 若已存在相同 (RuleID, NodeID) 且状态为 firing/acked 的未决事件（视为同一活跃 breach），
+//     不新建，仅刷新其 Detail/Title/Hostname/Severity 与 TriggeredAtUnix
+//     （第二个返回值 false 表示去重；acked 事件保持 acked 状态不退回 firing）；
 //   - 否则新建 firing 事件（第二个返回值 true）。
 //
 // 持久化时机：新增/去重刷新/超限裁剪均立即同步落盘。事件量级有 alertEventsMax
@@ -337,10 +352,10 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 
 	snapshot := cloneAlertEvents(st.events)
 
-	// 去重：同 (rule, node) 的 firing 事件视为同一活跃告警。
+	// 去重：同 (rule, node) 的 firing/acked 事件视为同一活跃告警。
 	for i := range st.events {
 		e := &st.events[i]
-		if e.RuleID == rule.ID && e.NodeID == nodeID && e.Status == AlertStatusFiring {
+		if e.RuleID == rule.ID && e.NodeID == nodeID && (e.Status == AlertStatusFiring || e.Status == AlertStatusAcked) {
 			e.Detail = detail
 			e.Title = title
 			e.Hostname = hostname
@@ -451,22 +466,23 @@ func (st *AlertStore) trimEventsLocked() {
 	st.events = next
 }
 
-// ResolveByRuleNode 将 (ruleID, nodeID) 匹配的 firing 事件置为 resolved 并记录 resolved_at_unix。
-// 无匹配 firing 事件时返回 nil（幂等语义：重复 resolve 不报错，调用方可安全重试）。
+// ResolveByRuleNode 将 (ruleID, nodeID) 匹配的 firing/acked 事件置为 resolved 并记录 resolved_at_unix。
+// 无匹配未决事件时返回 nil（幂等语义：重复 resolve 不报错，调用方可安全重试）。
 // 内部复用 resolveLocked；store 已关闭时返回 ErrAlertStoreClosed。
 func (st *AlertStore) ResolveByRuleNode(ruleID, nodeID string) error {
 	_, _, err := st.resolveLocked(ruleID, nodeID)
 	return err
 }
 
-// ResolveRuleNodeEvent 解析关闭 (ruleID, nodeID) 匹配的 firing 事件并返回被 resolve 的事件副本：
-// 无匹配时返回零值事件、false、nil（幂等）；供 HTTP 层/评估器精确返回变更事件。
+// ResolveRuleNodeEvent 解析关闭 (ruleID, nodeID) 匹配的 firing/acked 事件并返回被 resolve 的事件副本：
+// 无匹配未决事件时返回零值事件、false、nil（幂等）；供 HTTP 层/评估器精确返回变更事件。
 // store 已关闭时返回 ErrAlertStoreClosed。
 func (st *AlertStore) ResolveRuleNodeEvent(ruleID, nodeID string) (AlertEvent, bool, error) {
 	return st.resolveLocked(ruleID, nodeID)
 }
 
-// resolveLocked 两个 Resolve 入口的共享实现。
+// resolveLocked 两个 Resolve 入口的共享实现：匹配 firing/acked 未决事件，统一置 resolved。
+// acked 事件保留已有的 AckedAtUnix（确认记录不丢失），同时补记 ResolvedAtUnix。
 func (st *AlertStore) resolveLocked(ruleID, nodeID string) (AlertEvent, bool, error) {
 	now := time.Now().Unix()
 	st.mu.Lock()
@@ -481,7 +497,7 @@ func (st *AlertStore) resolveLocked(ruleID, nodeID string) (AlertEvent, bool, er
 	found := false
 	for i := range st.events {
 		e := &st.events[i]
-		if e.RuleID == ruleID && e.NodeID == nodeID && e.Status == AlertStatusFiring {
+		if e.RuleID == ruleID && e.NodeID == nodeID && (e.Status == AlertStatusFiring || e.Status == AlertStatusAcked) {
 			e.Status = AlertStatusResolved
 			t := now
 			e.ResolvedAtUnix = &t

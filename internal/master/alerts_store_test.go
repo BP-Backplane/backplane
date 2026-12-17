@@ -4,6 +4,7 @@ package master
 // Webhook 凭据留空语义与脱敏零泄露、以及 -race 并发读写。
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -230,9 +231,13 @@ func TestEventLifecycle(t *testing.T) {
 	if len(events) != 2 || firing != 1 {
 		t.Fatalf("ack 后 events=%d firing=%d", len(events), firing)
 	}
-	// acked 后同 (rule,node) 可再次触发新事件（去重只对 firing 生效）。
-	if _, isNew, err = st.TriggerEvent(rule, "n1", "host1", "CPU 过高", "99%", 300); err != nil || !isNew {
-		t.Fatalf("acked 后应可新建事件: isNew=%v err=%v", isNew, err)
+	// acked 事件与同一活跃 breach 的后续 Detail 变化去重（保持 acked，不新建，不退回 firing）。
+	var ev3 AlertEvent
+	if ev3, isNew, err = st.TriggerEvent(rule, "n1", "host1", "CPU 过高", "99%", 300); err != nil || isNew {
+		t.Fatalf("acked 后 Detail 变化应去重: isNew=%v err=%v", isNew, err)
+	}
+	if ev3.ID != ev.ID || ev3.Status != AlertStatusAcked || ev3.Detail != "99%" {
+		t.Fatalf("acked 去重事件未保持 acked 且未刷新: %+v", ev3)
 	}
 
 	// 重复 ack 报错。
@@ -288,10 +293,10 @@ func TestEventLifecycle(t *testing.T) {
 		}
 	}
 
-	// 节点级联删除：n1 下现有 ev（acked）+ 重触发事件，共 2 条。
+	// 节点级联删除：n1 下只有 ev（acked；ev3 去重并入），共 1 条。
 	n := st.DeleteNodeEvents("n1")
-	if n != 2 {
-		t.Fatalf("DeleteNodeEvents(n1) = %d, 期望 2", n)
+	if n != 1 {
+		t.Fatalf("DeleteNodeEvents(n1) = %d, 期望 1", n)
 	}
 	rest, _ := st.ListEvents("")
 	if len(rest) != 1 || rest[0].NodeID != "n2" {
@@ -678,6 +683,94 @@ func TestResolveAndGetEventAPIs(t *testing.T) {
 	res, _ := st.ListEvents(AlertStatusResolved)
 	if len(res) != 2 { // n1 + n4
 		t.Fatalf("旧 ResolveByRuleNode 后 resolved 数 = %d, 期望 2", len(res))
+	}
+}
+
+// TestAlertAckSameIncidentLifecycle 校验同一活跃 breach 的 ACK 语义闭环：
+// 手动 ack 活跃告警后，同 (rule, node) 在该 breach 周期内的后续 Detail 变化不会
+// 重新创建 firing 事件（保持 acked）；条件恢复时该 acked 事件被干净地 resolve
+// 为 resolved（保留 AckedAtUnix、补记 ResolvedAtUnix）。
+func TestAlertAckSameIncidentLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := st.ListRules()[1] // cpu_high
+
+	// 1. 触发一条 firing 事件。
+	ev, isNew, err := st.TriggerEvent(rule, "n1", "h1", "CPU 过高", "CPU 使用率 95.0%", 100)
+	if err != nil || !isNew {
+		t.Fatalf("新建事件失败: isNew=%v err=%v", isNew, err)
+	}
+
+	// 2. 手动 ack。
+	if err := st.AckEvent(ev.ID); err != nil {
+		t.Fatal(err)
+	}
+	ackedEvents, _ := st.ListEvents(AlertStatusAcked)
+	if len(ackedEvents) != 1 || ackedEvents[0].ID != ev.ID {
+		t.Fatalf("acked 状态异常: %+v", ackedEvents)
+	}
+	if _, fc := st.ListEvents(AlertStatusFiring); fc != 0 {
+		t.Fatalf("ack 后 firing 数应为 0, got %d", fc)
+	}
+
+	// 3. 同一活跃 breach 内 Detail 变化（模拟评估器重评 / Detail 抖动）：
+	//    不重新创建 firing 事件，事件保持 acked。
+	ev2, isNew2, err := st.TriggerEvent(rule, "n1", "h1", "CPU 过高", "CPU 使用率 97.5%", 200)
+	if err != nil || isNew2 {
+		t.Fatalf("活跃 breach 内 Detail 变化不应重新创建 firing 事件: isNew=%v err=%v", isNew2, err)
+	}
+	if ev2.ID != ev.ID || ev2.Status != AlertStatusAcked || ev2.Detail != "CPU 使用率 97.5%" {
+		t.Fatalf("活跃 breach Detail 变化未保持 acked: %+v", ev2)
+	}
+	allEvents, _ := st.ListEvents("")
+	if len(allEvents) != 1 {
+		t.Fatalf("活跃 breach Detail 变化后事件数 = %d, 期望 1", len(allEvents))
+	}
+
+	// 4. 条件恢复：干净 resolve 该 acked 事件（保留 AckedAtUnix、补记 ResolvedAtUnix）。
+	resolved, found, err := st.ResolveRuleNodeEvent(rule.ID, "n1")
+	if err != nil || !found {
+		t.Fatalf("ResolveRuleNodeEvent: found=%v err=%v", found, err)
+	}
+	if resolved.Status != AlertStatusResolved || resolved.AckedAtUnix == nil || resolved.ResolvedAtUnix == nil {
+		t.Fatalf("恢复副本状态异常: %+v", resolved)
+	}
+	finalEvents, _ := st.ListEvents("")
+	if len(finalEvents) != 1 || finalEvents[0].Status != AlertStatusResolved {
+		t.Fatalf("恢复后事件状态异常: %+v", finalEvents)
+	}
+}
+
+// TestAlertCorruptRulesFilePreserved 校验启动时规则文件损坏/不可读会被原样保留、
+// 不被默认规则静默覆盖：newAlertStore 不阻断启动，内存规则为 11 条内置默认，
+// 落盘文件仍为原始损坏内容。
+func TestAlertCorruptRulesFilePreserved(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "alerts_rules.json")
+	corrupt := []byte("{ this is not valid json ]]]")
+	if err := os.WriteFile(rulesPath, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatalf("newAlertStore 不应因损坏规则文件阻断启动: %v", err)
+	}
+	// 内存规则为 11 条内置默认（构造器种入语义）。
+	if rules := st.ListRules(); len(rules) != 11 {
+		t.Fatalf("内存规则数量 = %d, 期望 11", len(rules))
+	}
+
+	// 落盘文件原样保留（未被默认规则 JSON 覆盖）。
+	got, err := os.ReadFile(rulesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, corrupt) {
+		t.Fatalf("损坏规则文件被覆盖:\nwant=%q\ngot=%q", corrupt, got)
 	}
 }
 
