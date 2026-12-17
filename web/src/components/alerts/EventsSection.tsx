@@ -33,6 +33,7 @@ export function EventsSection({
   onAck,
   onAckAll,
   firingTotal,
+  onOpenEvent,
 }: {
   totalEventCount: number;
   filteredEvents: AlertEvent[];
@@ -46,6 +47,8 @@ export function EventsSection({
   onAck?: (e: AlertEvent) => void;
   onAckAll?: () => void;
   firingTotal: number;
+  /** 点击事件标题打开详情抽屉（IncidentDrawer） */
+  onOpenEvent?: (e: AlertEvent) => void;
 }) {
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
@@ -144,6 +147,7 @@ export function EventsSection({
               event={ev}
               ackPending={ackPendingIds.has(ev.id)}
               onAck={onAck ? () => onAck(ev) : undefined}
+              onOpen={onOpenEvent ? () => onOpenEvent(ev) : undefined}
             />
           ))}
         </div>
@@ -156,10 +160,12 @@ function AlertEventRow({
   event,
   ackPending,
   onAck,
+  onOpen,
 }: {
   event: AlertEvent;
   ackPending: boolean;
   onAck?: () => void;
+  onOpen?: () => void;
 }) {
   return (
     <div
@@ -194,7 +200,18 @@ function AlertEventRow({
 
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-          <span className="text-xs font-semibold text-zinc-100">{event.title}</span>
+          {onOpen ? (
+            <button
+              type="button"
+              onClick={onOpen}
+              aria-haspopup="dialog"
+              className="bp-btn text-left text-xs font-semibold text-zinc-100 hover:text-blue-300"
+            >
+              {event.title}
+            </button>
+          ) : (
+            <span className="text-xs font-semibold text-zinc-100">{event.title}</span>
+          )}
           <span className="text-[13px] text-zinc-500">
             {event.hostname || event.node_id}
           </span>
