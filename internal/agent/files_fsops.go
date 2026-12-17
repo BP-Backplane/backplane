@@ -76,10 +76,14 @@ func (r *fsRoot) realDir(dir string) string {
 	return r.base + "/" + strings.TrimPrefix(dir, "/")
 }
 
-// abs 返回 rel 的宿主机绝对路径。
+// abs 返回 rel 的宿主机绝对路径。宿主机路径（如 C:\dir\file、/var/log）原样
+// 解析，宿主机严格使用 filepath；容器目标 rel 相对 rootfs 根，严格使用 path。
 func (r *fsRoot) abs(rel string) string {
-	if path.IsAbs(rel) {
-		return r.realDir(rel)
+	if r.root == nil {
+		if filepath.IsAbs(rel) {
+			return filepath.Clean(rel)
+		}
+		return filepath.Join(r.base, filepath.Clean("/"+rel))
 	}
 	clean := path.Clean("/" + rel)
 	if clean == "." || clean == "" {
@@ -248,8 +252,9 @@ func (r *fsRoot) openParentDirfd(rel string) (int, error) {
 }
 
 // openHostParentDirfd 打开宿主机 rel 父目录的描述符，供 renameat2 使用。
+// 宿主机严格使用 filepath 切分（Windows 盘符目录 C:\dir 不被 path 当成 "."）。
 func openHostParentDirfd(rel string) (int, error) {
-	dir := path.Dir(rel)
+	dir := filepath.Dir(rel)
 	if dir == "." || dir == "" || dir == "/" {
 		return openDirfdForRename("/")
 	}
