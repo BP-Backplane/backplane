@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -46,12 +47,12 @@ func beginTargetPreservation(root *fsRoot, rel string) (*targetPreservation, err
 // 相对路径与宿主机绝对路径。容器目标复用受限根描述符（rel 为相对 rootfs 根），
 // 宿主机目标在目标目录上打开临时 os.Root 并使用相对文件名。
 func createTempReplacement(root *fsRoot, rel string) (*os.File, string, string, error) {
-	dir := path.Dir(rel)
+	dir := parentOf(root, rel)
 	realDir := root.realDir(dir)
-	base := "." + path.Base(rel) + "-"
+	base := "." + filepath.Base(rel) + "-"
 	for i := 0; i < 16; i++ {
 		name := fmt.Sprintf("%s%d-%d.tmp", base, os.Getpid(), time.Now().UnixNano())
-		relTmp := path.Join(dir, name)
+		relTmp := filepath.Join(dir, name)
 		f, err := openTempFile(root, dir, name)
 		if err == nil {
 			return f, relTmp, realDir + "/" + name, nil
@@ -61,6 +62,14 @@ func createTempReplacement(root *fsRoot, rel string) (*os.File, string, string, 
 		}
 	}
 	return nil, "", "", fmt.Errorf("创建临时文件失败: %s", rel)
+}
+
+// parentOf 返回 rel 的父目录路径（相对根：容器为 rootfs 根内路径，宿主机为绝对路径）。
+func parentOf(root *fsRoot, rel string) string {
+	if root.root == nil {
+		return filepath.Dir(rel)
+	}
+	return path.Dir(rel)
 }
 
 // openTempFile 在 dir 下创建名为 name 的临时文件。容器目标复用受限根描述符
@@ -86,7 +95,7 @@ func replaceFileAtomic(root *fsRoot, rel string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := root.MkdirAll(path.Dir(rel)); err != nil {
+	if err := root.MkdirAll(parentOf(root, rel)); err != nil {
 		return fmt.Errorf("创建父目录失败: %w", err)
 	}
 	tmp, tmpRel, tmpReal, err := createTempReplacement(root, rel)
@@ -103,13 +112,14 @@ func replaceFileAtomic(root *fsRoot, rel string, data []byte) error {
 	if _, wErr := tmp.Write(data); wErr != nil {
 		return fmt.Errorf("写入文件失败: %w", wErr)
 	}
-	if cErr := tmp.Chmod(p.mode); cErr != nil {
-		return fmt.Errorf("设置文件权限失败: %w", cErr)
-	}
+	// Lchown 会在部分平台上清掉 setuid/setgid/sticky，先落属主再落权限位。
 	if p.apply != nil {
 		if aErr := p.apply(tmpReal); aErr != nil {
 			return aErr
 		}
+	}
+	if cErr := tmp.Chmod(p.mode); cErr != nil {
+		return fmt.Errorf("设置文件权限失败: %w", cErr)
 	}
 	if cErr := tmp.Close(); cErr != nil {
 		return fmt.Errorf("落盘关闭文件失败: %w", cErr)
