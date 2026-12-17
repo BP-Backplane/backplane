@@ -683,3 +683,183 @@ func TestAlertRaidStateIsBad(t *testing.T) {
 		}
 	}
 }
+
+// ---------- 10. 重启前 firing 事件已持久化：activeEvent 重建 ----------
+
+// newRestartEvaluator 构造一次「重启后」评估器：store 已持久化 firing 事件，
+// 评估器全新构造（activeEvent 在构造时从 store 重建）。nowFn 注入 now。
+func newRestartEvaluator(t *testing.T, ms *mockStore, rec *recorder, st *AlertStore, now time.Time) *AlertEvaluator {
+	t.Helper()
+	ev := newAlertEvaluator(ms, st, rec, rec)
+	ev.nowFn = func() time.Time { return now }
+	return ev
+}
+
+// TestEvaluatorRestartRehydrateFiringState 模拟重启：先给 store 塞入持久化的
+// firing 事件，再全新构造评估器（activeEvent 由构造时从 store 重建）。
+// 重启后：
+//   - 条件持续超阈：评估器不重复初始触发通知（无广播/投递），事件不变；
+//   - 条件恢复：原事件恰好 resolve 一次（广播+投递）；
+//   - kernel_alert 健康数据正常恢复；不可得样本沿用不可得语义（保持 firing）。
+func TestEvaluatorRestartRehydrateFiringState(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+
+	t.Run("持续超阈不重复初始触发", func(t *testing.T) {
+		ms := newMockStore()
+		rec := &recorder{}
+		st, err := newAlertStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule := onlyRule(st, AlertTypeCPUHigh)
+		rule.DurationSec = 0
+		if _, err := st.UpsertRule(rule); err != nil {
+			t.Fatal(err)
+		}
+		ms.addNode(onlineNode("n1"))
+		ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+		// 先持久化一条重启前的 firing 事件（模拟重启时该告警已存在）。
+		if _, created, err := st.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 使用率 95.0% ≥ 阈值 90.0%", base.Unix()-30); err != nil || !created {
+			t.Fatalf("前置创建失败: created=%v err=%v", created, err)
+		}
+		ev := newRestartEvaluator(t, ms, rec, st, base)
+		defer func() { _ = ev.Close() }()
+
+		evalOnce(ev)
+		if rec.count("alert_triggered") != 0 || rec.dispatchedCount() != 0 {
+			t.Fatalf("重启后持续超阈不应重复初始触发: triggered=%d dispatched=%d",
+				rec.count("alert_triggered"), rec.dispatchedCount())
+		}
+		if _, firing := st.ListEvents(AlertStatusFiring); firing != 1 {
+			t.Fatalf("期望 1 条 firing 事件, got %d", firing)
+		}
+	})
+
+	t.Run("恢复后原事件恰好 resolve 一次", func(t *testing.T) {
+		ms := newMockStore()
+		rec := &recorder{}
+		st, err := newAlertStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule := onlyRule(st, AlertTypeCPUHigh)
+		rule.DurationSec = 0
+		if _, err := st.UpsertRule(rule); err != nil {
+			t.Fatal(err)
+		}
+		ms.addNode(onlineNode("n1"))
+		ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+		preEvent, _, err := st.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 使用率 95.0% ≥ 阈值 90.0%", base.Unix()-30)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 条件恢复（最新样本回落）→ 重建后的评估器 resolve 原事件。
+		ms.mu.Lock()
+		ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 5, CPUPct: 20}}
+		ms.mu.Unlock()
+		ev := newRestartEvaluator(t, ms, rec, st, base)
+		defer func() { _ = ev.Close() }()
+		evalOnce(ev)
+
+		if rec.count("alert_resolved") != 1 || rec.dispatchedCount() != 1 {
+			t.Fatalf("恢复后原事件应恰好 resolve 一次: resolved=%d dispatched=%d",
+				rec.count("alert_resolved"), rec.dispatchedCount())
+		}
+		if rec.count("alert_triggered") != 0 {
+			t.Fatalf("重建后不应有新的触发: triggered=%d", rec.count("alert_triggered"))
+		}
+		events, firing := st.ListEvents("")
+		if firing != 0 || len(events) != 1 || events[0].Status != AlertStatusResolved || events[0].ID != preEvent.ID {
+			t.Fatalf("事件状态异常: firing=%d events=%+v (期望 resolved, id=%s)", firing, events, preEvent.ID)
+		}
+	})
+
+	t.Run("kernel_alert 健康数据正常恢复", func(t *testing.T) {
+		ms := newMockStore()
+		rec := &recorder{}
+		st, err := newAlertStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		krule := onlyRule(st, AlertTypeKernelAlert)
+		krule.DurationSec = 0
+		if _, err := st.UpsertRule(krule); err != nil {
+			t.Fatal(err)
+		}
+		ms.addNode(onlineNode("n1"))
+		if _, _, err := st.TriggerEvent(krule, "n1", "host-n1", krule.Name, "dmesg 异常: [err] nvme timeout", base.Unix()-30); err != nil {
+			t.Fatal(err)
+		}
+		// 重启后内核日志恢复为仅 warn 级。
+		ms.klogs["n1"] = []protocol.DmesgEntry{{Level: "warn", Message: "mild"}}
+		ev := newRestartEvaluator(t, ms, rec, st, base)
+		defer func() { _ = ev.Close() }()
+		evalOnce(ev)
+
+		if rec.count("alert_resolved") != 1 || rec.dispatchedCount() != 1 {
+			t.Fatalf("kernel_alert 健康后应恢复: resolved=%d dispatched=%d",
+				rec.count("alert_resolved"), rec.dispatchedCount())
+		}
+		if _, firing := st.ListEvents(AlertStatusFiring); firing != 0 {
+			t.Fatal("kernel_alert 恢复后不应有 firing")
+		}
+	})
+
+	t.Run("kernel_alert 不可得样本保持 firing", func(t *testing.T) {
+		ms := newMockStore()
+		rec := &recorder{}
+		st, err := newAlertStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		krule := onlyRule(st, AlertTypeKernelAlert)
+		krule.DurationSec = 0
+		if _, err := st.UpsertRule(krule); err != nil {
+			t.Fatal(err)
+		}
+		ms.addNode(onlineNode("n1"))
+		if _, _, err := st.TriggerEvent(krule, "n1", "host-n1", krule.Name, "dmesg 异常", base.Unix()-30); err != nil {
+			t.Fatal(err)
+		}
+		// 重启后无日志无拓扑：不可得，活跃事件保持 firing。
+		ev := newRestartEvaluator(t, ms, rec, st, base)
+		defer func() { _ = ev.Close() }()
+		evalOnce(ev)
+
+		if rec.count("alert_resolved") != 0 {
+			t.Fatal("kernel_alert 不可得不应 resolve")
+		}
+		if _, firing := st.ListEvents(AlertStatusFiring); firing != 1 {
+			t.Fatalf("不可得时活跃事件应保持 firing, got %d", firing)
+		}
+	})
+}
+
+// TestEvaluatorFireRuleLockedRespectsDedup fireRuleLocked 使用 store 返回的
+// created 布尔值判定是否广播/投递初始触发通知。
+func TestEvaluatorFireRuleLockedRespectsDedup(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, st := newTestEvaluator(t, base)
+	defer func() { _ = ev.Close() }()
+	ms.addNode(onlineNode("n1"))
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	// 先创建一条已存在的 firing 事件，使后续 TriggerEvent 走去重路径（created=false）。
+	if _, created, err := ev.alerts.TriggerEvent(rule, "n1", "host-n1", rule.Name, "old", base.Unix()-10); err != nil || !created {
+		t.Fatalf("前置创建失败: created=%v err=%v", created, err)
+	}
+	st2 := &alertRuleState{}
+	ev.mu.Lock()
+	ev.fireRuleLocked(rule, ms.ListNodes()[0], "host-n1", alertCheckResult{dataOK: true, breach: true, detail: "old"}, st2, base.Unix())
+	ev.mu.Unlock()
+	if rec.count("alert_triggered") != 0 || rec.dispatchedCount() != 0 {
+		t.Fatalf("去重命中时不应广播/投递: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+	if !st2.activeEvent {
+		t.Fatal("去重命中时也应标记活跃，便于后续恢复")
+	}
+}
