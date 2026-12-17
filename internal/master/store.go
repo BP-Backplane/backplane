@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -164,17 +165,23 @@ type persistedState struct {
 // FileStore implements Store with in-memory locking and atomic JSON file persistence.
 // When filePath is empty, it operates purely in memory (useful for unit tests).
 type FileStore struct {
-	mu                 sync.RWMutex
-	persistMu          sync.Mutex
-	klogMu             map[string]*sync.Mutex
-	filePath           string
-	sensorPath         string
-	metricsPath        string
-	kernelLogsDir      string
-	lastStatePersist   time.Time
-	lastSensorPersist  time.Time
+	mu               sync.RWMutex
+	persistMu        sync.Mutex
+	klogMu           map[string]*sync.Mutex
+	filePath         string
+	sensorPath       string
+	metricsPath      string
+	kernelLogsDir    string
+	lastStatePersist time.Time
+	// lastSensorPersist holds the last persist time as UnixNano so the 120s
+	// throttle in SaveTopologyReport (read under s.mu) can run concurrently with
+	// persistSensorSnapshot (write under persistMu) without a data race on the
+	// time.Time struct.
+	lastSensorPersist  atomic.Int64
 	lastMetricsPersist time.Time
 	metricRetention    int64
+	sensorLoadFailed   bool
+	metricsLoadFailed  bool
 	state              persistedState
 	sensorHistory      map[string][]SensorSnapshot
 	sensorArchive      map[string][]SensorSnapshot
@@ -479,7 +486,7 @@ func (s *FileStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolo
 	s.recordSensorSampleLocked(nodeID, report)
 
 	persistState := s.filePath != "" && time.Since(s.lastStatePersist) >= 60*time.Second
-	persistSensor := s.sensorPath != "" && time.Since(s.lastSensorPersist) >= 120*time.Second
+	persistSensor := s.sensorPath != "" && time.Since(time.Unix(0, s.lastSensorPersist.Load())) >= 120*time.Second
 	s.mu.Unlock()
 
 	if persistState {
@@ -701,11 +708,19 @@ func (s *FileStore) loadSensorArchive() {
 		return
 	}
 	raw, err := os.ReadFile(s.sensorPath)
-	if err != nil || len(raw) == 0 {
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		s.sensorLoadFailed = true
+		return
+	}
+	if len(raw) == 0 {
 		return
 	}
 	var saved map[string][]SensorSnapshot
 	if err := json.Unmarshal(raw, &saved); err != nil {
+		s.preserveCorruptFile(s.sensorPath, raw, &s.sensorLoadFailed)
 		return
 	}
 	cutoff := time.Now().UTC().Unix() - sensorRetentionSec
@@ -722,6 +737,16 @@ func (s *FileStore) loadSensorArchive() {
 		if len(valid) > 0 {
 			s.sensorArchive[nid] = valid
 		}
+	}
+}
+
+// preserveCorruptFile 尽力把损坏文件的原始字节保存为 <path>.corrupt.<unix>，
+// 保证原始字节不会被后续写入静默丢失。保存失败则置 *flag = true，让写入方
+// 拒绝覆盖目标文件。
+func (s *FileStore) preserveCorruptFile(path string, raw []byte, flag *bool) {
+	corruptPath := fmt.Sprintf("%s.corrupt.%d", path, time.Now().Unix())
+	if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
+		*flag = true
 	}
 }
 
@@ -838,11 +863,19 @@ func (s *FileStore) loadMetricsArchive() {
 		return
 	}
 	raw, err := os.ReadFile(s.metricsPath)
-	if err != nil || len(raw) == 0 {
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		s.metricsLoadFailed = true
+		return
+	}
+	if len(raw) == 0 {
 		return
 	}
 	var saved map[string][]HostMetricSample
 	if err := json.Unmarshal(raw, &saved); err != nil {
+		s.preserveCorruptFile(s.metricsPath, raw, &s.metricsLoadFailed)
 		return
 	}
 	now := time.Now().Unix()
@@ -856,12 +889,17 @@ func (s *FileStore) loadMetricsArchive() {
 // persistMetrics snapshots the metric archive under s.mu and writes it to
 // metrics_history.json under persistMu. The global lock order is persistMu
 // before s.mu (never the reverse), matching persistLocked/persistSensorSnapshot.
+// 若加载时 metrics_history.json 读取失败或备份失败（metricsLoadFailed），
+// 拒绝覆盖目标文件，避免静默销毁历史数据。
 func (s *FileStore) persistMetrics() error {
 	if s.metricsPath == "" {
 		return nil
 	}
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	if s.metricsLoadFailed {
+		return nil
+	}
 	s.mu.RLock()
 	data, err := json.Marshal(s.metricArchive)
 	s.mu.RUnlock()
@@ -1260,20 +1298,24 @@ func (s *FileStore) persistLocked() error {
 
 // persistSensorSnapshot snapshots the sensor archive under s.mu and writes it
 // to sensor_history.json under persistMu, following the same lock order as
-// persistLocked.
+// persistLocked. 若加载时 sensor_history.json 读取失败或备份失败
+// （sensorLoadFailed），拒绝覆盖目标文件，避免静默销毁历史温度数据。
 func (s *FileStore) persistSensorSnapshot() error {
 	if s.sensorPath == "" {
 		return nil
 	}
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	if s.sensorLoadFailed {
+		return nil
+	}
 	s.mu.RLock()
 	data, err := json.Marshal(s.sensorArchive)
 	s.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	s.lastSensorPersist = time.Now()
+	s.lastSensorPersist.Store(time.Now().UnixNano())
 	return writeStoreFile(s.sensorPath, data)
 }
 
