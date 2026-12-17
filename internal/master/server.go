@@ -283,6 +283,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
 	s.mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+	// AI 友好文档目录（/api/v1/openapi.json、/api/v1/commands/schema 需会话；
+	// /llms.txt、/docs、/docs 为根级路由，withConsoleAuth 对非 /api/ 路径直接放行，免认证）。
+	s.mux.HandleFunc("GET /api/v1/openapi.json", s.handlerOpenAPI)
+	s.mux.HandleFunc("GET /api/v1/commands/schema", s.handlerCommandsSchema)
+	s.mux.HandleFunc("GET /llms.txt", s.handlerLlmsTXT)
+	s.mux.HandleFunc("GET /docs", s.handlerDocsHTML)
+	s.mux.HandleFunc("GET /api/docs", s.handlerDocsHTML)
 	s.registerWebservicesRoutes(s.mux)
 	s.RegisterWebOverviewRoutes(s.mux)
 	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
