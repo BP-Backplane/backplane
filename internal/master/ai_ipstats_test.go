@@ -207,10 +207,10 @@ func TestAIProxySessionIsolation(t *testing.T) {
 		w.Header().Add("Set-Cookie2", "legacy=1; Path=/")
 		if strings.Contains(r.URL.Path, "chat") {
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprintln(w, "data: one")
+			_, _ = fmt.Fprintln(w, "data: one")
 			w.(http.Flusher).Flush()
 			<-release
-			fmt.Fprintln(w, "data: two")
+			_, _ = fmt.Fprintln(w, "data: two")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -249,7 +249,7 @@ func TestAIProxySessionIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream proxy request: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("stream status=%d", resp.StatusCode)
 	}
