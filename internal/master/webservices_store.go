@@ -12,10 +12,12 @@ package master
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -26,6 +28,7 @@ type webservicesTargetStore struct {
 	filePath         string // DataDir 为空时为空串（纯内存模式）
 	targets          map[string][]protocol.WebSvcTargetConfig
 	persistTargetsFn func(map[string][]protocol.WebSvcTargetConfig) error
+	loadFailed       bool // 加载时 webservices_targets.json 读取失败或备份失败；置 true 后写入拒绝覆盖目标文件
 }
 
 func newWebservicesTargetStore(dataDir string) *webservicesTargetStore {
@@ -37,10 +40,18 @@ func newWebservicesTargetStore(dataDir string) *webservicesTargetStore {
 	return st
 }
 
-// load 从磁盘加载已持久化的目标配置；文件缺失/为空视为空列表，解析失败仅告警不阻断启动。
+// load 从磁盘加载已持久化的目标配置；文件缺失视为空列表，其他读失败仅告警不阻断启动。
+// 读取失败置 loadFailed=true；JSON 解析失败尽力把原始字节保存为
+// <path>.corrupt.<unix>，保存失败同样置 loadFailed=true，保证原始字节不会被
+// 后续写入静默丢失。
 func (st *webservicesTargetStore) load() {
 	raw, err := os.ReadFile(st.filePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
 	if err != nil {
+		st.loadFailed = true
+		fmt.Printf("warning: failed to read %s: %v\n", st.filePath, err)
 		return
 	}
 	if len(raw) == 0 {
@@ -48,11 +59,21 @@ func (st *webservicesTargetStore) load() {
 	}
 	var saved map[string][]protocol.WebSvcTargetConfig
 	if err := json.Unmarshal(raw, &saved); err != nil {
+		st.preserveCorruptFile(st.filePath, raw)
 		fmt.Printf("warning: failed to parse %s: %v\n", st.filePath, err)
 		return
 	}
 	if saved != nil {
 		st.targets = saved
+	}
+}
+
+// preserveCorruptFile 尽力把损坏文件的原始字节保存为 <path>.corrupt.<unix>。
+// 保存失败置 loadFailed=true，让写入方拒绝覆盖目标文件。
+func (st *webservicesTargetStore) preserveCorruptFile(path string, raw []byte) {
+	corruptPath := fmt.Sprintf("%s.corrupt.%d", path, time.Now().Unix())
+	if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
+		st.loadFailed = true
 	}
 }
 
@@ -200,11 +221,16 @@ func (st *webservicesTargetStore) deleteNode(nodeID string) (bool, error) {
 
 // persistLocked 将当前全部目标配置落盘：调用方必须已持有 st.mu（序列化依赖锁内读取 targets）。
 // 序列化在锁内完成，写盘 IO 仍在锁内执行以保证「先落盘成功、内存变更才对外可见」的原子语义。
+// 若加载时 webservices_targets.json 读取失败或备份失败（loadFailed），拒绝覆盖
+// 目标文件，避免静默销毁配置。
 func (st *webservicesTargetStore) persistLocked() error {
 	if st.persistTargetsFn != nil {
 		return st.persistTargetsFn(st.targets)
 	}
 	if st.filePath == "" {
+		return nil
+	}
+	if st.loadFailed {
 		return nil
 	}
 	data, err := json.MarshalIndent(st.targets, "", "  ")
