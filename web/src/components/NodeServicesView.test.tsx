@@ -320,3 +320,87 @@ describe("NodeServicesView 服务日志竞态防护", () => {
     expect(logsA.signal?.aborted).toBe(true);
   });
 });
+
+describe("NodeServicesView 服务快照竞态防护", () => {
+  it("旧节点慢快照迟到后仅展示新节点数据", async () => {
+    const v = renderView(node("node-a"));
+    const snapA = commandCalls("services_snapshot")[0];
+    expect(snapA.url).toContain("/api/v1/nodes/node-a/command");
+
+    // A 响应未返回前切换到 node-b，新节点立即拉取快照
+    v.setNode(node("node-b"));
+    const snapB = commandCalls("services_snapshot")[1];
+    expect(snapB.url).toContain("/api/v1/nodes/node-b/command");
+    expect(snapA.signal?.aborted).toBe(true);
+
+    act(() => {
+      snapB.resolve(snapshotRes(["beta.service"]));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("beta.service");
+
+    // A 的慢响应迟到：不得覆盖 B 的快照
+    act(() => {
+      snapA.resolve(snapshotRes(["alpha.service"]));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("beta.service");
+    expect(v.container.textContent).not.toContain("alpha.service");
+  });
+
+  it("旧请求的 finally 不清除新节点的 loading 状态", async () => {
+    const v = renderView(node("node-a"));
+    const snapA = commandCalls("services_snapshot")[0];
+
+    v.setNode(node("node-b"));
+    const snapB = commandCalls("services_snapshot")[1];
+    expect(v.container.textContent).toContain("采集中...");
+
+    // A 的迟到响应先返回：B 仍在加载，按钮保持采集态
+    act(() => {
+      snapA.resolve(snapshotRes(["alpha.service"]));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("采集中...");
+
+    act(() => {
+      snapB.resolve(snapshotRes(["beta.service"]));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("刷新数据");
+    expect(v.container.textContent).toContain("beta.service");
+  });
+
+  it("被中止的旧快照以 AbortError 失败时不展示错误，新节点的真实错误仍展示", async () => {
+    const v = renderView(node("node-a"));
+    const snapA = commandCalls("services_snapshot")[0];
+    v.setNode(node("node-b"));
+    const snapB = commandCalls("services_snapshot")[1];
+
+    const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
+    act(() => {
+      snapA.reject(abortErr);
+    });
+    await flush();
+    expect(v.container.textContent).not.toContain("aborted");
+
+    act(() => {
+      snapB.reject(new Error("snap-boom"));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("snap-boom");
+  });
+
+  it("卸载时中止在途快照请求并忽略迟到响应", async () => {
+    const v = renderView(node("node-a"));
+    const snapA = commandCalls("services_snapshot")[0];
+    expect(snapA.signal?.aborted).toBe(false);
+    v.unmount();
+    expect(snapA.signal?.aborted).toBe(true);
+    // 卸载后迟到响应：setState 被 React 忽略，不抛异常
+    act(() => {
+      snapA.resolve(snapshotRes(["alpha.service"]));
+    });
+    await flush();
+  });
+});
