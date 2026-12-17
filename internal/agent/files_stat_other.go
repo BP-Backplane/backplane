@@ -13,3 +13,5 @@ func enrichFileEntry(_ string, _ os.FileInfo, _ *protocol.FileEntry) {}
 func fileOwnerGroup(_ os.FileInfo) (string, string) {
 	return "", ""
 }
+
+func preserveFileOwnership(_ os.FileInfo, _ string) {}
