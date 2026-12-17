@@ -404,3 +404,191 @@ describe("NodeServicesView 服务快照竞态防护", () => {
     await flush();
   });
 });
+describe("NodeServicesView 离线期编辑器草稿保持", () => {
+  /** 注入初始加载内容，模拟从主机读取 systemd 服务文件 */
+  function unitReadRes(content: string): FakeRes {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        data: {
+          unit_file: {
+            unit: "x",
+            mode: "direct",
+            target_path: "/etc/systemd/system/x.service",
+            content,
+            exists: true,
+          },
+        },
+      }),
+    };
+  }
+
+  function rowButton(container: HTMLElement, name: string, title: string): HTMLButtonElement {
+    const row = rowFor(container, name);
+    const btn = Array.from(row.querySelectorAll("button")).find(
+      (b) => b.getAttribute("title") === title
+    );
+    if (!btn) throw new Error(`按钮未渲染: ${name} / ${title}`);
+    return btn;
+  }
+
+  function openEditor(container: HTMLElement, name: string) {
+    act(() => {
+      rowButton(container, name, "编辑 systemd 服务文件").click();
+    });
+  }
+
+  function setDraftValue(container: HTMLElement, v: string) {
+    const ta = container.querySelector("textarea");
+    if (!ta) throw new Error("textarea 未渲染");
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      )?.set;
+      setter?.call(ta, v);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  function draftValue(container: HTMLElement): string {
+    const ta = container.querySelector("textarea");
+    if (!ta) throw new Error("textarea 未渲染");
+    return (ta as HTMLTextAreaElement).value;
+  }
+
+  it("脏编辑器草稿经 online -> offline -> online 后内容逐字节一致", async () => {
+    const v = await mountWithServices(node("node-a"), ["alpha.service"]);
+    openEditor(v.container, "alpha.service");
+    const read = commandCalls("service_unit_read")[0];
+    act(() => {
+      read.resolve(unitReadRes("ORIGINAL"));
+    });
+    await flush();
+    setDraftValue(v.container, "DIRTY-DRAFT");
+
+    // online -> offline
+    v.setNode({ ...node("node-a"), status: "offline" });
+    await flush();
+
+    // offline -> online
+    v.setNode({ ...node("node-a"), status: "online" });
+    const snap1 = commandCalls("services_snapshot")[1];
+    act(() => {
+      snap1.resolve(snapshotRes(["alpha.service"]));
+    });
+    await flush();
+
+    // 编辑器弹窗仍在，草稿内容逐字节一致
+    expect(v.container.querySelector("textarea")).toBeTruthy();
+    expect(draftValue(v.container)).toBe("DIRTY-DRAFT");
+  });
+
+  it("离线期间远程保存被禁用", async () => {
+    const v = await mountWithServices(node("node-a"), ["alpha.service"]);
+    openEditor(v.container, "alpha.service");
+    const read = commandCalls("service_unit_read")[0];
+    act(() => {
+      read.resolve(unitReadRes("ORIGINAL"));
+    });
+    await flush();
+    setDraftValue(v.container, "DIRTY-DRAFT");
+
+    v.setNode({ ...node("node-a"), status: "offline" });
+    await flush();
+
+    const saveBtn = Array.from(v.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("保存配置")
+    );
+    if (!saveBtn) throw new Error("保存配置按钮未渲染");
+    expect(saveBtn.disabled).toBe(true);
+
+    const verifyBtn = Array.from(v.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("实机校验")
+    );
+    if (!verifyBtn) throw new Error("实机校验按钮未渲染");
+    expect(verifyBtn.disabled).toBe(true);
+  });
+
+  it("迟到的离线期快照响应不改变当前快照状态", async () => {
+    const v = renderView(node("node-a"));
+    const snap0 = commandCalls("services_snapshot")[0];
+    expect(snap0.signal?.aborted).toBe(false);
+
+    // 节点离线：连接性 effect 中止在途请求并作废旧序号
+    v.setNode({ ...node("node-a"), status: "offline" });
+    await flush();
+    expect(snap0.signal?.aborted).toBe(true);
+
+    // 重连：拉取新快照
+    v.setNode({ ...node("node-a"), status: "online" });
+    const snap1 = commandCalls("services_snapshot")[1];
+    act(() => {
+      snap1.resolve(snapshotRes(["NEW-DATA.service"]));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("NEW-DATA.service");
+
+    // 迟到的旧离线期响应：不得覆盖当前快照
+    act(() => {
+      snap0.resolve(snapshotRes(["STALE-OLD.service"]));
+    });
+    await flush();
+    expect(v.container.textContent).toContain("NEW-DATA.service");
+    expect(v.container.textContent).not.toContain("STALE-OLD.service");
+  });
+
+  it("重连后保存检测远端被外部修改并阻止静默覆盖", async () => {
+    const v = await mountWithServices(node("node-a"), ["alpha.service"]);
+    openEditor(v.container, "alpha.service");
+    const read = commandCalls("service_unit_read")[0];
+    act(() => {
+      read.resolve(unitReadRes("BASELINE-CONTENT"));
+    });
+    await flush();
+    setDraftValue(v.container, "[Service]\nExecStart=/bin/true\nExecStop=/bin/true\n");
+
+    // 模拟重连：节点离线再上线
+    v.setNode({ ...node("node-a"), status: "offline" });
+    await flush();
+    v.setNode({ ...node("node-a"), status: "online" });
+    const snap1 = commandCalls("services_snapshot")[1];
+    act(() => {
+      snap1.resolve(snapshotRes(["alpha.service"]));
+    });
+    await flush();
+
+    // 点击保存：handleSave 拉取远端内容，与基线比对后报冲突
+    const saveBtn = Array.from(v.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("保存配置")
+    );
+    if (!saveBtn) throw new Error("保存配置按钮未渲染");
+    act(() => {
+      saveBtn.click();
+    });
+    // handleSave 发起的第二次 service_unit_read：模拟远端已被外部修改
+    const readSave = commandCalls("service_unit_read")[1];
+    act(() => {
+      readSave.resolve(unitReadRes("EXTERNALLY-MODIFIED-CONTENT"));
+    });
+    await flush();
+
+    // 远端内容被外部修改（与基线不一致），报冲突
+    expect(v.container.textContent).toContain("远端单元文件已被外部修改");
+    expect(commandCalls("service_unit_save")).toHaveLength(0);
+
+    // 仍要覆盖：触发保存
+    const overwriteBtn = Array.from(v.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("仍要覆盖")
+    );
+    if (!overwriteBtn) throw new Error("仍要覆盖按钮未渲染");
+    act(() => {
+      overwriteBtn.click();
+    });
+    await flush();
+    const saves = commandCalls("service_unit_save");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].params.content).toBe("[Service]\nExecStart=/bin/true\nExecStop=/bin/true\n");
+  });
+});
