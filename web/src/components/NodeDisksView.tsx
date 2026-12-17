@@ -21,6 +21,7 @@ import type {
 } from "../types/backplane";
 import { formatBytes } from "../utils/thermal";
 import { NodeRaidView } from "./NodeRaidView";
+import { SmartComparison } from "./disks/SmartComparison";
 
 interface NodeDisksViewProps {
   node: NodeRecord;
@@ -371,6 +372,7 @@ export function NodeDisksView({ node, topo }: NodeDisksViewProps) {
                           采集说明：{d.note}
                         </p>
                       )}
+                      <SmartComparison nodeId={node.id} disk={d} report={report} />
                       {attrs.length === 0 ? (
                         <div className="py-3 text-xs text-zinc-500">
                           当前设备未获取到详细 S.M.A.R.T. 指标（可能需在目标机安装 <code className="font-mono text-zinc-400">smartmontools</code>）
