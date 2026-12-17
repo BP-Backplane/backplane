@@ -144,8 +144,8 @@ type HCCSCardStatus struct {
 // GPUInterconnectStatus summarizes per-card interconnect link health and bandwidth across
 // NVIDIA NVLink, MetaX MetaXLink/PCIe, Huawei HCCS, and AMD xGMI.
 type GPUInterconnectStatus struct {
-	Protocol         string  `json:"protocol"`                     // e.g. "NVLink", "MetaXLink", "PCIe", "HCCS", "xGMI"
-	HealthStatus     string  `json:"health_status"`                // "OK" | "Degraded" | "Down"
+	Protocol         string  `json:"protocol"`      // e.g. "NVLink", "MetaXLink", "PCIe", "HCCS", "xGMI"
+	HealthStatus     string  `json:"health_status"` // "OK" | "Degraded" | "Down"
 	ActiveLinks      int     `json:"active_links"`
 	TotalLinks       int     `json:"total_links"`
 	LinkDetail       string  `json:"link_detail,omitempty"`        // e.g. "25.8 GB/s/L", "Gen4 x16"
