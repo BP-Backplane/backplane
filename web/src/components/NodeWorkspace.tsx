@@ -179,6 +179,27 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
     window.history.pushState(null, "", url.toString());
   }, []);
 
+  // AIServicesView 的 onDetailChange：回调本身用 useCallback 稳定身份，且 presence
+  // 未变化时保留原 state 引用（返回 prev 让 React 跳过重渲染），避免每次轮询响应都
+  // 触发本组件重渲染并生成新回调，进而打断 AIServicesView 的 15s 轮询节奏。
+  const handleAIDetailChange = useCallback(
+    (detail: AINodeDetailResponse) => {
+      const presence: NodeAIPresence = {
+        hasAI: detailHasAIServices(detail),
+        serviceCount: detail.services?.length ?? 0,
+      };
+      setAiOverride((prev) =>
+        prev &&
+        prev.nodeId === node.id &&
+        prev.presence.hasAI === presence.hasAI &&
+        prev.presence.serviceCount === presence.serviceCount
+          ? prev
+          : { nodeId: node.id, presence }
+      );
+    },
+    [node.id]
+  );
+
   const runQuickCommand = async (action: string, params?: Record<string, unknown>) => {
     setRunningAction(action);
     try {
@@ -415,15 +436,7 @@ export function NodeWorkspace({ node, topo, onBack, onSavedLayout }: NodeWorkspa
             <LazyAIServicesView
               nodes={[node]}
               nodeId={node.id}
-              onDetailChange={(detail) =>
-                setAiOverride({
-                  nodeId: node.id,
-                  presence: {
-                    hasAI: detailHasAIServices(detail),
-                    serviceCount: detail.services?.length ?? 0,
-                  },
-                })
-              }
+              onDetailChange={handleAIDetailChange}
             />
           ) : effectiveTab === "terminal" ? (
             <LazyNodeTerminalView node={node} />
