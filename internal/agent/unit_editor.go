@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+// unitEditTxnTimeout bounds the recovery/rollback systemctl commands (daemon-reload,
+// restart) so a timed-out or expired command context does not prevent the rollback
+// from reloading and restarting the restored unit.
+const unitEditTxnTimeout = 30 * time.Second
+
 // UnitDiagnostic represents a single line-level error or warning from systemd unit verification.
 type UnitDiagnostic struct {
 	Line     int    `json:"line,omitempty"`
@@ -379,6 +384,12 @@ func ParseSystemdAnalyzeOutput(output, targetFile string) []UnitDiagnostic {
 }
 
 func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool) (map[string]any, error) {
+	// Serialize the entire capture-backup -> write -> validate -> reload/restart ->
+	// rollback transaction so a failing earlier operation cannot restore a stale
+	// backup over a configuration committed by a later operation.
+	beginConfigTxn()
+	defer configTxnMu.Unlock()
+
 	fragmentPath, _ := resolveUnitPaths(ctx, unit)
 	mode, targetPath := DetermineUnitEditTarget(unit, fragmentPath)
 
@@ -430,6 +441,10 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 		return nil, err
 	}
 
+	// Recovery/rollback commands use an independent bounded context derived from
+	// context.Background(): if the command context has expired/timed out, the
+	// rollback must still reload and restart the restored unit. Recovery failures
+	// (file restore, daemon-reload) are surfaced in the returned error.
 	rollback := func(reason error) error {
 		var rbErr error
 		if existed {
@@ -437,28 +452,42 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 		} else {
 			rbErr = os.Remove(targetPath)
 		}
-		_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+		rCtx, cancel := context.WithTimeout(context.Background(), unitEditTxnTimeout)
+		defer cancel()
+		reloadOut, reloadErr := exec.CommandContext(rCtx, "systemctl", "daemon-reload").CombinedOutput()
 		if rbErr != nil {
 			return fmt.Errorf("%v；回滚原文件也失败: %v", reason, rbErr)
+		}
+		if reloadErr != nil {
+			return fmt.Errorf("%v；已回滚原文件，但回滚后 daemon-reload 失败: %s (%v)", reason, strings.TrimSpace(string(reloadOut)), reloadErr)
 		}
 		return fmt.Errorf("%v；已自动回滚到修改前的单元文件", reason)
 	}
 
-	if reloadOut, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	reloadCtx, cancelReload := context.WithTimeout(ctx, unitEditTxnTimeout)
+	defer cancelReload()
+	reloadOut, err := exec.CommandContext(reloadCtx, "systemctl", "daemon-reload").CombinedOutput()
+	if err != nil {
 		return nil, rollback(fmt.Errorf("执行 systemctl daemon-reload 失败: %s (%v)", strings.TrimSpace(string(reloadOut)), err))
 	}
 
 	if restart {
 		asyncRestart, _ := checkServiceControlPolicy(unit, "restart")
 		if asyncRestart {
-			if out, err := exec.CommandContext(ctx, "systemctl", "--no-block", "restart", unit).CombinedOutput(); err != nil {
+			restartCtx, cancelRestart := context.WithTimeout(ctx, unitEditTxnTimeout)
+			defer cancelRestart()
+			if out, err := exec.CommandContext(restartCtx, "systemctl", "--no-block", "restart", unit).CombinedOutput(); err != nil {
 				return nil, rollback(fmt.Errorf("执行 systemctl restart %s 失败: %s (%v)", unit, strings.TrimSpace(string(out)), err))
 			}
 		} else {
-			if out, err := exec.CommandContext(ctx, "systemctl", "restart", unit).CombinedOutput(); err != nil {
+			restartCtx, cancelRestart := context.WithTimeout(ctx, unitEditTxnTimeout)
+			defer cancelRestart()
+			if out, err := exec.CommandContext(restartCtx, "systemctl", "restart", unit).CombinedOutput(); err != nil {
 				err = rollback(fmt.Errorf("执行 systemctl restart %s 失败: %s (%v)", unit, strings.TrimSpace(string(out)), err))
 				// Best effort: bring the service back up with the restored configuration.
-				_ = exec.CommandContext(ctx, "systemctl", "restart", unit).Run()
+				rCtx, cancel := context.WithTimeout(context.Background(), unitEditTxnTimeout)
+				defer cancel()
+				_ = exec.CommandContext(rCtx, "systemctl", "restart", unit).Run()
 				return nil, err
 			}
 		}
