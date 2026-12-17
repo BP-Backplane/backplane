@@ -14,10 +14,16 @@ import {
   type ChartRangePreset,
 } from "../utils/chartTime";
 import {
-  bucketAveragePoints,
+  bucketAggregatePoints,
+  computeWindowSeriesStats,
   computeYStepTicks,
+  formatBucketLabel,
   niceCeil,
+  resolveBucketSec,
   splitSegmentsAtGaps,
+  type AggregatedPoint,
+  type ChartAggMode,
+  type ChartBucketGranularity,
 } from "../utils/chartScale";
 import { setChartSyncTs, useChartSync } from "../utils/chartSync";
 
@@ -45,6 +51,10 @@ interface MultiLineChartProps {
   showWeek?: boolean;
   /** 相同 group 的图表共享悬停时间戳（联动十字线），默认不启用。 */
   syncGroup?: string;
+  /** 默认聚合方式（avg 均值 / max 峰值 / both 均+峰），默认 avg。 */
+  defaultAggMode?: ChartAggMode;
+  /** 默认时间桶粒度，默认 auto。 */
+  defaultGranularity?: ChartBucketGranularity;
 }
 
 interface ChartPointGeometry {
@@ -60,6 +70,8 @@ interface ChartLineGeometry {
   color: string;
   /** 断线分段后的完整 path d；可能为多个子路径拼接 */
   d: string;
+  /** 双显模式（均+峰）下峰值包络虚线 path d */
+  maxD?: string;
   pts: ChartPointGeometry[];
   /** 整条序列只有一个有效点时的圆点位置 */
   single: { x: number; y: number } | null;
@@ -126,6 +138,18 @@ const StaticLayer = memo(function StaticLayer({
 
       {chart.lines.map((line) => (
         <g key={line.key}>
+          {line.maxD && (
+            <path
+              d={line.maxD}
+              fill="none"
+              stroke={line.color}
+              strokeWidth={1.25}
+              strokeDasharray="4 3"
+              strokeOpacity={0.55}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
           {line.single ? (
             <circle cx={line.single.x} cy={line.single.y} r={3.5} fill={line.color} />
           ) : (
@@ -178,29 +202,57 @@ function HoverOverlay({
   );
 }
 
-/** 头部悬停读数行。 */
+/** 头部悬停读数行（含桶均值/峰值）。 */
 const HoverReadout = memo(function HoverReadout({
   snap,
   series,
   showDate,
   formatValue,
+  aggMode,
+  bucketSec,
 }: {
-  snap: { ts: number; values: Record<string, number | undefined>; extra?: string } | null;
+  snap: AggregatedPoint<{ ts: number; values: Record<string, number | undefined>; extra?: string }> | null;
   series: ChartSeriesSpec[];
   showDate: boolean;
   formatValue: (v: number) => string;
+  aggMode: ChartAggMode;
+  bucketSec: number;
 }) {
   if (!snap) return null;
+  const bucketed = bucketSec > 0 && Boolean(snap.maxValues);
   return (
     <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] tabular-nums">
       <span className="text-zinc-500">{formatChartClock(snap.ts, showDate, true)}</span>
-      {series.map((s) => (
-        <span key={s.key} className="inline-flex items-center gap-1.5 text-zinc-200">
-          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
-          <span className="text-zinc-400">{s.label}:</span>
-          <strong className="font-mono">{formatValue(snap.values[s.key] ?? 0)}</strong>
+      {bucketed && (
+        <span className="rounded bg-zinc-800/80 px-1 py-px text-[11px] text-zinc-300">
+          {formatBucketLabel(bucketSec)} 桶
         </span>
-      ))}
+      )}
+      {series.map((s) => {
+        const avgVal = snap.avgValues?.[s.key];
+        const maxVal = snap.maxValues?.[s.key];
+        return (
+          <span key={s.key} className="inline-flex items-center gap-1.5 text-zinc-200">
+            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
+            <span className="text-zinc-400">{s.label}:</span>
+            {bucketed && avgVal !== undefined && maxVal !== undefined ? (
+              aggMode === "max" ? (
+                <strong className="font-mono">
+                  峰 {formatValue(maxVal)}
+                  <span className="ml-1 font-normal text-zinc-400">(均 {formatValue(avgVal)})</span>
+                </strong>
+              ) : (
+                <strong className="font-mono">
+                  均 {formatValue(avgVal)}
+                  <span className="ml-1 font-normal text-amber-300/90">(峰 {formatValue(maxVal)})</span>
+                </strong>
+              )
+            ) : (
+              <strong className="font-mono">{formatValue(snap.values[s.key] ?? 0)}</strong>
+            )}
+          </span>
+        );
+      })}
       {snap.extra && <span className="text-zinc-400">{snap.extra}</span>}
     </div>
   );
@@ -217,6 +269,8 @@ function MultiLineChartBase({
   height = 220,
   showWeek = false,
   syncGroup,
+  defaultAggMode = "avg",
+  defaultGranularity = "auto",
 }: MultiLineChartProps) {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -225,6 +279,8 @@ function MultiLineChartBase({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [customRange, setCustomRange] = useState<[number, number] | null>(null);
   const [preset, setPreset] = useState<ChartRangePreset | null>(DEFAULT_CHART_PRESET);
+  const [aggMode, setAggMode] = useState<ChartAggMode>(defaultAggMode);
+  const [granularity, setGranularity] = useState<ChartBucketGranularity>(defaultGranularity);
   const [isPanning, setIsPanning] = useState(false);
   const dragPanRef = useRef<{
     startX: number;
@@ -265,13 +321,20 @@ function MultiLineChartBase({
     return data.slice(firstIn, lastIn + 1);
   }, [data, totalPts, domainStart, domainEnd]);
 
-  // 可见窗口内采样点过多时按时间桶取平均，避免 5s 瞬时值连成锯齿
-  const renderData = useMemo(
-    () => bucketAveragePoints(visibleData, series.map((s) => s.key)),
-    [visibleData, series]
+  const domainSpan = Math.max(1, domainEnd - domainStart);
+
+  // 按粒度与聚合模式分桶（同时产出 avgValues 与 maxValues，便于对比均值/峰值）
+  const { points: renderData, bucketSec } = useMemo(() => {
+    const keys = series.map((s) => s.key);
+    const sec = resolveBucketSec(granularity, visibleData, domainSpan, aggMode);
+    return bucketAggregatePoints(visibleData, keys, { bucketSec: sec, aggMode });
+  }, [visibleData, series, granularity, domainSpan, aggMode]);
+
+  const windowStats = useMemo(
+    () => computeWindowSeriesStats(renderData, series.map((s) => s.key)),
+    [renderData, series]
   );
 
-  const domainSpan = Math.max(1, domainEnd - domainStart);
   const showDateInTicks = domainSpan > 10 * 3600;
   const showSecInTicks = domainSpan <= 2 * 3600;
   const canZoomOut = totalPts > 0 && domainSpan < maxSpan;
@@ -357,8 +420,11 @@ function MultiLineChartBase({
       for (const pt of renderData) {
         for (const s of activeSeries) {
           const v = pt.values[s.key];
-          if (v === undefined || !Number.isFinite(v)) continue;
-          if (v > hi) hi = v;
+          if (v !== undefined && Number.isFinite(v) && v > hi) hi = v;
+          if (aggMode === "both") {
+            const mx = pt.maxValues?.[s.key];
+            if (mx !== undefined && Number.isFinite(mx) && mx > hi) hi = mx;
+          }
         }
       }
       if (hi <= minY) hi = minY + 1024;
@@ -411,7 +477,21 @@ function MultiLineChartBase({
         segs.length === 1 && segs[0].length === 1
           ? { x: xOfTS(segs[0][0].ts), y: yOf(segs[0][0].value as number) }
           : null;
-      return { key: s.key, label: s.label, color: s.color, d, pts, single };
+      let maxD: string | undefined;
+      if (aggMode === "both" && bucketSec > 0) {
+        const maxSegs = splitSegmentsAtGaps(
+          renderData.map((snap, idx) => ({ ts: snap.ts, value: snap.maxValues?.[s.key], idx }))
+        );
+        const rawMaxD = maxSegs
+          .map((seg) =>
+            seg
+              .map((p, i) => `${i === 0 ? "M" : "L"} ${xOfTS(p.ts).toFixed(1)} ${yOf(p.value as number).toFixed(1)}`)
+              .join(" ")
+          )
+          .join(" ");
+        if (rawMaxD) maxD = rawMaxD;
+      }
+      return { key: s.key, label: s.label, color: s.color, d, maxD, pts, single };
     });
 
     return { W, H, padL, padR, padT, padB, innerW, innerH, yTicks, xTicks, lines, xOfTS };
@@ -427,6 +507,8 @@ function MultiLineChartBase({
     domainSpan,
     showDateInTicks,
     showSecInTicks,
+    aggMode,
+    bucketSec,
   ]);
 
   const hoveredSnap =
@@ -448,12 +530,15 @@ function MultiLineChartBase({
             series={activeSeries}
             showDate={showDateInTicks}
             formatValue={formatValue}
+            aggMode={aggMode}
+            bucketSec={bucketSec}
           />
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           {series.map((s) => {
             const isHidden = Boolean(hidden[s.key]);
+            const st = windowStats[s.key];
             return (
               <button
                 key={s.key}
@@ -478,9 +563,64 @@ function MultiLineChartBase({
                   style={{ backgroundColor: isHidden ? "#52525b" : s.color }}
                 />
                 <span>{s.label}</span>
+                {!isHidden && st && (
+                  <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                    均 {formatValue(st.avg)} · 峰 {formatValue(st.max)}
+                  </span>
+                )}
               </button>
             );
           })}
+
+          <div className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 p-0.5" title="时间桶聚合：均值 / 峰值 / 均+峰（虚线为峰值包络）">
+            {(
+              [
+                { id: "avg", label: "均值" },
+                { id: "max", label: "峰值" },
+                { id: "both", label: "均+峰" },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setAggMode(m.id)}
+                className={clsx(
+                  "rounded px-1.5 py-0.5 text-xs transition-colors",
+                  aggMode === m.id
+                    ? "bg-amber-500/20 text-amber-200"
+                    : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="inline-flex items-center rounded border border-zinc-800 bg-zinc-950 p-0.5" title="采样聚合粒度">
+            {(
+              [
+                { id: "auto", label: bucketSec > 0 && granularity === "auto" ? `自动·${formatBucketLabel(bucketSec)}` : "自动" },
+                { id: 60, label: "1m" },
+                { id: 300, label: "5m" },
+                { id: 900, label: "15m" },
+                { id: "raw", label: "原始" },
+              ] as const
+            ).map((g) => (
+              <button
+                key={String(g.id)}
+                type="button"
+                onClick={() => setGranularity(g.id)}
+                className={clsx(
+                  "rounded px-1.5 py-0.5 text-xs transition-colors",
+                  granularity === g.id
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
 
           <div className="ml-1 inline-flex items-center rounded border border-zinc-800 bg-zinc-950 p-0.5">
             {(showWeek ? HOST_METRIC_PRESETS : CHART_RANGE_PRESETS).map((r) => (
