@@ -24,8 +24,10 @@ type Hub struct {
 	logger         *log.Logger
 	mu             sync.RWMutex
 	sessions       map[string]*yamux.Session
+	gen            uint64
 	reaperReloadCh chan time.Duration
 	onConnected    func(nodeID string)
+	reaperMidHook  func()
 }
 
 // NewHub creates a Hub backed by store and optional EventBroadcaster.
@@ -126,6 +128,7 @@ func (h *Hub) ServeSession(nodeID string, session *yamux.Session) {
 		_ = prev.Close()
 	}
 	h.sessions[nodeID] = session
+	h.gen++
 	cb := h.onConnected
 	h.mu.Unlock()
 
@@ -341,26 +344,47 @@ func (h *Hub) StartReaper(ctx context.Context, timeout time.Duration) {
 				ticker.Reset(calcInterval(curTimeout))
 			}
 		case <-ticker.C:
-			cutoff := time.Now().UTC().Add(-curTimeout)
-			expired := h.store.MarkOfflineIfExpired(cutoff)
-			for _, id := range expired {
-				var stale *yamux.Session
-				h.mu.Lock()
-				if cur, ok := h.sessions[id]; ok {
-					stale = cur
-					delete(h.sessions, id)
-				}
-				h.mu.Unlock()
-				if stale != nil {
-					_ = stale.Close()
-				}
-				h.logger.Printf("node marked offline (heartbeat timeout): node_id=%s", id)
-				if h.events != nil {
-					h.events.Publish("node_offline", id, nil)
-				}
-			}
+			h.reaperSweep(curTimeout)
 		}
 	}
+}
+
+// reaperSweep executes a single reaper pass: marks expired nodes offline and
+// closes/unregisters their stale sessions. Safe for concurrent use.
+func (h *Hub) reaperSweep(curTimeout time.Duration) []string {
+	cutoff := time.Now().UTC().Add(-curTimeout)
+	expired := h.store.MarkOfflineIfExpired(cutoff)
+	for _, id := range expired {
+		var stale *yamux.Session
+		h.mu.Lock()
+		stale = h.sessions[id]
+		gen0 := h.gen
+		h.mu.Unlock()
+		if h.reaperMidHook != nil {
+			h.reaperMidHook()
+		}
+		h.mu.Lock()
+		cur, ok := h.sessions[id]
+		act := ok && cur == stale && h.gen == gen0
+		if act && stale != nil {
+			delete(h.sessions, id)
+		}
+		h.mu.Unlock()
+		if act && stale != nil {
+			_ = stale.Close()
+		}
+		h.logger.Printf("node marked offline (heartbeat timeout): node_id=%s", id)
+		if h.events != nil {
+			h.events.Publish("node_offline", id, nil)
+		}
+	}
+	return expired
+}
+
+// RunReaperOnce performs a single reaper sweep immediately and returns the
+// node IDs marked offline.
+func (h *Hub) RunReaperOnce(curTimeout time.Duration) []string {
+	return h.reaperSweep(curTimeout)
 }
 
 // CloseAll terminates all active agent sessions gracefully.
