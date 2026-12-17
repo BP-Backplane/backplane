@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AINodeDetailResponse,
   AIServiceRecord,
+  AIOverviewResponse,
   HostSummary,
   NodeRecord,
   NodeTopologyResponse,
@@ -27,6 +28,8 @@ interface AiCall {
 
 /** 捕获发往节点 AI 详情接口的请求（轮询与手动刷新共用该 URL 形态）。 */
 let aiCalls: AiCall[] = [];
+/** 捕获发往集群 AI overview 接口的请求。 */
+let overviewCalls: AiCall[] = [];
 
 const NODE_ID = "n1";
 const AI_URL_RE = /^\/api\/v1\/nodes\/[^/]+\/ai(\?|$)/;
@@ -114,12 +117,18 @@ async function flushMicrotasks() {
 beforeEach(() => {
   vi.useFakeTimers();
   aiCalls = [];
+  overviewCalls = [];
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string) => {
       if (AI_URL_RE.test(url)) {
         return new Promise<FakeRes>((resolve) => {
           aiCalls.push({ url, resolve });
+        });
+      }
+      if (url.startsWith("/api/v1/ai/overview")) {
+        return new Promise<FakeRes>((resolve) => {
+          overviewCalls.push({ url, resolve });
         });
       }
       // ip-stats 等其他接口：立即返回空数据，静默降级。
@@ -293,6 +302,162 @@ describe("NodeWorkspace + AIServicesView 端到端轮询节奏", () => {
     });
     await flushMicrotasks();
     expect(aiCalls).toHaveLength(2);
+
+    act(() => root.unmount());
+  });
+});
+describe("AIServicesView AI 服务并排对比（F-05）", () => {
+  function svcWith(partial: Partial<AIServiceRecord> & { id: string }): AIServiceRecord {
+    return {
+      name: partial.name ?? partial.id,
+      node_id: "n1",
+      hostname: "gpu-1",
+      engine: "vllm",
+      role: "inference",
+      source: "docker",
+      status: "running",
+      capabilities: { can_stop: true, can_restart: true, can_logs: false, can_benchmark: false, can_manage_models: false },
+      ...partial,
+    };
+  }
+
+  function overviewPayload(): AIOverviewResponse {
+    return {
+      collected_at_unix: 1_700_000_000,
+      summary: {
+        total_services: 2,
+        inference_services: 2,
+        training_jobs: 0,
+        healthy_services: 2,
+        degraded_services: 0,
+        loaded_models: 2,
+        total_gpus: 2,
+        gpu_util_avg_pct: 10,
+        vram_used_mb: 1024,
+        vram_total_mb: 8192,
+        vram_util_pct: 12.5,
+        gen_toks_per_sec: 50,
+        prompt_toks_per_sec: 100,
+        requests_running: 1,
+        requests_waiting: 0,
+        kv_cache_avg_pct: 5,
+        nodes_with_ai: 1,
+        online_nodes: 1,
+      },
+      services: [
+        svcWith({
+          id: "a",
+          name: "alpha",
+          metrics: {
+            requests_running: 1,
+            requests_waiting: 0,
+            kv_cache_usage_pct: 10,
+            prompt_toks_per_sec: 100,
+            gen_toks_per_sec: 50,
+            has_prometheus_metrics: true,
+          },
+        }),
+        svcWith({ id: "b", name: "beta", engine: "ollama" }),
+      ],
+      nodes: [],
+      trends: [],
+      manual_endpoints: [],
+    };
+  }
+
+  it("切换对比模式并选中 2 个服务后展示并排对比表", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewPayload() });
+    });
+    await flushMicrotasks();
+
+    // 切换对比模式
+    const toggle = Array.from(container.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").startsWith("对比")
+    );
+    expect(toggle).toBeTruthy();
+    act(() => toggle!.click());
+
+    // 选中两个服务
+    const boxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    expect(boxes).toHaveLength(2);
+    act(() => {
+      boxes[0].click();
+      boxes[1].click();
+    });
+    await flushMicrotasks();
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("AI 服务并排对比");
+    expect(text).toContain("alpha");
+    expect(text).toContain("beta");
+    expect(text).toContain("加入对比");
+
+    act(() => root.unmount());
+  });
+
+  it("仅选中 1 个服务时给出指引", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewPayload() });
+    });
+    await flushMicrotasks();
+
+    const toggle = Array.from(container.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").startsWith("对比")
+    );
+    act(() => toggle!.click());
+    const boxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    act(() => boxes[0].click());
+    await flushMicrotasks();
+
+    expect(container.querySelector('[data-testid="compare-guidance"]')).not.toBeNull();
+    expect(container.textContent ?? "").toContain("请至少选择 2 个");
+
+    act(() => root.unmount());
+  });
+
+  it("已达 6 个上限后其余复选框禁用", async () => {
+    const payload = overviewPayload();
+    payload.services = [
+      svcWith({ id: "s0", name: "svc-0" }),
+      svcWith({ id: "s1", name: "svc-1" }),
+      svcWith({ id: "s2", name: "svc-2" }),
+      svcWith({ id: "s3", name: "svc-3" }),
+      svcWith({ id: "s4", name: "svc-4" }),
+      svcWith({ id: "s5", name: "svc-5" }),
+      svcWith({ id: "s6", name: "svc-6" }),
+    ];
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => payload });
+    });
+    await flushMicrotasks();
+
+    const toggle = Array.from(container.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").startsWith("对比")
+    );
+    act(() => toggle!.click());
+    const boxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    expect(boxes).toHaveLength(7);
+    act(() => {
+      for (let i = 0; i < 6; i++) boxes[i].click();
+    });
+    await flushMicrotasks();
+    expect(boxes[6].disabled).toBe(true);
 
     act(() => root.unmount());
   });
