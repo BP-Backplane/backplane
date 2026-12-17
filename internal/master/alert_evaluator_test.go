@@ -788,7 +788,9 @@ func TestEvaluatorRestartRehydrateFiringState(t *testing.T) {
 			t.Fatal(err)
 		}
 		ms.addNode(onlineNode("n1"))
-		st.TriggerEvent(krule, "n1", "host-n1", krule.Name, "dmesg 异常: [err] nvme timeout", base.Unix()-30)
+		if _, _, err := st.TriggerEvent(krule, "n1", "host-n1", krule.Name, "dmesg 异常: [err] nvme timeout", base.Unix()-30); err != nil {
+			t.Fatal(err)
+		}
 		// 重启后内核日志恢复为仅 warn 级。
 		ms.klogs["n1"] = []protocol.DmesgEntry{{Level: "warn", Message: "mild"}}
 		ev := newRestartEvaluator(t, ms, rec, st, base)
@@ -817,7 +819,9 @@ func TestEvaluatorRestartRehydrateFiringState(t *testing.T) {
 			t.Fatal(err)
 		}
 		ms.addNode(onlineNode("n1"))
-		st.TriggerEvent(krule, "n1", "host-n1", krule.Name, "dmesg 异常", base.Unix()-30)
+		if _, _, err := st.TriggerEvent(krule, "n1", "host-n1", krule.Name, "dmesg 异常", base.Unix()-30); err != nil {
+			t.Fatal(err)
+		}
 		// 重启后无日志无拓扑：不可得，活跃事件保持 firing。
 		ev := newRestartEvaluator(t, ms, rec, st, base)
 		defer func() { _ = ev.Close() }()
