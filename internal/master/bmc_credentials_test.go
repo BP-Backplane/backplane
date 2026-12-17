@@ -120,7 +120,7 @@ func fetchBMCCredState(t *testing.T, ts *httptest.Server, hostIP string) bmcCred
 	if err != nil {
 		t.Fatalf("GET /api/v1/bmc: %v", err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	raw, _ := io.ReadAll(res.Body)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/bmc: status %d body %s", res.StatusCode, string(raw))
