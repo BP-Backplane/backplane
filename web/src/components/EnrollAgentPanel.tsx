@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import { Copy, Plus, RefreshCw, Terminal, X } from "lucide-react";
 import { toast } from "sonner";
+import { isAbortError } from "../utils/api";
 import { copyTextToClipboard } from "../utils/thermal";
 import {
   AGENT_DOWNLOADS,
@@ -34,40 +35,61 @@ const PLATFORM_TABS: { id: InstallPlatform; label: string; hint: string }[] = [
 
 export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
   const [reusable, setReusable] = useState(false);
-  const [token, setToken] = useState<string | null>(null);
+  // 签发结果绑定其签发模式：仅当与当前选中模式一致时才用于展示/复制，
+  // 避免旧模式的迟到响应让安装命令展示与所选模式不符的令牌。
+  const [tokenResult, setTokenResult] = useState<{ token: string; reusable: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [platform, setPlatform] = useState<InstallPlatform>("linux");
 
+  // 竞态防护（仿 ExecTargetSelector seqRef 范式）：每次签发递增序号并持有
+  // 独立 AbortController；模式切换/卸载时中止在途请求，旧响应按序号作废。
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
   const mintToken = useCallback(async (isReusable: boolean) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
+    setTokenResult(null);
     try {
       const ttlSeconds = isReusable ? 86400 : 3600;
       const resp = await fetch("/api/v1/tokens", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reusable: isReusable, ttl_seconds: ttlSeconds }),
+        signal: controller.signal,
       });
       const json = (await resp.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (seq !== reqSeqRef.current) return; // 过期响应：模式已切换或已重新签发
       if (!resp.ok || !json.token) {
         throw new Error(json.error || `HTTP ${resp.status}`);
       }
-      setToken(json.token);
+      setTokenResult({ token: json.token, reusable: isReusable });
     } catch (e) {
-      setToken(null);
+      if (seq !== reqSeqRef.current || isAbortError(e)) return;
+      setTokenResult(null);
       setError(e instanceof Error ? e.message : "签发注册令牌失败");
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void mintToken(reusable);
+    return () => {
+      // 模式切换/卸载（含弹窗关闭）：中止在途请求并作废其响应
+      abortRef.current?.abort();
+      reqSeqRef.current += 1;
+    };
   }, [reusable, mintToken]);
 
   const masterOrigin = window.location.origin;
-  const installCmd = buildInstallCmd(platform, masterOrigin, token);
+  const activeToken = tokenResult?.reusable === reusable ? tokenResult.token : null;
+  const installCmd = buildInstallCmd(platform, masterOrigin, activeToken);
   const platformMeta = PLATFORM_TABS.find((t) => t.id === platform)!;
 
   const handleCopy = async (text: string, label: string) => {
@@ -146,13 +168,13 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
         <div className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 text-zinc-500">当前 Token：</span>
           <code className="truncate font-mono text-zinc-200 select-all">
-            {loading ? "生成中..." : token || "-"}
+            {loading ? "生成中..." : activeToken || "-"}
           </code>
         </div>
-        {token && !loading && (
+        {activeToken && !loading && (
           <button
             type="button"
-            onClick={() => void handleCopy(token, "注册 Token")}
+            onClick={() => void handleCopy(activeToken, "注册 Token")}
             className="bp-btn shrink-0 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-xs text-zinc-300 hover:bg-zinc-700"
           >
             仅复制 Token
@@ -209,7 +231,7 @@ export function EnrollAgentPanel({ targetLabel }: EnrollAgentPanelProps) {
           </button>
           <button
             type="button"
-            disabled={loading || !token}
+            disabled={loading || !activeToken}
             onClick={() => void handleCopy(installCmd, "一键纳管命令")}
             className="bp-btn shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
           >
