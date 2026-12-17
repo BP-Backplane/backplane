@@ -310,3 +310,67 @@ func TestBMCCredentialsSavedStateMatchesReload(t *testing.T) {
 		t.Fatalf("unexpected persisted per_host_auth: %+v", persisted.PerHostAuth)
 	}
 }
+
+// TestBMCStateOverwriteOnStartup 覆盖 bmc_credentials.json 在 server 启动/加载阶段损坏/不可读时，
+// 后续的 BMC 探测（probe）保存不会把已保存的凭据文件清空。
+func TestBMCStateOverwriteOnStartup(t *testing.T) {
+	dir := t.TempDir()
+	credFile := filepath.Join(dir, "bmc_credentials.json")
+	store, err := master.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n-bmc3",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "bmc-host3", BMC: protocol.BMCInfo{IP: "10.30.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	logger := log.New(io.Discard, "", 0)
+	hub := master.NewHub(store, logger)
+
+	// 预置一个非平凡的前置状态（default + per-host 各一次保存），
+	// 并记录每个文件的内容快照，用于断言探测后文件未被覆盖。
+	if res := putBMCCredentials(t, httptest.NewServer(master.NewServer(master.Config{DataDir: dir}, store, hub, logger).Handler()), `{"scope":"default","username":"defUser","password":"defPass"}`); res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT default: status %d", res.StatusCode)
+	}
+	if res := putBMCCredentials(t, httptest.NewServer(master.NewServer(master.Config{DataDir: dir}, store, hub, logger).Handler()), `{"scope":"host","target_ip":"10.30.0.5","username":"hostUser","password":"hostPass"}`); res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT host: status %d", res.StatusCode)
+	}
+	rawBefore, err := os.ReadFile(credFile)
+	if err != nil {
+		t.Fatalf("read credentials file: %v", err)
+	}
+
+	// 模拟 bmc_credentials.json 损坏（非法 JSON）：新 server 启动时加载失败，
+	// bmcLoadFailed 置位，后续探测保存必须拒绝覆盖该文件。
+	corrupt := []byte(`{"default_auth": `)
+	if err := os.WriteFile(credFile, corrupt, 0o600); err != nil {
+		t.Fatalf("corrupt credentials file: %v", err)
+	}
+
+	// 触发一次实际的 bmc probe：bmc_state 会被 bmcStatePath 写入，断言探测后文件内容不变。
+	// bmcStatePath 在每次 NewServer 时被重置，所以直接断言文件未被覆盖。
+	srv := master.NewServer(master.Config{DataDir: dir}, store, hub, logger)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	res, err := http.Post(ts.URL+"/api/v1/bmc/probe-batch", "application/json", strings.NewReader(`{"ips":["10.30.0.5"]}`))
+	if err != nil {
+		t.Fatalf("POST probe-batch: %v", err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", res.StatusCode, string(raw))
+	}
+
+	rawAfter, err := os.ReadFile(credFile)
+	if err != nil {
+		t.Fatalf("read credentials file after probe: %v", err)
+	}
+	if !bytes.Equal(rawAfter, corrupt) {
+		t.Fatalf("bmc probe 后 bmc_credentials.json 被覆盖:\nbefore: %s\ncorrupt: %s\nafter: %s", string(rawBefore), string(corrupt), string(rawAfter))
+	}
+}
