@@ -201,7 +201,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
           />
           <ResourceGauge
             title="内存"
-            percent={liveMetrics.stats.mem.pct ?? 0}
+            percent={liveMetrics.stats.mem.pct}
             subtitle={memCaption}
           />
           <ResourceGauge
