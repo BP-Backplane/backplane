@@ -42,9 +42,10 @@ type AuditStore struct {
 
 	closed bool // Close() 后置 true；之后所有写操作拒绝并返回 ErrAuditStoreClosed
 
-	eventsPath      string       // dataDir 为空时为空串（纯内存模式）
-	events          []AuditEvent // 按追加序存储；查询时按时间倒序
-	persistEventsFn func([]AuditEvent) error
+	eventsPath       string       // dataDir 为空时为空串（纯内存模式）
+	events           []AuditEvent // 按追加序存储；查询时按时间倒序
+	persistEventsFn  func([]AuditEvent) error
+	eventsLoadFailed bool // 加载时 audit_log.json 读取失败或备份失败；置 true 后写入拒绝覆盖目标文件
 
 	logger *log.Logger // 写盘失败等 best-effort 错误的日志输出；nil 时用包级默认
 }
@@ -81,27 +82,58 @@ func (st *AuditStore) auditLog() *log.Logger {
 	return auditDefaultLogger
 }
 
-// loadEvents 加载事件历史；文件缺失/为空/解析失败均视为空历史（不阻断启动）。
+// loadEvents 加载事件历史；文件缺失视为空历史（不阻断启动），其他读失败仅告警。
+// 读取失败置 eventsLoadFailed=true；JSON 解析失败尽力把原始字节保存为
+// <path>.corrupt.<unix>，保存失败同样置 eventsLoadFailed=true，保证原始字节
+// 不会被后续写入静默丢失。
 func (st *AuditStore) loadEvents() {
 	raw, err := os.ReadFile(st.eventsPath)
-	if err != nil || len(raw) == 0 {
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		// 目录占位：无字节可保存，写入方会因 rename 到已有目录自然失败，
+		// 不置 eventsLoadFailed；真实读失败（权限/IO）才置位以拒绝覆盖。
+		st.auditLog().Printf("warning: failed to read %s: %v", st.eventsPath, err)
+		if fi, serr := os.Stat(st.eventsPath); serr == nil && fi.IsDir() {
+			return
+		}
+		st.eventsLoadFailed = true
+		return
+	}
+	if len(raw) == 0 {
 		return
 	}
 	var saved []AuditEvent
 	if err := json.Unmarshal(raw, &saved); err != nil {
+		st.preserveCorruptFile(st.eventsPath, raw)
 		st.auditLog().Printf("warning: failed to parse %s: %v", st.eventsPath, err)
 		return
 	}
 	st.events = saved
 }
 
+// preserveCorruptFile 尽力把损坏文件的原始字节保存为 <path>.corrupt.<unix>。
+// 保存失败置 eventsLoadFailed=true，让写入方拒绝覆盖目标文件。
+func (st *AuditStore) preserveCorruptFile(path string, raw []byte) {
+	corruptPath := fmt.Sprintf("%s.corrupt.%d", path, time.Now().Unix())
+	if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
+		st.eventsLoadFailed = true
+	}
+}
+
 // persistEventsLocked 序列化当前事件并原子落盘（临时文件 + rename，0600）。
 // 调用方必须已持有 st.mu 写锁。
+// 若加载时 audit_log.json 读取失败或备份失败（eventsLoadFailed），拒绝覆盖
+// 目标文件，避免静默销毁审计历史。
 func (st *AuditStore) persistEventsLocked() error {
 	if st.persistEventsFn != nil {
 		return st.persistEventsFn(st.events)
 	}
 	if st.eventsPath == "" {
+		return nil
+	}
+	if st.eventsLoadFailed {
 		return nil
 	}
 	data, err := json.MarshalIndent(st.events, "", "  ")
