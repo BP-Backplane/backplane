@@ -231,6 +231,8 @@ func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, api
 // handleAIProxy 任意方法 /api/v1/ai/proxy/{service_id}/{path...}：L7 转发到目标 AI 服务
 // 并记录调用方 IP。SSE/流式响应逐块透传（FlushInterval -1）。
 // 受系统设置 ai.proxy_enabled 控制（默认开启），关闭时返回 403 且不记录任何计数。
+// 头策略：请求侧剔除 Backplane 控制台会话 Cookie（Cookie 头内其余 Cookie 保留），
+// 响应侧剔除 Set-Cookie / Set-Cookie2；授权行为保持 manual endpoint APIKey 注入不变。
 func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 	if !s.aiProxyEnabled.Load() {
 		writeJSONError(w, http.StatusForbidden, "AI 反向代理已在系统设置中关闭（ai.proxy_enabled=false）")
@@ -274,6 +276,24 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 			if apiKey != "" {
 				pr.Out.Header.Set("Authorization", "Bearer "+apiKey)
 			}
+			// 请求头策略：Backplane 控制台会话 Cookie（path=/，console_auth.go 的 consoleCookie）
+			// 绝不随 Cookie 头泄漏给上游 AI 服务；同头内其他 Cookie 原样保留，
+			// 若剔除后为空则整个 Cookie 头移除。
+			if inCookies := pr.Out.Header.Values("Cookie"); len(inCookies) > 0 {
+				pr.Out.Header.Del("Cookie")
+				for _, line := range inCookies {
+					for _, pair := range strings.Split(line, ";") {
+						pair = strings.TrimSpace(pair)
+						if pair == "" || strings.HasPrefix(pair, consoleCookie+"=") {
+							continue
+						}
+						pr.Out.Header.Add("Cookie", pair)
+					}
+				}
+				if len(pr.Out.Header.Values("Cookie")) == 0 {
+					pr.Out.Header.Del("Cookie")
+				}
+			}
 			// 保留原始 X-Forwarded-For 链，追加本跳调用方 IP。
 			if prior := pr.In.Header.Get("X-Forwarded-For"); prior != "" {
 				pr.Out.Header.Set("X-Forwarded-For", prior+", "+clientIP)
@@ -282,6 +302,13 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		FlushInterval: -1, // SSE / 流式推理响应逐块透传
+		// 响应头策略：剥掉上游 Set-Cookie / Set-Cookie2，防止上游在浏览器侧
+		// 写入或替换 Cookie（含 Backplane 控制台会话 Cookie）。
+		ModifyResponse: func(res *http.Response) error {
+			res.Header.Del("Set-Cookie")
+			res.Header.Del("Set-Cookie2")
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			writeJSONError(rw, http.StatusBadGateway, fmt.Sprintf("转发到 AI 服务失败: %v", err))
 		},
