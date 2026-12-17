@@ -552,11 +552,18 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 	s.applianceMu.Lock()
 	defer s.applianceMu.Unlock()
 
+	// 先在深拷贝副本上完成变更，落盘成功后才发布到 s.bmcAuth：prev 保留操作前状态，
+	// 持久化失败时回滚，保证内存凭据与 bmc_credentials.json 一致（否则 500 后探测链路
+	// 会使用未落盘的凭据，重启即丢失）。bmcAuth 的所有读写都在 applianceMu 锁内，
+	// 并发读者不会观察到半更新状态；落盘走 writeFileAtomic 的 tmp+rename，不会写坏文件。
+	prev := s.bmcAuth
+	next := prev.cloneBMCPersistedState()
+
 	if body.Clear {
 		if scope == "default" {
-			s.bmcAuth.DefaultAuth = BmcCredential{}
+			next.DefaultAuth = BmcCredential{}
 		} else {
-			delete(s.bmcAuth.PerHostAuth, targetIP)
+			delete(next.PerHostAuth, targetIP)
 		}
 	} else {
 		username := strings.TrimSpace(body.Username)
@@ -567,8 +574,8 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 		password := body.Password
 		if password == "" {
 			if scope == "default" {
-				password = s.bmcAuth.DefaultAuth.Password
-			} else if existing, ok := s.bmcAuth.PerHostAuth[targetIP]; ok {
+				password = next.DefaultAuth.Password
+			} else if existing, ok := next.PerHostAuth[targetIP]; ok {
 				password = existing.Password
 			}
 		}
@@ -578,13 +585,18 @@ func (s *Server) handleUpdateBMCCredentials(w http.ResponseWriter, r *http.Reque
 		}
 		cred := BmcCredential{Username: username, Password: password}
 		if scope == "default" {
-			s.bmcAuth.DefaultAuth = cred
+			next.DefaultAuth = cred
 		} else {
-			s.bmcAuth.PerHostAuth[targetIP] = cred
+			if next.PerHostAuth == nil {
+				next.PerHostAuth = make(map[string]BmcCredential)
+			}
+			next.PerHostAuth[targetIP] = cred
 		}
 	}
 
+	s.bmcAuth = next
 	if err := s.saveBMCStateLocked(); err != nil {
+		s.bmcAuth = prev
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存凭证失败: %v", err))
 		return
 	}
@@ -788,4 +800,30 @@ type bmcPersistedState struct {
 	PerHostAuth  map[string]BmcCredential `json:"per_host_auth,omitempty"`
 	LastError    map[string]string        `json:"last_error,omitempty"`
 	LastProbedAt map[string]int64         `json:"last_probed_at,omitempty"`
+}
+
+// cloneBMCPersistedState 返回状态深拷贝（三个 map 逐键复制，BmcCredential 为值类型直接复制）。
+// handleUpdateBMCCredentials 用它把变更 stage 在副本上：落盘成功才整体替换 s.bmcAuth，
+// 失败则回滚到操作前快照，避免 500 后内存与磁盘凭据不一致。
+func (st bmcPersistedState) cloneBMCPersistedState() bmcPersistedState {
+	cp := bmcPersistedState{DefaultAuth: st.DefaultAuth}
+	if st.PerHostAuth != nil {
+		cp.PerHostAuth = make(map[string]BmcCredential, len(st.PerHostAuth))
+		for k, v := range st.PerHostAuth {
+			cp.PerHostAuth[k] = v
+		}
+	}
+	if st.LastError != nil {
+		cp.LastError = make(map[string]string, len(st.LastError))
+		for k, v := range st.LastError {
+			cp.LastError[k] = v
+		}
+	}
+	if st.LastProbedAt != nil {
+		cp.LastProbedAt = make(map[string]int64, len(st.LastProbedAt))
+		for k, v := range st.LastProbedAt {
+			cp.LastProbedAt[k] = v
+		}
+	}
+	return cp
 }
