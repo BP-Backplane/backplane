@@ -1498,15 +1498,11 @@ func previewDnfMirrorWithEnv(ctx context.Context, env dnfEnv, req PkgMirrorReque
 }
 
 func applyDnfMirrorWithEnv(ctx context.Context, env dnfEnv, req PkgMirrorRequest) (map[string]any, error) {
-	snap := collectDnfSnapshotWithEnv(ctx, env)
-	plan, err := buildDnfMirrorPlan(snap, req)
-	if err != nil {
-		return nil, err
-	}
-
 	return ApplyPkgPlanWithRollback(
 		ctx,
-		plan,
+		func(c context.Context) (*PkgMirrorPlan, error) {
+			return previewDnfMirrorWithEnv(c, env, req)
+		},
 		func(path, content string) ([]PkgDiagnostic, error) {
 			if _, err := ValidateDnfRepoPath(env.reposDir, path); err != nil {
 				return nil, err

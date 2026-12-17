@@ -639,18 +639,15 @@ func (a *apkPkgBackend) previewMirrorWithEnv(ctx context.Context, env apkEnv, re
 }
 
 func (a *apkPkgBackend) applyMirrorWithEnv(ctx context.Context, env apkEnv, req PkgMirrorRequest) (map[string]any, error) {
-	snap := a.collectSnapshotWithEnv(ctx, env)
-	plan, err := buildApkMirrorPlan(snap, req, env)
-	if err != nil {
-		return nil, err
-	}
 	updateFn := env.runUpdateFn
 	if updateFn == nil {
 		updateFn = a.RunUpdate
 	}
 	return ApplyPkgPlanWithRollback(
 		ctx,
-		plan,
+		func(c context.Context) (*PkgMirrorPlan, error) {
+			return a.previewMirrorWithEnv(c, env, req)
+		},
 		func(path, content string) ([]PkgDiagnostic, error) {
 			if _, pErr := validateApkPath(env, path, true); pErr != nil {
 				return nil, pErr

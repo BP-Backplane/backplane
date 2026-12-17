@@ -532,13 +532,11 @@ func (b *brewPkgBackend) previewMirrorWithEnv(ctx context.Context, env brewEnv, 
 }
 
 func (b *brewPkgBackend) applyMirrorWithEnv(ctx context.Context, env brewEnv, req PkgMirrorRequest) (map[string]any, error) {
-	plan, err := b.previewMirrorWithEnv(ctx, env, req)
-	if err != nil {
-		return nil, err
-	}
 	return ApplyPkgPlanWithRollback(
 		ctx,
-		plan,
+		func(c context.Context) (*PkgMirrorPlan, error) {
+			return b.previewMirrorWithEnv(c, env, req)
+		},
 		func(path, content string) ([]PkgDiagnostic, error) {
 			if _, vErr := validateBrewTargetPath(env, path); vErr != nil {
 				return nil, vErr

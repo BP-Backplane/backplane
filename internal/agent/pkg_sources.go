@@ -396,16 +396,21 @@ func SavePkgFileWithRollback(
 // ApplyPkgPlanWithRollback writes all changed files atomically, runs optional cache update, and rolls back on failure.
 func ApplyPkgPlanWithRollback(
 	ctx context.Context,
-	plan *PkgMirrorPlan,
+	buildPlan func(context.Context) (*PkgMirrorPlan, error),
 	validatePathAndContent func(path, content string) ([]PkgDiagnostic, error),
 	runUpdate bool,
 	rollbackOnError bool,
 	updateFn func(context.Context) (string, int64, error),
 	collectSnapFn func(context.Context) PkgSourcesSnapshot,
 ) (map[string]any, error) {
-	// Serialize the entire backup -> write -> update -> rollback transaction.
+	// Serialize the entire backup -> plan -> write -> update -> rollback transaction.
 	beginConfigTxn()
 	defer configTxnMu.Unlock()
+
+	plan, err := buildPlan(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	for _, ch := range plan.Changes {
 		if !ch.Changed {
@@ -420,6 +425,19 @@ func ApplyPkgPlanWithRollback(
 				if d.Severity == "error" {
 					return map[string]any{"diagnostics": diags}, fmt.Errorf("生成配置 %s 第 %d 行校验失败: %s", ch.Path, d.Line, d.Message)
 				}
+			}
+		}
+		// Baseline conflict check: the file must still match the content captured
+		// when the mirror plan was generated. Concurrent saves can land between
+		// the backend request and the transaction lock; without this check a stale
+		// plan would silently overwrite the newer config with AfterContent.
+		if ch.Action != "create" {
+			cur, err := os.ReadFile(ch.Path)
+			if err != nil {
+				return nil, fmt.Errorf("配置基线冲突：无法读取 %s: %w", ch.Path, err)
+			}
+			if string(cur) != ch.BeforeContent {
+				return nil, fmt.Errorf("配置基线冲突：%s 在软件源切换期间已被其他操作修改，请重新预览后再切换", ch.Path)
 			}
 		}
 	}
