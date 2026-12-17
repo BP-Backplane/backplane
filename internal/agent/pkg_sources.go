@@ -335,6 +335,10 @@ func SavePkgFileWithRollback(
 	updateFn func(context.Context) (string, int64, error),
 	collectSnapFn func(context.Context) PkgSourcesSnapshot,
 ) (map[string]any, error) {
+	// Serialize the entire backup -> write -> update -> rollback transaction.
+	beginConfigTxn()
+	defer configTxnMu.Unlock()
+
 	var diags []PkgDiagnostic
 	if validateFn != nil {
 		diags = validateFn(content)
@@ -399,6 +403,10 @@ func ApplyPkgPlanWithRollback(
 	updateFn func(context.Context) (string, int64, error),
 	collectSnapFn func(context.Context) PkgSourcesSnapshot,
 ) (map[string]any, error) {
+	// Serialize the entire backup -> write -> update -> rollback transaction.
+	beginConfigTxn()
+	defer configTxnMu.Unlock()
+
 	for _, ch := range plan.Changes {
 		if !ch.Changed {
 			continue
