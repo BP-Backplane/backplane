@@ -113,6 +113,9 @@ func runPlatformTerminal(ctx interface{ Done() <-chan struct{} }, stream io.Read
 	outDone := make(chan struct{})
 	go func() {
 		defer close(outDone)
+		// 子进程退出/PTY 输出结束时关闭 stream，立即解除输入 reader 的阻塞，
+		// 避免 goroutine 挂到客户端断开或发送数据为止。
+		defer func() { _ = stream.Close() }()
 		buf := make([]byte, 32*1024)
 		for {
 			n, rErr := ptmx.Read(buf)
