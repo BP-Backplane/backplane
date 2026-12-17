@@ -155,20 +155,34 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     [isOnline, node.id, runFSCommand, targetType, targetID]
   );
 
-  // Reset on node switch / online-status reset
+  // 节点切换：完整复位（含编辑器草稿）；同一节点在线状态翻转：保留编辑器草稿，
+  // 重连时检查离线期间远端是否被修改。
+  const prevNodeIdRef = useRef<string | null>(null);
+  const prevOnlineRef = useRef<boolean | null>(null);
   useEffect(() => {
-    setTargetType("host");
-    setTargetID("");
-    setCurPath("");
-    setPathInput("");
-    setListing(null);
-    setListingScope(null);
-    setError("");
-    setEditorFile(null);
-    setEditorSaving(false);
-    invalidateReadSession();
-    closeContextDialogs();
-    void loadDirectory("", "host", "");
+    const nodeChanged = prevNodeIdRef.current !== node.id;
+    const wasOnline = prevOnlineRef.current;
+    prevNodeIdRef.current = node.id;
+    prevOnlineRef.current = isOnline;
+
+    if (nodeChanged) {
+      setTargetType("host");
+      setTargetID("");
+      setCurPath("");
+      setPathInput("");
+      setListing(null);
+      setListingScope(null);
+      setError("");
+      setEditorFile(null);
+      setEditorSaving(false);
+      invalidateReadSession();
+      closeContextDialogs();
+      void loadDirectory("", "host", "");
+    } else if (isOnline && wasOnline === false) {
+      // 同一节点离线→在线：编辑器草稿跨抖动保留，仅触发远端冲突检查与目录刷新。
+      if (editorFile) void checkEditorRemoteConflict(editorFile);
+      void loadDirectory(curPath);
+    }
     return () => {
       // 节点切换/卸载：中止在途列表与读取请求并作废其响应，避免旧节点数据覆盖新视图
       listAbortRef.current?.abort();
@@ -301,8 +315,42 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     downloadFileViaAnchor(node.id, targetType, targetID, filePath);
   };
 
+  // 重连冲突检查：离线期间远端文件可能被其他会话修改；用打开编辑器时捕获的
+  // 执行目标身份重读，内容不一致仅提示，不覆盖编辑器内草稿。
+  const conflictCheckAbortRef = useRef<AbortController | null>(null);
+  const checkEditorRemoteConflict = useCallback(
+    async (session: { file: FileReadResult; exec: ExecIdentity }) => {
+      conflictCheckAbortRef.current?.abort();
+      const controller = new AbortController();
+      conflictCheckAbortRef.current = controller;
+      try {
+        const data = await runFSCommand(
+          "fs_read",
+          {
+            target_type: session.exec.targetType,
+            target_id: session.exec.targetID,
+            path: session.file.path,
+          },
+          controller.signal
+        );
+        const remote = data?.data?.file as FileReadResult | undefined;
+        if (remote && remote.content !== session.file.content) {
+          toast.info(`远程文件 ${session.file.path} 在离线期间已被修改，编辑器仍显示旧版本`);
+        }
+      } catch {
+        // 节点再次离线或请求被取消：忽略，草稿保留。
+      }
+    },
+    [runFSCommand]
+  );
+
   const saveEditor = async (nextContent: string): Promise<boolean> => {
     if (!editorFile) return false;
+    // 离线时禁止远程保存：草稿保留在编辑器内，重连后可再次提交。
+    if (!isOnline) {
+      toast.error("节点当前离线，无法保存到远程");
+      return false;
+    }
     // 按打开文件时捕获的目标身份写入，确保 path/content 与 target 匹配，
     // 不会因中途切换执行目标而用新目标 + 旧路径错写。
     const { file, exec } = editorFile;
@@ -353,15 +401,15 @@ export function NodeFilesView({ node }: NodeFilesViewProps) {
     const name = newFileName.trim();
     if (!name) return;
     const dest = joinInCurrentDirPath(name);
-    // fs_write 对已存在文件直接截断覆盖（Agent 端无 create-only 语义），
-    // 创建前先对照当前目录列表拒绝重名，防止静默覆盖已有文件。
+    // 先对照当前目录列表拒绝重名（列表可能过期，仅作 UX 预检）；
+    // 最终以 Agent 端 fs_create 的 O_CREATE|O_EXCL 语义为准，不会截断已有文件。
     if (isNameTakenInEntries(listing?.entries, name, dest)) {
       toast.error(`当前目录已存在文件 ${name}，请换个名称以免覆盖已有文件`);
       return;
     }
     setActionBusy(true);
     try {
-      await runFSCommand("fs_write", {
+      await runFSCommand("fs_create", {
         target_type: targetType,
         target_id: targetID,
         path: dest,

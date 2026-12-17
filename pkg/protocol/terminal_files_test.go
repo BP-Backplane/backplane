@@ -130,8 +130,47 @@ func TestWriteStreamChunkRoundTrip(t *testing.T) {
 			t.Fatalf("chunk %d 不一致: %q", i, got)
 		}
 	}
-	if _, err := ReadStreamChunk(&buf, scratch); !errors.Is(err, io.EOF) {
-		t.Fatalf("0 长度哨兵应返回 io.EOF，实际 %v", err)
+	if _, err := ReadStreamChunk(&buf, scratch); !errors.Is(err, ErrStreamEnd) {
+		t.Fatalf("0 长度哨兵应返回 ErrStreamEnd，实际 %v", err)
+	}
+}
+
+func TestReadStreamChunkSentinelVsTransportEOF(t *testing.T) {
+	scratch := make([]byte, 0, 64)
+
+	// 显式 0 长度哨兵 -> ErrStreamEnd（且不是 io.EOF）。
+	var buf bytes.Buffer
+	if err := WriteStreamChunk(&buf, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadStreamChunk(&buf, scratch); !errors.Is(err, ErrStreamEnd) {
+		t.Fatalf("哨兵应为 ErrStreamEnd，实际 %v", err)
+	}
+
+	// 流提前结束（无哨兵，头部读不到）-> io.EOF，非 ErrStreamEnd。
+	if _, err := ReadStreamChunk(bytes.NewReader(nil), scratch); !errors.Is(err, io.EOF) {
+		t.Fatalf("空流应返回 io.EOF，实际 %v", err)
+	}
+	if _, err := ReadStreamChunk(bytes.NewReader(nil), scratch); errors.Is(err, ErrStreamEnd) {
+		t.Fatal("传输层 EOF 不得伪装成 ErrStreamEnd")
+	}
+
+	// chunk 头声明 8 字节但 body 截断 -> io.ErrUnexpectedEOF。
+	var trunc bytes.Buffer
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], 8)
+	trunc.Write(hdr[:])
+	trunc.WriteString("abc")
+	if _, err := ReadStreamChunk(&trunc, scratch); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("截断 chunk 应返回 io.ErrUnexpectedEOF，实际 %v", err)
+	}
+
+	// chunk 头声明 8 字节但 body 一个字节都没有 -> io.ErrUnexpectedEOF（io.EOF 归一化）。
+	var none bytes.Buffer
+	binary.BigEndian.PutUint32(hdr[:], 8)
+	none.Write(hdr[:])
+	if _, err := ReadStreamChunk(&none, scratch); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("空 body chunk 应返回 io.ErrUnexpectedEOF，实际 %v", err)
 	}
 }
 
