@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -36,6 +37,9 @@ type UnitFileInfo struct {
 	BaseContent string   `json:"base_content,omitempty"`
 	DropInPaths []string `json:"dropin_paths,omitempty"`
 	Exists      bool     `json:"exists"`
+	// Sha256 is the hex SHA-256 of Content as read from disk, used as an
+	// optimistic-concurrency baseline for service_unit_save.
+	Sha256 string `json:"sha256,omitempty"`
 }
 
 func resolveUnitPaths(ctx context.Context, unit string) (fragmentPath string, dropIns []string) {
@@ -101,6 +105,7 @@ func readServiceUnitFile(ctx context.Context, unit string) (*UnitFileInfo, error
 		}
 		info.Exists = true
 		info.Content = string(raw)
+		info.Sha256 = fmt.Sprintf("%x", sha256.Sum256(raw))
 		return info, nil
 	}
 
@@ -118,6 +123,7 @@ func readServiceUnitFile(ctx context.Context, unit string) (*UnitFileInfo, error
 		info.Exists = false
 		info.Content = fmt.Sprintf("# Drop-in override for %s\n[Service]\n", unit)
 	}
+	info.Sha256 = fmt.Sprintf("%x", sha256.Sum256([]byte(info.Content)))
 	return info, nil
 }
 
@@ -383,7 +389,7 @@ func ParseSystemdAnalyzeOutput(output, targetFile string) []UnitDiagnostic {
 	return diags
 }
 
-func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool) (map[string]any, error) {
+func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool, expectedSha256 string) (map[string]any, error) {
 	// Serialize the entire capture-backup -> write -> validate -> reload/restart ->
 	// rollback transaction so a failing earlier operation cannot restore a stale
 	// backup over a configuration committed by a later operation.
@@ -392,6 +398,20 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 
 	fragmentPath, _ := resolveUnitPaths(ctx, unit)
 	mode, targetPath := DetermineUnitEditTarget(unit, fragmentPath)
+
+	// Optimistic baseline verification: while holding configTxnMu, ensure the
+	// on-disk unit file still hashes to the value the editor loaded. A mismatch
+	// means an external edit happened since the editor was opened.
+	if exp := strings.TrimSpace(strings.ToLower(expectedSha256)); exp != "" {
+		var disk []byte
+		if st, statErr := os.Lstat(targetPath); statErr == nil && st.Mode().IsRegular() {
+			disk, _ = os.ReadFile(targetPath)
+		}
+		actual := fmt.Sprintf("%x", sha256.Sum256(disk))
+		if actual != exp {
+			return nil, fmt.Errorf("远端单元文件已被外部修改（期望 sha256=%s，实际 %s），请重新加载编辑器后再保存", exp, actual)
+		}
+	}
 
 	if err := checkUnitSaveContentPolicy(unit, mode, content); err != nil {
 		return nil, err

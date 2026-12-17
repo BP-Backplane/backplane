@@ -189,5 +189,81 @@ describe("SystemdUnitEditorModal", () => {
     const saves = calls.filter((c) => c.action === "service_unit_save");
     expect(saves).toHaveLength(1);
     expect(saves[0].params.content).toBe(draft);
+    expect(saves[0].params.expected_sha256).toBeTruthy();
+  });
+
+  it("慢速预保存读取期间重复点击保存不产生第二次提交", async () => {
+    const { container } = renderModal(node("node-a"), true);
+    act(() => {
+      calls[0].resolve(unitReadRes("ORIGINAL"));
+    });
+    await flush();
+    setDraftValue(container, "[Service]\nExecStart=/bin/true\n");
+    act(() => {
+      findButton(container, "保存配置").click();
+      findButton(container, "保存配置").click();
+    });
+    await flush();
+    expect(calls.filter((c) => c.action === "service_unit_read")).toHaveLength(2);
+    expect(calls.filter((c) => c.action === "service_unit_save")).toHaveLength(0);
+    act(() => {
+      calls[1].resolve(unitReadRes("ORIGINAL"));
+    });
+    await flush();
+    const saves = calls.filter((c) => c.action === "service_unit_save");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].params.content).toBe("[Service]\nExecStart=/bin/true\n");
+  });
+
+  it("慢速保存期间草稿冻结：textarea 只读且内容不变，保存按钮禁用", async () => {
+    const { container } = renderModal(node("node-a"), true);
+    act(() => {
+      calls[0].resolve(unitReadRes("ORIGINAL"));
+    });
+    await flush();
+    const draft = "[Service]\nExecStart=/bin/true\nExecStop=/bin/true\n";
+    setDraftValue(container, draft);
+    act(() => {
+      findButton(container, "保存配置").click();
+    });
+    act(() => {
+      calls[1].resolve(unitReadRes("ORIGINAL"));
+    });
+    await flush();
+    const ta = container.querySelector("textarea") as HTMLTextAreaElement;
+    expect(ta).toBeTruthy();
+    expect(ta.readOnly).toBe(true);
+    expect(ta.value).toBe(draft);
+    expect(findButton(container, "保存中...").disabled).toBe(true);
+    expect(findButton(container, "执行中...").disabled).toBe(true);
+  });
+
+  it("冲突确认按钮在离线时禁用，恢复在线后恢复可用", async () => {
+    const { container, setOnline } = renderModal(node("node-a"), true);
+    act(() => {
+      calls[0].resolve(unitReadRes("BASELINE-CONTENT"));
+    });
+    await flush();
+    setDraftValue(container, "[Service]\nExecStart=/bin/true\n");
+    act(() => {
+      findButton(container, "保存配置").click();
+    });
+    act(() => {
+      calls[1].resolve(unitReadRes("EXTERNALLY-MODIFIED"));
+    });
+    await flush();
+    expect(container.textContent).toContain("远端单元文件已被外部修改");
+    expect(findButton(container, "仍要覆盖").disabled).toBe(false);
+    expect(findButton(container, "取消保存").disabled).toBe(false);
+
+    setOnline(false);
+    await flush();
+    expect(findButton(container, "仍要覆盖").disabled).toBe(true);
+    expect(findButton(container, "取消保存").disabled).toBe(true);
+
+    setOnline(true);
+    await flush();
+    expect(findButton(container, "仍要覆盖").disabled).toBe(false);
+    expect(findButton(container, "取消保存").disabled).toBe(false);
   });
 });
