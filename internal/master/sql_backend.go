@@ -6,10 +6,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,7 +59,11 @@ type sqlRepo struct {
 	prefix string
 }
 
-func openSQLDB(cfg DatabaseSettingsConfig) (*sqlRepo, error) {
+// openSQLDB is a package variable so unit tests can inject an in-memory stub
+// driver in place of a real PostgreSQL/MySQL connection.
+var openSQLDB = openSQLDBConnect
+
+func openSQLDBConnect(cfg DatabaseSettingsConfig) (*sqlRepo, error) {
 	driver := strings.ToLower(strings.TrimSpace(cfg.Driver))
 	prefix := sanitizeTablePrefix(cfg.TablePrefix)
 
@@ -597,6 +604,24 @@ type SQLStore struct {
 	mu            sync.Mutex
 	lastMetricsTS map[string]time.Time
 	lastSensorsTS map[string]time.Time
+
+	// flushWg tracks outstanding async node-scoped flushes (metrics, sensors,
+	// kernel logs) so Close can wait for them before the final synchronous
+	// flush and DB shutdown.
+	flushWg sync.WaitGroup
+
+	// nodeCommitMu serializes per-node commits and nodeCommitState tracks the
+	// newest committed snapshot version per node, so older async upserts can
+	// never land after a newer update.
+	nodeCommitMu sync.Mutex
+	nodeCommit   map[string]*nodeCommitState
+}
+
+// nodeCommitState records the snapshot sequence counter and the highest
+// snapshot version already committed to SQL for one node.
+type nodeCommitState struct {
+	nextSeq    uint64
+	lastCommit uint64
 }
 
 // NewSQLStore initializes schema in PostgreSQL/MySQL and hydrates an in-memory cache from SQL tables.
@@ -621,6 +646,7 @@ func NewSQLStore(repo *sqlRepo, retention RetentionConfig, logger *log.Logger) (
 		retention:     retention,
 		lastMetricsTS: make(map[string]time.Time),
 		lastSensorsTS: make(map[string]time.Time),
+		nodeCommit:    make(map[string]*nodeCommitState),
 	}
 	if retention.MetricsHours > 0 {
 		mem.metricRetention = int64(max(retention.MetricsHours, 24)) * 3600
@@ -641,27 +667,42 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	for rows.Next() {
 		var id, nodeSecret, recRaw, topoRaw, layoutRaw string
 		if err := rows.Scan(&id, &nodeSecret, &recRaw, &topoRaw, &layoutRaw); err != nil {
-			return err
+			return fmt.Errorf("扫描 SQL nodes 行失败: %w", err)
 		}
 		var rec NodeRecord
-		if json.Unmarshal([]byte(recRaw), &rec) == nil && rec.ID != "" {
-			if rec.Secret == "" && nodeSecret != "" {
-				rec.Secret = nodeSecret
-			}
-			s.mem.state.Nodes[rec.ID] = &rec
+		if err := json.Unmarshal([]byte(recRaw), &rec); err != nil {
+			return fmt.Errorf("解码 SQL node %q 失败: %w", id, err)
 		}
+		if rec.ID == "" {
+			return fmt.Errorf("SQL node 行 %q 缺少 id", id)
+		}
+		if rec.Secret == "" && nodeSecret != "" {
+			rec.Secret = nodeSecret
+		}
+		s.mem.state.Nodes[rec.ID] = &rec
 		if topoRaw != "" && topoRaw != "null" {
 			var topo protocol.NodeTopologyReport
-			if json.Unmarshal([]byte(topoRaw), &topo) == nil && topo.NodeID != "" {
-				s.mem.state.Topologies[topo.NodeID] = &topo
+			if err := json.Unmarshal([]byte(topoRaw), &topo); err != nil {
+				return fmt.Errorf("解码 %s 的 SQL topology 失败: %w", id, err)
 			}
+			if topo.NodeID == "" {
+				return fmt.Errorf("%s 的 SQL topology 行缺少 node_id", id)
+			}
+			s.mem.state.Topologies[topo.NodeID] = &topo
 		}
 		if layoutRaw != "" && layoutRaw != "{}" {
 			var layout map[string]NodeLayoutOverride
-			if json.Unmarshal([]byte(layoutRaw), &layout) == nil && len(layout) > 0 {
-				s.mem.state.Layouts[id] = layout
+			if err := json.Unmarshal([]byte(layoutRaw), &layout); err != nil {
+				return fmt.Errorf("解码 %s 的 SQL layout 失败: %w", id, err)
 			}
+			if len(layout) == 0 {
+				return fmt.Errorf("%s 的 SQL layout 行为空", id)
+			}
+			s.mem.state.Layouts[id] = layout
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("遍历 SQL nodes 失败: %w", err)
 	}
 
 	// 2. Tokens
@@ -673,12 +714,19 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	for tRows.Next() {
 		var raw string
 		if err := tRows.Scan(&raw); err != nil {
-			return err
+			return fmt.Errorf("扫描 SQL tokens 行失败: %w", err)
 		}
 		var tok TokenRecord
-		if json.Unmarshal([]byte(raw), &tok) == nil && tok.Token != "" {
-			s.mem.state.Tokens[tok.Token] = &tok
+		if err := json.Unmarshal([]byte(raw), &tok); err != nil {
+			return fmt.Errorf("解码 SQL token 失败: %w", err)
 		}
+		if tok.Token == "" {
+			return fmt.Errorf("SQL token 行缺少 token 字段")
+		}
+		s.mem.state.Tokens[tok.Token] = &tok
+	}
+	if err := tRows.Err(); err != nil {
+		return fmt.Errorf("遍历 SQL tokens 失败: %w", err)
 	}
 
 	// 3. Manual AI Endpoints
@@ -690,33 +738,46 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	for aiRows.Next() {
 		var raw string
 		if err := aiRows.Scan(&raw); err != nil {
-			return err
+			return fmt.Errorf("扫描 SQL ai_endpoints 行失败: %w", err)
 		}
 		var ep protocol.ManualAIEndpoint
-		if json.Unmarshal([]byte(raw), &ep) == nil && ep.ID != "" {
-			s.mem.state.ManualAIEndpoints = append(s.mem.state.ManualAIEndpoints, ep)
+		if err := json.Unmarshal([]byte(raw), &ep); err != nil {
+			return fmt.Errorf("解码 SQL AI 端点失败: %w", err)
 		}
+		if ep.ID == "" {
+			return fmt.Errorf("SQL AI 端点行缺少 id")
+		}
+		s.mem.state.ManualAIEndpoints = append(s.mem.state.ManualAIEndpoints, ep)
+	}
+	if err := aiRows.Err(); err != nil {
+		return fmt.Errorf("遍历 SQL ai_endpoints 失败: %w", err)
 	}
 
 	// 4. Metrics & Sensors (bounded retention)
 	now := time.Now().Unix()
 	since := now - s.mem.metricRetention
 	mRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, sample_json FROM "+s.repo.qid(s.repo.tbl("metrics_samples"))+" WHERE ts >= ? AND (tier = ? OR ts >= ?) ORDER BY ts ASC"), since, "archive", now-metricFineRetentionSec)
-	if err == nil {
-		defer func() { _ = mRows.Close() }()
-		for mRows.Next() {
-			var nid, tier, raw string
-			if mRows.Scan(&nid, &tier, &raw) == nil {
-				var smp HostMetricSample
-				if json.Unmarshal([]byte(raw), &smp) == nil {
-					if tier == "archive" {
-						s.mem.metricArchive[nid] = append(s.mem.metricArchive[nid], smp)
-					} else {
-						s.mem.metricHistory[nid] = append(s.mem.metricHistory[nid], smp)
-					}
-				}
-			}
+	if err != nil {
+		return fmt.Errorf("加载 SQL metrics_samples 失败: %w", err)
+	}
+	defer func() { _ = mRows.Close() }()
+	for mRows.Next() {
+		var nid, tier, raw string
+		if err := mRows.Scan(&nid, &tier, &raw); err != nil {
+			return fmt.Errorf("扫描 SQL metrics_samples 行失败: %w", err)
 		}
+		var smp HostMetricSample
+		if err := json.Unmarshal([]byte(raw), &smp); err != nil {
+			return fmt.Errorf("解码 %s 的 SQL 指标样本失败: %w", nid, err)
+		}
+		if tier == "archive" {
+			s.mem.metricArchive[nid] = append(s.mem.metricArchive[nid], smp)
+		} else {
+			s.mem.metricHistory[nid] = append(s.mem.metricHistory[nid], smp)
+		}
+	}
+	if err := mRows.Err(); err != nil {
+		return fmt.Errorf("遍历 SQL metrics_samples 失败: %w", err)
 	}
 
 	for nodeID, samples := range s.mem.metricArchive {
@@ -730,36 +791,48 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 
 	sSince := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.SensorHours, 24)) * time.Hour).Unix()
 	sRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, snapshot_json FROM "+s.repo.qid(s.repo.tbl("sensor_samples"))+" WHERE ts >= ? ORDER BY ts ASC"), sSince)
-	if err == nil {
-		defer func() { _ = sRows.Close() }()
-		for sRows.Next() {
-			var nid, tier, raw string
-			if sRows.Scan(&nid, &tier, &raw) == nil {
-				var snap SensorSnapshot
-				if json.Unmarshal([]byte(raw), &snap) == nil {
-					if tier == "archive" {
-						s.mem.sensorArchive[nid] = append(s.mem.sensorArchive[nid], snap)
-					} else {
-						s.mem.sensorHistory[nid] = append(s.mem.sensorHistory[nid], snap)
-					}
-				}
-			}
+	if err != nil {
+		return fmt.Errorf("加载 SQL sensor_samples 失败: %w", err)
+	}
+	defer func() { _ = sRows.Close() }()
+	for sRows.Next() {
+		var nid, tier, raw string
+		if err := sRows.Scan(&nid, &tier, &raw); err != nil {
+			return fmt.Errorf("扫描 SQL sensor_samples 行失败: %w", err)
 		}
+		var snap SensorSnapshot
+		if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+			return fmt.Errorf("解码 %s 的 SQL 传感器快照失败: %w", nid, err)
+		}
+		if tier == "archive" {
+			s.mem.sensorArchive[nid] = append(s.mem.sensorArchive[nid], snap)
+		} else {
+			s.mem.sensorHistory[nid] = append(s.mem.sensorHistory[nid], snap)
+		}
+	}
+	if err := sRows.Err(); err != nil {
+		return fmt.Errorf("遍历 SQL sensor_samples 失败: %w", err)
 	}
 
 	// 5. Kernel logs
 	kRows, err := s.repo.db.QueryContext(ctx, "SELECT node_id, entry_json FROM "+s.repo.qid(s.repo.tbl("kernel_logs"))+" ORDER BY seq_id ASC")
-	if err == nil {
-		defer func() { _ = kRows.Close() }()
-		for kRows.Next() {
-			var nid, raw string
-			if kRows.Scan(&nid, &raw) == nil {
-				var entry protocol.DmesgEntry
-				if json.Unmarshal([]byte(raw), &entry) == nil {
-					s.mem.kernelLogs[nid] = append(s.mem.kernelLogs[nid], entry)
-				}
-			}
+	if err != nil {
+		return fmt.Errorf("加载 SQL kernel_logs 失败: %w", err)
+	}
+	defer func() { _ = kRows.Close() }()
+	for kRows.Next() {
+		var nid, raw string
+		if err := kRows.Scan(&nid, &raw); err != nil {
+			return fmt.Errorf("扫描 SQL kernel_logs 行失败: %w", err)
 		}
+		var entry protocol.DmesgEntry
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			return fmt.Errorf("解码 %s 的 SQL 内核日志失败: %w", nid, err)
+		}
+		s.mem.kernelLogs[nid] = append(s.mem.kernelLogs[nid], entry)
+	}
+	if err := kRows.Err(); err != nil {
+		return fmt.Errorf("遍历 SQL kernel_logs 失败: %w", err)
 	}
 
 	return nil
@@ -772,18 +845,82 @@ func maxIntVal(a, b int) int {
 	return b
 }
 
+// deepCopy returns an immutable snapshot of the record: every slice field is
+// re-allocated so concurrent heartbeats mutating the live record cannot race
+// with marshaling this copy.
+func (n NodeRecord) deepCopy() NodeRecord {
+	out := n
+	out.StatusHistory = append([]StatusBucket(nil), n.StatusHistory...)
+	out.Host.StoragePartitions = append([]protocol.StoragePartition(nil), n.Host.StoragePartitions...)
+	out.Host.PrimaryIPs = append([]string(nil), n.Host.PrimaryIPs...)
+	out.Host.PrimaryCIDRs = append([]string(nil), n.Host.PrimaryCIDRs...)
+	out.Host.TunnelIPs = append([]string(nil), n.Host.TunnelIPs...)
+	out.LastHeartbeat.StoragePartitions = append([]protocol.StoragePartition(nil), n.LastHeartbeat.StoragePartitions...)
+	out.LastHeartbeat.NetInterfaces = append([]protocol.InterfaceThroughput(nil), n.LastHeartbeat.NetInterfaces...)
+	out.Meta.Tags = append([]string(nil), n.Meta.Tags...)
+	return out
+}
+
 func (s *SQLStore) persistNodeSnapshot(nodeID string) error {
 	s.mem.mu.RLock()
 	rec := s.mem.state.Nodes[nodeID]
-	topo := s.mem.state.Topologies[nodeID]
-	layout := s.mem.state.Layouts[nodeID]
-	s.mem.mu.RUnlock()
 	if rec == nil {
+		s.mem.mu.RUnlock()
 		return nil
 	}
+	snap := rec.deepCopy()
+	var topo *protocol.NodeTopologyReport
+	if t := s.mem.state.Topologies[nodeID]; t != nil {
+		cp := *t
+		topo = &cp
+	}
+	var layout map[string]NodeLayoutOverride
+	if l := s.mem.state.Layouts[nodeID]; len(l) > 0 {
+		layout = make(map[string]NodeLayoutOverride, len(l))
+		for k, v := range l {
+			layout[k] = v
+		}
+	}
+	seq := s.bumpNodeSeq(nodeID)
+	s.mem.mu.RUnlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	return s.repo.upsertNodeState(ctx, rec, topo, layout)
+	return s.commitNodeState(ctx, nodeID, seq, snap, topo, layout)
+}
+
+func (s *SQLStore) bumpNodeSeq(nodeID string) uint64 {
+	s.nodeCommitMu.Lock()
+	defer s.nodeCommitMu.Unlock()
+	st := s.nodeCommit[nodeID]
+	if st == nil {
+		st = &nodeCommitState{}
+		s.nodeCommit[nodeID] = st
+	}
+	st.nextSeq++
+	return st.nextSeq
+}
+
+// commitNodeState writes the snapshot to SQL unless a newer snapshot for the
+// same node already committed. The per-node mutex is held across the write so
+// commits for one node are fully serialized and the highest version always
+// lands last.
+func (s *SQLStore) commitNodeState(ctx context.Context, nodeID string, seq uint64, rec NodeRecord, topo *protocol.NodeTopologyReport, layout map[string]NodeLayoutOverride) error {
+	s.nodeCommitMu.Lock()
+	defer s.nodeCommitMu.Unlock()
+	st := s.nodeCommit[nodeID]
+	if st == nil {
+		st = &nodeCommitState{}
+		s.nodeCommit[nodeID] = st
+	}
+	if seq <= st.lastCommit {
+		return nil
+	}
+	if err := s.repo.upsertNodeState(ctx, &rec, topo, layout); err != nil {
+		return err
+	}
+	st.lastCommit = seq
+	return nil
 }
 
 func (s *SQLStore) EnsureInitialToken(preferred string, reusable bool) (string, error) {
@@ -823,19 +960,38 @@ func (s *SQLStore) CreateToken(reusable bool, ttl time.Duration) (string, error)
 }
 
 func (s *SQLStore) ValidateAndConsumeToken(token string) (bool, error) {
-	ok, err := s.mem.ValidateAndConsumeToken(token)
-	if !ok || err != nil {
-		return ok, err
-	}
 	s.mem.mu.RLock()
-	_, stillExists := s.mem.state.Tokens[token]
+	rec, exists := s.mem.state.Tokens[token]
+	reusable := exists && rec.Reusable
 	s.mem.mu.RUnlock()
-	if !stillExists {
+
+	// One-time and expired tokens: remove the durable SQL row transactionally
+	// first, then mirror the removal in memory. If the SQL delete fails,
+	// nothing is consumed anywhere and the caller gets an error.
+	if !reusable {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = s.repo.db.ExecContext(ctx, s.repo.rebind("DELETE FROM "+s.repo.qid(s.repo.tbl("tokens"))+" WHERE token = ?"), token)
+		tx, err := s.repo.db.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		res, err := tx.ExecContext(ctx, s.repo.rebind("DELETE FROM "+s.repo.qid(s.repo.tbl("tokens"))+" WHERE token = ?"), token)
+		if err != nil {
+			return false, err
+		}
+		if _, err := res.RowsAffected(); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
 	}
-	return true, nil
+	ok, err := s.mem.ValidateAndConsumeToken(token)
+	if err != nil {
+		return ok, err
+	}
+	return ok, nil
 }
 
 func (s *SQLStore) SaveNode(rec *NodeRecord) error {
@@ -865,17 +1021,33 @@ func (s *SQLStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) 
 	s.mu.Unlock()
 
 	if shouldFlushMetrics {
-		go s.flushNodeMetricsToSQL(nodeID)
+		s.flushWg.Add(1)
+		go func() {
+			defer s.flushWg.Done()
+			s.flushNodeMetricsToSQL(nodeID)
+		}()
 	}
 	return nil
 }
 
 func (s *SQLStore) flushNodeMetricsToSQL(nodeID string) {
+	s.mem.mu.RLock()
+	if _, ok := s.mem.state.Nodes[nodeID]; !ok {
+		// Node deleted; a stale flush must not resurrect its rows.
+		s.mem.mu.RUnlock()
+		return
+	}
+	recent := append([]HostMetricSample(nil), s.mem.metricHistory[nodeID]...)
+	archive := append([]HostMetricSample(nil), s.mem.metricArchive[nodeID]...)
+	s.mem.mu.RUnlock()
+
 	_ = s.persistNodeSnapshot(nodeID)
 
 	s.mem.mu.RLock()
-	recent := append([]HostMetricSample(nil), s.mem.metricHistory[nodeID]...)
-	archive := append([]HostMetricSample(nil), s.mem.metricArchive[nodeID]...)
+	if _, ok := s.mem.state.Nodes[nodeID]; !ok {
+		s.mem.mu.RUnlock()
+		return
+	}
 	s.mem.mu.RUnlock()
 
 	if len(recent) > 10 {
@@ -925,13 +1097,21 @@ func (s *SQLStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolog
 	}
 	s.mu.Unlock()
 	if shouldFlush {
-		go s.flushNodeSensorsToSQL(nodeID)
+		s.flushWg.Add(1)
+		go func() {
+			defer s.flushWg.Done()
+			s.flushNodeSensorsToSQL(nodeID)
+		}()
 	}
 	return nil
 }
 
 func (s *SQLStore) flushNodeSensorsToSQL(nodeID string) {
 	s.mem.mu.RLock()
+	if _, ok := s.mem.state.Nodes[nodeID]; !ok {
+		s.mem.mu.RUnlock()
+		return
+	}
 	recent := append([]SensorSnapshot(nil), s.mem.sensorHistory[nodeID]...)
 	archive := append([]SensorSnapshot(nil), s.mem.sensorArchive[nodeID]...)
 	s.mem.mu.RUnlock()
@@ -966,18 +1146,42 @@ func (s *SQLStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, er
 }
 
 func (s *SQLStore) DeleteNode(nodeID string) error {
-	if err := s.mem.DeleteNode(nodeID); err != nil {
-		return err
+	rec, ok := s.mem.GetNode(nodeID)
+	if !ok {
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	if rec.Status == graph.StatusOnline {
+		return ErrNodeOnlineDeleteForbidden
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for _, tbl := range []string{"nodes", "metrics_samples", "sensor_samples", "kernel_logs", "ai_endpoints"} {
-		col := "node_id"
-		if tbl == "nodes" {
-			col = "id"
-		}
-		_, _ = s.repo.db.ExecContext(ctx, s.repo.rebind(fmt.Sprintf("DELETE FROM %s WHERE %s = ?", s.repo.qid(s.repo.tbl(tbl)), col)), nodeID)
+	tx, err := s.repo.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+	for _, spec := range []struct{ table, col string }{
+		{"nodes", "id"},
+		{"metrics_samples", "node_id"},
+		{"sensor_samples", "node_id"},
+		{"kernel_logs", "node_id"},
+		{"ai_endpoints", "node_id"},
+	} {
+		q := s.repo.rebind(fmt.Sprintf("DELETE FROM %s WHERE %s = ?", s.repo.qid(s.repo.tbl(spec.table)), s.repo.qid(spec.col)))
+		if _, err := tx.ExecContext(ctx, q, nodeID); err != nil {
+			return fmt.Errorf("删除节点 %s 的 %s 失败: %w", nodeID, spec.table, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交节点 %s 删除失败: %w", nodeID, err)
+	}
+	// Durable cascade succeeded; now drop the in-memory state.
+	if err := s.mem.DeleteNode(nodeID); err != nil {
+		return err
+	}
+	s.nodeCommitMu.Lock()
+	delete(s.nodeCommit, nodeID)
+	s.nodeCommitMu.Unlock()
 	return nil
 }
 
@@ -1000,7 +1204,9 @@ func (s *SQLStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.DmesgE
 		return nil, err
 	}
 	if len(incoming) > 0 {
+		s.flushWg.Add(1)
 		go func() {
+			defer s.flushWg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = s.repo.appendKernelLogs(ctx, nodeID, incoming, s.retention.KernelLines)
@@ -1065,24 +1271,61 @@ func (s *SQLStore) DeleteManualAIEndpoint(id string) error {
 }
 
 func (s *SQLStore) Close() error {
+	// Wait for outstanding async flushes so the final synchronous flush below
+	// observes a quiesced store and no goroutine races the DB shutdown.
+	s.flushWg.Wait()
+	s.nodeCommitMu.Lock()
+	s.nodeCommit = make(map[string]*nodeCommitState)
+	s.nodeCommitMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	var errs []error
 	for _, n := range s.mem.ListNodes() {
 		s.mem.mu.RLock()
 		rec := s.mem.state.Nodes[n.ID]
-		topo := s.mem.state.Topologies[n.ID]
-		layout := s.mem.state.Layouts[n.ID]
+		if rec == nil {
+			s.mem.mu.RUnlock()
+			continue
+		}
+		snap := rec.deepCopy()
+		var topo *protocol.NodeTopologyReport
+		if t := s.mem.state.Topologies[n.ID]; t != nil {
+			cp := *t
+			topo = &cp
+		}
+		var layout map[string]NodeLayoutOverride
+		if l := s.mem.state.Layouts[n.ID]; len(l) > 0 {
+			layout = make(map[string]NodeLayoutOverride, len(l))
+			for k, v := range l {
+				layout[k] = v
+			}
+		}
 		mRecent := append([]HostMetricSample(nil), s.mem.metricHistory[n.ID]...)
 		mArchive := append([]HostMetricSample(nil), s.mem.metricArchive[n.ID]...)
 		sRecent := append([]SensorSnapshot(nil), s.mem.sensorHistory[n.ID]...)
 		sArchive := append([]SensorSnapshot(nil), s.mem.sensorArchive[n.ID]...)
 		s.mem.mu.RUnlock()
 
-		_ = s.repo.upsertNodeState(ctx, rec, topo, layout)
-		_ = s.repo.upsertMetricsSamples(ctx, n.ID, "recent", mRecent)
-		_ = s.repo.upsertMetricsSamples(ctx, n.ID, "archive", sqlMinuteMetrics(mArchive, time.Now().Unix()))
-		_ = s.repo.upsertSensorSamples(ctx, n.ID, "recent", sRecent)
-		_ = s.repo.upsertSensorSamples(ctx, n.ID, "archive", sArchive)
+		if err := s.repo.upsertNodeState(ctx, &snap, topo, layout); err != nil {
+			errs = append(errs, fmt.Errorf("close: upsert node %s: %w", n.ID, err))
+		}
+		if err := s.repo.upsertMetricsSamples(ctx, n.ID, "recent", mRecent); err != nil {
+			errs = append(errs, fmt.Errorf("close: upsert metrics recent %s: %w", n.ID, err))
+		}
+		if err := s.repo.upsertMetricsSamples(ctx, n.ID, "archive", sqlMinuteMetrics(mArchive, time.Now().Unix())); err != nil {
+			errs = append(errs, fmt.Errorf("close: upsert metrics archive %s: %w", n.ID, err))
+		}
+		if err := s.repo.upsertSensorSamples(ctx, n.ID, "recent", sRecent); err != nil {
+			errs = append(errs, fmt.Errorf("close: upsert sensors recent %s: %w", n.ID, err))
+		}
+		if err := s.repo.upsertSensorSamples(ctx, n.ID, "archive", sArchive); err != nil {
+			errs = append(errs, fmt.Errorf("close: upsert sensors archive %s: %w", n.ID, err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		_ = s.repo.db.Close()
+		return err
 	}
 	return s.repo.db.Close()
 }
@@ -1111,20 +1354,34 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Rules
+	// Rules: a successfully queried empty table may seed defaults; a failed
+	// query/scan/decode must abort before anything is replaced.
 	rRows, err := repo.db.QueryContext(ctx, "SELECT rule_json FROM "+repo.qid(repo.tbl("alert_rules")))
-	if err == nil {
-		defer func() { _ = rRows.Close() }()
-		for rRows.Next() {
-			var raw string
-			if rRows.Scan(&raw) == nil {
-				var r AlertRule
-				if json.Unmarshal([]byte(raw), &r) == nil && r.ID != "" {
-					st.rules = append(st.rules, r)
-				}
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("加载 SQL alert_rules 失败: %w", err)
 	}
+	for rRows.Next() {
+		var raw string
+		if err := rRows.Scan(&raw); err != nil {
+			_ = rRows.Close()
+			return nil, fmt.Errorf("扫描 SQL alert_rules 行失败: %w", err)
+		}
+		var r AlertRule
+		if err := json.Unmarshal([]byte(raw), &r); err != nil {
+			_ = rRows.Close()
+			return nil, fmt.Errorf("解码 SQL 告警规则失败: %w", err)
+		}
+		if r.ID == "" {
+			_ = rRows.Close()
+			return nil, fmt.Errorf("SQL 告警规则行缺少 id")
+		}
+		st.rules = append(st.rules, r)
+	}
+	if err := rRows.Err(); err != nil {
+		_ = rRows.Close()
+		return nil, fmt.Errorf("遍历 SQL alert_rules 失败: %w", err)
+	}
+	_ = rRows.Close()
 	if len(st.rules) == 0 {
 		st.rules = alertDefaultRules()
 		if err := st.persistRulesLocked(); err != nil {
@@ -1134,33 +1391,59 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 
 	// Events
 	eRows, err := repo.db.QueryContext(ctx, "SELECT event_json FROM "+repo.qid(repo.tbl("alert_events"))+" ORDER BY fired_at_unix ASC")
-	if err == nil {
-		defer func() { _ = eRows.Close() }()
-		for eRows.Next() {
-			var raw string
-			if eRows.Scan(&raw) == nil {
-				var ev AlertEvent
-				if json.Unmarshal([]byte(raw), &ev) == nil && ev.ID != "" {
-					st.events = append(st.events, ev)
-				}
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("加载 SQL alert_events 失败: %w", err)
 	}
+	for eRows.Next() {
+		var raw string
+		if err := eRows.Scan(&raw); err != nil {
+			_ = eRows.Close()
+			return nil, fmt.Errorf("扫描 SQL alert_events 行失败: %w", err)
+		}
+		var ev AlertEvent
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			_ = eRows.Close()
+			return nil, fmt.Errorf("解码 SQL 告警事件失败: %w", err)
+		}
+		if ev.ID == "" {
+			_ = eRows.Close()
+			return nil, fmt.Errorf("SQL 告警事件行缺少 id")
+		}
+		st.events = append(st.events, ev)
+	}
+	if err := eRows.Err(); err != nil {
+		_ = eRows.Close()
+		return nil, fmt.Errorf("遍历 SQL alert_events 失败: %w", err)
+	}
+	_ = eRows.Close()
 
 	// Webhooks
 	wRows, err := repo.db.QueryContext(ctx, "SELECT webhook_json FROM "+repo.qid(repo.tbl("alert_webhooks")))
-	if err == nil {
-		defer func() { _ = wRows.Close() }()
-		for wRows.Next() {
-			var raw string
-			if wRows.Scan(&raw) == nil {
-				var wh WebhookTarget
-				if json.Unmarshal([]byte(raw), &wh) == nil && wh.ID != "" {
-					st.webhooks = append(st.webhooks, wh)
-				}
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("加载 SQL alert_webhooks 失败: %w", err)
 	}
+	for wRows.Next() {
+		var raw string
+		if err := wRows.Scan(&raw); err != nil {
+			_ = wRows.Close()
+			return nil, fmt.Errorf("扫描 SQL alert_webhooks 行失败: %w", err)
+		}
+		var wh WebhookTarget
+		if err := json.Unmarshal([]byte(raw), &wh); err != nil {
+			_ = wRows.Close()
+			return nil, fmt.Errorf("解码 SQL Webhook 失败: %w", err)
+		}
+		if wh.ID == "" {
+			_ = wRows.Close()
+			return nil, fmt.Errorf("SQL Webhook 行缺少 id")
+		}
+		st.webhooks = append(st.webhooks, wh)
+	}
+	if err := wRows.Err(); err != nil {
+		_ = wRows.Close()
+		return nil, fmt.Errorf("遍历 SQL alert_webhooks 失败: %w", err)
+	}
+	_ = wRows.Close()
 
 	return st, nil
 }
@@ -1177,18 +1460,31 @@ func newSQLAuditStore(repo *sqlRepo) (*AuditStore, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	rows, err := repo.db.QueryContext(ctx, "SELECT audit_json FROM "+repo.qid(repo.tbl("audit_events"))+" ORDER BY ts_unix ASC")
-	if err == nil {
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var raw string
-			if rows.Scan(&raw) == nil {
-				var ev AuditEvent
-				if json.Unmarshal([]byte(raw), &ev) == nil && ev.ID != "" {
-					st.events = append(st.events, ev)
-				}
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("加载 SQL audit_events 失败: %w", err)
 	}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("扫描 SQL audit_events 行失败: %w", err)
+		}
+		var ev AuditEvent
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("解码 SQL 审计事件失败: %w", err)
+		}
+		if ev.ID == "" {
+			_ = rows.Close()
+			return nil, fmt.Errorf("SQL 审计事件行缺少 id")
+		}
+		st.events = append(st.events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("遍历 SQL audit_events 失败: %w", err)
+	}
+	_ = rows.Close()
 	return st, nil
 }
 
@@ -1204,18 +1500,31 @@ func newSQLWebservicesStore(repo *sqlRepo) (*webservicesTargetStore, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	rows, err := repo.db.QueryContext(ctx, "SELECT node_id, target_json FROM "+repo.qid(repo.tbl("webservices_targets")))
-	if err == nil {
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var nid, raw string
-			if rows.Scan(&nid, &raw) == nil {
-				var cfg protocol.WebSvcTargetConfig
-				if json.Unmarshal([]byte(raw), &cfg) == nil && cfg.ID != "" {
-					st.targets[nid] = append(st.targets[nid], cfg)
-				}
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("加载 SQL webservices_targets 失败: %w", err)
 	}
+	for rows.Next() {
+		var nid, raw string
+		if err := rows.Scan(&nid, &raw); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("扫描 SQL webservices_targets 行失败: %w", err)
+		}
+		var cfg protocol.WebSvcTargetConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("解码 SQL Web 服务目标失败: %w", err)
+		}
+		if cfg.ID == "" {
+			_ = rows.Close()
+			return nil, fmt.Errorf("SQL Web 服务目标行缺少 id")
+		}
+		st.targets[nid] = append(st.targets[nid], cfg)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("遍历 SQL webservices_targets 失败: %w", err)
+	}
+	_ = rows.Close()
 	return st, nil
 }
 
@@ -1298,20 +1607,6 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 		}
 		summary.Nodes++
 
-		metrics := s.store.GetNodeMetricsHistory(n.ID, 0)
-		if len(metrics) > 0 {
-			if err := repo.upsertMetricsSamples(ctx, n.ID, "recent", metrics); err != nil {
-				return nil, fmt.Errorf("迁移节点 %s 指标失败: %w", n.ID, err)
-			}
-			summary.MetricsSamples += len(metrics)
-		}
-		sensors := s.store.GetSensorHistory(n.ID)
-		if len(sensors) > 0 {
-			if err := repo.upsertSensorSamples(ctx, n.ID, "recent", sensors); err != nil {
-				return nil, fmt.Errorf("迁移节点 %s 传感器历史失败: %w", n.ID, err)
-			}
-			summary.SensorSamples += len(sensors)
-		}
 		klogs := s.store.GetNodeKernelLogs(n.ID)
 		if len(klogs) > 0 {
 			if err := repo.appendKernelLogs(ctx, n.ID, klogs, 100000); err != nil {
@@ -1321,9 +1616,23 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 		}
 	}
 
-	// Export tokens + manual AI endpoints cleanly
+	// Export tokens, manual AI endpoints, and metrics/sensors with their
+	// original tier separation so the archive tier survives SQL hydration
+	// (which prunes the recent tier to 24h regardless of retention config).
 	var tokens []*TokenRecord
 	var aiEps []protocol.ManualAIEndpoint
+	type metricExport struct {
+		nodeID  string
+		tier    string
+		samples []HostMetricSample
+	}
+	type sensorExport struct {
+		nodeID    string
+		tier      string
+		snapshots []SensorSnapshot
+	}
+	var metricExports []metricExport
+	var sensorExports []sensorExport
 	switch st := s.store.(type) {
 	case *FileStore:
 		st.mu.RLock()
@@ -1331,6 +1640,18 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 			tokens = append(tokens, tok)
 		}
 		aiEps = append(aiEps, st.state.ManualAIEndpoints...)
+		for id, samples := range st.metricHistory {
+			metricExports = append(metricExports, metricExport{id, "recent", append([]HostMetricSample(nil), samples...)})
+		}
+		for id, samples := range st.metricArchive {
+			metricExports = append(metricExports, metricExport{id, "archive", append([]HostMetricSample(nil), samples...)})
+		}
+		for id, snaps := range st.sensorHistory {
+			sensorExports = append(sensorExports, sensorExport{id, "recent", append([]SensorSnapshot(nil), snaps...)})
+		}
+		for id, snaps := range st.sensorArchive {
+			sensorExports = append(sensorExports, sensorExport{id, "archive", append([]SensorSnapshot(nil), snaps...)})
+		}
 		st.mu.RUnlock()
 	case *SQLStore:
 		st.mem.mu.RLock()
@@ -1338,6 +1659,18 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 			tokens = append(tokens, tok)
 		}
 		aiEps = append(aiEps, st.mem.state.ManualAIEndpoints...)
+		for id, samples := range st.mem.metricHistory {
+			metricExports = append(metricExports, metricExport{id, "recent", append([]HostMetricSample(nil), samples...)})
+		}
+		for id, samples := range st.mem.metricArchive {
+			metricExports = append(metricExports, metricExport{id, "archive", append([]HostMetricSample(nil), samples...)})
+		}
+		for id, snaps := range st.mem.sensorHistory {
+			sensorExports = append(sensorExports, sensorExport{id, "recent", append([]SensorSnapshot(nil), snaps...)})
+		}
+		for id, snaps := range st.mem.sensorArchive {
+			sensorExports = append(sensorExports, sensorExport{id, "archive", append([]SensorSnapshot(nil), snaps...)})
+		}
 		st.mem.mu.RUnlock()
 	}
 	sort.Slice(tokens, func(i, j int) bool { return tokens[i].Token < tokens[j].Token })
@@ -1352,6 +1685,18 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 			return nil, fmt.Errorf("迁移 AI 端点失败: %w", err)
 		}
 		summary.AIEndpoints++
+	}
+	for _, m := range metricExports {
+		if err := repo.upsertMetricsSamples(ctx, m.nodeID, m.tier, m.samples); err != nil {
+			return nil, fmt.Errorf("迁移节点 %s %s 层指标失败: %w", m.nodeID, m.tier, err)
+		}
+		summary.MetricsSamples += len(m.samples)
+	}
+	for _, sn := range sensorExports {
+		if err := repo.upsertSensorSamples(ctx, sn.nodeID, sn.tier, sn.snapshots); err != nil {
+			return nil, fmt.Errorf("迁移节点 %s %s 层传感器失败: %w", sn.nodeID, sn.tier, err)
+		}
+		summary.SensorSamples += len(sn.snapshots)
 	}
 
 	if s.alertStore != nil {
@@ -1423,6 +1768,21 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		}
 		sqlSt.mem.mu.RLock()
 		dst.mu.Lock()
+		// Stage a complete authoritative destination: discard everything that
+		// was loaded from disk so obsolete local nodes/tokens that no longer
+		// exist in SQL cannot survive the switch.
+		dst.state.Nodes = make(map[string]*NodeRecord, len(sqlSt.mem.state.Nodes))
+		dst.state.Tokens = make(map[string]*TokenRecord, len(sqlSt.mem.state.Tokens))
+		dst.state.Topologies = make(map[string]*protocol.NodeTopologyReport, len(sqlSt.mem.state.Topologies))
+		dst.state.Layouts = make(map[string]map[string]NodeLayoutOverride, len(sqlSt.mem.state.Layouts))
+		dst.state.ManualAIEndpoints = append([]protocol.ManualAIEndpoint(nil), sqlSt.mem.state.ManualAIEndpoints...)
+		dst.metricHistory = make(map[string][]HostMetricSample, len(sqlSt.mem.metricHistory))
+		dst.metricArchive = make(map[string][]HostMetricSample, len(sqlSt.mem.metricArchive))
+		dst.sensorHistory = make(map[string][]SensorSnapshot, len(sqlSt.mem.sensorHistory))
+		dst.sensorArchive = make(map[string][]SensorSnapshot, len(sqlSt.mem.sensorArchive))
+		dst.kernelLogs = make(map[string][]protocol.DmesgEntry, len(sqlSt.mem.kernelLogs))
+		dst.metricAcc = make(map[string]*metricAccumulator)
+
 		for k, v := range sqlSt.mem.state.Nodes {
 			cp := *v
 			dst.state.Nodes[k] = &cp
@@ -1444,9 +1804,9 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 			}
 			dst.state.Layouts[k] = cp
 		}
-		dst.state.ManualAIEndpoints = append([]protocol.ManualAIEndpoint(nil), sqlSt.mem.state.ManualAIEndpoints...)
 		summary.AIEndpoints = len(dst.state.ManualAIEndpoints)
 
+		copiedLogs := make(map[string][]protocol.DmesgEntry, len(sqlSt.mem.kernelLogs))
 		for k, v := range sqlSt.mem.metricHistory {
 			dst.metricHistory[k] = append([]HostMetricSample(nil), v...)
 			summary.MetricsSamples += len(v)
@@ -1461,7 +1821,6 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		for k, v := range sqlSt.mem.sensorArchive {
 			dst.sensorArchive[k] = append([]SensorSnapshot(nil), v...)
 		}
-		copiedLogs := make(map[string][]protocol.DmesgEntry, len(sqlSt.mem.kernelLogs))
 		for k, v := range sqlSt.mem.kernelLogs {
 			copiedLogs[k] = append([]protocol.DmesgEntry(nil), v...)
 			summary.KernelLogs += len(v)
@@ -1469,9 +1828,34 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		dst.mu.Unlock()
 		sqlSt.mem.mu.RUnlock()
 
-		// Persist all kernel logs + state/metrics/sensors cleanly to disk.
-		for nid, logs := range copiedLogs {
-			_, _ = dst.MergeNodeKernelLogs(nid, logs)
+		// Write each node's kernel log file directly from the snapshot and
+		// remove files belonging to nodes that no longer exist.
+		if dst.kernelLogsDir != "" {
+			if err := os.MkdirAll(dst.kernelLogsDir, 0o700); err != nil {
+				return nil, fmt.Errorf("创建内核日志目录失败: %w", err)
+			}
+			keep := make(map[string]bool, len(copiedLogs))
+			for nid, logs := range copiedLogs {
+				keep[nid] = true
+				data, mErr := json.Marshal(logs)
+				if mErr != nil {
+					return nil, fmt.Errorf("序列化节点 %s 内核日志失败: %w", nid, mErr)
+				}
+				if err := dst.writeBytesAtomic(dst.kernelLogFilePath(nid), data); err != nil {
+					return nil, fmt.Errorf("导出节点 %s 内核日志失败: %w", nid, err)
+				}
+			}
+			if entries, rErr := os.ReadDir(dst.kernelLogsDir); rErr == nil {
+				for _, e := range entries {
+					if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+						continue
+					}
+					id := strings.TrimSuffix(e.Name(), ".json")
+					if !keep[id] {
+						_ = os.Remove(filepath.Join(dst.kernelLogsDir, e.Name()))
+					}
+				}
+			}
 		}
 		if err := dst.Close(); err != nil {
 			return nil, fmt.Errorf("导出本地状态文件失败: %w", err)
