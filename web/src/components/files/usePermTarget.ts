@@ -20,6 +20,17 @@ export function usePermTarget({
   const [winSecurityError, setWinSecurityError] = useState("");
   const permReqSeqRef = useRef(0);
 
+  // 重置权限上下文：递增序号作废在途的 identities / perms 请求并清空已打开状态，
+  // 供切换执行目标、节点或在线状态复位时调用，避免旧目标的权限弹窗残留。
+  const resetPermSession = useCallback(() => {
+    permReqSeqRef.current += 1;
+    setChmodTarget(null);
+    setIdentities({ users: [], groups: [] });
+    setWinSecurity(null);
+    setWinSecurityLoading(false);
+    setWinSecurityError("");
+  }, []);
+
   const openPermModal = useCallback(
     async (entry: FileEntry) => {
       const reqId = ++permReqSeqRef.current;
@@ -93,5 +104,6 @@ export function usePermTarget({
     winSecurityLoading,
     winSecurityError,
     openPermModal,
+    resetPermSession,
   };
 }

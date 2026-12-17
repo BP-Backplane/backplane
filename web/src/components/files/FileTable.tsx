@@ -18,6 +18,7 @@ import { SortableHeader } from "./SortableHeader";
 export function FileTable({
   isOnline,
   loading,
+  stale,
   listing,
   error,
   entries,
@@ -33,6 +34,8 @@ export function FileTable({
 }: {
   isOnline: boolean;
   loading: boolean;
+  /** 当前列表属于上一个执行目标身份（尚未被新列表替换）：只展示加载态，禁止操作旧行。 */
+  stale: boolean;
   listing: FileListResult | null;
   error: string;
   entries: FileEntry[];
@@ -52,7 +55,7 @@ export function FileTable({
         <div className="py-16 text-center text-xs text-zinc-500">节点当前离线</div>
       ) : error ? (
         <div className="px-4 py-12 text-center text-xs text-rose-300">{error}</div>
-      ) : loading && !listing ? (
+      ) : stale || (loading && !listing) ? (
         <div className="flex items-center justify-center gap-2 py-16 text-xs text-zinc-400">
           <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
           <span>正在加载目录...</span>
