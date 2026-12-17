@@ -165,10 +165,11 @@ func (r *fsRoot) Remove(rel string) error {
 }
 
 func (r *fsRoot) RemoveAll(rel string) error {
+	clean := path.Clean("/" + rel)
 	if r.root == nil {
-		return os.RemoveAll(r.abs(rel))
+		return os.RemoveAll(r.abs(clean))
 	}
-	return r.containerRemoveAll(path.Clean("/" + rel))
+	return r.containerRemoveAll(clean)
 }
 
 func (r *fsRoot) containerRemoveAll(rel string) error {
@@ -208,7 +209,7 @@ func (r *fsRoot) Rename(oldRel, newRel string) error {
 	oldClean := path.Clean("/" + oldRel)
 	newClean := path.Clean("/" + newRel)
 	if r.root == nil {
-		return os.Rename(r.abs(oldClean), r.abs(newClean))
+		return hostRenameat2(oldClean, newClean)
 	}
 	return r.containerRename(oldClean, newClean)
 }
@@ -244,4 +245,13 @@ func (r *fsRoot) openParentDirfd(rel string) (int, error) {
 		target = r.base + "/" + strings.TrimPrefix(dir, "/")
 	}
 	return openDirfdForRename(target)
+}
+
+// openHostParentDirfd 打开宿主机 rel 父目录的描述符，供 renameat2 使用。
+func openHostParentDirfd(rel string) (int, error) {
+	dir := path.Dir(rel)
+	if dir == "." || dir == "" || dir == "/" {
+		return openDirfdForRename("/")
+	}
+	return openDirfdForRename(dir)
 }

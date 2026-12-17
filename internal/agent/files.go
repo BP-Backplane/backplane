@@ -72,6 +72,9 @@ func listWindowsDrives() []string {
 	return drives
 }
 
+// resolveFSPath 把原始路径解析成虚拟路径与宿主机绝对路径。
+// 宿主机严格使用 filepath（Windows 盘符/UNC 原样保留），容器目标严格使用 path。
+// Windows 宿主机返回 ("/", "") 表示虚拟盘符选择器根，空路径则缺省为用户主目录。
 func resolveFSPath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (virtualPath string, realPath string, err error) {
 	if err := validateTargetID(targetType, targetID); err != nil {
 		return "", "", err
@@ -111,11 +114,11 @@ func resolveFSPath(ctx context.Context, targetType protocol.ExecTargetType, targ
 }
 
 func virtualParentPath(targetType protocol.ExecTargetType, virtualPath string) string {
-	if targetType == protocol.TargetHost && runtime.GOOS == "windows" {
-		if virtualPath == "/" {
-			return ""
-		}
-		cleaned := filepath.Clean(virtualPath)
+	if targetType == protocol.TargetHost && virtualPath == "/" {
+		return ""
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(virtualPath))
+	if runtime.GOOS == "windows" {
 		parent := filepath.Dir(cleaned)
 		if parent == cleaned {
 			// Drive root like C:\ -> virtual "/" drive list
@@ -123,11 +126,10 @@ func virtualParentPath(targetType protocol.ExecTargetType, virtualPath string) s
 		}
 		return parent
 	}
-	cleaned := path.Clean("/" + strings.ReplaceAll(virtualPath, "\\", "/"))
 	if cleaned == "/" {
 		return ""
 	}
-	return path.Dir(cleaned)
+	return filepath.Dir(cleaned)
 }
 
 func joinVirtualPath(targetType protocol.ExecTargetType, dir, name string) string {
@@ -442,12 +444,12 @@ func handleFSRename(ctx context.Context, req protocol.CommandRequest, _ *Command
 }
 
 // isFilesystemRoot 判断解析后的目标是否为文件系统/卷根目录：
-// 宿主机 Unix 的 "/"、Windows 的 C:\ 等盘符根、容器 rootfs 根（vPath "/"）。
+// 宿主机 Unix 的 "/"、Windows 的 C:\ / C: / \ / UNC 共享根 \\server\share、容器 rootfs 根（vPath "/"）。
 // 这类目标一旦 RemoveAll 即整卷/整容器清空，必须在 Agent 边界拒绝。
 func isFilesystemRoot(targetType protocol.ExecTargetType, vPath, rPath string) bool {
 	if targetType == protocol.TargetHost {
 		if runtime.GOOS == "windows" {
-			return isWindowsVolumeRoot(rPath)
+			return isWindowsFilesystemRoot(rPath)
 		}
 		return rPath == "/"
 	}
@@ -458,6 +460,23 @@ var windowsVolumeRootRe = regexp.MustCompile(`^(\\\\[?.]\\)?[A-Za-z]:[\\]*$`)
 
 func isWindowsVolumeRoot(p string) bool {
 	return windowsVolumeRootRe.MatchString(p)
+}
+
+// isWindowsFilesystemRoot 在 Windows 上判断文件系统根：虚拟盘符选择器 "/"、当前卷根 "\"、
+// 盘符根（C:\、C:）与 UNC 共享根（\\server\share、\\?\UNC\server\share）都算根。
+func isWindowsFilesystemRoot(p string) bool {
+	switch p {
+	case "", ".", "/", `\`:
+		return true
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(p))
+	if vol := filepath.VolumeName(cleaned); vol != "" {
+		trimmed := strings.TrimRight(cleaned, `\`)
+		if strings.EqualFold(trimmed, strings.TrimRight(vol, `\`)) {
+			return true
+		}
+	}
+	return false
 }
 
 func handleFSDelete(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
@@ -493,14 +512,14 @@ func handleFSGetPerms(ctx context.Context, req protocol.CommandRequest, _ *Comma
 	if strings.TrimSpace(rawPath) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少目标路径"}
 	}
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rPath == "" {
-		return protocol.CommandResponse{OK: false, Error: "无法读取虚拟根目录的权限"}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
-	data, err := inspectTargetPerms(ctx, targetType, targetID, vPath, rPath)
+	data, err := inspectTargetPerms(ctx, targetType, targetID, root, rel, vPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
@@ -514,18 +533,17 @@ func handleFSGetPerms(ctx context.Context, req protocol.CommandRequest, _ *Comma
 func handleFSSetPerms(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
 	targetType, targetID := parseTargetParams(req.Params)
 	rawPath, _ := req.Params["path"].(string)
-
 	if strings.TrimSpace(rawPath) == "" {
 		return protocol.CommandResponse{OK: false, Error: "缺少目标路径"}
 	}
-	vPath, rPath, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	root, vPath, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
-	if rPath == "" {
-		return protocol.CommandResponse{OK: false, Error: "无效的文件路径"}
+	if root.root != nil {
+		defer func() { _ = root.root.Close() }()
 	}
-	count, err := applyTargetPermsAndOwner(ctx, targetType, targetID, vPath, rPath, req.Params)
+	count, err := applyTargetPermsAndOwner(ctx, targetType, targetID, root, rel, vPath, req.Params)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}

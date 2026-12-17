@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
+	"strings"
 	"time"
 )
 
-// targetPreservation 捕获自已存在regular目标文件的权限/属主/安全元数据。
+// targetPreservation 捕获自已存在 regular 目标文件的权限/属主/安全元数据。
 // apply 在替换文件落盘后、rename 之前调用；失败则整体替换失败，
 // 原文件保持不动。
 type targetPreservation struct {
@@ -43,23 +43,16 @@ func beginTargetPreservation(root *fsRoot, rel string) (*targetPreservation, err
 }
 
 // createTempReplacement 在目标同目录创建随机命名临时文件，返回文件句柄、
-// 相对路径与宿主机绝对路径。
+// 相对路径与宿主机绝对路径。容器目标复用受限根描述符（rel 为相对 rootfs 根），
+// 宿主机目标在目标目录上打开临时 os.Root 并使用相对文件名。
 func createTempReplacement(root *fsRoot, rel string) (*os.File, string, string, error) {
 	dir := path.Dir(rel)
 	realDir := root.realDir(dir)
 	base := "." + path.Base(rel) + "-"
-	if root.root == nil {
-		tmp, err := os.CreateTemp(realDir, base+"*.tmp")
-		if err != nil {
-			return nil, "", "", err
-		}
-		// tmp.Name() 已是完整绝对路径。
-		return tmp, path.Join(dir, filepath.Base(tmp.Name())), tmp.Name(), nil
-	}
 	for i := 0; i < 16; i++ {
 		name := fmt.Sprintf("%s%d-%d.tmp", base, os.Getpid(), time.Now().UnixNano())
 		relTmp := path.Join(dir, name)
-		f, err := root.root.OpenFile(relTmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		f, err := openTempFile(root, dir, name)
 		if err == nil {
 			return f, relTmp, realDir + "/" + name, nil
 		}
@@ -68,6 +61,21 @@ func createTempReplacement(root *fsRoot, rel string) (*os.File, string, string, 
 		}
 	}
 	return nil, "", "", fmt.Errorf("创建临时文件失败: %s", rel)
+}
+
+// openTempFile 在 dir 下创建名为 name 的临时文件。容器目标复用受限根描述符
+// （去掉前导斜杠，避免 os.Root 把绝对路径当逃逸）；宿主机目标在 dir 上打开临时 os.Root。
+func openTempFile(root *fsRoot, dir, name string) (*os.File, error) {
+	if root.root != nil {
+		rel := strings.TrimPrefix(path.Join(dir, name), "/")
+		return root.root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+	return r.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 }
 
 // replaceFileAtomic 将 data 原子写入 root 下的 rel：同目录临时文件落盘、
@@ -81,7 +89,7 @@ func replaceFileAtomic(root *fsRoot, rel string, data []byte) error {
 	if err := root.MkdirAll(path.Dir(rel)); err != nil {
 		return fmt.Errorf("创建父目录失败: %w", err)
 	}
-	tmp, _, tmpReal, err := createTempReplacement(root, rel)
+	tmp, tmpRel, tmpReal, err := createTempReplacement(root, rel)
 	if err != nil {
 		return fmt.Errorf("创建目标文件失败: %w", err)
 	}
@@ -106,8 +114,7 @@ func replaceFileAtomic(root *fsRoot, rel string, data []byte) error {
 	if cErr := tmp.Close(); cErr != nil {
 		return fmt.Errorf("落盘关闭文件失败: %w", cErr)
 	}
-	relTmp := path.Join(path.Dir(rel), path.Base(tmpReal))
-	if rErr := root.Rename(relTmp, rel); rErr != nil {
+	if rErr := root.Rename(tmpRel, rel); rErr != nil {
 		return fmt.Errorf("原子替换目标文件失败: %w", rErr)
 	}
 	committed = true
