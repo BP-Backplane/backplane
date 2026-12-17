@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { ClusterSummary, NodeRecord } from "../types/backplane";
+import { computeClusterStats } from "../utils/clusterStats";
 import { computeNodeHeatScore, formatBytes, formatThroughput, formatUptime, heatToColor } from "../utils/thermal";
 import { computeFreshness } from "../utils/freshness";
 import { CustomSelect } from "./CustomSelect";
@@ -56,13 +57,8 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
   }, [fetchSummary]);
 
   const liveMetrics = useMemo(() => {
-    const onlineNodes = nodes.filter((n) => n.status === "online");
-    const totalCores = nodes.reduce((sum, n) => sum + (n.host.cpu_cores || 0), 0);
+    const stats = computeClusterStats(nodes, summary);
 
-    let onlineCores = 0;
-    let weightedCPUSum = 0;
-    let onlineMemTotal = 0;
-    let memUsed = 0;
     let stTotal = 0;
     let stUsed = 0;
     let rxBps = 0;
@@ -78,34 +74,17 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
       stUsed += nodeStUsed;
 
       if (n.status === "online") {
-        onlineMemTotal += n.host.mem_total_bytes || 0;
-        memUsed += n.last_heartbeat?.mem_used_bytes ?? n.host.mem_used_bytes ?? 0;
         rxBps += n.last_heartbeat?.net_rx_bps ?? 0;
         txBps += n.last_heartbeat?.net_tx_bps ?? 0;
-        if (n.host.cpu_cores > 0) {
-          onlineCores += n.host.cpu_cores;
-          weightedCPUSum += (n.last_heartbeat?.cpu_usage_pct ?? 0) * n.host.cpu_cores;
-        }
       }
     }
 
-    const totalMem = nodes.reduce((sum, n) => sum + (n.host.mem_total_bytes || 0), 0);
-    const cpuPct = onlineCores > 0 ? weightedCPUSum / onlineCores : summary?.cpu_usage_pct ?? 0;
-    // Use online nodes' total RAM as the denominator so offline nodes (whose usage isn't counted)
-    // do not artificially depress cluster memory utilization.
-    const memPct = onlineMemTotal > 0 ? (memUsed / onlineMemTotal) * 100 : 0;
     const effStTotal = stTotal > 0 ? stTotal : summary?.storage_total_bytes ?? 0;
     const effStUsed = stTotal > 0 ? stUsed : summary?.storage_used_bytes ?? 0;
     const stPct = effStTotal > 0 ? (effStUsed / effStTotal) * 100 : 0;
 
     return {
-      onlineCount: onlineNodes.length,
-      totalCount: nodes.length,
-      totalCores: totalCores || summary?.cpu_cores_total || 0,
-      cpuPct,
-      totalMem,
-      memUsed,
-      memPct,
+      stats,
       stTotal: effStTotal,
       stUsed: effStUsed,
       stPct,
@@ -113,6 +92,15 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
       txBps,
     };
   }, [nodes, summary]);
+
+  // 内存仪表盘字幕：百分比与 used/total 容量说明同口径（仅在线且有心跳内存采样的节点）。
+  const memCaption = useMemo(() => {
+    const mem = liveMetrics.stats.mem;
+    if (mem.sampledCount === 0 || mem.pct === null) return "在线节点内存未采集";
+    const used = formatBytes(mem.usedBytes);
+    const total = formatBytes(mem.totalBytes);
+    return mem.offlineCount > 0 ? `在线节点 ${total} 中的 ${used}` : `${total} 中的 ${used}`;
+  }, [liveMetrics]);
 
   const cpuModels = summary?.cpu_models ?? [];
   const gpuModels = summary?.gpu_models ?? [];
@@ -185,7 +173,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
             <Server className="h-4 w-4 text-sky-400" />
             <span>集群资源与网络总览</span>
             <span className="ml-1 rounded-md border border-zinc-700/80 bg-zinc-800/80 px-2 py-0.5 text-xs font-medium tabular-nums text-zinc-300">
-              在线 {liveMetrics.onlineCount} / {liveMetrics.totalCount}
+              在线 {liveMetrics.stats.onlineCount} / {liveMetrics.stats.totalCount}
             </span>
           </div>
 
@@ -208,13 +196,13 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
         <div className="grid grid-cols-1 gap-6 sm:grid-cols-3">
           <ResourceGauge
             title="CPU"
-            percent={liveMetrics.cpuPct}
-            subtitle={`共 ${liveMetrics.totalCores} 个逻辑核心`}
+            percent={liveMetrics.stats.cpuPct}
+            subtitle={`共 ${liveMetrics.stats.totalCores} 个逻辑核心`}
           />
           <ResourceGauge
             title="内存"
-            percent={liveMetrics.memPct}
-            subtitle={`${formatBytes(liveMetrics.totalMem)} 中的 ${formatBytes(liveMetrics.memUsed)}`}
+            percent={liveMetrics.stats.mem.pct ?? 0}
+            subtitle={memCaption}
           />
           <ResourceGauge
             title="存储"
@@ -244,7 +232,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
         <InventoryTable
           title="CPU 型号分布"
           icon={<Cpu className="h-4 w-4 text-sky-400" />}
-          totalLabel={`共 ${totalSockets} 颗 / ${liveMetrics.totalCores} 核`}
+          totalLabel={`共 ${totalSockets} 颗 / ${liveMetrics.stats.totalCores} 核`}
           items={cpuModels}
           countLabel="颗"
           emptyText="暂无 CPU 型号统计"
