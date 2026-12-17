@@ -37,6 +37,8 @@ func lookupWinSIDName(sid *windows.SID) string {
 	return display
 }
 
+func preserveFileOwnership(_ os.FileInfo, _ string) {}
+
 func enrichFileEntry(fullReal string, info os.FileInfo, entry *protocol.FileEntry) {
 	if winAttrData, ok := info.Sys().(*syscall.Win32FileAttributeData); ok && winAttrData != nil {
 		entry.Mode, entry.WinAttrs = formatWinModeAndAttrs(winAttrData.FileAttributes, entry.IsDir, entry.IsSymlink)

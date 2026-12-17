@@ -32,3 +32,9 @@ func fileOwnerGroup(info os.FileInfo) (string, string) {
 	}
 	return owner, group
 }
+
+func preserveFileOwnership(srcInfo os.FileInfo, dstPath string) {
+	if st, ok := srcInfo.Sys().(*syscall.Stat_t); ok && st != nil {
+		_ = os.Lchown(dstPath, int(st.Uid), int(st.Gid))
+	}
+}
