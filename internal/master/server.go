@@ -105,6 +105,8 @@ type Server struct {
 
 // NewServer constructs a configured Master HTTP handler.
 func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...*EventBroadcaster) *Server {
+	// 新建 Server 时重新开启全局 webhook 投递队列，避免上一轮 Server.Close 后遗留关闭状态影响后续测试或重启实例
+	reopenAlertWebhookQueueForTest()
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 5 * time.Second
 	}
@@ -334,6 +336,9 @@ func (s *Server) Close() error {
 	s.auditStore = nil
 	s.alertCloseMu.Unlock()
 	var firstErr error
+	// 先停 webhook 投递队列：取消在途 HTTP 投递并排空退出 worker，
+	// 避免 Close 返回后仍有后台 goroutine 访问已置 nil 的 store。
+	closeAlertWebhookQueue()
 	if ev != nil {
 		// ev.Close 内部会执行 alerts.Close()（Stop 之后）。
 		if err := ev.Close(); err != nil {
