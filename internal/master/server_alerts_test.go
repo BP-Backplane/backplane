@@ -296,7 +296,9 @@ func TestAlertWebhookCRUDAndSecretHygiene(t *testing.T) {
 	// 放行私网，让 URL 预校验通过；并用 lookupFn 注入解析结果，
 	// 避免单测依赖外部 DNS（example.invalid 无真实解析）。
 	srv.webhookDisp.allowPrivateForTest = false
-	srv.webhookDisp.lookupFn = func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("93.184.216.34")}, nil }
+	srv.webhookDisp.lookupFn = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
 
 	const secretVal = "top-secret-abc123"
 	const signingVal = "signing-secret-xyz789"
