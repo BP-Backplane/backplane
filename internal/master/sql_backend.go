@@ -209,7 +209,10 @@ func (r *sqlRepo) upsertStmt(table string, cols []string, conflictCols []string)
 	return r.rebind(base + fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", strings.Join(quotedConflict, ", "), strings.Join(updates, ", ")))
 }
 
-func (r *sqlRepo) ensureSchema(ctx context.Context) error {
+// schemaDDLs returns the ordered CREATE TABLE statements for the Backplane
+// schema. Column types stay within the intersection of PostgreSQL and MySQL
+// syntax (SMALLINT for the reusable flag, no TINYINT which PostgreSQL lacks).
+func (r *sqlRepo) schemaDDLs() []string {
 	longText := "TEXT"
 	if r.driver == "mysql" {
 		longText = "LONGTEXT"
@@ -223,7 +226,7 @@ func (r *sqlRepo) ensureSchema(ctx context.Context) error {
 		suffix = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 	}
 
-	ddls := []string{
+	return []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			id VARCHAR(191) PRIMARY KEY,
 			node_secret VARCHAR(191) NOT NULL,
@@ -236,7 +239,7 @@ func (r *sqlRepo) ensureSchema(ctx context.Context) error {
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			token VARCHAR(191) PRIMARY KEY,
-			reusable TINYINT NOT NULL DEFAULT 1,
+			reusable SMALLINT NOT NULL DEFAULT 1,
 			created_at_unix BIGINT NOT NULL,
 			expires_at_unix BIGINT NOT NULL DEFAULT 0,
 			token_json %s NOT NULL
@@ -302,8 +305,10 @@ func (r *sqlRepo) ensureSchema(ctx context.Context) error {
 			PRIMARY KEY (node_id, id)
 		)%s`, r.qid(r.tbl("webservices_targets")), longText, suffix),
 	}
+}
 
-	for _, ddl := range ddls {
+func (r *sqlRepo) ensureSchema(ctx context.Context) error {
+	for _, ddl := range r.schemaDDLs() {
 		if _, err := r.db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("初始化数据库表结构失败: %w", err)
 		}
@@ -615,13 +620,23 @@ type SQLStore struct {
 	// never land after a newer update.
 	nodeCommitMu sync.Mutex
 	nodeCommit   map[string]*nodeCommitState
+
+	// nodeLifeMu guards nodeLife, a map of per-node lifecycle mutexes. Each
+	// per-node persistence path (snapshots, metrics, sensors, kernel logs) and
+	// DeleteNode hold the same mutex, so deletion is fully serialized with all
+	// async flushes for one node.
+	nodeLifeMu sync.Mutex
+	nodeLife   map[string]*sync.Mutex
 }
 
 // nodeCommitState records the snapshot sequence counter and the highest
-// snapshot version already committed to SQL for one node.
+// snapshot version already committed to SQL for one node. tombstone absorbs
+// every snapshot sequence assigned before a deletion; commits with seq <=
+// tombstone are rejected so late async tasks cannot resurrect a deleted node.
 type nodeCommitState struct {
 	nextSeq    uint64
 	lastCommit uint64
+	tombstone  uint64
 }
 
 // NewSQLStore initializes schema in PostgreSQL/MySQL and hydrates an in-memory cache from SQL tables.
@@ -647,6 +662,7 @@ func NewSQLStore(repo *sqlRepo, retention RetentionConfig, logger *log.Logger) (
 		lastMetricsTS: make(map[string]time.Time),
 		lastSensorsTS: make(map[string]time.Time),
 		nodeCommit:    make(map[string]*nodeCommitState),
+		nodeLife:      make(map[string]*sync.Mutex),
 	}
 	if retention.MetricsHours > 0 {
 		mem.metricRetention = int64(max(retention.MetricsHours, 24)) * 3600
@@ -889,6 +905,30 @@ func (s *SQLStore) persistNodeSnapshot(nodeID string) error {
 	return s.commitNodeState(ctx, nodeID, seq, snap, topo, layout)
 }
 
+// nodeLifecycle returns the shared per-node lifecycle mutex. Callers hold it
+// across a check plus SQL write (or a full deletion) so one node's persistence
+// steps never interleave with its deletion.
+func (s *SQLStore) nodeLifecycle(nodeID string) *sync.Mutex {
+	s.nodeLifeMu.Lock()
+	defer s.nodeLifeMu.Unlock()
+	m, ok := s.nodeLife[nodeID]
+	if !ok {
+		m = &sync.Mutex{}
+		s.nodeLife[nodeID] = m
+	}
+	return m
+}
+
+// tombstone returns the current deletion watermark for a node.
+func (s *SQLStore) tombstone(nodeID string) uint64 {
+	s.nodeCommitMu.Lock()
+	defer s.nodeCommitMu.Unlock()
+	if st, ok := s.nodeCommit[nodeID]; ok {
+		return st.tombstone
+	}
+	return 0
+}
+
 func (s *SQLStore) bumpNodeSeq(nodeID string) uint64 {
 	s.nodeCommitMu.Lock()
 	defer s.nodeCommitMu.Unlock()
@@ -902,25 +942,31 @@ func (s *SQLStore) bumpNodeSeq(nodeID string) uint64 {
 }
 
 // commitNodeState writes the snapshot to SQL unless a newer snapshot for the
-// same node already committed. The per-node mutex is held across the write so
-// commits for one node are fully serialized and the highest version always
-// lands last.
+// same node already committed or the node was deleted (tombstone) before this
+// snapshot was assigned. The per-node lifecycle mutex is held across the
+// check and the write so commits for one node are fully serialized, the
+// highest version always lands last, and DeleteNode fully serializes with it.
 func (s *SQLStore) commitNodeState(ctx context.Context, nodeID string, seq uint64, rec NodeRecord, topo *protocol.NodeTopologyReport, layout map[string]NodeLayoutOverride) error {
+	life := s.nodeLifecycle(nodeID)
+	life.Lock()
+	defer life.Unlock()
+
 	s.nodeCommitMu.Lock()
-	defer s.nodeCommitMu.Unlock()
 	st := s.nodeCommit[nodeID]
 	if st == nil {
 		st = &nodeCommitState{}
 		s.nodeCommit[nodeID] = st
 	}
-	if seq <= st.lastCommit {
+	if seq <= st.tombstone || seq <= st.lastCommit {
+		s.nodeCommitMu.Unlock()
 		return nil
 	}
-	if err := s.repo.upsertNodeState(ctx, &rec, topo, layout); err != nil {
-		return err
+	err := s.repo.upsertNodeState(ctx, &rec, topo, layout)
+	if err == nil {
+		st.lastCommit = seq
 	}
-	st.lastCommit = seq
-	return nil
+	s.nodeCommitMu.Unlock()
+	return err
 }
 
 func (s *SQLStore) EnsureInitialToken(preferred string, reusable bool) (string, error) {
@@ -1030,7 +1076,16 @@ func (s *SQLStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) 
 	return nil
 }
 
+// sqlTestFlushGate, when non-nil, is invoked at a deterministic point inside
+// each per-node async flush (after the in-memory snapshot is taken, before the
+// SQL write under the node lifecycle lock). Tests use it to interleave
+// DeleteNode with an in-flight flush without racing the real clock.
+var sqlTestFlushGate func(nodeID string)
+
 func (s *SQLStore) flushNodeMetricsToSQL(nodeID string) {
+	life := s.nodeLifecycle(nodeID)
+	gen := s.tombstone(nodeID)
+
 	s.mem.mu.RLock()
 	if _, ok := s.mem.state.Nodes[nodeID]; !ok {
 		// Node deleted; a stale flush must not resurrect its rows.
@@ -1050,12 +1105,23 @@ func (s *SQLStore) flushNodeMetricsToSQL(nodeID string) {
 	}
 	s.mem.mu.RUnlock()
 
+	if sqlTestFlushGate != nil {
+		sqlTestFlushGate(nodeID)
+	}
+
 	if len(recent) > 10 {
 		recent = recent[len(recent)-10:]
 	}
 	archive = sqlMinuteMetrics(archive, time.Now().Unix())
 	if len(archive) > 5 {
 		archive = archive[len(archive)-5:]
+	}
+
+	life.Lock()
+	defer life.Unlock()
+	if s.tombstone(nodeID) > gen {
+		// Node deleted after this flush started; reject the late writes.
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1107,6 +1173,9 @@ func (s *SQLStore) SaveTopologyReport(nodeID string, report protocol.NodeTopolog
 }
 
 func (s *SQLStore) flushNodeSensorsToSQL(nodeID string) {
+	life := s.nodeLifecycle(nodeID)
+	gen := s.tombstone(nodeID)
+
 	s.mem.mu.RLock()
 	if _, ok := s.mem.state.Nodes[nodeID]; !ok {
 		s.mem.mu.RUnlock()
@@ -1121,6 +1190,18 @@ func (s *SQLStore) flushNodeSensorsToSQL(nodeID string) {
 	if len(archive) > 5 {
 		archive = archive[len(archive)-5:]
 	}
+
+	if sqlTestFlushGate != nil {
+		sqlTestFlushGate(nodeID)
+	}
+
+	life.Lock()
+	defer life.Unlock()
+	if s.tombstone(nodeID) > gen {
+		// Node deleted after this flush started; reject the late writes.
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	_ = s.repo.upsertSensorSamples(ctx, nodeID, "recent", recent)
@@ -1146,6 +1227,10 @@ func (s *SQLStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, er
 }
 
 func (s *SQLStore) DeleteNode(nodeID string) error {
+	life := s.nodeLifecycle(nodeID)
+	life.Lock()
+	defer life.Unlock()
+
 	rec, ok := s.mem.GetNode(nodeID)
 	if !ok {
 		return fmt.Errorf("unknown node %q", nodeID)
@@ -1179,8 +1264,19 @@ func (s *SQLStore) DeleteNode(nodeID string) error {
 	if err := s.mem.DeleteNode(nodeID); err != nil {
 		return err
 	}
+	// Absorb every snapshot sequence assigned before this deletion so late
+	// async commits for the deleted generation are rejected. Keep the state
+	// entry (do not delete it) so the watermark survives and a re-registered
+	// node gets a higher sequence and can commit again.
 	s.nodeCommitMu.Lock()
-	delete(s.nodeCommit, nodeID)
+	st := s.nodeCommit[nodeID]
+	if st == nil {
+		st = &nodeCommitState{}
+		s.nodeCommit[nodeID] = st
+	}
+	if st.nextSeq > st.tombstone {
+		st.tombstone = st.nextSeq
+	}
 	s.nodeCommitMu.Unlock()
 	return nil
 }
@@ -1204,9 +1300,20 @@ func (s *SQLStore) MergeNodeKernelLogs(nodeID string, incoming []protocol.DmesgE
 		return nil, err
 	}
 	if len(incoming) > 0 {
+		life := s.nodeLifecycle(nodeID)
+		gen := s.tombstone(nodeID)
 		s.flushWg.Add(1)
 		go func() {
 			defer s.flushWg.Done()
+			if sqlTestFlushGate != nil {
+				sqlTestFlushGate(nodeID)
+			}
+			life.Lock()
+			defer life.Unlock()
+			if s.tombstone(nodeID) > gen {
+				// Node deleted after this merge spawned; drop the late writes.
+				return
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = s.repo.appendKernelLogs(ctx, nodeID, incoming, s.retention.KernelLines)
@@ -1277,6 +1384,9 @@ func (s *SQLStore) Close() error {
 	s.nodeCommitMu.Lock()
 	s.nodeCommit = make(map[string]*nodeCommitState)
 	s.nodeCommitMu.Unlock()
+	s.nodeLifeMu.Lock()
+	s.nodeLife = make(map[string]*sync.Mutex)
+	s.nodeLifeMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -1567,6 +1677,26 @@ func OpenConfiguredStores(dataDir string, dbCfg DatabaseSettingsConfig, retentio
 	return sqlStore, alertSt, auditSt, wsSt, repo.driver, nil
 }
 
+// pruneTargetRows clears every row from the node-scoped and token tables in a
+// single transaction. The migration source is authoritative: rows not present in
+// the source (deleted nodes, consumed tokens, orphaned metrics/sensor/kernel-log
+// rows from an earlier SQL lifetime) must not survive the switch, so a
+// SQL -> Local -> SQL round trip can never resurrect them.
+func (r *sqlRepo) pruneTargetRows(ctx context.Context) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, table := range []string{"nodes", "tokens", "ai_endpoints", "metrics_samples", "sensor_samples", "kernel_logs"} {
+		q := "DELETE FROM " + r.qid(r.tbl(table))
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("清理目标表 %s 失败: %w", table, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // MigrateServerDataToSQL creates target tables (if missing) and copies active state from local JSON
 // stores (or active Server stores) into the configured external PostgreSQL/MySQL database.
 func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSettingsConfig) (*SQLMigrationSummary, error) {
@@ -1580,6 +1710,9 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 	defer func() { _ = repo.db.Close() }()
 
 	if err := repo.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	if err := repo.pruneTargetRows(ctx); err != nil {
 		return nil, err
 	}
 
