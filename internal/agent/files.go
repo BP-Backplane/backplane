@@ -377,7 +377,7 @@ func handleFSCreate(ctx context.Context, req protocol.CommandRequest, _ *Command
 	if root.root != nil {
 		defer func() { _ = root.root.Close() }()
 	}
-	if err := root.MkdirAll(path.Dir(rel)); err != nil {
+	if err := root.MkdirAll(parentOf(root, rel)); err != nil {
 		return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("创建父目录失败: %v", err)}
 	}
 	f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
