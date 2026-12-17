@@ -139,8 +139,8 @@ func resolveTargetGID(ctx context.Context, targetType protocol.ExecTargetType, t
 	return -1, fmt.Errorf("未找到用户组 %q（可直接输入数字 GID）", spec)
 }
 
-func inspectTargetPerms(ctx context.Context, targetType protocol.ExecTargetType, targetID, vPath, rPath string) (map[string]any, error) {
-	info, err := os.Lstat(rPath)
+func inspectTargetPerms(ctx context.Context, targetType protocol.ExecTargetType, targetID string, root *fsRoot, rel, vPath string) (map[string]any, error) {
+	info, err := root.Lstat(rel)
 	if err != nil {
 		return nil, fmt.Errorf("读取目标属性失败: %v", err)
 	}
@@ -158,15 +158,15 @@ func inspectTargetPerms(ctx context.Context, targetType protocol.ExecTargetType,
 	}, nil
 }
 
-func applyTargetPermsAndOwner(ctx context.Context, targetType protocol.ExecTargetType, targetID, vPath, rPath string, params map[string]any) (int, error) {
+func applyTargetPermsAndOwner(ctx context.Context, targetType protocol.ExecTargetType, targetID string, root *fsRoot, rel, vPath string, params map[string]any) (int, error) {
 	modeStr, _ := params["mode"].(string)
 	ownerSpec, _ := params["owner"].(string)
 	groupSpec, _ := params["group"].(string)
 	recursive, _ := params["recursive"].(bool)
-	return applyUnixPermAndOwner(ctx, targetType, targetID, vPath, rPath, modeStr, ownerSpec, groupSpec, recursive)
+	return applyUnixPermAndOwner(ctx, targetType, targetID, root, rel, vPath, modeStr, ownerSpec, groupSpec, recursive)
 }
 
-func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetType, targetID, vPath, rPath, modeStr, ownerSpec, groupSpec string, recursive bool) (int, error) {
+func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetType, targetID string, root *fsRoot, rel, vPath, modeStr, ownerSpec, groupSpec string, recursive bool) (int, error) {
 	var parsedMode *os.FileMode
 	if m := strings.TrimSpace(modeStr); m != "" {
 		val, err := strconv.ParseUint(m, 8, 32)
@@ -189,50 +189,52 @@ func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetTy
 		return 0, fmt.Errorf("未指定需要修改的权限或属主/属组")
 	}
 
-	applyOne := func(p string, isSymlink bool) error {
+	applyOne := func(rel string, isSymlink bool) error {
+		hostPath := root.abs(rel)
 		if uid >= 0 || gid >= 0 {
 			if isSymlink {
-				if err := os.Lchown(p, uid, gid); err != nil {
+				if err := os.Lchown(hostPath, uid, gid); err != nil {
 					return err
 				}
 			} else {
-				if err := os.Chown(p, uid, gid); err != nil {
+				if err := os.Chown(hostPath, uid, gid); err != nil {
 					return err
 				}
 			}
 		}
 		// Never chmod symlinks because Linux chmod dereferences them onto target paths.
 		if parsedMode != nil && !isSymlink {
-			if err := applyUnixChmod(p, *parsedMode); err != nil {
+			sysMode := uint32(*parsedMode & 0o7777)
+			if sysMode == 0 && *parsedMode != 0 {
+				sysMode = uint32(parsedMode.Perm())
+			}
+			if err := syscall.Chmod(hostPath, sysMode); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	linfo, err := os.Lstat(rPath)
+	linfo, err := root.Lstat(rel)
 	if err != nil {
 		return 0, fmt.Errorf("读取目标属性失败: %v", err)
 	}
 	if !recursive || !linfo.IsDir() {
 		isSymlink := linfo.Mode()&os.ModeSymlink != 0
-		if err := applyOne(rPath, isSymlink); err != nil {
+		if err := applyOne(rel, isSymlink); err != nil {
 			return 0, fmt.Errorf("应用权限或属主失败 (%s): %v", vPath, err)
 		}
 		return 1, nil
 	}
 
 	count := 0
-	walkErr := filepath.WalkDir(rPath, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
+	walkErr := walkRootDir(ctx, root, rel, func(childRel string, d fs.DirEntry) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		isSymlink := d.Type()&os.ModeSymlink != 0
-		if err := applyOne(p, isSymlink); err != nil {
-			return fmt.Errorf("%s: %v", p, err)
+		if err := applyOne(childRel, isSymlink); err != nil {
+			return fmt.Errorf("%s: %v", childRel, err)
 		}
 		count++
 		return nil
@@ -240,11 +242,17 @@ func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetTy
 	return count, walkErr
 }
 
-func applyUnixChmod(p string, mode os.FileMode) error {
-	// Include setuid/setgid/sticky bits in syscall.Chmod alongside standard 0777 bits.
-	sysMode := uint32(mode & 0o7777)
-	if sysMode == 0 && mode != 0 {
-		sysMode = uint32(mode.Perm())
-	}
-	return syscall.Chmod(p, sysMode)
+// walkRootDir 在受限根内递归遍历 rel，回调使用根内相对路径：
+// 容器目标相对 rootfs 根（root.base），宿主机目标即绝对路径本身。
+func walkRootDir(ctx context.Context, root *fsRoot, rel string, fn func(childRel string, d fs.DirEntry) error) error {
+	hostPath := root.abs(rel)
+	base := root.base
+	return filepath.WalkDir(hostPath, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		childRel := strings.TrimPrefix(p, base)
+		childRel = strings.TrimPrefix(childRel, "/")
+		return fn(childRel, d)
+	})
 }
