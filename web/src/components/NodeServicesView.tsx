@@ -105,6 +105,9 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
   const [logAutoScroll, setLogAutoScroll] = useState(true);
   const snapInFlightRef = useRef(false);
   const logsInFlightRef = useRef(false);
+  // 服务快照 latest-wins 防护：单调递增序号标识最新一次请求；controller 中止上一次在途请求
+  const snapReqSeqRef = useRef(0);
+  const snapAbortRef = useRef<AbortController | null>(null);
   // 服务日志 latest-wins 防护：单调递增序号标识最新一次请求；controller 中止上一次在途请求
   const logsReqSeqRef = useRef(0);
   const logsAbortRef = useRef<AbortController | null>(null);
@@ -135,6 +138,16 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
         setSnapError("主机当前离线，无法获取实时服务与性能指标（监听端口展示最近一次上报快照）");
         return;
       }
+      if (signal?.aborted) return;
+      // latest-wins：新请求取更大序号并中止上一次在途请求；切换节点/卸载时旧请求作废，
+      // 迟到响应先比对序号，避免慢速旧节点的快照覆盖新节点。
+      const seq = ++snapReqSeqRef.current;
+      snapAbortRef.current?.abort();
+      const controller = new AbortController();
+      snapAbortRef.current = controller;
+      if (signal) {
+        signal.addEventListener("abort", () => controller.abort(), { once: true });
+      }
       snapInFlightRef.current = true;
       if (!quiet) setSnapLoading(true);
       setSnapError(null);
@@ -143,9 +156,10 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "services_snapshot" }),
-          signal,
+          signal: controller.signal,
         });
         const data = await resp.json();
+        if (seq !== snapReqSeqRef.current) return;
         if (!resp.ok || !data.ok) {
           setSnapError(data.error || `采集服务快照失败 (HTTP ${resp.status})`);
           return;
@@ -166,10 +180,14 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
               : undefined,
         });
       } catch (err) {
+        if (seq !== snapReqSeqRef.current) return;
         if (!isAbortError(err)) setSnapError(`请求服务快照异常: ${String(err)}`);
       } finally {
-        snapInFlightRef.current = false;
-        if (!quiet) setSnapLoading(false);
+        // 仅最新请求清理在途标记与 loading，旧请求的 finally 不得干扰新节点的加载状态
+        if (seq === snapReqSeqRef.current) {
+          snapInFlightRef.current = false;
+          if (!quiet) setSnapLoading(false);
+        }
       }
     },
     [node.id, node.status]
@@ -284,6 +302,15 @@ export function NodeServicesView({ node, topo, onOpenPerf }: NodeServicesViewPro
     setSnapLiveRefresh(false);
     void fetchSnapshot(false);
   }, [fetchSnapshot]);
+
+  // 切换节点或卸载时中止在途快照请求，并作废旧序号，防止迟到响应写入状态
+  useEffect(() => {
+    return () => {
+      snapAbortRef.current?.abort();
+      snapAbortRef.current = null;
+      snapReqSeqRef.current += 1;
+    };
+  }, [node.id]);
 
   // 同步生效作用域快照，供控制操作后的延迟刷新回调在触发时校验
   useEffect(() => {
