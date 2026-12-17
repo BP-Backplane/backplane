@@ -105,6 +105,8 @@ type Server struct {
 
 // NewServer constructs a configured Master HTTP handler.
 func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...*EventBroadcaster) *Server {
+	// 新建 Server 时重新开启全局 webhook 投递队列，避免上一轮 Server.Close 后遗留关闭状态影响后续测试或重启实例
+	reopenAlertWebhookQueueForTest()
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 5 * time.Second
 	}
