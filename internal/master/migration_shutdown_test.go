@@ -505,19 +505,47 @@ func TestMigrationToLocalCanceledMidExport(t *testing.T) {
 		t.Fatal("local migration did not reach audit export")
 	}
 
-	// Close 时迁移仍阻塞在审计落盘：Close 先置 closing、取消迁移 ctx，再
-	// migrationWG.Wait() join 迁移 goroutine——阻塞的 persistEventsFn 不感知
-	// ctx，不会因取消自行返回，因此与 Close 并发 release：审计落盘随即返回，
-	// 迁移在已取消 ctx 下整体失败退出，Wait 才能 join。
+	// Close 取消迁移 ctx（R8-D 确定性时序）：先启动 Close（置 closing +
+	// cancelMigrationContexts 取消全部在途迁移 ctx + migrationWG.Wait join），
+	// 取消到达后才释放阻塞的审计落盘——审计落盘返回时 ctx 取消已确认，迁移在
+	// 已取消 ctx 下整体失败退出，Wait 才能 join。阻塞的 persistEventsFn 不感知
+	// ctx，不会因取消自行返回。
+	//
+	// 观察取消：迁移本体经 beginMigration 派生 ctx（不直接暴露给测试）。注册
+	// 一个同 Server 的第二迁移代次进 migrationCancels（与迁移本体共享
+	// cancelMigrationContexts 的统一取消循环，gen 唯一分配保证注册独立），
+	// observe ctx 取消即等价于迁移 ctx 被取消。
+	mctx, cancelM, _, genM, err := srv.beginMigration(context.Background())
+	if err != nil {
+		t.Fatalf("beginMigration observe: %v", err)
+	}
+	srv.migrationMu.Lock()
+	srv.migrationCancels[genM] = cancelM
+	srv.migrationMu.Unlock()
+	observeDone := func() {
+		srv.migrationMu.Lock()
+		delete(srv.migrationCancels, genM)
+		srv.migrationMu.Unlock()
+		srv.migrationWG.Done() // 与 beginMigration 的 Add(1) 配对（不经 endMigration，避免重复 Done）
+	}
 	closeDone := make(chan struct{})
 	go func() {
-		close(release)
+		if err := srv.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
 		close(closeDone)
 	}()
-	if err := srv.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	select {
+	case <-mctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("migration context was not cancelled by Close")
 	}
-	<-closeDone
+	// ctx 取消已确认：此刻释放持久化——迁移的审计导出随即返回并在已取消 ctx 下
+	// 整体失败（核心断言见下方 migErr）。
+	close(release)
+	// 等待顺序（避免 WaitGroup 死锁）：Close 的 migrationWG.Wait 同时 join
+	// 迁移本体（endMigration 注销）与 observe 代次（Done 显式触发）。先 join
+	// 迁移本体（migErr 到达），再注销 observe 代次，Close 的 Wait 才齐备返回。
 	select {
 	case err := <-migErr:
 		if err == nil {
@@ -529,6 +557,8 @@ func TestMigrationToLocalCanceledMidExport(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("local migration did not exit after Close")
 	}
+	observeDone()
+	<-closeDone
 	// 核心断言：迁移在审计导出阶段被取消后整体失败（err 包装 context.Canceled），
 	// 绝不静默成功——handlePutSettings 因此不落盘 local 配置。
 	// （audit_log.json 本身仍会被 localAudit.Close() 的幂等落盘写出，
