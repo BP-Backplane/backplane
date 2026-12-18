@@ -105,6 +105,9 @@ func TestNormalizeInspectionChecks(t *testing.T) {
 		{name: "empty list with no legacy rejected", checks: []string{}, legacy: "", wantErr: true},
 		{name: "unknown check rejected", checks: []string{"meminfo"}, legacy: "", wantErr: true},
 		{name: "whitespace only rejected", checks: []string{"  "}, legacy: "", wantErr: true},
+		{name: "health categories accepted", checks: []string{"raid", "smart", "network", "firmware", "pressure"}, legacy: "", want: []string{"raid", "smart", "network", "firmware", "pressure"}},
+		{name: "health mixed with legacy", checks: []string{"raid", "services"}, legacy: "kernel", want: []string{"raid", "services", "kernel"}},
+		{name: "health deduped", checks: []string{"raid", "raid"}, legacy: "", want: []string{"raid"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

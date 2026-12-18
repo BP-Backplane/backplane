@@ -112,7 +112,7 @@ func printUsage(w io.Writer) {
   nodes topo <id>        节点硬件拓扑
   nodes metrics <id>     节点指标历史 [--since-ts <unix>]
   nodes dmesg <id>       节点内核日志（master 持久化视图）
-  inspect --group <g>    分组巡检 [--check services,disks,kernel] [--fail-on warning|error|critical] [--strict]
+  inspect --group <g>    分组巡检 [--check services,disks,kernel,raid,smart,network,firmware,pressure] [--fail-on warning|error|critical] [--strict] [--allow-partial] [--stream]
   alerts list            告警事件历史
   alerts rules           已配置告警规则
   alerts ack <id>        确认告警事件

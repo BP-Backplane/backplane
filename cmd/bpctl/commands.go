@@ -84,6 +84,9 @@ func (c *cli) cmdCmdRun(pos []string) int {
 			paramsJSON = pos[i]
 		case strings.HasPrefix(pos[i], "--params-json="):
 			paramsJSON = strings.TrimPrefix(pos[i], "--params-json=")
+		case strings.HasPrefix(pos[i], "-") && pos[i] != "-":
+			_, _ = fmt.Fprintf(c.stderr, "error: 未知 flag %q\n", pos[i])
+			return 2
 		default:
 			rest = append(rest, pos[i])
 		}
@@ -118,6 +121,10 @@ func (c *cli) cmdCmdRun(pos []string) int {
 			paramMap[k] = v
 		}
 	}
+	if len(rest) > 2 {
+		_, _ = fmt.Fprintf(c.stderr, "error: 多余参数 %v（期望 <node-id> <action>）\n", rest[2:])
+		return 2
+	}
 
 	var out struct {
 		OK     bool           `json:"ok"`
@@ -145,6 +152,9 @@ func decodeParamsJSON(s string) (map[string]any, error) {
 	var v any
 	if err := dec.Decode(&v); err != nil {
 		return nil, fmt.Errorf("--params-json 不是有效 JSON: %v", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("--params-json 含尾随内容（仅接受单个 JSON 对象）")
 	}
 	obj, ok := v.(map[string]any)
 	if !ok {

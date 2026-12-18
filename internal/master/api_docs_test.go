@@ -138,9 +138,9 @@ func TestOpenAPISpecShape(t *testing.T) {
 			t.Errorf("missing path %q", path)
 		}
 	}
-	// inspections endpoint documents checks enum services/disks/kernel
+	// inspections endpoint documents checks enum services/disks/kernel + opt-in health categories
 	raw := spec.Paths["/api/v1/inspections"]
-	for _, want := range []string{"services", "disks", "kernel", "NDJSON"} {
+	for _, want := range []string{"services", "disks", "kernel", "raid", "smart", "network", "firmware", "pressure", "NDJSON", "health"} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("inspections raw missing %q: %s", want, raw)
 		}

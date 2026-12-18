@@ -188,10 +188,15 @@ func TestInspectFailOnAndStrict(t *testing.T) {
 	if code != 3 {
 		t.Errorf("fail-on warning exit=%d want 3", code)
 	}
-	// --fail-on critical should not trigger (no critical), exit 0.
+	// --fail-on critical alone no longer exits 0: offline node n2 is an execution
+	// failure under the new default (exit 1); --allow-partial tolerates it.
 	code, _, _ = runBpctl(t, url, `inspect --group edge --fail-on critical`)
+	if code != 1 {
+		t.Errorf("fail-on critical exit=%d want 1", code)
+	}
+	code, _, _ = runBpctl(t, url, `inspect --group edge --fail-on critical --allow-partial`)
 	if code != 0 {
-		t.Errorf("fail-on critical exit=%d want 0", code)
+		t.Errorf("fail-on critical allow-partial exit=%d want 0", code)
 	}
 	// --strict with offline node → exit 4.
 	code, _, _ = runBpctl(t, url, `inspect --group edge --strict`)
