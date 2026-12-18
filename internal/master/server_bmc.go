@@ -18,6 +18,38 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
+// BmcAcquireForTest 暴露 acquire 入口供 master_test 外部测试包直接驱动
+// （与 HTTP handler 完全相同的受理路径），返回操作 ID/冲突 ID/冲突标志/错误。
+func (s *Server) BmcAcquireForTest(targetIP, operation, username, password string) (string, string, bool, error) {
+	op, conflictID, conflict, err := s.bmcVerifier.acquire(targetIP, operation, username, password, bmcAttribution{actor: "test", authMethod: "cookie", clientIP: "127.0.0.1"})
+	if op == nil {
+		return "", conflictID, conflict, err
+	}
+	return op.id, "", conflict, nil
+}
+
+// BmcMarkDispatchedForTest 暴露 markDispatched 供外部测试包驱动验证 worker。
+func (s *Server) BmcMarkDispatchedForTest(opID, viaID, resetType, systemID string) {
+	s.bmcVerifier.mu.Lock()
+	op, ok := s.bmcVerifier.ops[opID]
+	s.bmcVerifier.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.bmcVerifier.markDispatched(op, viaID, resetType, systemID)
+}
+
+// BmcOperationStatusForTest 返回指定操作的验证状态（空串表示不存在）。
+func (s *Server) BmcOperationStatusForTest(opID string) string {
+	s.bmcVerifier.mu.Lock()
+	defer s.bmcVerifier.mu.Unlock()
+	op, ok := s.bmcVerifier.ops[opID]
+	if !ok {
+		return ""
+	}
+	return op.verificationStatus
+}
+
 // handleBMCPowerPower dispatches a BMC power action (protocol.BmcPowerRequest) through an
 // online proxy node's agent: it validates target/operation, enforces the confirm gate for
 // destructive off/cycle, resolves stored credentials when none are supplied, picks a proxy
@@ -72,7 +104,12 @@ func (s *Server) handleBMCPowerPower(w http.ResponseWriter, r *http.Request) {
 	// 每目标 IP 操作锁：上一个电源操作仍在验证中时拒绝冲突指令（409）。
 	// 凭据与审计归因随操作在内存中携带：验证探测 bmc_power_state 复用同一凭据，
 	// 异步验证完成的审计沿用原始请求的 actor/auth_method/credential_id/client_ip。
-	op, conflictOpID, conflict := s.bmcVerifier.acquire(targetIP, operation, username, password, attributionFromRequest(r))
+	op, conflictOpID, conflict, acquireErr := s.bmcVerifier.acquire(targetIP, operation, username, password, attributionFromRequest(r))
+	if acquireErr != nil {
+		// P1-04: Server 关闭中（cancelAll 已置 closed）——受理前拒绝，绝不派发物理指令。
+		writeJSONError(w, http.StatusServiceUnavailable, "BMC 电源验证管理器已关闭，请稍后重试")
+		return
+	}
 	if conflict {
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("该 BMC 已有电源操作 %s 正在验证中，请等待其结束", conflictOpID))
 		return
