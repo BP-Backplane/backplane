@@ -143,7 +143,9 @@ func (s *Server) loadBMCOpsRecords() ([]bmcOperationRecord, error) {
 }
 
 // saveBMCOpsRecordsLocked 把当前全部内存操作（含刚加载的历史）脱敏后落盘。
-// 调用方必须持有 m.mu。超过 maxBMCOpsPersisted 时按 startedAt 升序丢弃最旧记录。
+// 调用方必须持有 m.mu。超过 maxBMCOpsPersisted 时按 startedAt 升序丢弃最旧记录，
+// 但绝不淘汰非终态（active）操作——它们可能仍持有目标锁（m.locks），淘汰会
+// 使锁指向不存在的操作、放行并发冲突操作。
 func (m *bmcVerificationManager) saveBMCOpsRecordsLocked() {
 	p := m.srv.bmcOperationStorePath()
 	if p == "" {
@@ -155,17 +157,26 @@ func (m *bmcVerificationManager) saveBMCOpsRecordsLocked() {
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].StartedAtUnix < records[j].StartedAtUnix })
 	if len(records) > maxBMCOpsPersisted {
+		// 按 startedAt 升序淘汰最旧的终态记录；active 操作绝不淘汰
+		// （它们可能仍持有 m.locks 中的目标锁）。
 		drop := len(records) - maxBMCOpsPersisted
-		kept := make(map[string]struct{}, maxBMCOpsPersisted)
-		for _, rec := range records[drop:] {
-			kept[rec.ID] = struct{}{}
-		}
-		for id := range m.ops {
-			if _, ok := kept[id]; !ok {
-				delete(m.ops, id)
+		for _, rec := range records {
+			if drop <= 0 {
+				break
 			}
+			op, ok := m.ops[rec.ID]
+			if !ok || !op.terminal() {
+				continue // active 操作绝不淘汰
+			}
+			delete(m.ops, rec.ID)
+			drop--
 		}
-		records = records[drop:]
+		// active 保留可能使总数超过上限：只影响落盘条数，内存操作完整保留。
+		records = records[:0]
+		for _, op := range m.ops {
+			records = append(records, bmcOperationToRecord(op))
+		}
+		sort.Slice(records, func(i, j int) bool { return records[i].StartedAtUnix < records[j].StartedAtUnix })
 	}
 	raw, err := json.MarshalIndent(bmcOperationPersistedFile{Records: records}, "", "  ")
 	if err != nil {
