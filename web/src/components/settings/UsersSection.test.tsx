@@ -518,6 +518,25 @@ describe("UsersSection API 令牌", () => {
     v.unmount();
   });
 
+  it("策略预览：node_ids 与 groups 双空时匹配 0 个节点（与后端冻结语义一致）", async () => {
+    currentNodes = [
+      { id: "node-a", meta: { group: "lab" } },
+      { id: "node-b", meta: { group: "prod" } },
+    ];
+    const v = renderUsers();
+    await flush();
+    toggleCheckbox(v.container, "启用权限策略");
+    await flush();
+    clickButton(v.container, "监控只读");
+    await flush();
+    // 双维度都空：不是"不限"，而是匹配 0 个节点（全部节点不可见）。
+    const preview = v.container.querySelector('[data-testid="policy-preview"]')?.textContent ?? "";
+    expect(preview).toContain("空（匹配 0 个节点");
+    expect(preview).toContain("匹配 0 个节点");
+    expect(preview).not.toContain("不限（全部节点）");
+    v.unmount();
+  });
+
   it("未勾选权限策略时 POST body 不携带 policy（无限制，兼容旧行为）", async () => {
     const v = renderUsers();
     await flush();

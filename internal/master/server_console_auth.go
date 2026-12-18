@@ -209,6 +209,13 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
 				return
 			}
+			// 受限令牌动作级收敛：action=bmc_power 等价 POST /api/v1/bmc/power
+			// （受限令牌 patRouteDenied），必须在分发进 handleNodeCommand 的
+			// bmc_power 收敛链路之前拦截，杜绝通用指令通道旁路。
+			if denied, reason := patCommandDenial(cred, body); denied {
+				writeJSONError(w, http.StatusForbidden, reason)
+				return
+			}
 		}
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), consoleUserKey{}, *user))

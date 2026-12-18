@@ -192,7 +192,9 @@ func TestAIProxyForwardsAndRecordsClientIP(t *testing.T) {
 //  1. Backplane 控制台会话 Cookie（consoleCookie，path=/）绝不泄漏给上游，
 //     同头内其他 Cookie 原样保留，全部为控制台 Cookie 时整个 Cookie 头剔除；
 //  2. 上游 Set-Cookie / Set-Cookie2 被剥掉，不会写入浏览器；
-//  3. SSE/流式响应逐块透传，Authorization 直通（快照端点未配 APIKey）。
+//  3. SSE/流式响应逐块透传；
+//  4. P0-02：调用方 Authorization（Backplane PAT 或客户端自带 key）绝不转发
+//     上游；上游未配置 APIKey 时 Authorization 头为空，配置后注入上游自身 key。
 func TestAIProxySessionIsolation(t *testing.T) {
 	var (
 		gotCookies []string
@@ -234,8 +236,9 @@ func TestAIProxySessionIsolation(t *testing.T) {
 		t.Fatalf("console session cookie leaked upstream, got %q", gotCookies)
 	}
 
-	// 2. 真实客户端走完整 HTTP 链路：控制台 Cookie + 其他 Cookie、Authorization 直通、
-	//    上游 Set-Cookie 被剥、SSE 第一块必须在上游阻塞期间到达。
+	// 2. 真实客户端走完整 HTTP 链路：控制台 Cookie + 其他 Cookie、调用方
+	//    Authorization 剔除（上游未配 APIKey → 空）、上游 Set-Cookie 被剥、
+	//    SSE 第一块必须在上游阻塞期间到达。
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	streamReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/ai/proxy/docker:vllm-main/v1/chat/completions?stream=1", nil)
@@ -269,8 +272,9 @@ func TestAIProxySessionIsolation(t *testing.T) {
 	if len(gotCookies) != 1 || gotCookies[0] != "upstream_pref=keep" {
 		t.Fatalf("expected only upstream_pref cookie upstream, got %q", gotCookies)
 	}
-	if gotAuth != "Bearer sk-client-key" {
-		t.Fatalf("expected Authorization passthrough, got %q", gotAuth)
+	// P0-02：上游无 APIKey → 调用方 Authorization（sk-client-key）绝不透传。
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization upstream (no APIKey configured), got %q", gotAuth)
 	}
 	if vals := resp.Header.Values("Set-Cookie"); len(vals) != 0 {
 		t.Fatalf("upstream Set-Cookie leaked to browser: %q", vals)
@@ -329,6 +333,111 @@ func TestAIIPStatsMergesAcrossServicesAndEvictsOverflow(t *testing.T) {
 	if n > maxAIIPStatsPerService {
 		t.Fatalf("expected cap %d, got %d", maxAIIPStatsPerService, n)
 	}
+}
+
+// TestAIProxyPATScopeAndAuthStrip 验证 P0-02：
+//  1. 受限令牌（policy != nil）经代理转发时，上游解析出的归属节点必须在
+//     作用域内：作用域外服务 403，作用域内服务 200；
+//  2. 调用方 Authorization（Backplane PAT）绝不透传上游（上游未配 APIKey → 空）；
+//  3. ip-stats 受限令牌：service_id 归属越权 403；node_id 越权 403；
+//     缺省 service_id 仅保留作用域内服务的计数。
+func TestAIProxyPATScopeAndAuthStrip(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatalf("NewConsoleAuth: %v", err)
+	}
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "gpu-a"}, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "gpu-b"}, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := store.SaveNode(&n); err != nil {
+			t.Fatalf("SaveNode: %v", err)
+		}
+	}
+	var gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	exec := &proxyIPStatsExecutor{
+		handlers: map[string]func(req protocol.CommandRequest) (*protocol.CommandResponse, error){
+			"node-a": func(req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+				return &protocol.CommandResponse{
+					OK: true,
+					Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+						CollectedAtUnix: time.Now().Unix(),
+						Services: []protocol.AIServiceRecord{{
+							ID: "docker:vllm-a", Name: "vllm-a", Engine: "vllm", Role: "inference",
+							Source: "docker", Status: "healthy", Port: 8000, Endpoint: upstream.URL, APIType: "openai",
+						}},
+					}},
+				}, nil
+			},
+			"node-b": func(req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+				return &protocol.CommandResponse{
+					OK: true,
+					Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+						CollectedAtUnix: time.Now().Unix(),
+						Services: []protocol.AIServiceRecord{{
+							ID: "docker:vllm-b", Name: "vllm-b", Engine: "vllm", Role: "inference",
+							Source: "docker", Status: "healthy", Port: 8000, Endpoint: upstream.URL, APIType: "openai",
+						}},
+					}},
+				}, nil
+			},
+		},
+	}
+	hub := NewHub(store, nil)
+	srv := NewServerWithExecutor(Config{DataDir: dir, ConsoleAuth: auth}, store, hub, exec, nil)
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.AIMonitor().PollAll(context.Background())
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	admin := patScopeLogin(t, ts)
+	// 代理路由 consoleRequiredRole 默认 admin：受限令牌角色须 admin 才能过角色关，
+	// 再由 PAT 策略做节点收窄（viewer 令牌会被角色层 403，测不到作用域层）。
+	scoped := patCreateToken(t, ts, admin, `{"name":"ai-proxy","role":"admin","ttl_days":7,"policy":{"permissions":["ai.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	// 1. 受限令牌代理作用域内服务：200，且调用方 PAT 不透传（上游无 APIKey → 空）。
+	//    （代理路由 consoleRequiredRole 默认 admin：令牌角色须为 admin。）
+	gotAuth = "sentinel"
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-a/v1/models", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if gotAuth != "" {
+		t.Fatalf("caller Authorization leaked upstream: %q", gotAuth)
+	}
+	// 作用域外服务 403。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-b/v1/models", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+
+	// 计数：两个服务各 1 次（作用域内请求 + 越权探测也计数）。
+	srv.aiIPStats.persist()
+
+	// 2. ip-stats 受限令牌：缺省 service_id 仅保留作用域内服务（docker:vllm-a）。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var stats protocol.AIIPStatsResponse
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode ip-stats: %v", err)
+	}
+	if stats.TotalIPs != 1 {
+		t.Fatalf("expected only in-scope service IPs, got %+v", stats)
+	}
+	// service_id 越权 403。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-b", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+	// node_id 越权 403。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?node_id=node-b", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
 }
 
 func TestAIMonitorTrendDeepInferenceFields(t *testing.T) {
