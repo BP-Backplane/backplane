@@ -495,6 +495,40 @@ export interface BmcBatchProbeResponse {
 /** BMC 电源操作（与 pkg/protocol/protocol.go BmcPowerRequest.Operation 冻结契约一致）。 */
 export type BmcPowerOperation = "on" | "off" | "cycle";
 
+/** BMC 电源操作验证生命周期状态（与 pkg/protocol/bmc_verification.go 对齐）。 */
+export type BmcOperationVerificationStatus =
+  | "requested"
+  | "dispatched"
+  | "verifying"
+  | "verified"
+  | "waiting_agent"
+  | "timed_out"
+  | "indeterminate";
+
+/** POST /api/v1/bmc/power 成功响应中追加的操作追踪字段。 */
+export interface BmcPowerOperationTracking {
+  operation_id: string;
+  dispatch_status: string;
+  verification_status: BmcOperationVerificationStatus;
+}
+
+/** GET /api/v1/bmc/operations/{id} 响应契约。 */
+export interface BmcOperationInspect {
+  operation_id: string;
+  target_ip: string;
+  operation: BmcPowerOperation;
+  reset_type?: string;
+  dispatch_status: string;
+  dispatch_error?: string;
+  verification_status: BmcOperationVerificationStatus;
+  verified_at_unix?: number;
+  elapsed_ms: number;
+  via_node?: string;
+  last_power_state?: string;
+  last_observed_at_unix?: number;
+  agent_recovery?: "recovered" | "waiting" | "unavailable";
+}
+
 export interface NodeTopologyResponse {
   node_id: string;
   collected_at_unix: number;
