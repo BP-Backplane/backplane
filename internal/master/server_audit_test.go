@@ -1277,7 +1277,10 @@ func TestBMCPowerAuditAttributionPreservedAcrossAsyncVerification(t *testing.T) 
 	if att.actor != "alice" || att.authMethod != "pat" || att.credentialID != "tok_audit1" || att.clientIP != "198.51.100.7" {
 		t.Fatalf("unexpected attribution: %+v", att)
 	}
-	op, _, conflict := srv.bmcVerifier.acquire("10.9.8.7", "on", "redfish-user", "redfish-pass", att)
+	op, _, conflict, acquireErr := srv.bmcVerifier.acquire("10.9.8.7", "on", "redfish-user", "redfish-pass", att)
+	if acquireErr != nil {
+		t.Fatalf("unexpected acquire error: %v", acquireErr)
+	}
 	if conflict {
 		t.Fatal("unexpected acquire conflict")
 	}

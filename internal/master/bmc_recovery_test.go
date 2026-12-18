@@ -293,9 +293,23 @@ func TestBMCCycleTimeoutPreservesVerified(t *testing.T) {
 // 终态，不得让 agentRecovery=waiting 无 worker 地把目标永久锁死。
 func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
 	fake := &bmcVerifyFakeExecutor{probeErr: "未知的指令动作: bmc_power_state"}
-	ts := newBmcVerifyServer(t, fake)
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
 	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
-		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true,"username":"admin","password":"s3cret"}`))
 	if err != nil {
 		t.Fatalf("post cycle: %v", err)
 	}
@@ -319,6 +333,19 @@ func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
 	if got.VerificationStatus != "indeterminate" {
 		t.Fatalf("expected indeterminate for unsupported probe, got %+v", got)
 	}
+	// P1-03: indeterminate 且无存活 worker 可推进恢复追踪 => agent_recovery 必须
+	// 收敛为终态值（unavailable），terminal() 为 true，bmc_operation_store 的有界
+	// 保留才能正常淘汰该操作（目标锁不被孤儿化）。
+	if got.AgentRecovery != "unavailable" {
+		t.Fatalf("expected agent_recovery=unavailable (terminal) after indeterminate, got %+v", got)
+	}
+	// P1-03: worker 退出后凭据必须无条件脱敏——indeterminate 路径的 op 上
+	// username/password 必须为空（落盘记录零凭据由 store 保证，这里断言内存态）。
+	u, p := srv.BmcOperationCredentialForTest(opID)
+	if u != "" || p != "" {
+		t.Fatalf("credentials must be scrubbed on worker exit, got username=%q password=%q", u, p)
+	}
+	// 终态后目标锁必须释放：同 BMC 的冲突指令不再 409。
 	resp2, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
 		byStr(`{"target_ip":"10.0.0.9","operation":"off","confirm":true}`))
 	if err != nil {
@@ -328,4 +355,91 @@ func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
 	if resp2.StatusCode == http.StatusConflict {
 		t.Fatalf("lock must be released after indeterminate, got 409")
 	}
+}
+
+func TestBMCPowerCycleImmediateVerifySingleAudit(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "host1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now(),
+		LastHeartbeat: protocol.HeartbeatPayload{
+			TimestampUnix: time.Now().Add(-60 * time.Second).Unix(),
+			UptimeSec:     500000,
+		},
+		Host: protocol.HostSummary{Hostname: "host1", BMC: protocol.BMCInfo{IP: "10.0.0.9"}},
+	}); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post cycle: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	// 等 markDispatched 完成（preUptimeSec=500000 已抓取），然后模拟重启：
+	// 心跳刷新到当前 + uptime 回落到 120。120 < 500000 => recovered。
+	time.Sleep(300 * time.Millisecond)
+	rec, ok := store.GetNode("host1")
+	if !ok {
+		t.Fatal("host1 missing")
+	}
+	rec.LastSeen = time.Now()
+	rec.LastHeartbeat = protocol.HeartbeatPayload{TimestampUnix: time.Now().Unix(), UptimeSec: 120}
+	if err := store.SaveNode(rec); err != nil {
+		t.Fatalf("SaveNode host1 reboot: %v", err)
+	}
+
+	// 等待 verified + recovered（次轮 On 探测，~5s）。
+	deadline := time.Now().Add(30 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "verified" && got.AgentRecovery == "recovered" {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if got.VerificationStatus != "verified" {
+		t.Fatalf("expected verified after Off->On, got %+v", got)
+	}
+	if got.AgentRecovery != "recovered" {
+		t.Fatalf("expected agent_recovery=recovered, got %+v", got)
+	}
+
+	// 审计闸门：恰好一条 bmc_power_verify（immediate 验证 + recovery 终态化不得重复）。
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if n := countVerifyAudits(t, srv, opID); n == 1 {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatalf("expected exactly 1 verify audit, got %d", countVerifyAudits(t, srv, opID))
 }
