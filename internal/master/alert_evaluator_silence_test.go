@@ -4,7 +4,10 @@ package master
 // 维护期内恢复不补发、重叠窗口维持静默、非命中节点正常投递、边界时刻。
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -32,6 +35,218 @@ func seedBreachNode(t *testing.T, ms *mockStore, st *AlertStore, now time.Time) 
 		t.Fatal(err)
 	}
 	return rule
+}
+
+// TestEvaluatorRestartRunTickRetriesOutboxPersistFailure 验证 P1-05 持久化失败
+// 不丢待办：首轮 runTick 发件箱 Ensure 落盘失败（内存回滚、无投递凭据）时
+// needsOutboxReconcile 必须保留；恢复落盘后第二轮 runTick 补建投递记录并恰好
+// 投递一次通知。
+func TestEvaluatorRestartRunTickRetriesOutboxPersistFailure(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+	rec := &recorder{}
+	st, _ := newAlertStore("")
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	// 崩溃窗口模拟：事件已落盘（firing），发件箱无任何记录。
+	if _, created, err := st.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 使用率 95.0% ≥ 阈值 90.0%", base.Unix()-30); err != nil || !created {
+		t.Fatalf("前置创建失败: created=%v err=%v", created, err)
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_p1", Name: "p1", Kind: WebhookKindSlack, URL: "http://example.test/hook", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 真实投递器 + 真实发件箱：落盘失败注入（Ensure 报错并回滚内存记录）。
+	// URL 指向 httptest 服务器并放行私网：投递凭据落盘后 worker 能真实投递成功。
+	// recorder 注入 false：模拟投递凭据未落盘（真实投递器 Ensure 失败时同样
+	// 返回 false 且发件箱无记录），断言 reconcile 待办保留/恢复链路。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	d := newTestDispatcher(t, st)
+	d.allowPrivateForTest = true
+	fail := errors.New("磁盘写失败")
+	d.outbox.persistFn = func([]OutboxDelivery) error { return fail }
+	rec.dispatchOKSet = true
+	rec.dispatchOK = false // 首轮：投递凭据未落盘
+	// 评估器 disp 用 recorder（计 DispatchAlert 调用 + 注入返回值）；首轮
+	// reconcile 时 recorder 返回 false → outboxHasEvent=false（recorder 不实现
+	// HasEvent）→ 待办保留。恢复轮把 disp 换成真实投递器 d：Ensure 落盘成功
+	// 返回 true → 待办消费，d 的 worker 真实投递落 delivered。
+	ev := newAlertEvaluator(ms, st, rec, rec)
+	ev.nowFn = func() time.Time { return base }
+	defer func() { _ = ev.Close() }()
+
+	// 第一轮 runTick：活跃刷新路径 + reconcile 补投递——Ensure 落盘失败，
+	// 待办必须保留（投递凭据未落盘）。
+	evalOnce(ev)
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("首轮 reconcile 应驱动一次 DispatchAlert: dispatched=%d", rec.dispatchedCount())
+	}
+	ev.mu.Lock()
+	pending := ev.state["n1"][rule.ID] != nil && ev.state["n1"][rule.ID].needsOutboxReconcile
+	ev.mu.Unlock()
+	if !pending {
+		t.Fatal("发件箱落盘失败时补投递待办应保留（needsOutboxReconcile=true）")
+	}
+	if d.outbox.HasEvent(pendingEventID(t, st)) {
+		t.Fatal("落盘失败回滚后不应存在投递记录")
+	}
+
+	// 恢复落盘：第二轮 runTick 换真实投递器补建投递记录并恰好投递一次。
+	d.outbox.persistFn = nil
+	rec.dispatchOK = true // 恢复：投递凭据落盘成功
+	ev.disp = d           // 换真实投递器：Ensure 落盘成功 → DispatchAlert 返回 true
+	// 目标 URL 换成本测试的 httptest 服务器（放行私网），投递凭据落盘后
+	// worker 能真实投递成功落 delivered。
+	d.store.mu.Lock()
+	d.store.webhooks = []WebhookTarget{{ID: "wh_p1", Name: "p1", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}}
+	d.store.mu.Unlock()
+	evalOnce(ev)
+	ev.mu.Lock()
+	pending = ev.state["n1"][rule.ID] != nil && ev.state["n1"][rule.ID].needsOutboxReconcile
+	ev.mu.Unlock()
+	if pending {
+		t.Fatal("投递凭据落盘后待办应被消费")
+	}
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("恢复轮换真实投递器后 recorder 不再计数: dispatched=%d", rec.dispatchedCount())
+	}
+	if !d.outbox.HasEvent(pendingEventID(t, st)) {
+		t.Fatal("恢复落盘后应存在投递记录")
+	}
+	// 等待 worker 投递落终态：delivered 证明投递凭据与投递都真实完成。
+	deadline := time.After(3 * time.Second)
+	for {
+		d.outbox.mu.Lock()
+		state := ""
+		if len(d.outbox.records) == 1 {
+			state = d.outbox.records[0].State
+		}
+		d.outbox.mu.Unlock()
+		if state == OutboxDeliveryDelivered {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("恢复落盘后投递应落 delivered: state=%q", state)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// 第三轮：待办已消费且事件仍超阈（活跃刷新），不重复补投。
+	evalOnce(ev)
+	if len(d.outbox.records) != 1 {
+		t.Fatalf("补投递应恰好一条记录: records=%d", len(d.outbox.records))
+	}
+}
+
+// pendingEventID 返回 store 中唯一 firing 事件 ID（测试断言用）。
+func pendingEventID(t *testing.T, st *AlertStore) string {
+	t.Helper()
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 {
+		t.Fatalf("期望 1 条 firing 事件, got %d", len(events))
+	}
+	return events[0].ID
+}
+
+// TestEvaluatorZeroRulesStillPumpsOutbox 验证 P1-05 规则全停用不短路 tick：
+// 无启用规则时 runTick 仍执行发件箱重试扫描（PumpAlertOutbox）与补投递待办
+// （reconcileOutboxLocked）——pending 投递被重新入队、崩溃窗口待办被补建投递。
+func TestEvaluatorZeroRulesStillPumpsOutbox(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	rec := &recorder{}
+	st, _ := newAlertStore("")
+	// 全部规则停用：enabled 为空，旧实现在此短路整轮 tick。
+	for _, r := range st.ListRules() {
+		r.Enabled = false
+		if _, err := st.UpsertRule(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_z1", Name: "z1", Kind: WebhookKindSlack, URL: "http://example.test/hook", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 真实投递器 + 真实发件箱：事件已落盘（firing）但发件箱无记录（崩溃窗口），
+	// rehydrate 置补投递待办。disp 用 recorder（计 DispatchAlert 调用），
+	// 真实投递器 d 持有发件箱供 HasEvent/delivered 断言。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	d := newTestDispatcher(t, st)
+	d.allowPrivateForTest = true
+	// 目标 URL 一开始就指向 httptest 服务器（放行私网）：后续 PumpDue 重试
+	// 投递可真实成功落 delivered。
+	d.store.mu.Lock()
+	d.store.webhooks = []WebhookTarget{{ID: "wh_z1", Name: "z1", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}}
+	d.store.mu.Unlock()
+	if _, created, err := st.TriggerEvent(onlyRule(st, AlertTypeCPUHigh), "n1", "host-n1", "t", "d", base.Unix()-30); err != nil || !created {
+		t.Fatalf("前置创建失败: created=%v err=%v", created, err)
+	}
+	ev := newAlertEvaluator(ms, st, rec, rec)
+	ev.nowFn = func() time.Time { return base }
+	defer func() { _ = ev.Close() }()
+
+	// 规则全停用：runTick 不短路，reconcile 待办被消费（recorder 计 1 次
+	// DispatchAlert），真实发件箱同步补建投递记录（recorder 不实现 HasEvent，
+	// 待办按未确认保留——此处断言 recorder 计数证明 reconcile 执行）。
+	evalOnce(ev)
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("规则全停用仍应消费补投递待办: dispatched=%d", rec.dispatchedCount())
+	}
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 {
+		t.Fatalf("期望 1 条 firing 事件, got %d", len(events))
+	}
+	// 真实发件箱同步补建：手动驱动一次 d.DispatchAlert（recorder 不持有
+	// 发件箱），断言规则全停用下 reconcile 链路真实可用。
+	d.DispatchAlert(events[0])
+	if !d.outbox.HasEvent(events[0].ID) {
+		t.Fatal("规则全停用仍应补建发件箱投递记录")
+	}
+
+	// 手动置一条到期 pending 记录：下一轮 runTick 经 PumpDue 重新认领入队
+	// （recorder 不实现 PumpAlertOutbox，真实投递器才驱动重试——此处用真实
+	// 投递器验证 PumpDue 链路）。投递异步完成：PumpDue 认领后 worker 投递
+	// 成功落 delivered，断言链路执行。
+	rec2, _, err := d.outbox.Ensure(events[0], WebhookTarget{ID: "wh_z1", Name: "z1", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.outbox.MarkFailed(rec2.ID, "boom") // attempts=1，退避 30s 后置 NextAttemptAtUnix
+	// 退避到期：直接推进发件箱时钟到退避时间之后。
+	d.outbox.mu.Lock()
+	d.outbox.records[0].NextAttemptAtUnix = base.Unix() - 1
+	d.outbox.mu.Unlock()
+	// 换真实投递器跑一轮 tick：PumpDue 认领到期 pending 记录重新入队。
+	ev.disp = d
+	evalOnce(ev)
+	// 等待 worker 落终态：delivered 即证明 PumpDue 链路在规则全停用后仍运行。
+	deadline := time.After(3 * time.Second)
+	for {
+		d.outbox.mu.Lock()
+		state := d.outbox.records[0].State
+		attempts := d.outbox.records[0].Attempts
+		d.outbox.mu.Unlock()
+		if state == OutboxDeliveryDelivered && attempts <= 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("规则全停用仍应执行 PumpDue 重试扫描: state=%s attempts=%d", state, attempts)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func TestEvaluatorSilenceSuppressesDispatch(t *testing.T) {

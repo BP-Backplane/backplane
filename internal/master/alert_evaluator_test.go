@@ -94,6 +94,11 @@ type recorder struct {
 		event  AlertEvent
 	}
 	dispatched []AlertEvent
+	// dispatchOK 控制 DispatchAlert 返回值（默认 true=投递凭据已持久化）；
+	// P1-05 持久化失败回归测试注入 false 模拟 Ensure 落盘失败。
+	dispatchOK bool
+	// dispatchOKSet 未显式设置 dispatchOK 时默认 true。
+	dispatchOKSet bool
 }
 
 func (r *recorder) Publish(evtType, nodeID string, payload any) {
@@ -107,10 +112,14 @@ func (r *recorder) Publish(evtType, nodeID string, payload any) {
 	}{evtType, nodeID, ev})
 }
 
-func (r *recorder) DispatchAlert(ev AlertEvent) {
+func (r *recorder) DispatchAlert(ev AlertEvent) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dispatched = append(r.dispatched, ev)
+	if !r.dispatchOKSet {
+		return true // 默认投递凭据已持久化：补投递待办可消费
+	}
+	return r.dispatchOK
 }
 
 func (r *recorder) count(typ string) int {
