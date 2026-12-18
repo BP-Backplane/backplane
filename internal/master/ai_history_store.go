@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -130,7 +131,14 @@ type aiHistorySeries struct {
 }
 
 type aiHistoryStore struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// persistMu 串行化「序列化快照 + 原子写盘」整段磁盘 I/O：并发 flush 不得
+	// 以旧快照覆盖新快照（older async flush NEVER overwrites newer Flush()）。
+	// 锁序：mu -> persistMu（取 persistMu 时绝不持 mu，写盘全程可释放 mu）。
+	persistMu sync.Mutex
+	// writers 跟踪在途异步落盘 goroutine；Flush 先等待它们结束再同步写，
+	// 保证 Close 后不再有任何写盘活动（TempDir 清理不再与异步写竞态）。
+	writers  sync.WaitGroup
 	path     string
 	data     map[string]*aiHistorySeries
 	lastSeen map[string]map[string]int64 // nodeID -> historyKey -> 最近一次出现时间
@@ -476,7 +484,11 @@ func (s *aiHistoryStore) persistLocked() {
 	}
 	s.flushing = true
 	gen := s.gen
-	go s.writeSnapshot(gen)
+	s.writers.Add(1)
+	go func() {
+		defer s.writers.Done()
+		s.writeSnapshot(gen)
+	}()
 }
 
 // snapshotDocLocked 在持锁期间构建落盘文档的不可变快照（调用方持锁）。
@@ -504,9 +516,15 @@ func (s *aiHistoryStore) snapshotDocLocked() aiHistoryFileDoc {
 	return doc
 }
 
-// writeSnapshot 序列化快照并原子写盘（锁外执行）；成功后仅当期间无新采样
-// （gen 未变）才清除 dirty，写盘期间的新采样保持 dirty 待下轮落盘。
+// writeSnapshot 序列化快照并原子写盘；整段「marshal + writeFileAtomic」在
+// persistMu 内串行执行：并发（含 Flush 同步路径）写入按获取锁的顺序落盘，
+// 后发起的写入必然携带更新的数据，older async flush 不可能覆盖 newer Flush()。
+// 成功后仅当期间无新采样（gen 未变）才清除 dirty，写盘期间的新采样保持 dirty
+// 待下轮落盘。
 func (s *aiHistoryStore) writeSnapshot(gen uint64) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
 	s.mu.Lock()
 	doc := s.snapshotDocLocked()
 	path := s.path
@@ -529,11 +547,13 @@ func (s *aiHistoryStore) writeSnapshot(gen uint64) {
 	s.mu.Unlock()
 }
 
-// Flush 供 Close 时强制落盘（同步执行）。
+// Flush 供 Close 时强制落盘（同步执行）。先等待在途异步落盘结束（writers），
+// 再同步写当前快照：Close 返回后不再有任何写盘活动，且同步写必然携带最新数据。
 func (s *aiHistoryStore) Flush() {
 	if s == nil {
 		return
 	}
+	s.writers.Wait()
 	s.mu.Lock()
 	if s.path == "" || !s.dirty {
 		s.mu.Unlock()
@@ -546,7 +566,9 @@ func (s *aiHistoryStore) Flush() {
 }
 
 // queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；tier 按 step 粒度选择：
-// step>=900 用 15 分钟桶，step>=60 用分钟桶，否则用原始采样。空桶输出 gap 点（missing != zero）。
+// step>=900 用 15 分钟桶，step>=60 用分钟桶，否则用原始采样。三层按 fineLo/minuteLo
+// 划界互不重叠（与 aggregateWindow 同一约定），开放桶按已收口桶同等对待且不与
+// 已收口桶重复计数；空桶输出 gap 点（missing != zero）。
 func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64, step int64) []aiHistoryPoint {
 	if s == nil {
 		return nil
@@ -623,30 +645,76 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 		}
 	}
 
-	for _, se := range series {
-		switch {
-		case step >= aiHistCoarseBucketSec:
-			for _, b := range se.Coarse {
-				i := int((b.T - from) / step)
-				if i >= 0 && i < nb {
-					foldBucket(&accs[i], b)
-				}
+	// aiFoldSeriesTiers 与 aggregateWindow 共用同一 tier 划分约定：三层按层起点
+	// （fineLo/minuteLo）互不重叠，某层只统计落在更细层覆盖范围之外的桶/采样；
+	// 开放桶（MinOpen/CoarseOpen）与已收口桶同等对待。
+	foldSeriesTiers := func(se *aiHistorySeries, foldBucket func(*aiHistAgg, aiHistBucket), foldSample func(*aiHistAgg, aiHistSample), from, to, step int64, nb int) {
+		fineLo := int64(math.MaxInt64)
+		if len(se.Fine) > 0 {
+			fineLo = se.Fine[0].T
+		}
+		minuteLo := int64(math.MaxInt64)
+		if len(se.Minute) > 0 {
+			minuteLo = se.Minute[0].T
+		}
+		coarseLo := int64(math.MaxInt64)
+		if len(se.Coarse) > 0 {
+			coarseLo = se.Coarse[0].T
+		}
+		// minute 层覆盖 [minuteLo, fineLo-60)，coarse 层覆盖 [coarseLo, minuteLo-900)
+		//（无分钟层时上界取原始层起点）；层内桶按窗口起点落桶。
+		minuteFrom := max64(from, minuteLo)
+		minuteTo := min64(to, fineLo-aiHistMinBucketSec)
+		coarseFrom := max64(from, coarseLo)
+		coarseCap := minuteLo - aiHistCoarseBucketSec
+		if minuteLo == math.MaxInt64 {
+			coarseCap = fineLo - aiHistCoarseBucketSec
+		}
+		coarseTo := min64(to, coarseCap)
+
+		for _, b := range se.Coarse {
+			if b.T < coarseFrom || b.T >= coarseTo {
+				continue
 			}
-		case step >= aiHistMinBucketSec:
-			for _, b := range se.Minute {
-				i := int((b.T - from) / step)
-				if i >= 0 && i < nb {
-					foldBucket(&accs[i], b)
-				}
-			}
-		default:
-			for _, samp := range se.Fine {
-				i := int((samp.T - from) / step)
-				if i >= 0 && i < nb {
-					foldSample(&accs[i], samp)
-				}
+			i := int((b.T - from) / step)
+			if i >= 0 && i < nb {
+				foldBucket(&accs[i], b)
 			}
 		}
+		for _, b := range se.Minute {
+			if b.T < minuteFrom || b.T >= minuteTo {
+				continue
+			}
+			i := int((b.T - from) / step)
+			if i >= 0 && i < nb {
+				foldBucket(&accs[i], b)
+			}
+		}
+		if se.MinOpen != nil && se.MinOpen.T >= minuteFrom && se.MinOpen.T < minuteTo {
+			i := int((se.MinOpen.T - from) / step)
+			if i >= 0 && i < nb {
+				foldBucket(&accs[i], *se.MinOpen)
+			}
+		}
+		if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
+			i := int((se.CoarseOpen.T - from) / step)
+			if i >= 0 && i < nb {
+				foldBucket(&accs[i], *se.CoarseOpen)
+			}
+		}
+		for _, samp := range se.Fine {
+			if samp.T < from || samp.T >= to || samp.T < fineLo {
+				continue
+			}
+			i := int((samp.T - from) / step)
+			if i >= 0 && i < nb {
+				foldSample(&accs[i], samp)
+			}
+		}
+	}
+
+	for _, se := range series {
+		foldSeriesTiers(se, foldBucket, foldSample, from, to, step, nb)
 	}
 
 	out := make([]aiHistoryPoint, 0, nb)

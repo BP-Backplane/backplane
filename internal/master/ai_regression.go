@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -102,11 +103,14 @@ func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
+	// 半开区间 [start, end)：当前窗口 [now-windowSec, now)，基线窗口 [now-2*windowSec, now-windowSec)，
+	// 边界样本（T == now-windowSec）只属于当前窗口，绝不双计。
 	curFrom, curTo := now-windowSec, now
-	baseTo := curFrom
-	baseFrom := baseTo - windowSec
+	baseFrom, baseTo := curFrom-windowSec, curFrom
 
 	// 解析目标服务集合：指定 service_id 时精确匹配，否则取 node（或全集群）有历史的序列。
+	// 按 key 确定性排序后再截断：map 遍历顺序随机，不排序会导致 64 上限截断
+	// 任意丢弃低序服务、舰队覆盖不可复现。
 	var targets []aiRegressionTarget
 	s.aiMonitor.history.mu.Lock()
 	for k, se := range s.aiMonitor.history.data {
@@ -132,6 +136,7 @@ func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].key < targets[j].key })
 	if len(targets) > 64 {
 		targets = targets[:64]
 	}
@@ -288,11 +293,12 @@ func max1(v int) int {
 	return v
 }
 
-// aggregateWindow 汇总序列在 [from,to] 的采样：统一使用原始（30m 内）、分钟桶（24h 内）、
+// aggregateWindow 汇总序列在 [from,to) 的采样：统一使用原始（30m 内）、分钟桶（24h 内）、
 // 15 分钟桶（30d）三层互不重叠的区间——某一层只统计落在更细层覆盖范围之外的桶/采样，
 // 保证 24h/7d 的当前窗口与前一等长基线窗口都有完整且不重复计数的数据。
+// 区间一律半开 [start, end)：边界样本只属于一个窗口。
 //
-// 区间划分（按桶/采样的窗口起点 T）：
+// 层间划分（按桶/采样的窗口起点 T）：
 //   - fine：T >= fineLo（fineLo 为首条原始采样时间，无原始层时为 +Inf）；
 //   - minute：minuteLo <= T 且 T+60 <= fineLo（无分钟层时为空）；
 //   - coarse：coarseLo <= T 且 T+900 <= minuteLo（无分钟层时上界取 fineLo）。
@@ -315,7 +321,7 @@ func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg
 	if len(se.Coarse) > 0 {
 		coarseLo = se.Coarse[0].T
 	}
-	// 层间不重叠：minute 覆盖 [minuteLo, fineLo)，coarse 覆盖 [coarseLo, minuteLo)；
+	// 层间不重叠：minute 覆盖 [minuteLo, fineLo-60)，coarse 覆盖 [coarseLo, minuteLo-900)；
 	// 无分钟层时 coarse 直接补到原始层起点。
 	minuteFrom := max64(from, minuteLo)
 	minuteTo := min64(to, fineLo-aiHistMinBucketSec)
@@ -328,19 +334,25 @@ func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg
 
 	var agg aiWindowAgg
 	for _, b := range se.Coarse {
-		if b.T < coarseFrom || b.T > coarseTo {
+		if b.T < coarseFrom || b.T >= coarseTo {
 			continue
 		}
 		foldAIBucket(&agg, b)
 	}
 	for _, b := range se.Minute {
-		if b.T < minuteFrom || b.T > minuteTo {
+		if b.T < minuteFrom || b.T >= minuteTo {
 			continue
 		}
 		foldAIBucket(&agg, b)
 	}
+	if se.MinOpen != nil && se.MinOpen.T >= minuteFrom && se.MinOpen.T < minuteTo {
+		foldAIBucket(&agg, *se.MinOpen)
+	}
+	if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
+		foldAIBucket(&agg, *se.CoarseOpen)
+	}
 	for _, samp := range se.Fine {
-		if samp.T < from || samp.T > to || samp.T < fineLo {
+		if samp.T < from || samp.T >= to || samp.T < fineLo {
 			continue
 		}
 		foldAISample(&agg, samp)

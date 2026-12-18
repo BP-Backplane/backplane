@@ -434,14 +434,18 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 						kvSum += svc.Metrics.KVCacheUsagePct
 						kvCount++
 					}
-					deepSumTTFT += svc.Metrics.AvgTTFTMs
-					// 加权均值按计入该均值的请求数加权（无计数时回退 1，避免整服务权重失真）。
+					// 加权均值：分子累计 avg*权重，分母累计权重；权重为计入该均值的
+					// 请求数（无计数时回退 1，避免整服务权重失真）。avg 本身是均值，
+					// 绝不能只加一次分子而让分母按 sampleCount 膨胀。
 					if svc.Metrics.AvgTTFTMs > 0 {
-						deepCntTTFT += math.Max(1, float64(svc.Metrics.TTFTSampleCount))
+						w := aiLatencyWeightLocked(svc.Metrics.TTFTSampleCount)
+						deepSumTTFT += svc.Metrics.AvgTTFTMs * w
+						deepCntTTFT += w
 					}
-					deepSumTPOT += svc.Metrics.AvgTPOTMs
 					if svc.Metrics.AvgTPOTMs > 0 {
-						deepCntTPOT += math.Max(1, float64(svc.Metrics.TPOTSampleCount))
+						w := aiLatencyWeightLocked(svc.Metrics.TPOTSampleCount)
+						deepSumTPOT += svc.Metrics.AvgTPOTMs * w
+						deepCntTPOT += w
 					}
 					deepSumQueue += svc.Metrics.AvgQueueTimeMs
 					deepCntQueue += boolCount(svc.Metrics.AvgQueueTimeMs > 0)
@@ -538,13 +542,17 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 				kvSum += svc.Metrics.KVCacheUsagePct
 				kvCount++
 			}
-			deepSumTTFT += svc.Metrics.AvgTTFTMs
+			// 加权均值：分子累计 avg*权重，分母累计权重；权重为计入该均值的
+			// 请求数（无计数时回退 1，避免整服务权重失真）。
 			if svc.Metrics.AvgTTFTMs > 0 {
-				deepCntTTFT += math.Max(1, float64(svc.Metrics.TTFTSampleCount))
+				w := aiLatencyWeightLocked(svc.Metrics.TTFTSampleCount)
+				deepSumTTFT += svc.Metrics.AvgTTFTMs * w
+				deepCntTTFT += w
 			}
-			deepSumTPOT += svc.Metrics.AvgTPOTMs
 			if svc.Metrics.AvgTPOTMs > 0 {
-				deepCntTPOT += math.Max(1, float64(svc.Metrics.TPOTSampleCount))
+				w := aiLatencyWeightLocked(svc.Metrics.TPOTSampleCount)
+				deepSumTPOT += svc.Metrics.AvgTPOTMs * w
+				deepCntTPOT += w
 			}
 			deepSumQueue += svc.Metrics.AvgQueueTimeMs
 			if svc.Metrics.AvgQueueTimeMs > 0 {
@@ -907,6 +915,13 @@ func avgOf(sum, count float64) float64 {
 		return 0
 	}
 	return round1(sum / count)
+}
+
+// aiLatencyWeightLocked 返回一次服务快照在某项延迟均值上的权重：该均值覆盖的请求数
+// （TTFTSampleCount/TPOTSampleCount），旧 Agent 未上报计数时回退 1（每服务等权），
+// 避免无计数服务把整个集群均值拉偏。调用方仅在 avg>0 时使用。
+func aiLatencyWeightLocked(sampleCount int) float64 {
+	return math.Max(1, float64(sampleCount))
 }
 
 func boolCount(b bool) float64 {
