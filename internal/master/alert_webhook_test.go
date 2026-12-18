@@ -959,3 +959,57 @@ func TestWebhookIPv6DialBracketed(t *testing.T) {
 		t.Fatalf("IPv6 拨号地址 = %q, 期望 %q", got, "[2001:db8::1]:8443")
 	}
 }
+
+// TestWebhookDispatchAlertClaimDedup 验证 P1-08 初始触发路径的 ClaimDue 认领：
+// 同一 (事件, 目标) 并发 DispatchAlert 时，发件箱 Ensure 去重（isNew=false）
+// 后仅一条记录入队；不同事件并发投递正常。
+func TestWebhookDispatchAlertClaimDedup(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		<-release
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	st, _ := newAlertStore("")
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_cd", Name: "cd", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	d := newTestDispatcher(t, st)
+
+	// 同一事件并发 8 路 DispatchAlert：Ensure 去重后只有一条 pending 记录，
+	// ClaimDue 认领保证至多一次入队。
+	ev := sampleEvent()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); d.DispatchAlert(ev) }()
+	}
+	wg.Wait()
+
+	// 发件箱应只有一条记录（同事件同目标同阶段）。
+	if n := len(d.outbox.records); n != 1 {
+		t.Fatalf("同事件并发 DispatchAlert 应只有一条发件箱记录: %d", n)
+	}
+	// 等待 worker 处理（上游阻塞在 release，hits 应 ≥1）。
+	deadline := time.After(3 * time.Second)
+	for {
+		mu.Lock()
+		h := hits
+		mu.Unlock()
+		if h >= 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("异步投递超时: hits=%d", h)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}

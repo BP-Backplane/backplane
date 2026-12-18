@@ -600,6 +600,10 @@ func webhookMatchesEvent(t WebhookTarget, ev AlertEvent) bool {
 // 被丢弃的 pending 记录由后续 PumpAlertOutbox 扫描重试。
 // 事件携带 silenced 标记（维护窗口）时只落 suppressed 记录不入队。
 // 投递失败经发件箱有界重试（指数退避），重试耗尽置 failed。store 为 nil 时静默跳过。
+//
+// 防并发重复投递（P1-08）：入队前经 ClaimDue 认领——同一记录 ID 在退避扫描
+// （PumpDue）与初始触发路径（DispatchAlert）之间至多只有一个在途投递尝试；
+// 认领失败（租约未过期）说明已有在途尝试，跳过本次入队。
 func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 	if d == nil || d.store == nil {
 		return
@@ -622,6 +626,12 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 			if !isNew || rec.State != OutboxDeliveryPending {
 				continue // suppressed 记录不入队；已存在的 pending 由退避扫描驱动
 			}
+			// 认领入队（P1-08）：新建 pending 记录 NextAttemptAtUnix=now，
+			// ClaimDue(now) 必然命中且写入在途租约；并发的初始 DispatchAlert /
+			// PumpAlertOutbox 扫描对同一记录至多一个在途投递尝试。
+			if len(d.outbox.ClaimDue(time.Unix(rec.NextAttemptAtUnix, 0))) == 0 {
+				continue // 已有在途投递尝试（竞态败者），跳过
+			}
 			if q.enqueue(&alertWebhookTask{disp: d, target: t, ev: ev, deliveryID: rec.ID}) {
 				continue
 			}
@@ -640,9 +650,10 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 	}
 }
 
-// PumpAlertOutbox 发件箱重试扫描：退避时间已到的 pending 投递重新入队
-// （目标已删除的记录置 failed）。由 AlertEvaluator.runTick 每轮调用；
-// 队列满导致入队失败不消耗重试次数，下一轮扫描自动重试。
+// PumpAlertOutbox 发件箱重试扫描：退避时间已到的 pending 投递经 ClaimDue
+// 原子认领后重新入队（目标已删除置 failed；已停用/订阅不再匹配直接置 failed
+// 终态不再投递）。由 AlertEvaluator.runTick 每轮调用；队列满导致入队失败不
+// 消耗重试次数，租约过期后下一轮扫描自动重试。
 func (d *WebhookDispatcher) PumpAlertOutbox(now time.Time) {
 	if d == nil || d.outbox == nil || d.queue == nil {
 		return

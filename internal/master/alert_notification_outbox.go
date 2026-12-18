@@ -14,6 +14,10 @@ package master
 //     ListEvents 序列化时携带 delivery_state 供前端徽标展示；
 //   - 重启恢复：记录落盘 alerts_outbox.json（与其他告警存储同模式，写盘走
 //     writeFileAtomic，加载失败仅告警不阻断启动），加载后重建事件级聚合状态；
+//   - 在途租约（P1-08）：ClaimDue 认领到期 pending 记录时写入租约
+//     （outboxLeaseTTL），同一记录 ID 在租约有效期内不会被重复认领——初始
+//     触发（DispatchAlert）与重试扫描（PumpDue）并发时至多一个在途投递尝试；
+//     MarkDelivered/MarkFailed 落终态时释放，进程崩溃后租约自然过期可重领；
 //   - 重试驱动：不依赖后台 goroutine，由 AlertEvaluator.runTick 经
 //     WebhookDispatcher.PumpAlertOutbox 周期驱动（fake-clock 单测确定性可控）。
 
@@ -49,6 +53,10 @@ const (
 	outboxBackoffMax = 4 * time.Minute
 	// outboxLastErrorMax LastError 截断长度（防止超长错误串撑爆持久化文件）。
 	outboxLastErrorMax = 200
+	// outboxLeaseTTL 在途投递租约时长：claim 后超过该时长仍未落终态（worker
+	// 崩溃/卡死）的记录租约过期，下次扫描可被重新 claim（至多一次并发投递的
+	// 兜底窗口；正常路径由 MarkDelivered/MarkFailed 显式释放租约）。
+	outboxLeaseTTL = 10 * time.Minute
 )
 
 // OutboxDelivery 是一条通知投递记录。
@@ -73,6 +81,11 @@ type AlertNotificationOutbox struct {
 	records []OutboxDelivery
 	index   map[string]int // key(event|target|phase) -> records 下标
 	alerts  *AlertStore    // 聚合状态写回目标；nil 时跳过聚合
+	// inFlight 在途投递租约表：投递 ID -> 租约到期 unix 秒。ClaimDue 认领到期
+	// pending 记录时写入租约（同一记录在租约有效期内不会被重复认领，保证至多
+	// 一个并发投递尝试）；MarkDelivered/MarkFailed 落终态时释放；进程崩溃后
+	// 租约自然过期（outboxLeaseTTL），记录可被重新认领投递。
+	inFlight map[string]int64
 	// persistFn / nowFn 测试注入点。
 	persistFn func([]OutboxDelivery) error
 	nowFn     func() int64
@@ -82,9 +95,10 @@ type AlertNotificationOutbox struct {
 // （文件缺失/为空/解析失败均视为空记录，不阻断启动）。加载后重建全部事件的聚合状态。
 func newAlertNotificationOutbox(dataDir string, alerts *AlertStore) *AlertNotificationOutbox {
 	ob := &AlertNotificationOutbox{
-		index:  make(map[string]int),
-		alerts: alerts,
-		nowFn:  func() int64 { return time.Now().Unix() },
+		index:    make(map[string]int),
+		alerts:   alerts,
+		inFlight: make(map[string]int64),
+		nowFn:    func() int64 { return time.Now().Unix() },
 	}
 	if dataDir != "" {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -165,7 +179,9 @@ func outboxBackoffDelay(attempts int) time.Duration {
 //     并立即到期，调用方入队补发；
 //   - 其他情况：原样返回（isNew=false，调用方不重复入队）。
 //
-// 持久化失败时回滚内存并返回错误。
+// 持久化失败时回滚内存并返回错误。suppressed→pending 迁移先把新状态写进内存
+// 记录再落盘（persistLocked 序列化的是 ob.records，先改后写才能保证崩溃恢复
+// 后读到的是 pending），落盘失败整体回滚快照（含该条记录）。
 func (ob *AlertNotificationOutbox) Ensure(ev AlertEvent, target WebhookTarget) (OutboxDelivery, bool, error) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -175,25 +191,29 @@ func (ob *AlertNotificationOutbox) Ensure(ev AlertEvent, target WebhookTarget) (
 	key := outboxKey(ev.ID, target.ID, ev.Status)
 	now := ob.nowFn()
 	if i, ok := ob.index[key]; ok {
-		rec := ob.records[i]
-		if !ev.Silenced && rec.State == OutboxDeliverySuppressed {
-			snapshot := ob.records
-			rec.State = OutboxDeliveryPending
-			rec.NextAttemptAtUnix = now
-			rec.UpdatedAtUnix = now
-			rec.Event = cloneAlertEvent(ev)
-			if err := ob.persistLocked(); err != nil {
-				ob.records = snapshot
-				return OutboxDelivery{}, false, err
-			}
-			ob.records[i] = rec // 写回内存记录（persistLocked 序列化的是 ob.records）
-			ob.recalcAggLocked(ev.ID)
-			return rec, true, nil
+		if ob.records[i].State != OutboxDeliverySuppressed || ev.Silenced {
+			return ob.records[i], false, nil
 		}
-		return rec, false, nil
+		// suppressed→pending 补发迁移：快照整表（含本条旧状态），先写内存再落盘，
+		// 保证 persistLocked 序列化的磁盘内容与返回的 pending 记录一致。
+		snapshot := make([]OutboxDelivery, len(ob.records))
+		copy(snapshot, ob.records)
+		rec := ob.records[i]
+		rec.State = OutboxDeliveryPending
+		rec.NextAttemptAtUnix = now
+		rec.UpdatedAtUnix = now
+		rec.Event = cloneAlertEvent(ev)
+		ob.records[i] = rec // 先写回内存：persistLocked 序列化的正是 ob.records
+		if err := ob.persistLocked(); err != nil {
+			ob.records = snapshot // 落盘失败整体回滚（记录回到 suppressed）
+			return OutboxDelivery{}, false, err
+		}
+		ob.recalcAggLocked(ev.ID)
+		return rec, true, nil
 	}
 
-	snapshot := ob.records
+	snapshot := make([]OutboxDelivery, len(ob.records))
+	copy(snapshot, ob.records)
 	indexSnapshot := make(map[string]int, len(ob.index))
 	for k, v := range ob.index {
 		indexSnapshot[k] = v
@@ -224,7 +244,7 @@ func (ob *AlertNotificationOutbox) Ensure(ev AlertEvent, target WebhookTarget) (
 	return rec, true, nil
 }
 
-// MarkDelivered 标记投递成功（终态）。
+// MarkDelivered 标记投递成功（终态）并释放在途租约。
 func (ob *AlertNotificationOutbox) MarkDelivered(id string) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -233,6 +253,7 @@ func (ob *AlertNotificationOutbox) MarkDelivered(id string) {
 	}
 	rec, ok := ob.findByIDLocked(id)
 	if !ok {
+		delete(ob.inFlight, id)
 		return
 	}
 	now := ob.nowFn()
@@ -241,12 +262,14 @@ func (ob *AlertNotificationOutbox) MarkDelivered(id string) {
 	rec.LastError = ""
 	rec.NextAttemptAtUnix = 0
 	rec.UpdatedAtUnix = now
+	delete(ob.inFlight, id)
 	_ = ob.persistLocked()
 	ob.recalcAggLocked(rec.EventID)
 }
 
 // MarkFailed 记录一次投递失败：attempts+1 并写 LastError；未达上限保持 pending
-// 并按指数退避置下次尝试时间（由 PumpDue 重新入队），达到上限置 failed 终态。
+// 并按指数退避置下次尝试时间（由 PumpDue 重新认领入队），达到上限置 failed 终态。
+// 无论是否达到上限都释放在途租约（pending 退避期间不占租约，到期由下轮扫描认领）。
 func (ob *AlertNotificationOutbox) MarkFailed(id string, errMsg string) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -255,6 +278,7 @@ func (ob *AlertNotificationOutbox) MarkFailed(id string, errMsg string) {
 	}
 	rec, ok := ob.findByIDLocked(id)
 	if !ok {
+		delete(ob.inFlight, id)
 		return
 	}
 	now := ob.nowFn()
@@ -271,35 +295,85 @@ func (ob *AlertNotificationOutbox) MarkFailed(id string, errMsg string) {
 		rec.State = OutboxDeliveryPending
 		rec.NextAttemptAtUnix = now + int64(outboxBackoffDelay(rec.Attempts).Seconds())
 	}
+	delete(ob.inFlight, id)
 	_ = ob.persistLocked()
 	ob.recalcAggLocked(rec.EventID)
 }
 
-// PumpDue 扫描退避时间已到的 pending 记录，逐个经 fn 重新入队（fn 收到记录与
-// 当前目标配置）。目标已被删除的记录直接置 failed。调用方（dispatcher）负责
-// 实际入队；入队失败（队列满）不消耗 attempts，下一轮扫描自动重试。
-func (ob *AlertNotificationOutbox) PumpDue(now time.Time, fn func(rec OutboxDelivery, target WebhookTarget)) {
+// ClaimDue 原子认领退避时间已到的 pending 记录：扫描全部到期记录并逐个写入
+// 在途租约（outboxLeaseTTL 内不被重复认领），返回认领到的记录副本。调用方
+// 拿到返回值后才实际入队投递；入队失败不消耗 attempts，租约过期后下轮扫描
+// 自动重试（至多一次并发投递的兜底）。
+func (ob *AlertNotificationOutbox) ClaimDue(now time.Time) []OutboxDelivery {
 	ob.mu.Lock()
+	defer ob.mu.Unlock()
 	if ob.closed {
-		ob.mu.Unlock()
-		return
+		return nil
 	}
-	var due []OutboxDelivery
 	nowTS := now.Unix()
-	for _, rec := range ob.records {
-		if rec.State == OutboxDeliveryPending && rec.NextAttemptAtUnix <= nowTS {
-			due = append(due, rec)
+	var claimed []OutboxDelivery
+	for i := range ob.records {
+		rec := ob.records[i]
+		if rec.State != OutboxDeliveryPending || rec.NextAttemptAtUnix > nowTS {
+			continue
 		}
+		if exp, busy := ob.inFlight[rec.ID]; busy && exp > nowTS {
+			continue // 租约未过期：已有在途投递尝试，跳过
+		}
+		ob.inFlight[rec.ID] = nowTS + int64(outboxLeaseTTL.Seconds())
+		claimed = append(claimed, rec)
 	}
-	ob.mu.Unlock()
-	for _, rec := range due {
+	return claimed
+}
+
+// PumpDue 扫描退避时间已到的 pending 记录：先经 ClaimDue 原子认领（同一记录
+// 至多一个在途投递尝试），再逐个校验目标当前状态后交 fn 入队：
+//   - 目标已删除：attempts+1（有界重试语义），耗尽置 failed；
+//   - 目标已停用（Enabled=false）或订阅不再匹配该事件：直接置 failed 终态
+//     （不消耗重试次数、不再投递——停用/退订是明确的终态意图，避免向已停用
+//     目标持续重试）。
+//
+// 调用方（dispatcher）负责实际入队；入队失败（队列满）不消耗 attempts，
+// 租约过期后下一轮扫描自动重试。
+func (ob *AlertNotificationOutbox) PumpDue(now time.Time, fn func(rec OutboxDelivery, target WebhookTarget)) {
+	for _, rec := range ob.ClaimDue(now) {
 		target, ok := ob.lookupTarget(rec.TargetID)
 		if !ok {
 			ob.MarkFailed(rec.ID, "Webhook 目标已删除")
 			continue
 		}
+		if !target.Enabled {
+			ob.terminate(rec.ID, "Webhook 目标已停用")
+			continue
+		}
+		if !webhookMatchesEvent(target, rec.Event) {
+			ob.terminate(rec.ID, "Webhook 目标订阅已不再匹配该事件")
+			continue
+		}
 		fn(rec, target)
 	}
+}
+
+// terminate 把记录置为 failed 终态并释放在途租约（目标停用/退订等明确终态，
+// 不消耗重试次数）。
+func (ob *AlertNotificationOutbox) terminate(id string, reason string) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ob.closed {
+		return
+	}
+	rec, ok := ob.findByIDLocked(id)
+	if !ok {
+		delete(ob.inFlight, id)
+		return
+	}
+	rec.State = OutboxDeliveryFailed
+	rec.NextAttemptAtUnix = 0
+	rec.LastError = reason
+	rec.UpdatedAtUnix = ob.nowFn()
+	delete(ob.inFlight, id)
+	_ = ob.persistLocked()
+	ob.recalcAggLocked(rec.EventID)
 }
 
 // lookupTarget 按 ID 解析当前 Webhook 目标配置（含密文）；不存在返回 false。
@@ -333,13 +407,21 @@ func (ob *AlertNotificationOutbox) recalcAggLocked(eventID string) {
 		return
 	}
 	agg := ""
+	best := -1
 	rank := map[string]int{OutboxDeliveryFailed: 3, OutboxDeliveryPending: 2, OutboxDeliveryDelivered: 1, OutboxDeliverySuppressed: 0}
 	for _, rec := range ob.records {
 		if rec.EventID != eventID {
 			continue
 		}
-		if r, ok := rank[rec.State]; !ok || r > rank[agg] {
+		// suppressed 与「无记录」（best=-1）必须区分：仅当记录状态在 rank 表
+		// 中且严格更高才更新聚合，未知状态不参与聚合比较。
+		r, ok := rank[rec.State]
+		if !ok {
+			continue
+		}
+		if best == -1 || r > best {
 			agg = rec.State
+			best = r
 		}
 	}
 	ob.alerts.SetEventDeliveryState(eventID, agg)
@@ -358,7 +440,8 @@ func (ob *AlertNotificationOutbox) rebuildAggregatesLocked() {
 }
 
 // trimLocked 记录数超限时裁剪最旧的终态记录（delivered/failed/suppressed，按
-// UpdatedAtUnix 升序）；全为非终态时裁剪最旧记录。调用方必须已持有 ob.mu 写锁。
+// UpdatedAtUnix 升序）；全为非终态时裁剪最旧记录。被裁剪记录的在途租约一并
+// 清除。调用方必须已持有 ob.mu 写锁。
 func (ob *AlertNotificationOutbox) trimLocked() {
 	if len(ob.records) <= outboxMaxRecords {
 		return
@@ -397,6 +480,16 @@ func (ob *AlertNotificationOutbox) trimLocked() {
 	for i, rec := range ob.records {
 		ob.index[outboxKey(rec.EventID, rec.TargetID, rec.Event.Status)] = i
 	}
+	// 清理被裁剪记录的在途租约，防止租约表随记录裁剪无限增长。
+	alive := make(map[string]bool, len(next))
+	for _, rec := range next {
+		alive[rec.ID] = true
+	}
+	for id := range ob.inFlight {
+		if !alive[id] {
+			delete(ob.inFlight, id)
+		}
+	}
 }
 
 // Close 置 closed 标记并落盘；之后写操作拒绝。重复调用安全。
@@ -404,6 +497,7 @@ func (ob *AlertNotificationOutbox) Close() error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	ob.closed = true
+	ob.inFlight = nil
 	return ob.persistLocked()
 }
 
