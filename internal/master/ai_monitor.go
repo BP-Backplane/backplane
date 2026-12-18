@@ -112,14 +112,16 @@ type AIMonitor struct {
 	pollMu     sync.Mutex
 	lastPollAt time.Time
 
-	// P1-09b 关停时序：closeMu 守护 closed/cancelCtx/pollWG；pollWG 跟踪全部在途
-	// 采集 goroutine（PollAll fan-out 与 PollNode）。Close 先置 closed 关闭采集入口，
-	// 取消 Start 派生的 ctx 并 join 全部 poller，之后才允许 history 最终 flush——
-	// 保证最终 flush 之后不再有任何采样或异步写盘活动。
-	closeMu   sync.Mutex
-	closed    bool
-	cancelCtx context.CancelFunc
-	pollWG    sync.WaitGroup
+	// P1-09b/P1-07 关停时序：closeMu 守护 closed/cancelCtx/lifecycleWG。准入检查与
+	// lifecycleWG.Add(1) 在同一临界区内原子完成：closeMu 拿到时若 closed 已置位则
+	// 立即返回（绝不追加 lifecycleWG）；否则注册本次完整操作（PollAll/PollNode 从
+	// 入口到退出，含 pollSingleNode 与 recordSnapshot）。Close 先置 closed 关闭
+	// 采集入口并捕获 cancel，再取消 ctx、join 全部已准入操作（lifecycleWG.Wait），
+	// 最后才 history.Flush——保证最终 flush 之后不再有任何采样或异步写盘活动。
+	closeMu     sync.Mutex
+	closed      bool
+	cancelCtx   context.CancelFunc
+	lifecycleWG sync.WaitGroup
 
 	mu            sync.RWMutex
 	snapshots     map[string]*nodeAISnapshot
@@ -216,10 +218,11 @@ func (m *AIMonitor) Start(ctx context.Context) {
 }
 
 // Close stops and joins all AI sampling producers, then force-flushes the history store
-// (idempotent). 关停时序（P1-09b）：先置 closed 关闭采集入口（PollAll/PollNode 之后
-// 不再向 pollWG 追加 goroutine），再取消 Start 注入的主 ctx，join 全部在途 poller
-// （pollWG.Wait，进行中的 pollSingleNode 经 ctx 取消快速退出并落完 gap 采样），
-// 最后才调用 history.Flush——保证最终 flush 之后绝无任何采样或异步写盘活动。
+// (idempotent). 关停时序（P1-09b/P1-07）：先置 closed 关闭采集入口（此后 PollAll/
+// PollNode 的准入检查失败，绝不注册 lifecycleWG），再取消 Start 派生的主 ctx 并 join
+// 全部已准入操作（lifecycleWG.Wait：PollAll/PollNode 从入口到退出整体在册，进行中的
+// pollSingleNode 经 ctx 取消快速退出并落完 gap 采样），最后才调用 history.Flush——
+// 保证最终 flush 之后绝无任何采样或异步写盘活动。
 func (m *AIMonitor) Close() {
 	m.closeMu.Lock()
 	if m.closed {
@@ -232,7 +235,7 @@ func (m *AIMonitor) Close() {
 	if cancel != nil {
 		cancel()
 	}
-	m.pollWG.Wait()
+	m.lifecycleWG.Wait()
 	m.history.Flush()
 }
 
@@ -259,7 +262,21 @@ func (m *AIMonitor) PollAll(ctx context.Context) {
 		return
 	}
 
-	// P1-09b：已关闭则不再产生新采集（Close 后 PollAll 直接返回，绝不向 pollWG 追加）。
+	// P1-07：准入检查与 lifecycleWG 注册原子完成——持 closeMu 检查 closed，未关闭
+	// 则就地注册本次完整操作（入口到退出，含 pollSingleNode 与 recordSnapshot）。
+	// Close 拿到 closeMu 后置 closed：已注册的操作必被 lifecycleWG.Wait join，
+	// 后到的调用检查失败直接返回，绝不产生 Close 之后的采样。
+	m.closeMu.Lock()
+	if m.closed {
+		m.closeMu.Unlock()
+		return
+	}
+	m.lifecycleWG.Add(1)
+	m.closeMu.Unlock()
+	defer m.lifecycleWG.Done()
+
+	// 准入后再复核一次（Close 可能恰在准入后、此处之前完成置位）：已关闭则退出，
+	// 不再发起任何采集。
 	m.closeMu.Lock()
 	closed := m.closed
 	m.closeMu.Unlock()
@@ -280,12 +297,14 @@ func (m *AIMonitor) PollAll(ctx context.Context) {
 		targets = append(targets, n)
 	}
 
+	// P1-07：fan-out goroutine 用本次调用私有的 WaitGroup（与 lifecycleWG 解耦，
+	// 避免 PollNode 的注册与 PollAll 的 Wait 重叠）；lifecycleWG 仍覆盖整个 PollAll。
+	var fanoutWG sync.WaitGroup
 	sem := make(chan struct{}, maxAIPollConcurrency)
-	m.closeMu.Lock()
 	for _, node := range targets {
-		m.pollWG.Add(1)
+		fanoutWG.Add(1)
 		go func(n NodeRecord) {
-			defer m.pollWG.Done()
+			defer fanoutWG.Done()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -295,8 +314,7 @@ func (m *AIMonitor) PollAll(ctx context.Context) {
 			m.pollSingleNode(ctx, exec, n)
 		}(node)
 	}
-	m.closeMu.Unlock()
-	m.pollWG.Wait()
+	fanoutWG.Wait()
 
 	m.lastPollAt = time.Now()
 	m.recordTrendsLocked(nodes)
@@ -310,7 +328,19 @@ func (m *AIMonitor) PollNode(ctx context.Context, nodeID string) {
 	if exec == nil {
 		return
 	}
-	// P1-09b：已关闭则不再产生新采集。
+	// P1-07：准入检查与 lifecycleWG 注册原子完成（语义同 PollAll）：持 closeMu 检查
+	// closed，未关闭则就地注册本次完整操作（入口到退出，含 pollSingleNode 与
+	// recordSnapshot）；Close 拿到 closeMu 后置 closed，已注册操作必被 join。
+	m.closeMu.Lock()
+	if m.closed {
+		m.closeMu.Unlock()
+		return
+	}
+	m.lifecycleWG.Add(1)
+	m.closeMu.Unlock()
+	defer m.lifecycleWG.Done()
+
+	// 准入后再复核一次（Close 可能恰在准入后、此处之前完成置位）：已关闭则退出。
 	m.closeMu.Lock()
 	closed := m.closed
 	m.closeMu.Unlock()
@@ -324,10 +354,6 @@ func (m *AIMonitor) PollNode(ctx context.Context, nodeID string) {
 	if exec.ActiveCount() > 0 && !exec.HasSession(node.ID) {
 		return
 	}
-	m.closeMu.Lock()
-	m.pollWG.Add(1)
-	m.closeMu.Unlock()
-	defer m.pollWG.Done()
 	m.pollSingleNode(ctx, exec, *node)
 	m.recordSingleNodeTrend(*node)
 }

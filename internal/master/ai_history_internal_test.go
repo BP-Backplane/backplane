@@ -538,3 +538,223 @@ func TestAICloseJoinsOutstandingPolls(t *testing.T) {
 	// 幂等：重复 Close 直接返回，不 panic。
 	mon.Close()
 }
+
+// gateFakeExec 在每次 ExecuteCommand 进入时释放 entered 并等待 gate：
+// 制造「poller 已在途、尚未落采样」的确定性窗口，供关停竞态测试精确交错。
+type gateFakeExec struct {
+	sync.Mutex
+	svc     protocol.AIServiceRecord
+	entered chan struct{}
+	gate    chan struct{}
+	// gen 每次 ExecuteCommand 成功返回（= 一次 pollSingleNode 完成并落采样）递增。
+	gen int
+}
+
+func (f *gateFakeExec) ExecuteCommand(ctx context.Context, _ string, _ protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	close(f.entered)
+	select {
+	case <-f.gate:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	f.Lock()
+	f.gen++
+	f.Unlock()
+	return &protocol.CommandResponse{
+		OK: true,
+		Data: map[string]any{
+			"ai_snapshot": protocol.AIServicesSnapshot{
+				CollectedAtUnix: time.Now().Unix(),
+				Services:        []protocol.AIServiceRecord{f.svc},
+			},
+		},
+	}, nil
+}
+
+func (f *gateFakeExec) HasSession(string) bool { return true }
+func (f *gateFakeExec) ActiveCount() int       { return 1 }
+
+// currentGen 读取已完成采样代数（加锁）。
+func (f *gateFakeExec) currentGen() int {
+	f.Lock()
+	defer f.Unlock()
+	return f.gen
+}
+
+// TestAICloseDuringPollNodeAdmission 验证 P1-07 准入竞态：Close 与 PollNode 并发，
+// Close 返回后绝无任何采样落入 history——已准入的完整操作（含 pollSingleNode 的
+// recordSnapshot 与 recordSingleNodeTrend）必被 lifecycleWG join，后到的准入检查
+// 失败直接返回。旧实现的竞态：PollNode 检查 m.closed 后释放 closeMu，Close 随即
+// 置 closed 并 pollWG.Wait（此刻无在册 poller，立即返回）+ history.Flush，PollNode
+// 再 pollWG.Add(1) 继续采集——Close 之后仍有采样落盘。
+//
+// 确定性交错：gateFakeExec 在 ExecuteCommand 入口释放 entered 并阻塞在 gate；
+// cancelCtx 独立于 pollCtx（Close 取消 cancelCtx 不影响 pollCtx，poller 不会经
+// ctx.Done 提前退出）；gate 在 Close 的 lifecycleWG.Wait 阻塞期间由后台 goroutine
+// 放行——poller 落采样，Close 的 Wait 必然 join 它才 Flush。
+// 断言：Close 返回时 gen 已为 1（在途采样被 join）、trends=1、history 已落盘；
+// Close 返回后 gen 冻结（无新采样）。
+func TestAICloseDuringPollNodeAdmission(t *testing.T) {
+	store, err := NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	_ = store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}})
+	exec := &gateFakeExec{
+		svc: protocol.AIServiceRecord{
+			NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm", Engine: "vllm",
+			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GenToksPerSec: 10, AvgTTFTMs: 20},
+		},
+		entered: make(chan struct{}),
+		gate:    make(chan struct{}),
+	}
+	mon := NewAIMonitor(store, exec, nil)
+	mon.history = newAIHistoryStore("")
+	// cancelCtx 独立于 pollCtx：Close 取消 cancelCtx（幂等），pollCtx 不受影响，
+	// poller 不会经 ctx.Done 提前退出，gate 阻塞等待后台放行。
+	_, cancelFn := context.WithCancel(context.Background())
+	mon.closeMu.Lock()
+	mon.cancelCtx = cancelFn
+	mon.closeMu.Unlock()
+
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	defer pollCancel()
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		mon.PollNode(pollCtx, "n1")
+	}()
+
+	// 等 poller 进入 ExecuteCommand（在途，尚未落采样），再发起 Close。
+	select {
+	case <-exec.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("poller never entered ExecuteCommand")
+	}
+	time.Sleep(50 * time.Millisecond) // 让 Close 在 poller 确定在途时启动
+	// gate 在 Close 的 lifecycleWG.Wait 阻塞期间放行：poller 落采样，Close join 它。
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(exec.gate)
+	}()
+	mon.Close()
+
+	// Close 返回：在途 poller 必被 join（lifecycleWG.Wait），gen 已为 1。
+	if g := exec.currentGen(); g != 1 {
+		t.Fatalf("in-flight poll must be joined before Close returns: gen=%d, want 1", g)
+	}
+	<-pollDone
+	if g := exec.currentGen(); g != 1 {
+		t.Fatalf("samples recorded after Close: gen=%d, want 1 (frozen)", g)
+	}
+	if len(mon.nodeTrends["n1"]) != 1 {
+		t.Fatalf("expected exactly 1 trend point (joined poll), got %d", len(mon.nodeTrends["n1"]))
+	}
+	se := mon.history.data["n1|docker:cid1"]
+	if se == nil {
+		t.Fatal("history series missing after Close")
+	}
+	if len(se.Fine) != 1 {
+		t.Fatalf("expected 1 fine sample flushed by Close, got %d", len(se.Fine))
+	}
+}
+
+// TestAICloseDuringPollAllAdmission 验证 P1-07 准入竞态的 PollAll 侧：Close 与
+// PollAll 并发，Close 返回后绝无任何采样落入 history；fan-out goroutine 用本次
+// 调用私有的 WaitGroup，lifecycleWG 覆盖整个 PollAll（含 pollSingleNode 与
+// recordTrendsLocked），Close 的 Wait 必然 join 全部在途 fan-out。
+//
+// 交错方式同 TestAICloseDuringPollNodeAdmission：cancelCtx 独立于 pollCtx，
+// gate 在 Close 的 lifecycleWG.Wait 阻塞期间由后台 goroutine 放行。
+func TestAICloseDuringPollAllAdmission(t *testing.T) {
+	store, err := NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	_ = store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}})
+	exec := &gateFakeExec{
+		svc: protocol.AIServiceRecord{
+			NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm", Engine: "vllm",
+			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GenToksPerSec: 10, AvgTTFTMs: 20},
+		},
+		entered: make(chan struct{}),
+		gate:    make(chan struct{}),
+	}
+	mon := NewAIMonitor(store, exec, nil)
+	mon.history = newAIHistoryStore("")
+	// cancelCtx 独立于 pollCtx：Close 取消 cancelCtx（幂等），pollCtx 不受影响。
+	_, cancelFn := context.WithCancel(context.Background())
+	mon.closeMu.Lock()
+	mon.cancelCtx = cancelFn
+	mon.closeMu.Unlock()
+
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	defer pollCancel()
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		mon.PollAll(pollCtx)
+	}()
+
+	select {
+	case <-exec.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("poller never entered ExecuteCommand")
+	}
+	time.Sleep(50 * time.Millisecond) // 让 Close 在 fan-out 确定在途时启动
+	// gate 在 Close 的 lifecycleWG.Wait 阻塞期间放行：fan-out 落采样，Close join 它。
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(exec.gate)
+	}()
+	mon.Close()
+
+	// Close 返回：fan-out poller 必被 join（lifecycleWG 覆盖整个 PollAll），
+	// recordTrendsLocked 的集群趋势也必然在册。
+	if g := exec.currentGen(); g != 1 {
+		t.Fatalf("in-flight poll must be joined before Close returns: gen=%d, want 1", g)
+	}
+	<-pollDone
+	if g := exec.currentGen(); g != 1 {
+		t.Fatalf("samples recorded after Close: gen=%d, want 1 (frozen)", g)
+	}
+	if len(mon.clusterTrends) != 1 {
+		t.Fatalf("expected 1 cluster trend point after joined PollAll, got %d", len(mon.clusterTrends))
+	}
+	se := mon.history.data["n1|docker:cid1"]
+	if se == nil {
+		t.Fatal("history series missing after Close")
+	}
+	if len(se.Fine) != 1 {
+		t.Fatalf("expected 1 fine sample flushed by Close, got %d", len(se.Fine))
+	}
+}
+
+// TestAICloseAfterAdmissionRejectsNewPolls 验证 P1-07 准入的终态语义：Close 之后
+// 的 PollNode/PollAll 直接返回，绝不注册 lifecycleWG、绝不发起任何采集、绝不
+// 落任何采样（history gen 冻结）。
+func TestAICloseAfterAdmissionRejectsNewPolls(t *testing.T) {
+	store, err := NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	_ = store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}})
+	exec := &gateFakeExec{
+		svc:     protocol.AIServiceRecord{NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm", Engine: "vllm"},
+		entered: make(chan struct{}),
+		gate:    make(chan struct{}),
+	}
+	mon := NewAIMonitor(store, exec, nil)
+	mon.history = newAIHistoryStore("")
+	mon.Close() // 先关闭：后续准入全部拒绝
+
+	// 准入拒绝路径不应阻塞（gate 未放行也立即返回），且不进入 executor。
+	mon.PollNode(context.Background(), "n1")
+	mon.PollAll(context.Background())
+	if g := exec.currentGen(); g != 0 {
+		t.Fatalf("polls after Close must record nothing, got gen=%d", g)
+	}
+	if len(mon.nodeTrends) != 0 || len(mon.clusterTrends) != 0 {
+		t.Fatal("polls after Close must record no trends")
+	}
+}
