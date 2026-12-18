@@ -406,6 +406,37 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 	return AlertEvent{}, false, nil
 }
 
+// MarkEventSilenced 将指定 ID 事件的静默标记与命中窗口信息写入并落盘（维护窗口维护）。
+// 事件不存在时返回明确错误。silenced=false 时同步清空 SilenceID/SilenceName。
+func (st *AlertStore) MarkEventSilenced(id string, silenced bool, silenceID, silenceName string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.closed {
+		return ErrAlertStoreClosed
+	}
+
+	snapshot := cloneAlertEvents(st.events)
+	found := false
+	for i := range st.events {
+		if st.events[i].ID == id {
+			st.events[i].Silenced = silenced
+			st.events[i].SilenceID = silenceID
+			st.events[i].SilenceName = silenceName
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("告警事件 %s 不存在", id)
+	}
+	if err := st.persistEventsLocked(); err != nil {
+		st.events = snapshot
+		return err
+	}
+	return nil
+}
+
 // Close 置 closed 标记并将事件历史全量落盘；之后所有写操作返回 ErrAlertStoreClosed。
 // 重复调用安全（幂等：仍会再落盘一次）。
 func (st *AlertStore) Close() error {
