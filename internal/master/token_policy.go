@@ -131,44 +131,23 @@ func (p *TokenPolicy) allowsGroup(group string) bool {
 	return slices.Contains(p.Groups, strings.TrimSpace(group))
 }
 
-// nodeInScope 判断节点是否落在策略作用域内（node_ids 命中或分组命中；
-// 分组成员在请求时实时解析，天然支持分组成员动态变化）。
+// filterNodes 返回落在策略作用域内的节点子集（nil 策略原样返回）。node_ids 命中
+// 或分组命中（分组成员在请求时实时解析，天然支持分组成员动态变化）。
 // 冻结语义：受限令牌（policy != nil）下 node_ids 与 groups 双维度都空 =
 // 匹配 0 个节点（不是"不限"——与 allowsNodeID/allowsGroup 的空集合语义一致：
 // 权限/节点/分组任一维度空集合即该维度全部拒绝）。前端策略预览须与此对齐。
-func (p *TokenPolicy) nodeInScope(n NodeRecord) bool {
-	if p == nil {
-		return true
-	}
-	if p.allowsNodeID(n.ID) {
-		return true
-	}
-	return len(p.Groups) > 0 && p.allowsGroup(n.Meta.Group)
-}
-
-// filterNodes 返回落在策略作用域内的节点子集（nil 策略原样返回）。
 func (p *TokenPolicy) filterNodes(nodes []NodeRecord) []NodeRecord {
 	if p == nil {
 		return nodes
 	}
 	out := make([]NodeRecord, 0, len(nodes))
 	for _, n := range nodes {
-		if p.nodeInScope(n) {
+		if p.allowsNodeID(n.ID) {
 			out = append(out, n)
+			continue
 		}
-	}
-	return out
-}
-
-// filterNodeIDs 返回落在策略作用域内的节点 ID 子集（nil 策略原样返回）。
-func (p *TokenPolicy) filterNodeIDs(ids []string) []string {
-	if p == nil {
-		return ids
-	}
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if p.allowsNodeID(id) {
-			out = append(out, id)
+		if len(p.Groups) > 0 && p.allowsGroup(n.Meta.Group) {
+			out = append(out, n)
 		}
 	}
 	return out
@@ -184,15 +163,13 @@ func requestPATScope(r *http.Request) tokenPolicyScope {
 	return sc
 }
 
-func (sc tokenPolicyScope) active() bool                     { return sc.policy != nil }
-func (sc tokenPolicyScope) allowPermission(perm string) bool { return sc.policy.allowsPermission(perm) }
-func (sc tokenPolicyScope) allowNodeID(id string) bool       { return sc.policy.allowsNodeID(id) }
-func (sc tokenPolicyScope) allowGroup(group string) bool     { return sc.policy.allowsGroup(group) }
-func (sc tokenPolicyScope) nodeInScope(n NodeRecord) bool    { return sc.policy.nodeInScope(n) }
+func (sc tokenPolicyScope) active() bool { return sc.policy != nil }
+func (sc tokenPolicyScope) allowGroup(group string) bool {
+	return sc.policy.allowsGroup(group)
+}
 func (sc tokenPolicyScope) filterNodes(nodes []NodeRecord) []NodeRecord {
 	return sc.policy.filterNodes(nodes)
 }
-func (sc tokenPolicyScope) filterNodeIDs(ids []string) []string { return sc.policy.filterNodeIDs(ids) }
 
 // scopeNodeAllowed 判断节点 id 是否落在策略作用域：node_ids 命中，
 // 或节点实时分组命中（分组成员动态变化天然生效）。节点不存在时仅按
@@ -388,26 +365,11 @@ func patCommandDenial(cred *apiToken, cmd protocol.CommandRequest) (bool, string
 	return false, ""
 }
 
-// patAIProxyServiceDenied 判定 AI 反向代理的 service_id 是否落在受限令牌
-// 作用域：解析出的归属节点（manual endpoint 的 NodeID / 快照服务的 NodeID）
-// 必须在 node_ids/分组命中；解析失败或归属节点为空（快照服务无 NodeID）
-// 时无法过滤，一律拒绝（宁缺勿泄露）。无限制令牌恒放行。
-func patAIProxyServiceDenied(s *Server, serviceID string, scope tokenPolicyScope) (bool, string) {
-	if !scope.active() {
-		return false, ""
-	}
-	_, _, nodeID, ok := s.resolveAIServiceEndpoint(serviceID)
-	if !ok || !scopeNodeAllowed(s, nodeID, scope) {
-		return true, "令牌权限策略不包含该 AI 服务所属节点"
-	}
-	return false, ""
-}
-
 // patAIBenchmarkEndpointDenied 判定 ai_service_benchmark 经 manual_id 引用的
 // 存储端点是否落在受限令牌作用域（R4-A P0-03）。无限制令牌恒放行；受限令牌：
 // 端点必须节点绑定（ownerNodeID 非空）且归属节点在 node_ids/分组命中；
-// 非节点绑定端点无法归属，一律拒绝（宁缺勿泄露，与 patAIProxyServiceDenied
-// 的快照服务语义对齐）。
+// 非节点绑定端点无法归属，一律拒绝（宁缺勿泄露，与 AI 反向代理的快照服务
+// NodeID 语义对齐）。
 func patAIBenchmarkEndpointDenied(s *Server, ownerNodeID string, scope tokenPolicyScope) (bool, string) {
 	if !scope.active() {
 		return false, ""
