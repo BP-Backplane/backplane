@@ -18,6 +18,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -407,6 +408,33 @@ func TestPATScopeAlertSilencesScoped(t *testing.T) {
 	if len(got["lab-group"].Groups) != 1 || got["lab-group"].Groups[0] != "lab" {
 		t.Fatalf("lab window unexpected: %+v", got["lab-group"])
 	}
+
+	// P1-02：混合窗口（节点 + 分组双维度）——仅节点令牌（groups 空）可见该窗口
+	// （NodeIDs 有命中），但分组维度必须整体剔除（不得借 allowsGroup 的
+	// 「空分组=不限」语义看到无关分组名）；分组令牌则反向：节点维度剔除。
+	addSilence(AlertSilenceWindow{Name: "mixed-both", Reason: "r", NodeIDs: []string{"node-a", "node-b"}, Groups: []string{"lab", "prod"}, RuleTypes: []string{"cpu_high"}})
+	got = listSilences(nodeOnly)
+	if len(got) != 2 {
+		t.Fatalf("node-only token should see mixed-nodes + mixed-both, got %+v", got)
+	}
+	both := got["mixed-both"]
+	if len(both.NodeIDs) != 1 || both.NodeIDs[0] != "node-a" {
+		t.Fatalf("mixed-both nodes not trimmed to node-a: %+v", both.NodeIDs)
+	}
+	if len(both.Groups) != 0 {
+		t.Fatalf("node-only token must not see any group names in mixed window, got %+v", both.Groups)
+	}
+	got = listSilences(groupTok)
+	if len(got) != 3 {
+		t.Fatalf("group token should see mixed-nodes + mixed-both + lab-group, got %+v", got)
+	}
+	both = got["mixed-both"]
+	if len(both.NodeIDs) != 1 || both.NodeIDs[0] != "node-a" {
+		t.Fatalf("mixed-both nodes not trimmed for group token: %+v", both.NodeIDs)
+	}
+	if len(both.Groups) != 1 || both.Groups[0] != "lab" {
+		t.Fatalf("mixed-both groups not trimmed to lab: %+v", both.Groups)
+	}
 }
 
 // ---------------- AI 作用域 ----------------
@@ -716,12 +744,41 @@ func TestPATScopeWSEventsScoped(t *testing.T) {
 		return conn
 	}
 
+	// patWSReader 以单 goroutine 持续读取 WS 帧（避免读进行中反复
+	// SetReadDeadline 触发 gorilla/websocket 内部竞态 panic），通过 channel
+	// 交给断言方。
+	type wsFrame struct {
+		evt Event
+		err error
+	}
+	patWSRead := func(conn *websocket.Conn) <-chan wsFrame {
+		out := make(chan wsFrame, 64)
+		go func() {
+			defer close(out)
+			for {
+				_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+				_, msg, err := conn.ReadMessage()
+				if err != nil {
+					out <- wsFrame{err: err}
+					return
+				}
+				var evt Event
+				if err := json.Unmarshal(msg, &evt); err != nil {
+					out <- wsFrame{err: fmt.Errorf("decode ws frame: %w", err)}
+					return
+				}
+				out <- wsFrame{evt: evt}
+			}
+		}()
+		return out
+	}
+
 	// 受限令牌订阅：node-a 事件放行，node-b 事件与集群级事件丢弃。
 	// P1-01：appliance 事件按目标 BMC 归属节点（payload.owner_node_id）判定——
 	// owner=node-a 放行（即使代理节点是 scope 外的 node-proxy-x），owner=node-b
 	// 与无归属（owner 缺省）一律丢弃。
 	conn := dial(scoped)
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	frames := patWSRead(conn)
 	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 1})
 	srv.events.Publish("cluster_reset", "", nil)
 	srv.events.Publish("node_updated", "node-a", map[string]any{"x": 2})
@@ -734,33 +791,57 @@ func TestPATScopeWSEventsScoped(t *testing.T) {
 	srv.events.Publish("appliance_updated", "node-proxy-x", map[string]any{
 		"target_ip": "192.0.2.77", "data": map[string]any{},
 	})
-	gotA, gotAppliance := false, false
-	deadline := time.Now().Add(2 * time.Second)
-	for !(gotA && gotAppliance) && time.Now().Before(deadline) {
-		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			continue
-		}
-		var evt Event
-		if err := json.Unmarshal(msg, &evt); err != nil {
-			t.Fatalf("decode ws frame: %v", err)
-		}
-		switch {
-		case evt.Type == "node_updated":
-			if evt.NodeID != "node-a" {
-				t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", evt)
+	// P1-02：作用域外代理节点的 appliance 事件——owner=node-a 放行，但顶层
+	// node_id（node-proxy-x）必须在净化后置空，代理节点身份不得泄露。
+	srv.events.Publish("appliance_updated", "node-proxy-x", map[string]any{
+		"target_ip": "192.0.2.55", "owner_node_id": "node-a", "data": map[string]any{"serial": "SN-55"},
+	})
+	gotA, gotAppliance, gotProxyNodeID, gotProxyAppliance := false, false, false, false
+	deadline := time.After(5 * time.Second)
+loop:
+	for {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				break loop
 			}
-			gotA = true
-		case evt.Type == "appliance_updated":
-			payload, _ := evt.Payload.(map[string]any)
-			owner, _ := payload["owner_node_id"].(string)
-			if owner != "node-a" {
-				t.Fatalf("out-of-scope appliance event leaked to scoped PAT: %+v", evt)
+			if f.err != nil {
+				t.Fatalf("scoped PAT ws read: %v", f.err)
 			}
-			gotAppliance = true
-		default:
-			t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", evt)
+			switch {
+			case f.evt.Type == "node_updated":
+				if f.evt.NodeID != "node-a" {
+					t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", f.evt)
+				}
+				gotA = true
+			case f.evt.Type == "appliance_updated":
+				payload, _ := f.evt.Payload.(map[string]any)
+				owner, _ := payload["owner_node_id"].(string)
+				if owner != "node-a" {
+					t.Fatalf("out-of-scope appliance event leaked to scoped PAT: %+v", f.evt)
+				}
+				serial, _ := payload["data"].(map[string]any)["serial"].(string)
+				if serial == "SN-55" {
+					// 净化断言：越权代理节点 ID 置空，授权侧遥测保留。
+					if f.evt.NodeID != "" {
+						t.Fatalf("out-of-scope proxy node_id leaked to scoped PAT: %+v", f.evt)
+					}
+					gotProxyNodeID = true
+					gotProxyAppliance = true
+				} else {
+					target, _ := payload["target_ip"].(string)
+					if target == "192.0.2.10" {
+						gotAppliance = true
+					}
+				}
+			default:
+				t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", f.evt)
+			}
+		case <-deadline:
+			break loop
+		}
+		if gotA && gotAppliance && gotProxyAppliance {
+			break loop
 		}
 	}
 	if !gotA {
@@ -769,29 +850,41 @@ func TestPATScopeWSEventsScoped(t *testing.T) {
 	if !gotAppliance {
 		t.Fatal("scoped PAT did not receive appliance event owned by node-a")
 	}
+	if !gotProxyAppliance {
+		t.Fatal("scoped PAT did not receive sanitized out-of-scope-proxy appliance event")
+	}
+	if !gotProxyNodeID {
+		t.Fatal("scoped PAT did not receive sanitized proxy node_id frame")
+	}
 
 	// 无限制 Cookie 会话：全量透传（含集群级事件）。携带 admin 会话 Cookie。
 	cookieConn := dialCookie(admin)
-	_ = cookieConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	cookieFrames := patWSRead(cookieConn)
 	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 3})
 	srv.events.Publish("cluster_reset", "", nil)
 	gotB, gotCluster := false, false
-	deadline = time.Now().Add(2 * time.Second)
-	for !(gotB && gotCluster) && time.Now().Before(deadline) {
-		_ = cookieConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		_, msg, err := cookieConn.ReadMessage()
-		if err != nil {
-			continue
+	deadline = time.After(5 * time.Second)
+cookieLoop:
+	for {
+		select {
+		case f, ok := <-cookieFrames:
+			if !ok {
+				break cookieLoop
+			}
+			if f.err != nil {
+				t.Fatalf("unrestricted ws read: %v", f.err)
+			}
+			if f.evt.NodeID == "node-b" {
+				gotB = true
+			}
+			if f.evt.NodeID == "" && f.evt.Type == "cluster_reset" {
+				gotCluster = true
+			}
+		case <-deadline:
+			break cookieLoop
 		}
-		var evt Event
-		if err := json.Unmarshal(msg, &evt); err != nil {
-			t.Fatalf("decode ws frame: %v", err)
-		}
-		if evt.NodeID == "node-b" {
-			gotB = true
-		}
-		if evt.NodeID == "" && evt.Type == "cluster_reset" {
-			gotCluster = true
+		if gotB && gotCluster {
+			break cookieLoop
 		}
 	}
 	if !gotB || !gotCluster {
@@ -914,6 +1007,38 @@ func TestPATScopeCommandStrictParseHTTP(t *testing.T) {
 	if len(fake.powerCalls()) != before+1 {
 		t.Fatalf("bare handler clean bmc_power must dispatch: %+v", fake.powerCalls())
 	}
+}
+
+// ---------------- R5-A P2 · 指令体超限显式拒绝 ----------------
+
+// TestPATScopeCommandOversizedBodyRejected 验证 P2：指令通道请求体超过 256KB
+// 上限时显式 413（不再静默截断后放行截断体）；恰在限额内的请求正常处理。
+func TestPATScopeCommandOversizedBodyRejected(t *testing.T) {
+	fake := &patBMCFakeExecutor{}
+	srv, ts, _ := patScopeTestServer(t, fake)
+	if err := srv.store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOnline}); err != nil {
+		t.Fatal(err)
+	}
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"oversize","role":"admin","ttl_days":7,"policy":{"permissions":[],"groups":[],"node_ids":["n1"]}}`)
+
+	// 超限体：256KB + 1 字节（超长 JSON 字符串值，证明拒绝来自大小检测而非
+	// 格式）。Cookie 会话与受限令牌同口径。
+	pad := func(n int) string { return strings.Repeat("a", n) }
+	oversize := `{"action":"service_control","params":{"command":"` + pad(256*1024+1-45) + `"}}`
+	if len(oversize) <= 256*1024 {
+		t.Fatalf("test body must exceed 256KB, got %d bytes", len(oversize))
+	}
+	patRequireCode(t, patCookieStatusBody(t, ts, "POST", "/api/v1/nodes/n1/command", oversize, admin), http.StatusRequestEntityTooLarge)
+	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/n1/command", oversize, scoped), http.StatusRequestEntityTooLarge)
+
+	// 对照：恰在限额内（256KB）的体不触发 413——超长 JSON 值整体通过大小
+	// 检测并正常处理（fake 执行器有会话 → 200，未截断放行）。
+	fits := `{"action":"service_control","params":{"command":"` + pad(256*1024-len(`{"action":"service_control","params":{"command":"`)-len(`"}}`)) + `"}}`
+	if len(fits) != 256*1024 {
+		t.Fatalf("test body must be exactly 256KB, got %d bytes", len(fits))
+	}
+	patRequireCode(t, patCookieStatusBody(t, ts, "POST", "/api/v1/nodes/n1/command", fits, admin), http.StatusOK)
 }
 
 // ---------------- R4-A P0-03 · ai_service_benchmark 存储端点绑定 ----------------
