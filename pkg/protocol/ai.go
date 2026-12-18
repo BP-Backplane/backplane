@@ -56,6 +56,12 @@ type AIMetricsSnapshot struct {
 	KVOffloadTokensTotal float64 `json:"kv_offload_tokens_total,omitempty"`
 	// PreemptionTotal is cumulative preemption count (vllm:num_preemptions_total / sglang:num_preemptions).
 	PreemptionTotal float64 `json:"preemption_total,omitempty"`
+	// PreemptionsDelta is the preemption increment within this scrape window, derived
+	// from the cumulative counter with reset handling (constant counter -> 0, reset ->
+	// the new value alone, never negative). Master archives this per-sample so history
+	// buckets hold window increments, not cumulative totals. Old Agents omit it and
+	// Master falls back to differencing PreemptionTotal itself.
+	PreemptionsDelta float64 `json:"preemptions_delta,omitempty"`
 
 	// --- F-05 data-quality fields (omitempty: old Agents simply omit them) ---
 

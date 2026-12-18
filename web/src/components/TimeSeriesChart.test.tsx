@@ -109,3 +109,35 @@ describe("TimeSeriesChart previous-window comparison", () => {
     expect((cmp?.getAttribute("d") ?? "").length).toBeGreaterThan(0);
   });
 });
+
+describe("TimeSeriesChart Y-axis stability", () => {
+  function yAxisTicks(container: HTMLElement): string[] {
+    return Array.from(container.querySelectorAll('text[text-anchor="end"]')).map((t) => t.textContent ?? "");
+  }
+
+  it("keeps the Y axis fixed for data fluctuating within one nice band", () => {
+    // yMinFixed=0，maxV 走 niceCeil 量化；850 与 900 同处 (800,1000] 档位 → 轴不变。
+    const low = pts([0, 10, 20], [100, 850, 200]);
+    const high = pts([0, 10, 20], [100, 900, 200]);
+    act(() => root!.render(createElement(TimeSeriesChart, baseProps(low))));
+    const ticksLow = yAxisTicks(container);
+    act(() => root!.render(createElement(TimeSeriesChart, baseProps(high))));
+    const ticksHigh = yAxisTicks(container);
+    expect(ticksHigh).toEqual(ticksLow);
+    expect(ticksLow.length).toBeGreaterThan(0);
+  });
+
+  it("breaks the line at gap (undefined) buckets instead of dropping to zero", () => {
+    const data: TimeSeriesPoint[] = [
+      { ts: 0, values: { a: 10 } },
+      { ts: 60, values: { a: undefined } },
+      { ts: 120, values: { a: 30 } },
+    ];
+    act(() => root!.render(createElement(TimeSeriesChart, baseProps(data))));
+    const d = mainLineD(container);
+    // 两段独立子路径（M...M...），缺口处不连线到 0。
+    const mCount = (d.match(/M/g) ?? []).length;
+    expect(mCount).toBe(2);
+    expect(d).not.toContain(" 0 0");
+  });
+});

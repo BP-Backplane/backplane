@@ -3,7 +3,7 @@ import clsx from "clsx";
 import { AlertTriangle, ArrowRight, Loader2, TrendingDown } from "lucide-react";
 import { isAbortError } from "../../utils/api";
 import { usePolling } from "../../utils/usePolling";
-import type { AIRegressionsResponse } from "../../types/backplane";
+import type { AIRegressionFinding, AIRegressionsResponse } from "../../types/backplane";
 import {
   AI_REGRESSION_WINDOWS,
   aiCoverageTone,
@@ -12,12 +12,14 @@ import {
   aiRegressionsInsufficient,
   buildAiRegressionsQuery,
   sortAiRegressionFindings,
+  splitAiServiceKey,
   summarizeAiRegressionFindings,
 } from "../../utils/aiRegression";
 
 // ===========================================================================
 // F-05 回归检测面板：当前窗口 vs 前一等长窗口的确定性回归结论。
-// 覆盖不足/无数据时显式提示 insufficient_data，不展示伪结论；
+// 显式区分：加载中 / 无权限(403) / 服务不可用(5xx 等) / 数据不足 / 健康 / 回归；
+// 403 与 5xx 绝不显示「未发现回归」。覆盖不足/无数据时显式提示 insufficient_data。
 // 点击服务名跳转（onSelectService）到该服务的历史图表。
 // ===========================================================================
 
@@ -28,27 +30,44 @@ export function AIRegressionPanel({
 }: {
   nodeId?: string;
   serviceId?: string;
-  onSelectService?: (serviceId: string) => void;
+  onSelectService?: (finding: AIRegressionFinding) => void;
 }) {
   const [windowId, setWindowId] = useState("1h");
   const [resp, setResp] = useState<AIRegressionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [fetchState, setFetchState] = useState<"ok" | "forbidden" | "error">("ok");
+
+  // serviceId 可为 (node_id, service_id) 键：选中服务自带节点优先于当前视图节点。
+  const sel = splitAiServiceKey(serviceId ?? "");
+  const queryNodeId = sel.nodeId || nodeId;
+  const queryServiceId = sel.serviceId;
 
   const fetchRegressions = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const url = buildAiRegressionsQuery({ nodeId, serviceId, window: windowId });
+        const url = buildAiRegressionsQuery({ nodeId: queryNodeId, serviceId: queryServiceId, window: windowId });
         const res = await fetch(url, { signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (res.status === 403) {
+          setResp(null);
+          setFetchState("forbidden");
+          return;
+        }
+        if (!res.ok) {
+          setResp(null);
+          setFetchState("error");
+          return;
+        }
         setResp((await res.json()) as AIRegressionsResponse);
+        setFetchState("ok");
       } catch (err) {
         if (isAbortError(err)) return;
         setResp(null);
+        setFetchState("error");
       } finally {
         setLoading(false);
       }
     },
-    [nodeId, serviceId, windowId]
+    [queryNodeId, queryServiceId, windowId]
   );
 
   usePolling((signal) => fetchRegressions(signal), { intervalMs: 60_000, deps: [fetchRegressions] });
@@ -83,7 +102,13 @@ export function AIRegressionPanel({
         </div>
       </div>
 
-      {aiRegressionsInsufficient(resp) ? (
+      {loading && !resp ? (
+        <p className="text-xs text-zinc-500">正在加载回归检测…</p>
+      ) : fetchState === "forbidden" ? (
+        <p className="text-xs text-rose-300">无权限查看回归检测（403），请检查 API 令牌/会话权限。</p>
+      ) : fetchState === "error" ? (
+        <p className="text-xs text-rose-300">回归检测服务暂不可用，请稍后重试。</p>
+      ) : aiRegressionsInsufficient(resp) ? (
         <p className="text-xs text-zinc-500">
           {resp?.message ?? "样本覆盖或流量不足，暂无法判定回归（需要更多采样）"}
         </p>
@@ -123,7 +148,7 @@ export function AIRegressionPanel({
                   {onSelectService ? (
                     <button
                       type="button"
-                      onClick={() => onSelectService(f.service_id)}
+                      onClick={() => onSelectService(f)}
                       className="inline-flex items-center gap-0.5 font-mono text-[11px] text-sky-300 hover:text-sky-200 hover:underline"
                       title="查看该服务历史"
                     >
