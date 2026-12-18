@@ -3,6 +3,7 @@ package master
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -136,6 +137,9 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 // wsEventInScope 判断一帧已序列化的事件是否在受限令牌作用域内：
 // 解析事件的 node_id（空 = 集群级事件，受限令牌一律丢弃）；命中 node_ids
 // 或节点实时分组（scopeNodeAllowed 同口径）才放行。解析失败按越权处理。
+// P1-01：appliance/BMC 事件按目标设备的归属节点作用域判定（payload.owner_node_id
+// 由发布端按 Host.BMC.IP 精确匹配解析），而非执行探测的代理节点——代理节点
+// 与 BMC 归属节点可以不同；归属无法解析（手工探测 IP 等）时 fail-closed 丢弃。
 func wsEventInScope(s *Server, msg []byte, scope tokenPolicyScope) bool {
 	var evt Event
 	if err := json.Unmarshal(msg, &evt); err != nil {
@@ -143,6 +147,18 @@ func wsEventInScope(s *Server, msg []byte, scope tokenPolicyScope) bool {
 	}
 	if evt.NodeID == "" {
 		return false
+	}
+	if evt.Type == "appliance_updated" {
+		owner := ""
+		if payload, ok := evt.Payload.(map[string]any); ok {
+			if v, ok := payload["owner_node_id"].(string); ok {
+				owner = strings.TrimSpace(v)
+			}
+		}
+		if owner == "" {
+			return false
+		}
+		return scopeNodeAllowed(s, owner, scope)
 	}
 	return scopeNodeAllowed(s, evt.NodeID, scope)
 }

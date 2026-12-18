@@ -142,11 +142,13 @@ function formatUnix(ts: number): string {
   return new Date(ts * 1000).toLocaleString();
 }
 
-/** 令牌策略摘要（title 提示）：权限/分组/节点三维中文摘要。 */
+/** 令牌策略摘要（title 提示）：权限/分组/节点三维中文摘要。
+ *  P2-02：与后端冻结语义对齐——受限令牌下空维度不是「不限」：node_ids 与 groups
+ *  双维度都空 = 匹配 0 个节点；单维度为空 = 该维度不贡献任何节点匹配。 */
 function policyTitle(policy: TokenPolicy): string {
   const perms = policy.permissions.map((p) => TOKEN_PERMISSION_LABELS[p] ?? p).join("、") || "无";
-  const groups = policy.groups.length > 0 ? policy.groups.join("、") : "不限";
-  const nodes = policy.node_ids.length > 0 ? policy.node_ids.join("、") : "不限";
+  const groups = policy.groups.length > 0 ? policy.groups.join("、") : "无（分组维度匹配 0 个节点）";
+  const nodes = policy.node_ids.length > 0 ? policy.node_ids.join("、") : "无（节点维度匹配 0 个节点）";
   return `权限：${perms}；分组：${groups}；节点：${nodes}`;
 }
 
@@ -373,7 +375,7 @@ function ApiTokensCard() {
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-zinc-400">节点分组（逗号分隔，空为不限分组）</label>
+                  <label className="mb-1 block text-xs font-medium text-zinc-400">节点分组（逗号分隔；受限令牌下留空 = 分组维度匹配 0 个节点）</label>
                   <input
                     value={groupsText}
                     onChange={(e) => setGroupsText(e.target.value)}
@@ -383,7 +385,7 @@ function ApiTokensCard() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-zinc-400">节点 ID（逗号分隔，空为不限节点）</label>
+                  <label className="mb-1 block text-xs font-medium text-zinc-400">节点 ID（逗号分隔；受限令牌下留空 = 节点维度匹配 0 个节点）</label>
                   <input
                     value={nodesText}
                     onChange={(e) => setNodesText(e.target.value)}
