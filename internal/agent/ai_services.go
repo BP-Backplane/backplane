@@ -25,6 +25,26 @@ var (
 	aiPromState = make(map[string]promSampleState)
 )
 
+// aiPromWindowCount computes the current-scrape-window observation count of a cumulative
+// histogram counter (e.g. TTFT/E2E/TPOT request counts): the delta since the prior scrape,
+// or the new value alone on counter reset (engine restart). observed reports whether the
+// counter was present at all — a missing counter leaves the snapshot's window-count pointer
+// nil so Master can distinguish "legacy Agent without per-window counts" (equal per-service
+// weight fallback) from an explicit current-window 0 (idle service, weight 0).
+func aiPromWindowCount(cur, prev float64) (n int, observed bool) {
+	if cur <= 0 && prev <= 0 {
+		return 0, false
+	}
+	d := cur - prev
+	if d < 0 {
+		d = cur // reset: take the new value alone, never negative
+	}
+	if d <= 0 {
+		return 0, true
+	}
+	return int(d + 0.5), true
+}
+
 // aiPromCounterDelta computes a counter delta tolerant of counter resets (engine restarts):
 // a regression (cur < prev) yields the new value as delta and flags a reset so callers
 // never emit negative throughput or artificial spikes.
@@ -94,28 +114,42 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 			if preReset {
 				snap.CounterResetDetected = true
 			}
-			if dCnt := raw.TTFTCount - prev.raw.TTFTCount; dCnt > 0 {
-				if dSum := raw.TTFTSum - prev.raw.TTFTSum; dSum >= 0 {
-					snap.AvgTTFTMs = (dSum / dCnt) * 1000.0
-					snap.TTFTSampleCount = int(dCnt + 0.5)
+			// 当前窗口观测标记（P1-09a）：histogram 计数器可用时，无论窗口内是否有
+			// 新增请求都显式报告窗口计数（0 新增 = idle，Master 加权均值剔除该服务，
+			// 绝不回退 lifetime 均值）。仅当计数器完全缺失（legacy/引擎未暴露）时
+			// 保持 nil。窗口无新增请求时 Avg* 回退 lifetime 值，但窗口计数为 0，
+			// 语义由指针区分：0 是当前窗口真实观测，lifetime 只是兜底展示。
+			if raw.TTFTCount > 0 || prev.raw.TTFTCount > 0 {
+				ttftWindow, ttftObserved := aiPromWindowCount(raw.TTFTCount, prev.raw.TTFTCount)
+				if ttftObserved {
+					c := ttftWindow
+					snap.TTFTSampleCount = &c
 				}
-			} else if dCnt < 0 {
-				snap.CounterResetDetected = true
+				if ttftWindow > 0 {
+					if dSum := raw.TTFTSum - prev.raw.TTFTSum; dSum >= 0 {
+						snap.AvgTTFTMs = (dSum / float64(ttftWindow)) * 1000.0
+					}
+				}
 			}
-			if dCnt := raw.E2ECount - prev.raw.E2ECount; dCnt > 0 {
-				if dSum := raw.E2ESum - prev.raw.E2ESum; dSum >= 0 {
-					snap.AvgE2EMs = (dSum / dCnt) * 1000.0
+			if raw.E2ECount > 0 || prev.raw.E2ECount > 0 {
+				e2eWindow, e2eObserved := aiPromWindowCount(raw.E2ECount, prev.raw.E2ECount)
+				if e2eObserved && e2eWindow > 0 {
+					if dSum := raw.E2ESum - prev.raw.E2ESum; dSum >= 0 {
+						snap.AvgE2EMs = (dSum / float64(e2eWindow)) * 1000.0
+					}
 				}
-			} else if dCnt < 0 {
-				snap.CounterResetDetected = true
 			}
-			if dCnt := raw.TPOTCount - prev.raw.TPOTCount; dCnt > 0 {
-				if dSum := raw.TPOTSum - prev.raw.TPOTSum; dSum >= 0 {
-					snap.AvgTPOTMs = (dSum / dCnt) * 1000.0
-					snap.TPOTSampleCount = int(dCnt + 0.5)
+			if raw.TPOTCount > 0 || prev.raw.TPOTCount > 0 {
+				tpotWindow, tpotObserved := aiPromWindowCount(raw.TPOTCount, prev.raw.TPOTCount)
+				if tpotObserved {
+					c := tpotWindow
+					snap.TPOTSampleCount = &c
 				}
-			} else if dCnt < 0 {
-				snap.CounterResetDetected = true
+				if tpotWindow > 0 {
+					if dSum := raw.TPOTSum - prev.raw.TPOTSum; dSum >= 0 {
+						snap.AvgTPOTMs = (dSum / float64(tpotWindow)) * 1000.0
+					}
+				}
 			}
 			if dCnt := raw.PrefillTimeCount - prev.raw.PrefillTimeCount; dCnt > 0 {
 				if dSum := raw.PrefillTimeSum - prev.raw.PrefillTimeSum; dSum >= 0 {
@@ -131,14 +165,20 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	}
 	if snap.AvgTTFTMs == 0 && raw.TTFTCount > 0 && raw.TTFTSum > 0 {
 		snap.AvgTTFTMs = (raw.TTFTSum / raw.TTFTCount) * 1000.0
-		snap.TTFTSampleCount = int(raw.TTFTCount + 0.5)
+		if snap.TTFTSampleCount == nil {
+			c := int(raw.TTFTCount + 0.5)
+			snap.TTFTSampleCount = &c
+		}
 	}
 	if snap.AvgE2EMs == 0 && raw.E2ECount > 0 && raw.E2ESum > 0 {
 		snap.AvgE2EMs = (raw.E2ESum / raw.E2ECount) * 1000.0
 	}
 	if snap.AvgTPOTMs == 0 && raw.TPOTCount > 0 && raw.TPOTSum > 0 {
 		snap.AvgTPOTMs = (raw.TPOTSum / raw.TPOTCount) * 1000.0
-		snap.TPOTSampleCount = int(raw.TPOTCount + 0.5)
+		if snap.TPOTSampleCount == nil {
+			c := int(raw.TPOTCount + 0.5)
+			snap.TPOTSampleCount = &c
+		}
 	}
 	if snap.AvgPrefillMs == 0 && raw.PrefillTimeCount > 0 && raw.PrefillTimeSum > 0 {
 		snap.AvgPrefillMs = (raw.PrefillTimeSum / raw.PrefillTimeCount) * 1000.0

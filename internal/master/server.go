@@ -406,8 +406,10 @@ func (s *Server) Close() error {
 		}
 	}
 	if s.aiMonitor != nil {
-		// F-05 AI 历史强制落盘（best-effort）。
-		s.aiMonitor.history.Flush()
+		// P1-09b：先停 AI 采集生产者并 join 全部在途 poller，再最终落盘历史
+		// （Close 内部保证：closed 置位 → 取消 ctx → pollWG.Wait → history.Flush，
+		// 最终 flush 之后绝无任何采样或异步写盘活动）。
+		s.aiMonitor.Close()
 	}
 	return firstErr
 }

@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -19,14 +21,28 @@ type histFakeExec struct {
 	fail  bool
 	calls int
 	svc   protocol.AIServiceRecord
+	// delay 非零时每次 ExecuteCommand 先阻塞该时长再返回（用于关停竞态测试：
+	// Close 必须等待在途 poller 结束后才最终 flush）。
+	delay time.Duration
+	// entered 在每次 ExecuteCommand 进入时递增（加锁）。
+	entered int
 }
 
-func (f *histFakeExec) ExecuteCommand(_ context.Context, _ string, _ protocol.CommandRequest) (*protocol.CommandResponse, error) {
+func (f *histFakeExec) ExecuteCommand(ctx context.Context, _ string, _ protocol.CommandRequest) (*protocol.CommandResponse, error) {
 	f.mu.Lock()
 	f.calls++
+	f.entered++
 	fail := f.fail
 	svc := f.svc
+	delay := f.delay
 	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if fail {
 		return nil, context.DeadlineExceeded
 	}
@@ -179,7 +195,10 @@ func TestAIRegressionsHandlerTTFTDropAndInsufficient(t *testing.T) {
 	srv := NewServerWithExecutor(Config{DataDir: dir}, store, hub, exec, nil)
 	mon := srv.AIMonitor()
 
-	now := time.Now()
+	// 基线窗口 [now-2h, now-1h)，当前窗口 [now-1h, now)，每 60s 一条。
+	// 把 now 冻结到整分钟（handler 用 time.Now().Unix()，秒级漂移会让边界采样
+	// 跨窗口），窗口边界与采样严格对齐：基线 60 条、当前 60 条，无重叠。
+	now := time.Now().Truncate(time.Minute)
 	base := now.Add(-2 * time.Hour)
 	svcBase := protocol.AIServiceRecord{
 		NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm", Engine: "vllm",
@@ -195,7 +214,6 @@ func TestAIRegressionsHandlerTTFTDropAndInsufficient(t *testing.T) {
 			RequestsRunning: 2, PrefixCacheHitRatePct: 20,
 		},
 	}
-	// 基线窗口 [now-2h, now-1h]，当前窗口 [now-1h, now]，每 60s 一条。
 	for i := 0; i < 60; i++ {
 		mon.history.recordSnapshot("n1", []protocol.AIServiceRecord{svcBase}, base.Add(time.Duration(i)*time.Minute))
 	}
@@ -203,6 +221,9 @@ func TestAIRegressionsHandlerTTFTDropAndInsufficient(t *testing.T) {
 		mon.history.recordSnapshot("n1", []protocol.AIServiceRecord{svcCur}, base.Add(time.Duration(60+i)*time.Minute))
 	}
 	mon.history.Flush()
+	mon.closeMu.Lock()
+	mon.closed = true // 冻结后台采集，防止轮询注入额外样本
+	mon.closeMu.Unlock()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/ai/regressions?node_id=n1&service_id=docker:cid1&window=1h", nil)
 	rec := httptest.NewRecorder()
@@ -239,9 +260,14 @@ func TestAIRegressionsHandlerTTFTDropAndInsufficient(t *testing.T) {
 	_ = req2
 	st3 := newAIHistoryStore("")
 	xsvc := protocol.AIServiceRecord{NodeID: "n2", ID: "docker:x", ContainerID: "cx", Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 10}}
-	st3.recordSnapshot("n2", []protocol.AIServiceRecord{xsvc}, time.Now())
-	st3.recordSnapshot("n2", []protocol.AIServiceRecord{xsvc}, time.Now().Add(15*time.Second))
-	if agg := st3.aggregateWindow("n2|docker:cx", time.Now().Add(-time.Hour).Unix(), time.Now().Add(time.Hour).Unix()); agg.valid != 2 {
+	// 冻结到整分钟并跨两个 minute 桶（now2 与 now2+60s 分属相邻分钟桶）：
+	// 同一分钟桶内第二条采样会被 MinOpen 吞掉（valid 只有 1），跨桶才能稳定得到 2。
+	now2 := time.Now().Truncate(time.Minute)
+	st3.recordSnapshot("n2", []protocol.AIServiceRecord{xsvc}, now2)
+	st3.recordSnapshot("n2", []protocol.AIServiceRecord{xsvc}, now2.Add(time.Minute))
+	// 固定时间窗 [now2-1h, now2+2h)：两条采样都落在 fine 层且互不重叠，valid 必须恰为 2
+	//（固定 now2 消除 wall-clock 漂移，避免秒级截断导致边界采样丢失）。
+	if agg := st3.aggregateWindow("n2|docker:cx", now2.Add(-time.Hour).Unix(), now2.Add(2*time.Hour).Unix()); agg.valid != 2 {
 		t.Fatalf("aggregateWindow valid=%d", agg.valid)
 	}
 }
@@ -314,8 +340,8 @@ func TestAIWeightedTTFTSingleService10Requests(t *testing.T) {
 			NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm",
 			Status: "healthy",
 			Metrics: &protocol.AIMetricsSnapshot{
-				SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: 10,
-				AvgTPOTMs: 8, TPOTSampleCount: 20,
+				SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: aiIntPtr(10),
+				AvgTPOTMs: 8, TPOTSampleCount: aiIntPtr(20),
 			},
 		}},
 	}
@@ -340,11 +366,11 @@ func TestAIWeightedTTFTTwoServices(t *testing.T) {
 		Services: []protocol.AIServiceRecord{
 			{
 				NodeID: "n2", ID: "docker:a", ContainerID: "ca", Name: "svc-a", Status: "healthy",
-				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: 10},
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: aiIntPtr(10)},
 			},
 			{
 				NodeID: "n2", ID: "docker:b", ContainerID: "cb", Name: "svc-b", Status: "healthy",
-				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200, TTFTSampleCount: 30},
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200, TTFTSampleCount: aiIntPtr(30)},
 			},
 		},
 	}
@@ -363,11 +389,11 @@ func TestAIWeightedTTFTNodeTrend(t *testing.T) {
 		Services: []protocol.AIServiceRecord{
 			{
 				NodeID: "n3", ID: "docker:a", ContainerID: "ca", Name: "svc-a", Status: "healthy",
-				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: 10},
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: aiIntPtr(10)},
 			},
 			{
 				NodeID: "n3", ID: "docker:b", ContainerID: "cb", Name: "svc-b", Status: "healthy",
-				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200, TTFTSampleCount: 30},
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200, TTFTSampleCount: aiIntPtr(30)},
 			},
 		},
 	}
@@ -382,7 +408,7 @@ func TestAIWeightedTTFTNodeTrend(t *testing.T) {
 }
 
 func TestAIWeightedTTFTNoSampleCountFallsBackToEqualWeight(t *testing.T) {
-	// 旧 Agent 未上报 sample count：每服务等权回退 1 → (100+200)/2 = 150ms。
+	// 旧 Agent 未上报 sample count（指针 nil）：每服务等权回退 1 → (100+200)/2 = 150ms。
 	node := NodeRecord{ID: "n4", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h4"}}
 	snap := protocol.AIServicesSnapshot{
 		Services: []protocol.AIServiceRecord{
@@ -402,4 +428,113 @@ func TestAIWeightedTTFTNoSampleCountFallsBackToEqualWeight(t *testing.T) {
 	if pt.AvgTTFTMs != 150 {
 		t.Fatalf("equal-weight fallback mismatch: got %v, want 150", pt.AvgTTFTMs)
 	}
+}
+
+// TestAIWeightedTTFTIdleServiceExcluded 验证 P1-09a：显式上报当前窗口 0 新增请求的
+// idle 服务（指针指向 0）权重为 0，剔除出 active 加权均值——绝不回退 lifetime 均值
+// （其 AvgTTFTMs 仍是 lifetime 值，但窗口计数 0 表明本窗口无贡献）。
+func TestAIWeightedTTFTIdleServiceExcluded(t *testing.T) {
+	node := NodeRecord{ID: "n5", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h5"}}
+	snap := protocol.AIServicesSnapshot{
+		Services: []protocol.AIServiceRecord{
+			{
+				NodeID: "n5", ID: "docker:active", ContainerID: "cact", Name: "active", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: aiIntPtr(10)},
+			},
+			{
+				NodeID: "n5", ID: "docker:idle", ContainerID: "cidle", Name: "idle", Status: "healthy",
+				// lifetime AvgTTFTMs=1000 仍上报，但当前窗口 0 新增请求。
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 1000, TTFTSampleCount: aiIntPtr(0)},
+			},
+		},
+	}
+	mon := setupWeightedMonitor(t, node, snap)
+	mon.recordTrendsLocked([]NodeRecord{node})
+	pt := mon.clusterTrends[0]
+	// idle 服务权重 0：均值 = 100*10/10 = 100，而非 (100*10+1000*0)/10 之外的任何值。
+	if pt.AvgTTFTMs != 100 {
+		t.Fatalf("idle service (window count 0) must be excluded, got %v, want 100", pt.AvgTTFTMs)
+	}
+}
+
+func aiIntPtr(v int) *int { return &v }
+
+// TestAICloseJoinsOutstandingPolls 验证 P1-09b：Close 必须先取消 ctx 并 join 全部在途
+// poller（pollSingleNode 经 ctx 取消快速退出），之后才最终 flush history——最终 flush
+// 之后绝无任何采样或异步写盘活动。用带延迟的 executor 制造在途 poll，Close 返回后
+// executor 不得再被进入（entered 冻结），且 history 已落盘。
+func TestAICloseJoinsOutstandingPolls(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	_ = store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}})
+	exec := &histFakeExec{
+		delay: 300 * time.Millisecond,
+		svc: protocol.AIServiceRecord{
+			NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm",
+			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GenToksPerSec: 10, AvgTTFTMs: 20},
+		},
+	}
+	mon := NewAIMonitor(store, exec, nil)
+	mon.history = newAIHistoryStore(dir)
+
+	// 启动带 ctx 的采集循环（Start 派生 cancelCtx 供 Close 取消）。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mon.Start(ctx)
+
+	// 等待首轮 poll 进入 executor（在途）。
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		exec.mu.Lock()
+		entered := exec.entered
+		exec.mu.Unlock()
+		if entered > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	exec.mu.Lock()
+	enteredBefore := exec.entered
+	exec.mu.Unlock()
+	if enteredBefore == 0 {
+		t.Fatal("expected at least one in-flight poll before Close")
+	}
+
+	// Close 取消 ctx 时在途 poller 经 ctx.Done 快速退出（300ms 延迟未走完），
+	// 可能未落任何采样。先强制落一条采样再 Close，验证「Close 内最终 flush 携带
+	// 最新数据」的核心契约：flush 后读盘必须能看到这条采样。
+	mon.history.recordSnapshot("n1", []protocol.AIServiceRecord{
+		{NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm",
+			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GenToksPerSec: 10}},
+	}, time.Now())
+
+	// Close：取消 ctx → join 全部 poller → 最终 flush。
+	mon.Close()
+
+	// Close 返回后 executor 不得再被进入（全部 poller 已 join，ctx 已取消）。
+	exec.mu.Lock()
+	enteredAfter := exec.entered
+	exec.mu.Unlock()
+	if enteredAfter != enteredBefore {
+		t.Fatalf("poller entered executor after Close: before=%d after=%d", enteredBefore, enteredAfter)
+	}
+
+	// history 必须已落盘且携带刚才强制落的采样（Close 内最终 flush 携带最新数据）。
+	raw, err := os.ReadFile(filepath.Join(dir, aiHistFile))
+	if err != nil {
+		t.Fatalf("history not flushed on Close: %v", err)
+	}
+	var doc aiHistoryFileDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal persisted history: %v", err)
+	}
+	if len(doc.Series) == 0 {
+		t.Fatal("persisted history empty after Close")
+	}
+
+	// 幂等：重复 Close 直接返回，不 panic。
+	mon.Close()
 }

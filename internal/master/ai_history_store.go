@@ -565,10 +565,77 @@ func (s *aiHistoryStore) Flush() {
 	s.writeSnapshot(gen)
 }
 
-// queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；tier 按 step 粒度选择：
-// step>=900 用 15 分钟桶，step>=60 用分钟桶，否则用原始采样。三层按 fineLo/minuteLo
-// 划界互不重叠（与 aggregateWindow 同一约定），开放桶按已收口桶同等对待且不与
-// 已收口桶重复计数；空桶输出 gap 点（missing != zero）。
+// collectTieredSamples 收集序列在 [from, to) 内全部采样，按「原始层优先」的无损
+// 分层算法（P1-08）：fine 原始采样优先使用（保留窗口内最精确）；fine 覆盖不到的
+// 时段由 minute 桶补齐（仅取 T < fineLo 的桶）；minute 也覆盖不到的更早时段由
+// coarse 桶补齐（仅取 T < minuteLo 的桶）。同一物理采样在任一来源只计一次：
+//   - minute 桶只覆盖 [minuteLo, fineLo) —— fineLo 为最老 fine 采样时间戳；
+//   - coarse 桶只覆盖 [coarseLo, minuteLo) —— minuteLo 为最老已收口 minute 桶时间戳。
+//
+// 开放桶（MinOpen/CoarseOpen）与已收口桶同等对待：MinOpen.T >= fineLo 时其采样
+// 已在 fine 层，跳过避免双计；MinOpen.T < fineLo 时与 minute 桶同规则。
+//
+// 每桶/采样按窗口起点 T 确定性归属查询桶 i=(T-from)/step；调用方负责按各自聚合
+// 结构 fold（foldBucket/foldSample）。这是 queryAIHistory 与 aggregateWindow 共用
+// 的唯一分层算法，保证两者对同一窗口的样本计数完全一致且无丢失、无双计。
+func collectTieredSamples(se *aiHistorySeries, from, to int64,
+	foldBucket func(aiHistBucket), foldSample func(aiHistSample)) {
+	fineLo := int64(math.MaxInt64)
+	if len(se.Fine) > 0 {
+		fineLo = se.Fine[0].T
+	}
+	minuteLo := int64(math.MaxInt64)
+	if len(se.Minute) > 0 {
+		minuteLo = se.Minute[0].T
+	}
+	coarseLo := int64(math.MaxInt64)
+	if len(se.Coarse) > 0 {
+		coarseLo = se.Coarse[0].T
+	}
+
+	// fine 层：全部落在 [from, to) 的原始采样。
+	for _, samp := range se.Fine {
+		if samp.T < from || samp.T >= to {
+			continue
+		}
+		foldSample(samp)
+	}
+
+	// minute 层：仅补 fine 覆盖不到的时段 [minuteLo, fineLo)（与查询窗口取交集）。
+	minuteFrom := max64(from, minuteLo)
+	minuteTo := min64(to, fineLo)
+	for _, b := range se.Minute {
+		if b.T < minuteFrom || b.T >= minuteTo {
+			continue
+		}
+		foldBucket(b)
+	}
+	if se.MinOpen != nil && se.MinOpen.T >= minuteFrom && se.MinOpen.T < minuteTo {
+		foldBucket(*se.MinOpen)
+	}
+
+	// coarse 层：仅补 minute 也覆盖不到的更早时段 [coarseLo, minuteLo)（无 minute
+	// 层时上界取 fineLo）。
+	coarseFrom := max64(from, coarseLo)
+	coarseCap := minuteLo
+	if minuteLo == math.MaxInt64 {
+		coarseCap = fineLo
+	}
+	coarseTo := min64(to, coarseCap)
+	for _, b := range se.Coarse {
+		if b.T < coarseFrom || b.T >= coarseTo {
+			continue
+		}
+		foldBucket(b)
+	}
+	if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
+		foldBucket(*se.CoarseOpen)
+	}
+}
+
+// queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；三层采样来源由
+// collectTieredSamples 无损划界（fine 优先 → minute 补 → coarse 补，无丢失无双计），
+// 开放桶按已收口桶同等对待；空桶输出 gap 点（missing != zero）。
 func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64, step int64) []aiHistoryPoint {
 	if s == nil {
 		return nil
@@ -645,76 +712,20 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 		}
 	}
 
-	// aiFoldSeriesTiers 与 aggregateWindow 共用同一 tier 划分约定：三层按层起点
-	// （fineLo/minuteLo）互不重叠，某层只统计落在更细层覆盖范围之外的桶/采样；
-	// 开放桶（MinOpen/CoarseOpen）与已收口桶同等对待。
-	foldSeriesTiers := func(se *aiHistorySeries, foldBucket func(*aiHistAgg, aiHistBucket), foldSample func(*aiHistAgg, aiHistSample), from, to, step int64, nb int) {
-		fineLo := int64(math.MaxInt64)
-		if len(se.Fine) > 0 {
-			fineLo = se.Fine[0].T
-		}
-		minuteLo := int64(math.MaxInt64)
-		if len(se.Minute) > 0 {
-			minuteLo = se.Minute[0].T
-		}
-		coarseLo := int64(math.MaxInt64)
-		if len(se.Coarse) > 0 {
-			coarseLo = se.Coarse[0].T
-		}
-		// minute 层覆盖 [minuteLo, fineLo-60)，coarse 层覆盖 [coarseLo, minuteLo-900)
-		//（无分钟层时上界取原始层起点）；层内桶按窗口起点落桶。
-		minuteFrom := max64(from, minuteLo)
-		minuteTo := min64(to, fineLo-aiHistMinBucketSec)
-		coarseFrom := max64(from, coarseLo)
-		coarseCap := minuteLo - aiHistCoarseBucketSec
-		if minuteLo == math.MaxInt64 {
-			coarseCap = fineLo - aiHistCoarseBucketSec
-		}
-		coarseTo := min64(to, coarseCap)
-
-		for _, b := range se.Coarse {
-			if b.T < coarseFrom || b.T >= coarseTo {
-				continue
-			}
-			i := int((b.T - from) / step)
-			if i >= 0 && i < nb {
-				foldBucket(&accs[i], b)
-			}
-		}
-		for _, b := range se.Minute {
-			if b.T < minuteFrom || b.T >= minuteTo {
-				continue
-			}
-			i := int((b.T - from) / step)
-			if i >= 0 && i < nb {
-				foldBucket(&accs[i], b)
-			}
-		}
-		if se.MinOpen != nil && se.MinOpen.T >= minuteFrom && se.MinOpen.T < minuteTo {
-			i := int((se.MinOpen.T - from) / step)
-			if i >= 0 && i < nb {
-				foldBucket(&accs[i], *se.MinOpen)
-			}
-		}
-		if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
-			i := int((se.CoarseOpen.T - from) / step)
-			if i >= 0 && i < nb {
-				foldBucket(&accs[i], *se.CoarseOpen)
-			}
-		}
-		for _, samp := range se.Fine {
-			if samp.T < from || samp.T >= to || samp.T < fineLo {
-				continue
-			}
-			i := int((samp.T - from) / step)
-			if i >= 0 && i < nb {
-				foldSample(&accs[i], samp)
-			}
-		}
-	}
-
 	for _, se := range series {
-		foldSeriesTiers(se, foldBucket, foldSample, from, to, step, nb)
+		collectTieredSamples(se, from, to,
+			func(b aiHistBucket) {
+				i := int((b.T - from) / step)
+				if i >= 0 && i < nb {
+					foldBucket(&accs[i], b)
+				}
+			},
+			func(samp aiHistSample) {
+				i := int((samp.T - from) / step)
+				if i >= 0 && i < nb {
+					foldSample(&accs[i], samp)
+				}
+			})
 	}
 
 	out := make([]aiHistoryPoint, 0, nb)

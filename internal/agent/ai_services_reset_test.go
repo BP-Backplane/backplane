@@ -46,8 +46,8 @@ vllm:time_to_first_token_seconds_count 5
 	if snap2.AvgTTFTMs != 20 {
 		t.Fatalf("expected TTFT 20ms after reset (0.1/5*1000), got %v", snap2.AvgTTFTMs)
 	}
-	if snap2.TTFTSampleCount != 5 {
-		t.Fatalf("expected ttft sample count 5, got %d", snap2.TTFTSampleCount)
+	if snap2.TTFTSampleCount == nil || *snap2.TTFTSampleCount != 5 {
+		t.Fatalf("expected ttft sample count 5, got %v", snap2.TTFTSampleCount)
 	}
 
 	// 无回归时不误报。
