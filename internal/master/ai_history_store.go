@@ -566,20 +566,27 @@ func (s *aiHistoryStore) Flush() {
 }
 
 // collectTieredSamples 收集序列在 [from, to) 内全部采样，按「原始层优先」的无损
-// 分层算法（P1-08 / R5-E P1-06）：fine 原始采样优先使用（保留窗口内最精确）；
-// fine 覆盖不到的时段由 minute 桶补齐；minute 也覆盖不到的更早时段由 coarse 桶
-// 补齐。层归属以「更细层实际覆盖起点」对齐到桶格点划界，任意非对齐偏移（如
-// +15s 相位）下保证 [from, to) 内每条物理采样恰好被计一次（无双计、无丢失）：
-//   - fine 层：[from, to) 内全部原始采样；
+// 分层算法（P1-08 / R5-E P1-06 / R6-A P1-01）：fine 原始采样优先使用（保留窗口内
+// 最精确）；fine 覆盖不到的时段由 minute 桶补齐；minute 也覆盖不到的更早时段由
+// coarse 桶补齐。层归属以「更细层实际覆盖区间」划界，任意非对齐偏移（如 +15s
+// 相位）下保证 [from, to) 内每条物理采样恰好被计一次（无双计、无丢失）：
+//   - fine 层：[from, to) 内全部原始采样，覆盖 [fineLo, fineHi]。
 //   - minute 层：桶起点 T 落在 [minuteLo, min(to, minuteFineBound)) 的已收口桶
-//     （含开放桶）。minuteFineBound = min(查询上界, max(查询下界, fine 覆盖桶起点
-//     向上对齐到分钟格点))——fine 无覆盖时取查询上界（minute 全计）；对齐界 ≤ 查询
-//     下界时取查询下界（fine 覆盖整个窗口，minute 全跳）；对齐界在窗口内部时只计
-//     fine 未覆盖的桶（对齐界之后的桶整桶被 fine 完整覆盖，跳过避免双计）。
+//     （含开放桶）。minuteFineBound = alignBucketUp(fineLo, 60)（fine 无覆盖时
+//     +Inf）。跨越 fineLo 的边界桶（fineLo 落在桶内）整桶计入后，减去与 fine
+//     重叠 [max(b.T, fineLo), min(b.T+60, fineHi+1)) 内的采样计数与加权和——这些
+//     采样由 fine 层计入，桶只保留 fine 未覆盖的 remainder（如 :00 采样），fine
+//     计入 :15/:30/:45；跨越窗口下界 from 的桶再按 fine 未覆盖时长比例扣除窗口外
+//     部分（aiHistBucketProportionalOutside）。
 //   - coarse 层：桶起点 T 落在 [coarseLo, min(to, coarseBound)) 的已收口桶（含
 //     开放桶）。coarseBound 取更细层实际覆盖起点向上对齐到 15 分钟格点：有 minute
-//     层时 minuteLo（minute 覆盖 [minuteLo, minuteFineBound)），否则 fineLo（fine
-//     覆盖 [from, to)）。对齐界之后的 15 分钟桶与更细层覆盖完全重叠，全部跳过。
+//     层时 minuteLo，否则 fineLo；均无时 +Inf。每个计入的 coarse 桶减去更细层覆盖
+//     的采样：minute 覆盖 [minuteLo, minuteHi) 与桶范围 [b.T, b.T+900) 的重叠
+//     （扣除落在重叠内的 minute 桶整桶累计），以及 minute 桶未覆盖（被驱逐）的
+//     fine 采样（桶范围内 minute bucket 不在重叠内的 fine 采样）；再按 minute 未
+//     覆盖时长比例扣除跨越窗口边界 [from, to) 的部分。这样跨越 minuteLo 或窗口
+//     边界的 coarse 桶不会把更细层已覆盖的采样泄漏进当前窗口（如基线窗口吞掉
+//     当前窗口的 9 条采样）。
 //
 // 开放桶（MinOpen/CoarseOpen）与已收口桶同等对待。每桶/采样按窗口起点 T 确定性
 // 归属查询桶 i=(T-from)/step；调用方负责按各自聚合结构 fold（foldBucket/
@@ -587,21 +594,23 @@ func (s *aiHistoryStore) Flush() {
 // 两者对同一窗口的样本计数完全一致且无丢失、无双计。
 func collectTieredSamples(se *aiHistorySeries, from, to int64,
 	foldBucket func(aiHistBucket), foldSample func(aiHistSample)) {
-	// fine 覆盖起点：最老 fine 采样时间戳；无原始层时为 +Inf。
+	// fine 覆盖 [fineLo, fineHi]（含端点）；无原始层时为哨兵（fineLo=+Inf, fineHi=-Inf）。
 	fineLo := int64(math.MaxInt64)
+	fineHi := int64(math.MinInt64)
 	if len(se.Fine) > 0 {
 		fineLo = se.Fine[0].T
+		fineHi = se.Fine[len(se.Fine)-1].T
 	}
-	// minuteFineBound：fine 覆盖桶起点向上对齐到分钟格点（fine 无覆盖时为 +Inf）。
-	// 桶起点 >= 该界时整桶已被 fine 完整覆盖，跳过避免双计。
-	minuteFineBound := alignBucketUp(fineLo, aiHistMinBucketSec)
+	// minute 覆盖 [minuteLo, minuteHi)：minuteHi 为开放桶右界（exclusive）。
 	minuteLo := int64(math.MaxInt64)
 	if len(se.Minute) > 0 {
 		minuteLo = se.Minute[0].T
 	}
-	coarseLo := int64(math.MaxInt64)
-	if len(se.Coarse) > 0 {
-		coarseLo = se.Coarse[0].T
+	minuteHi := int64(math.MinInt64)
+	if se.MinOpen != nil {
+		minuteHi = se.MinOpen.T + aiHistMinBucketSec
+	} else if len(se.Minute) > 0 {
+		minuteHi = se.Minute[len(se.Minute)-1].T + aiHistMinBucketSec
 	}
 
 	// fine 层：全部落在 [from, to) 的原始采样。
@@ -612,41 +621,242 @@ func collectTieredSamples(se *aiHistorySeries, from, to int64,
 		foldSample(samp)
 	}
 
-	// minute 层：只计 fine 未覆盖的桶 [max(from, minuteLo), min(to, minuteFineBound))。
-	// from 下界防早于查询窗口的桶越界计入；minuteFineBound 对齐界超出窗口时取窗口上界。
-	minuteFrom := max64(from, minuteLo)
+	// minute 层：计 fine 未完整覆盖的桶 [minuteLo, min(to, minuteFineBound))。
+	// 跨越 fineLo 的边界桶整桶计入后减去 fine 重叠（aiHistBucketMinusFine）；跨越
+	// 窗口下界 from 的桶再按 fine 未覆盖时长比例扣除 [b.T, from) 外的部分。
+	minuteFineBound := alignBucketUp(fineLo, aiHistMinBucketSec)
 	minuteTo := min64(to, minuteFineBound)
-	for _, b := range se.Minute {
-		if b.T < minuteFrom || b.T >= minuteTo {
-			continue
+	foldMinute := func(b aiHistBucket) {
+		eff := aiHistBucketMinusFine(se.Fine, b, fineLo, fineHi)
+		// fine 覆盖范围（桶内）：[fineLo, fineHi+1)，clamp 到 [b.T, b.T+60]。
+		hiExc := b.T + aiHistMinBucketSec
+		if fineHi != math.MinInt64 {
+			hiExc = fineHi + 1
 		}
-		foldBucket(b)
+		fLo, fHi := aiHistClampCoverage(b.T, aiHistMinBucketSec, fineLo, hiExc)
+		foldBucket(aiHistBucketProportionalOutside(eff, b.T, aiHistMinBucketSec, fLo, fHi, from, to))
 	}
-	if se.MinOpen != nil && se.MinOpen.T >= minuteFrom && se.MinOpen.T < minuteTo {
-		foldBucket(*se.MinOpen)
+	for _, b := range se.Minute {
+		if b.T >= minuteLo && b.T < minuteTo {
+			foldMinute(b)
+		}
+	}
+	if se.MinOpen != nil && se.MinOpen.T >= minuteLo && se.MinOpen.T < minuteTo {
+		foldMinute(*se.MinOpen)
 	}
 
-	// coarse 层：只计更细层未覆盖的桶 [max(from, coarseLo), min(to, coarseBound))。
+	// coarse 层：计更细层未完整覆盖的桶 [coarseLo, min(to, coarseBound))。
 	// coarseBound 取更细层实际覆盖起点向上对齐到 15 分钟格点：有 minute 层时
-	// minuteLo（minute 覆盖 [minuteLo, minuteFineBound)），否则 fineLo（fine 覆盖
-	// [from, to)）；均无时 +Inf。对齐界之后的桶与更细层覆盖完全重叠，全部跳过。
+	// minuteLo，否则 fineLo；均无时 +Inf。每个计入的 coarse 桶减去更细层覆盖的
+	// 采样（aiHistBucketMinusFiner），再按 minute 未覆盖时长比例扣除跨越窗口
+	// 边界 [from, to) 的部分，防止泄漏双计。
+	coarseLo := int64(math.MaxInt64)
+	if len(se.Coarse) > 0 {
+		coarseLo = se.Coarse[0].T
+	}
 	coarseBound := int64(math.MaxInt64)
 	if minuteLo != math.MaxInt64 {
 		coarseBound = alignBucketUp(minuteLo, aiHistCoarseBucketSec)
 	} else if fineLo != math.MaxInt64 {
 		coarseBound = alignBucketUp(fineLo, aiHistCoarseBucketSec)
 	}
-	coarseFrom := max64(from, coarseLo)
 	coarseTo := min64(to, coarseBound)
+	foldCoarse := func(b aiHistBucket) {
+		eff := aiHistBucketMinusFiner(se, b, minuteLo, minuteHi, fineLo, fineHi)
+		// minute 覆盖范围（桶内）：[minuteLo, minuteHi)，clamp 到 [b.T, b.T+900]。
+		fLo, fHi := aiHistClampCoverage(b.T, aiHistCoarseBucketSec, minuteLo, minuteHi)
+		foldBucket(aiHistBucketProportionalOutside(eff, b.T, aiHistCoarseBucketSec, fLo, fHi, from, to))
+	}
 	for _, b := range se.Coarse {
-		if b.T < coarseFrom || b.T >= coarseTo {
+		if b.T >= coarseLo && b.T < coarseTo {
+			foldCoarse(b)
+		}
+	}
+	if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseLo && se.CoarseOpen.T < coarseTo {
+		foldCoarse(*se.CoarseOpen)
+	}
+}
+
+// aiHistClampCoverage 把更细层覆盖区间 [lo, hiExc) clamp 到桶 [bT, bT+dur]：
+// lo 超出桶右界时取桶右界，hiExc 超出桶右界时取桶右界、早于桶左界时取桶左界，
+// 最终保证 bT <= fLo <= fHi <= bT+dur（无覆盖时 fLo == fHi）。
+func aiHistClampCoverage(bT, dur, lo, hiExc int64) (int64, int64) {
+	bEnd := bT + dur
+	fLo := lo
+	if fLo > bEnd {
+		fLo = bEnd
+	}
+	fHi := hiExc
+	if fHi > bEnd {
+		fHi = bEnd
+	}
+	if fHi < bT {
+		fHi = bT
+	}
+	if fHi < fLo {
+		fHi = fLo
+	}
+	return fLo, fHi
+}
+
+// aiHistBucketProportionalOutside 把已减去更细层重叠的桶 eff 按「更细层未覆盖
+// 时长中落在 [from, to) 之外」的比例缩减（clamp >=0）。桶 [b.T, b.T+dur) 中
+// [fLo, fHi) 由更细层覆盖，未覆盖部分为 [b.T, fLo) ∪ [fHi, b.T+dur)；跨越窗口
+// 边界 [from, to) 的桶，其边界外且更细层未覆盖的时长按比例扣除（均匀采样下
+// 精确，非均匀采样下近似）。MaxTTFT/MaxGen 保留原值（查询层近似）。
+func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, to int64) aiHistBucket {
+	bEnd := bT + dur
+	// 未覆盖片段：[bT, fLo) 与 [fHi, bEnd)。
+	var uncDur, outDur int64
+	addFrag := func(lo, hi int64) {
+		if hi <= lo {
+			return
+		}
+		uncDur += hi - lo
+		// 片段内落在 [from, to) 的时长。
+		oLo, oHi := max64(lo, from), min64(hi, to)
+		if oLo < oHi {
+			outDur += (hi - lo) - (oHi - oLo)
+		} else {
+			outDur += hi - lo
+		}
+	}
+	addFrag(bT, fLo)
+	addFrag(fHi, bEnd)
+	if uncDur <= 0 || outDur <= 0 {
+		return eff
+	}
+	frac := float64(uncDur-outDur) / float64(uncDur) // 窗口内占比
+	scale := func(v float64) float64 { return max0f(v * frac) }
+	scaleI := func(v int) int { return max0i(int(float64(v)*frac + 0.5)) }
+	out := eff
+	out.N = scaleI(eff.N)
+	out.Valid = scaleI(eff.Valid)
+	out.Gaps = scaleI(eff.Gaps)
+	out.SumGen = scale(eff.SumGen)
+	out.SumPrompt = scale(eff.SumPrompt)
+	out.SumTTFT = scale(eff.SumTTFT)
+	out.SumTPOT = scale(eff.SumTPOT)
+	out.SumE2E = scale(eff.SumE2E)
+	out.SumQTime = scale(eff.SumQTime)
+	out.SumPre = scale(eff.SumPre)
+	out.SumPrefill = scale(eff.SumPrefill)
+	out.SumKV = scale(eff.SumKV)
+	out.SumPrefix = scale(eff.SumPrefix)
+	out.RunSum = scaleI(eff.RunSum)
+	out.WaitSum = scaleI(eff.WaitSum)
+	return out
+}
+
+// aiHistBucketMinusFine 把分钟桶 b 减去与 fine 采样重叠的部分（各计数与加权和
+// clamp >=0）。fine 覆盖 [fineLo, fineHi]；桶 [b.T, b.T+60) 与 fine 的重叠
+// [max(b.T, fineLo), min(b.T+60, fineHi+1)) 内的采样从桶中扣除——这些采样由
+// fine 层计入，桶只保留 fine 未覆盖的 remainder。MaxTTFT/MaxGen 保留桶原值
+// （无法精确还原非重叠采样的最大值，查询层近似）。
+func aiHistBucketMinusFine(fine []aiHistSample, b aiHistBucket, fineLo, fineHi int64) aiHistBucket {
+	lo := max64(b.T, fineLo)
+	hi := b.T + aiHistMinBucketSec
+	if fineHi != math.MinInt64 && hi > fineHi+1 {
+		hi = fineHi + 1
+	}
+	if lo >= hi {
+		return b
+	}
+	var sub aiHistBucket
+	for _, s := range fine {
+		if s.T < lo {
 			continue
 		}
-		foldBucket(b)
+		if s.T >= hi {
+			break
+		}
+		sub.fold(s)
 	}
-	if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
-		foldBucket(*se.CoarseOpen)
+	return aiHistBucketSubtract(b, sub)
+}
+
+// aiHistBucketMinusFiner 把 coarse 桶 b 减去更细层覆盖的部分（clamp >=0）：
+//   - minute 覆盖 [minuteLo, minuteHi) 与桶 [b.T, b.T+900) 的重叠 [mLo, mHi)：
+//     扣除落在重叠内的 minute 桶整桶累计（这些采样由 minute 层计入）；
+//   - minute 桶未覆盖（被驱逐）的 fine 采样：桶范围内 minute bucket
+//     floor(T/60)*60 不在 [mLo, mHi) 内的 fine 采样（由 fine 层计入）。
+//
+// 这样跨越 minuteLo 或窗口边界 [from, to) 的 coarse 桶不会把更细层已覆盖的采样
+// 泄漏进当前窗口。MaxTTFT/MaxGen 保留桶原值（查询层近似）。
+func aiHistBucketMinusFiner(se *aiHistorySeries, b aiHistBucket, minuteLo, minuteHi, fineLo, fineHi int64) aiHistBucket {
+	cStart := b.T
+	cEnd := b.T + aiHistCoarseBucketSec
+	var sub aiHistBucket
+	// minute 桶重叠：[max(cStart, minuteLo), min(cEnd, minuteHi))。
+	mLo := max64(cStart, minuteLo)
+	mHi := min64(cEnd, minuteHi)
+	if mLo < mHi {
+		for _, mb := range se.Minute {
+			if mb.T < mLo {
+				continue
+			}
+			if mb.T >= mHi {
+				break
+			}
+			mergeAIBuckets(&sub, mb)
+		}
+		if se.MinOpen != nil && se.MinOpen.T >= mLo && se.MinOpen.T < mHi {
+			mergeAIBuckets(&sub, *se.MinOpen)
+		}
 	}
+	// un-bucketed fine：桶范围内 minute 桶未覆盖的 fine 采样。
+	if fineLo != math.MaxInt64 {
+		for _, s := range se.Fine {
+			if s.T < cStart {
+				continue
+			}
+			if s.T >= cEnd {
+				break
+			}
+			mbT := s.T / aiHistMinBucketSec * aiHistMinBucketSec
+			if mbT >= mLo && mbT < mHi {
+				continue // 已由 minute 桶整桶扣除
+			}
+			sub.fold(s)
+		}
+	}
+	return aiHistBucketSubtract(b, sub)
+}
+
+// aiHistBucketSubtract 把 sub 从 b 扣除：各计数与加权和 clamp >=0（防负）。
+// MaxTTFT/MaxGen 保留 b 原值（无法精确还原非重叠采样的最大值）。
+func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
+	eff := b
+	eff.N = max0i(b.N - sub.N)
+	eff.Valid = max0i(b.Valid - sub.Valid)
+	eff.Gaps = max0i(b.Gaps - sub.Gaps)
+	eff.SumGen = max0f(b.SumGen - sub.SumGen)
+	eff.SumPrompt = max0f(b.SumPrompt - sub.SumPrompt)
+	eff.SumTTFT = max0f(b.SumTTFT - sub.SumTTFT)
+	eff.SumTPOT = max0f(b.SumTPOT - sub.SumTPOT)
+	eff.SumE2E = max0f(b.SumE2E - sub.SumE2E)
+	eff.SumQTime = max0f(b.SumQTime - sub.SumQTime)
+	eff.SumPre = max0f(b.SumPre - sub.SumPre)
+	eff.SumPrefill = max0f(b.SumPrefill - sub.SumPrefill)
+	eff.SumKV = max0f(b.SumKV - sub.SumKV)
+	eff.SumPrefix = max0f(b.SumPrefix - sub.SumPrefix)
+	eff.RunSum = max0i(b.RunSum - sub.RunSum)
+	eff.WaitSum = max0i(b.WaitSum - sub.WaitSum)
+	return eff
+}
+
+func max0i(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func max0f(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 // alignBucketUp 把时间戳 t 向上对齐到 bucketSec 格点（t 已对齐时原样返回；
