@@ -428,7 +428,9 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 // P0-02 统计键为节点限定身份 nodeID|serviceID；PAT 作用域过滤在 snapshot 内
 // 排序/截断之前生效：
 //   - service_id 给定：解析候选（node_id 可消歧），受限令牌仅保留作用域内归属
-//     节点的限定键；全部越权 403；无歧义（单候选）时一并纳入旧式裸键（历史数据）；
+//     节点的限定键；全部越权 403；无歧义（单候选）时一并纳入旧式裸键（历史数据）
+//     ——仅限无限制令牌：裸键无节点归属，多候选场景下无法排除他节点历史计数
+//     （P1-01），受限令牌一律排除；
 //   - service_id 缺省：受限令牌仅保留节点前缀落在作用域内的限定键，旧式裸键
 //     （无节点归属）fail-closed 丢弃。
 func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
@@ -460,8 +462,10 @@ func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 				keys[aiStatsKey(c.NodeID, c.ServiceID)] = true
 				authorized++
 			}
-			// 旧式裸键无节点归属：仅在服务当前无歧义（单候选）时可安全归属。
-			if len(cands) == 1 && authorized > 0 {
+			// 旧式裸键无节点归属：仅在服务当前无歧义（单候选）且调用方为无限制
+			// 令牌时可安全归属。受限令牌一律排除（P1-01）：多候选场景下裸键可能
+			// 混有其他节点的历史计数，无法独立确立归属即不展示。
+			if len(cands) == 1 && authorized > 0 && !scope.active() {
 				keys[serviceID] = true
 			}
 			if scope.active() && authorized == 0 {

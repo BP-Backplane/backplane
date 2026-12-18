@@ -201,32 +201,41 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if pattern == "POST /api/v1/nodes/{id}/command" {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
-		if err == nil {
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			// P0-01 严格解析：单个 JSON 对象 + EOF（尾部数据/畸形 JSON 一律 400），
-			// 中间件与 handleNodeCommand 看到完全相同的命令体，杜绝
-			// "中间件解析失败=放行、handler 解码首个对象成功" 的旁路。
-			// EOF 判定用第二次 Decode 必须返回 io.EOF——Decoder.More() 对尾部
-			// 闭合定界符（} / ]）返回 false，会漏放 {"action":...}} 这类尾随垃圾。
-			var cmd protocol.CommandRequest
-			dec := json.NewDecoder(bytes.NewReader(body))
-			var extra json.RawMessage
-			if dec.Decode(&cmd) != nil || dec.Decode(&extra) != io.EOF {
-				writeJSONError(w, http.StatusBadRequest, "远程指令请求格式无效")
-				return
-			}
-			if !roleAllows(user.Role, consoleCommandRole(cmd)) {
-				writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
-				return
-			}
-			// 受限令牌动作级收敛：action=bmc_power 等价 POST /api/v1/bmc/power
-			// （受限令牌 patRouteDenied），必须在分发进 handleNodeCommand 的
-			// bmc_power 收敛链路之前拦截，杜绝通用指令通道旁路。
-			if denied, reason := patCommandDenial(cred, cmd); denied {
-				writeJSONError(w, http.StatusForbidden, reason)
-				return
-			}
+		// P2：多读 1 字节探测超限——超限（413）与读失败（500）必须显式拒绝，
+		// 绝不把截断体当完整命令体放行；恰在限额内的请求多读返回 EOF，不受影响。
+		const maxCommandBody = 256 * 1024
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxCommandBody+1))
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "读取远程指令请求体失败")
+			return
+		}
+		if len(body) > maxCommandBody {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "远程指令请求体超过大小上限（256KB）")
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		// P0-01 严格解析：单个 JSON 对象 + EOF（尾部数据/畸形 JSON 一律 400），
+		// 中间件与 handleNodeCommand 看到完全相同的命令体，杜绝
+		// "中间件解析失败=放行、handler 解码首个对象成功" 的旁路。
+		// EOF 判定用第二次 Decode 必须返回 io.EOF——Decoder.More() 对尾部
+		// 闭合定界符（} / ]）返回 false，会漏放 {"action":...}} 这类尾随垃圾。
+		var cmd protocol.CommandRequest
+		dec := json.NewDecoder(bytes.NewReader(body))
+		var extra json.RawMessage
+		if dec.Decode(&cmd) != nil || dec.Decode(&extra) != io.EOF {
+			writeJSONError(w, http.StatusBadRequest, "远程指令请求格式无效")
+			return
+		}
+		if !roleAllows(user.Role, consoleCommandRole(cmd)) {
+			writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
+			return
+		}
+		// 受限令牌动作级收敛：action=bmc_power 等价 POST /api/v1/bmc/power
+		// （受限令牌 patRouteDenied），必须在分发进 handleNodeCommand 的
+		// bmc_power 收敛链路之前拦截，杜绝通用指令通道旁路。
+		if denied, reason := patCommandDenial(cred, cmd); denied {
+			writeJSONError(w, http.StatusForbidden, reason)
+			return
 		}
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), consoleUserKey{}, *user))
