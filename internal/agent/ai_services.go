@@ -81,6 +81,19 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 			rate = 100
 		}
 		snap.PrefixCacheHitRatePct = rate
+	} else if raw.CacheHitRatioCount > 0 && raw.CacheHitRatioSum >= 0 {
+		rate := (raw.CacheHitRatioSum / raw.CacheHitRatioCount) * 100.0
+		if rate > 100 {
+			rate = 100
+		}
+		snap.PrefixCacheHitRatePct = rate
+	}
+	if raw.RequestsTotal > 0 {
+		snap.RequestsTotal = raw.RequestsTotal
+		snap.RequestErrorsTotal = raw.RequestErrorsTotal
+		if raw.RequestErrorsTotal > 0 {
+			snap.ErrorRatePct = (raw.RequestErrorsTotal / raw.RequestsTotal) * 100.0
+		}
 	}
 	if raw.QueueTimeCount > 0 && raw.QueueTimeSum > 0 {
 		snap.AvgQueueTimeMs = (raw.QueueTimeSum / raw.QueueTimeCount) * 1000.0
@@ -742,6 +755,7 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 		svc.Status = "healthy"
 	}
 
+	gwMon := &protocol.AIGatewayMonitor{}
 	var activeFromStats int
 	if statsBody, sCode, sErr := aiHTTPGet(ctx, base+"/monitor/stats", apiKey, 2500*time.Millisecond); sErr == nil && sCode == http.StatusOK {
 		if stats, ok := ParseVLLMPJHMonitorStats(statsBody); ok {
@@ -749,6 +763,14 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 				svc.Status = "healthy"
 			}
 			activeFromStats = stats.Registry.Active
+			gwMon.Mode = stats.Mode
+			gwMon.ActiveCount = stats.Registry.Active
+			if len(stats.Backends) > 0 {
+				gwMon.BackendsReady = make(map[string]bool, len(stats.Backends))
+				for k, v := range stats.Backends {
+					gwMon.BackendsReady[k] = v
+				}
+			}
 			switch stats.Mode {
 			case "pd":
 				svc.Role = "router"
@@ -770,12 +792,21 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 	var merged PromRawMetrics
 	if bBody, bCode, bErr := aiHTTPGet(ctx, base+"/monitor/backends", apiKey, 2500*time.Millisecond); bErr == nil && bCode == http.StatusOK {
 		if mode, backends, ok := ParseVLLMPJHMonitorBackends(bBody); ok {
+			if gwMon.Mode == "" {
+				gwMon.Mode = mode
+			}
 			if mode == "pd" {
 				svc.Role = "router"
 			} else if mode == "single" {
 				svc.Role = "inference"
 			}
+			if len(backends) > 0 && gwMon.BackendsReady == nil {
+				gwMon.BackendsReady = make(map[string]bool, len(backends))
+			}
 			for _, b := range backends {
+				if b.Role != "" {
+					gwMon.BackendsReady[b.Role] = b.Ready
+				}
 				if !b.Ready || !isSafeRelativeMonitorPath(b.MetricsPath) {
 					continue
 				}
@@ -789,6 +820,9 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 	if gwBody, gCode, gErr := aiHTTPGet(ctx, base+"/metrics", apiKey, 2500*time.Millisecond); gErr == nil && gCode == http.StatusOK {
 		gw := ParseVLLMPJHGatewayProm(string(gwBody))
 		if gw.MatchedAnyMetric {
+			if len(gw.BackendsReady) > 0 && gwMon.BackendsReady == nil {
+				gwMon.BackendsReady = gw.BackendsReady
+			}
 			if !merged.MatchedAnyMetric {
 				merged = gw
 			} else {
@@ -798,6 +832,10 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 				if merged.TTFTCount == 0 && gw.TTFTCount > 0 {
 					merged.TTFTSum = gw.TTFTSum
 					merged.TTFTCount = gw.TTFTCount
+				}
+				if merged.E2ECount == 0 && gw.E2ECount > 0 {
+					merged.E2ESum = gw.E2ESum
+					merged.E2ECount = gw.E2ECount
 				}
 				if merged.PrefillTimeCount == 0 && gw.PrefillTimeCount > 0 {
 					merged.PrefillTimeSum = gw.PrefillTimeSum
@@ -809,8 +847,47 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 				if merged.GenTokens == 0 && gw.GenTokens > 0 {
 					merged.GenTokens = gw.GenTokens
 				}
+				if merged.PrefixCacheQueries == 0 && merged.CacheHitRatioCount == 0 && gw.CacheHitRatioCount > 0 {
+					merged.CacheHitRatioSum = gw.CacheHitRatioSum
+					merged.CacheHitRatioCount = gw.CacheHitRatioCount
+				}
+				if gw.RequestsTotal > 0 {
+					merged.RequestsTotal = gw.RequestsTotal
+					merged.RequestErrorsTotal = gw.RequestErrorsTotal
+				}
 			}
 		}
+	}
+
+	if aBody, aCode, aErr := aiHTTPGet(ctx, base+"/monitor/active", apiKey, 2000*time.Millisecond); aErr == nil && aCode == http.StatusOK {
+		if aMode, aCount, byAPI, ok := ParseVLLMPJHMonitorActive(aBody); ok {
+			if gwMon.Mode == "" {
+				gwMon.Mode = aMode
+			}
+			gwMon.ActiveCount = aCount
+			if len(byAPI) > 0 {
+				gwMon.ActiveByAPI = byAPI
+			}
+		}
+	}
+
+	if rBody, rCode, rErr := aiHTTPGet(ctx, base+"/monitor/requests?limit=100", apiKey, 2500*time.Millisecond); rErr == nil && rCode == http.StatusOK {
+		if recent, ips, ok := ParseVLLMPJHMonitorRequests(rBody, 10, 32); ok {
+			gwMon.RecentRequests = recent
+			gwMon.ClientIPs = ips
+		}
+	}
+
+	if svc.Status == "healthy" && len(gwMon.BackendsReady) > 0 {
+		for _, ready := range gwMon.BackendsReady {
+			if !ready {
+				svc.Status = "degraded"
+				break
+			}
+		}
+	}
+	if gwMon.Mode != "" || gwMon.ActiveCount > 0 || len(gwMon.BackendsReady) > 0 || len(gwMon.RecentRequests) > 0 || len(gwMon.ClientIPs) > 0 {
+		svc.Gateway = gwMon
 	}
 
 	if !merged.MatchedAnyMetric && activeFromStats > 0 {

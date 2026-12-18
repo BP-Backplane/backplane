@@ -269,3 +269,109 @@ func TestProbeManualEndpointsVLLMPJH_GatewayFallback(t *testing.T) {
 		t.Fatalf("AvgTTFTMs = %v, want ~100", rec.Metrics.AvgTTFTMs)
 	}
 }
+
+func TestParseVLLMPJHGatewayRichMetricsAndRequests(t *testing.T) {
+	prom := `
+pd_proxy_request_seconds_sum 12.5
+pd_proxy_request_seconds_count 5
+pd_proxy_requests_total{api="/chat/completions",status="200",stream="true"} 95
+pd_proxy_requests_total{api="/chat/completions",status="503",stream="false"} 5
+gateway_cache_hit_ratio_sum{mode="single"} 4.0
+gateway_cache_hit_ratio_count{mode="single"} 5
+pd_proxy_backend_ready{backend="single"} 1
+`
+	gw := ParseVLLMPJHGatewayProm(prom)
+	if gw.E2ESum != 12.5 || gw.E2ECount != 5 {
+		t.Fatalf("E2E = (%v, %v), want (12.5, 5)", gw.E2ESum, gw.E2ECount)
+	}
+	if gw.RequestsTotal != 100 || gw.RequestErrorsTotal != 5 {
+		t.Fatalf("Requests = (%v, %v), want (100, 5)", gw.RequestsTotal, gw.RequestErrorsTotal)
+	}
+	if gw.CacheHitRatioSum != 4.0 || gw.CacheHitRatioCount != 5 {
+		t.Fatalf("CacheHitRatio = (%v, %v), want (4.0, 5)", gw.CacheHitRatioSum, gw.CacheHitRatioCount)
+	}
+	if !gw.BackendsReady["single"] {
+		t.Fatalf("BackendsReady = %+v, want single=true", gw.BackendsReady)
+	}
+
+	activeBody := []byte(`{"mode":"pd","count":2,"by_api":{"/chat/completions":2}}`)
+	mode, cnt, byAPI, ok := ParseVLLMPJHMonitorActive(activeBody)
+	if !ok || mode != "pd" || cnt != 2 || byAPI["/chat/completions"] != 2 {
+		t.Fatalf("ParseVLLMPJHMonitorActive = (%q, %d, %+v, %v)", mode, cnt, byAPI, ok)
+	}
+
+	reqBody := []byte(`{"requests":[
+		{"request_id":"r1","api":"/chat/completions","status":200,"client_ip":"10.0.0.1","elapsed_ms":1200,"ttft_ms":350,"prompt_tokens":100,"completion_tokens":20,"cached_tokens":80,"cache_hit_ratio":0.8,"stream":true,"finished_at":1000},
+		{"request_id":"r2","api":"/chat/completions","status":503,"client_ip":"10.0.0.1","elapsed_ms":50,"prompt_tokens":10,"completion_tokens":0,"finished_at":1005},
+		{"request_id":"r3","api":"/chat/completions","status":200,"client_ip":"10.0.0.2","elapsed_ms":800,"ttft_ms":200,"prompt_tokens":50,"completion_tokens":10,"finished_at":1002}
+	]}`)
+	recent, ips, ok := ParseVLLMPJHMonitorRequests(reqBody, 2, 10)
+	if !ok || len(recent) != 2 || recent[0].RequestID != "r2" || recent[1].RequestID != "r3" {
+		t.Fatalf("unexpected recent: %+v (ok=%v)", recent, ok)
+	}
+	if len(ips) != 2 || ips[0].IP != "10.0.0.1" || ips[0].Requests != 2 || ips[0].Errors != 1 || ips[0].PromptTokens != 110 {
+		t.Fatalf("unexpected ips: %+v", ips)
+	}
+}
+
+func TestProbeManualEndpointsVLLMPJH_RichGatewayAndDegraded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4"}]}`))
+		case "/monitor/stats":
+			_, _ = w.Write([]byte(`{"mode":"single","registry":{"active":1},"backends":{"single":false}}`))
+		case "/monitor/backends":
+			_, _ = w.Write([]byte(`{"mode":"single","backends":[{"role":"single","ready":false,"metrics_path":"/monitor/vllm/single/metrics"}]}`))
+		case "/metrics":
+			_, _ = w.Write([]byte(
+				"gateway_active_requests 1\n" +
+					"pd_proxy_request_seconds_sum 6.0\n" +
+					"pd_proxy_request_seconds_count 3\n" +
+					"pd_proxy_requests_total{api=\"/chat/completions\",status=\"200\",stream=\"true\"} 9\n" +
+					"pd_proxy_requests_total{api=\"/chat/completions\",status=\"500\",stream=\"false\"} 1\n" +
+					"gateway_cache_hit_ratio_sum 4.5\n" +
+					"gateway_cache_hit_ratio_count 5\n",
+			))
+		case "/monitor/active":
+			_, _ = w.Write([]byte(`{"mode":"single","count":1,"by_api":{"/chat/completions":1}}`))
+		case "/monitor/requests":
+			_, _ = w.Write([]byte(`{"requests":[{"request_id":"req-1","api":"/chat/completions","status":200,"client_ip":"10.72.46.12","elapsed_ms":1100,"ttft_ms":360,"finished_at":1700000001}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	recs := probeManualEndpoints(ctx, nil, []protocol.ManualAIEndpoint{
+		{ID: "pjh3", Name: "rich-gw", Engine: "vllm-pjh", URL: srv.URL},
+	})
+	if len(recs) != 1 {
+		t.Fatalf("len(recs) = %d, want 1", len(recs))
+	}
+	rec := recs[0]
+	if rec.Status != "degraded" {
+		t.Fatalf("Status = %q, want degraded (when backend ready=false)", rec.Status)
+	}
+	if rec.Metrics == nil {
+		t.Fatal("Metrics is nil")
+	}
+	if rec.Metrics.AvgE2EMs < 1999 || rec.Metrics.AvgE2EMs > 2001 {
+		t.Fatalf("AvgE2EMs = %v, want ~2000", rec.Metrics.AvgE2EMs)
+	}
+	if rec.Metrics.RequestsTotal != 10 || rec.Metrics.RequestErrorsTotal != 1 || rec.Metrics.ErrorRatePct < 9.9 || rec.Metrics.ErrorRatePct > 10.1 {
+		t.Fatalf("request totals = (%v, %v, %v)", rec.Metrics.RequestsTotal, rec.Metrics.RequestErrorsTotal, rec.Metrics.ErrorRatePct)
+	}
+	if rec.Metrics.PrefixCacheHitRatePct < 89.9 || rec.Metrics.PrefixCacheHitRatePct > 90.1 {
+		t.Fatalf("PrefixCacheHitRatePct = %v, want ~90", rec.Metrics.PrefixCacheHitRatePct)
+	}
+	if rec.Gateway == nil || rec.Gateway.ActiveCount != 1 || len(rec.Gateway.RecentRequests) != 1 || len(rec.Gateway.ClientIPs) != 1 {
+		t.Fatalf("unexpected Gateway = %+v", rec.Gateway)
+	}
+	if rec.Gateway.ClientIPs[0].IP != "10.72.46.12" {
+		t.Fatalf("ClientIPs[0] = %+v", rec.Gateway.ClientIPs[0])
+	}
+}

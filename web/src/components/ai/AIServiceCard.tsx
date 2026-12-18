@@ -493,6 +493,21 @@ export function AIServiceCard({
                     title="投机解码接受率"
                     value={svc.metrics.spec_accept_rate_pct ? `${svc.metrics.spec_accept_rate_pct.toFixed(1)}%` : null}
                   />
+                  {svc.metrics.requests_total ? (
+                    <DetailMetric
+                      label="请求数"
+                      title="网关累计处理请求数"
+                      value={formatCompactCount(svc.metrics.requests_total)}
+                    />
+                  ) : null}
+                  {svc.metrics.requests_total ? (
+                    <DetailMetric
+                      label="错误率"
+                      tone={(svc.metrics.error_rate_pct ?? 0) >= 5 ? "text-rose-300" : "text-zinc-200"}
+                      title="网关非 2xx/3xx 请求占比"
+                      value={`${(svc.metrics.error_rate_pct ?? 0).toFixed(2)}%`}
+                    />
+                  ) : null}
                 </div>
               </div>
             </div>
@@ -507,6 +522,64 @@ export function AIServiceCard({
           )}
         </div>
       </div>
+
+      {svc.gateway && (
+        <div className="mt-2.5 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-zinc-300">
+            <span className="font-medium text-zinc-400">网关监控</span>
+            {svc.gateway.mode && (
+              <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[11px] uppercase text-sky-300">
+                {svc.gateway.mode}
+              </span>
+            )}
+            <span className="tabular-nums text-zinc-400">
+              活跃请求 <strong className="text-zinc-200">{svc.gateway.active_count ?? 0}</strong>
+            </span>
+            {svc.gateway.backends_ready &&
+              Object.entries(svc.gateway.backends_ready).map(([roleName, ready]) => (
+                <span
+                  key={roleName}
+                  className={clsx(
+                    "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px]",
+                    ready
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                  )}
+                >
+                  <span className={clsx("h-1.5 w-1.5 rounded-full", ready ? "bg-emerald-400" : "bg-amber-400")} />
+                  {roleName}:{ready ? "ready" : "not-ready"}
+                </span>
+              ))}
+            {svc.gateway.client_ips && svc.gateway.client_ips.length > 0 && (
+              <span className="tabular-nums text-zinc-400">
+                来源 IP {svc.gateway.client_ips.length} 个（Top: {svc.gateway.client_ips[0].ip} ·{" "}
+                {svc.gateway.client_ips[0].requests} 次）
+              </span>
+            )}
+          </div>
+          {svc.gateway.recent_requests && svc.gateway.recent_requests.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5 tabular-nums">
+              {svc.gateway.recent_requests.slice(0, 5).map((req) => (
+                <span
+                  key={req.request_id}
+                  title={`${req.api || "/chat/completions"} · status=${req.status} · IP=${req.client_ip || "-"}`}
+                  className={clsx(
+                    "inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[11px]",
+                    req.status >= 400
+                      ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                      : "border-zinc-800 bg-zinc-900/90 text-zinc-300"
+                  )}
+                >
+                  <span>{req.status}</span>
+                  {req.client_ip && <span className="text-zinc-400">{req.client_ip}</span>}
+                  {req.ttft_ms ? <span>TTFT {req.ttft_ms.toFixed(0)}ms</span> : null}
+                  {req.elapsed_ms ? <span className="text-zinc-400">{(req.elapsed_ms / 1000).toFixed(2)}s</span> : null}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {svc.error && (
         <div className="mt-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
