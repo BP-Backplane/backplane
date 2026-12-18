@@ -1,0 +1,607 @@
+package master
+
+// F-05 每服务持久化 AI 性能历史：分层存储（30m 原始采样 / 24h 分钟桶 / 30d 15 分钟桶），
+// 按节点内稳定服务身份归档，进程重启不丢，落盘 DataDir/ai-history.json（节流 + 原子写）。
+//
+// 只存指标与身份元数据（名称/引擎/角色/来源），绝不存 prompt、凭据或环境变量。
+// 采样缺失记为显式 gap 样本（missing != zero）：轮询失败或服务从快照消失都会落 gap，
+// 覆盖率与桶内样本数由查询层据此计算 coverage_pct。
+
+import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+const (
+	aiHistFile               = "ai-history.json"
+	aiHistPersistEvery       = 30 * time.Second
+	aiHistMaxSeries          = 2048
+	aiHistFineRetentionSec   = 30 * 60
+	aiHistFineMaxSamples     = 200 // 15s 采样 ×200 ≈ 50min，覆盖 30m 原始层有余量
+	aiHistMinRetentionSec    = 24 * 3600
+	aiHistMinBucketSec       = 60
+	aiHistMinMaxBuckets      = aiHistMinRetentionSec / aiHistMinBucketSec // 1440
+	aiHistCoarseRetentionSec = 30 * 24 * 3600
+	aiHistCoarseBucketSec    = 15 * 60
+	aiHistCoarseMaxBuckets   = aiHistCoarseRetentionSec / aiHistCoarseBucketSec // 2880
+)
+
+// aiHistSample 是一条原始采样（15s 轮询一条）。Valid=false 表示本轮该服务无可用引擎指标；
+// Gap=true 表示该服务本轮未出现在节点快照中（或节点轮询失败），显式标记缺失。
+type aiHistSample struct {
+	T       int64   `json:"t"`
+	Valid   bool    `json:"v,omitempty"`
+	Gap     bool    `json:"gap,omitempty"`
+	Gen     float64 `json:"g,omitempty"`
+	Prompt  float64 `json:"p,omitempty"`
+	TTFT    float64 `json:"tt,omitempty"`
+	TPOT    float64 `json:"tp,omitempty"`
+	E2E     float64 `json:"e2e,omitempty"`
+	QTime   float64 `json:"qt,omitempty"`
+	Prefill float64 `json:"pf,omitempty"`
+	Run     int     `json:"r,omitempty"`
+	Wait    int     `json:"w,omitempty"`
+	KV      float64 `json:"kv,omitempty"`
+	Prefix  float64 `json:"ph,omitempty"`
+	Preempt float64 `json:"pr,omitempty"`
+}
+
+// aiHistBucket 是分钟/15 分钟聚合桶：保存各指标的和与样本计数，查询时还原均值/最大值。
+type aiHistBucket struct {
+	T          int64   `json:"t"`
+	N          int     `json:"n"`
+	Valid      int     `json:"v,omitempty"`
+	Gaps       int     `json:"gaps,omitempty"`
+	MaxTTFT    float64 `json:"mt,omitempty"`
+	MaxGen     float64 `json:"mg,omitempty"`
+	SumGen     float64 `json:"sg,omitempty"`
+	SumPrompt  float64 `json:"sp,omitempty"`
+	SumTTFT    float64 `json:"st,omitempty"`
+	SumTPOT    float64 `json:"stp,omitempty"`
+	SumE2E     float64 `json:"se,omitempty"`
+	SumQTime   float64 `json:"sq,omitempty"`
+	SumPre     float64 `json:"su,omitempty"`
+	SumPrefill float64 `json:"sfp,omitempty"`
+	SumKV      float64 `json:"sk,omitempty"`
+	SumPrefix  float64 `json:"sf,omitempty"`
+	RunSum     int     `json:"sr,omitempty"`
+	WaitSum    int     `json:"sw,omitempty"`
+}
+
+func (b *aiHistBucket) fold(s aiHistSample) {
+	b.N++
+	if s.Gap {
+		b.Gaps++
+		return
+	}
+	if s.Valid {
+		b.Valid++
+	}
+	b.SumGen += s.Gen
+	b.SumPrompt += s.Prompt
+	b.SumTTFT += s.TTFT
+	b.SumTPOT += s.TPOT
+	b.SumE2E += s.E2E
+	b.SumQTime += s.QTime
+	b.SumPre += s.Preempt
+	b.SumPrefill += s.Prefill
+	b.SumKV += s.KV
+	b.SumPrefix += s.Prefix
+	b.RunSum += s.Run
+	b.WaitSum += s.Wait
+	if s.TTFT > b.MaxTTFT {
+		b.MaxTTFT = s.TTFT
+	}
+	if s.Gen > b.MaxGen {
+		b.MaxGen = s.Gen
+	}
+}
+
+type aiHistorySeries struct {
+	NodeID    string `json:"node_id"`
+	Key       string `json:"key"`
+	RecordID  string `json:"record_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Engine    string `json:"engine,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Source    string `json:"source,omitempty"`
+	UpdatedAt int64  `json:"updated_at_unix"`
+
+	Fine   []aiHistSample `json:"fine,omitempty"`
+	Minute []aiHistBucket `json:"min,omitempty"`
+	Coarse []aiHistBucket `json:"coarse,omitempty"`
+	// 未收口的开放桶（下一样本进入新窗口或落盘时折叠进环形缓冲）。
+	minOpen       aiHistBucket
+	minOpenSet    bool
+	coarseOpen    aiHistBucket
+	coarseOpenSet bool
+}
+
+type aiHistoryStore struct {
+	mu       sync.Mutex
+	path     string
+	data     map[string]*aiHistorySeries
+	lastSeen map[string]map[string]int64 // nodeID -> historyKey -> 最近一次出现时间
+	dirty    bool
+	lastSave time.Time
+}
+
+func newAIHistoryStore(dataDir string) *aiHistoryStore {
+	st := &aiHistoryStore{
+		data:     make(map[string]*aiHistorySeries),
+		lastSeen: make(map[string]map[string]int64),
+	}
+	if dataDir != "" {
+		st.path = filepath.Join(dataDir, aiHistFile)
+		st.load()
+	}
+	return st
+}
+
+type aiHistoryFileDoc struct {
+	Series map[string]*aiHistorySeries `json:"series"`
+}
+
+func (s *aiHistoryStore) load() {
+	if s.path == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var doc aiHistoryFileDoc
+	if json.Unmarshal(raw, &doc) != nil {
+		return
+	}
+	now := time.Now().Unix()
+	for k, se := range doc.Series {
+		if se == nil {
+			continue
+		}
+		se.Key = k
+		s.data[k] = se
+		if se.NodeID != "" && se.UpdatedAt > now-aiHistCoarseRetentionSec {
+			if s.lastSeen[se.NodeID] == nil {
+				s.lastSeen[se.NodeID] = make(map[string]int64)
+			}
+			s.lastSeen[se.NodeID][k] = se.UpdatedAt
+		}
+	}
+}
+
+// aiServiceHistoryKey 计算节点内稳定服务身份：容器用 container_id，systemd 用 unit，
+// 手动端点用 manual_id，裸进程用 pid+cmdline 哈希（PID 复用不会与旧进程合并）。
+func aiServiceHistoryKey(svc protocol.AIServiceRecord) string {
+	var id string
+	switch {
+	case svc.ContainerID != "":
+		id = "docker:" + svc.ContainerID
+	case svc.SystemdUnit != "":
+		id = "systemd:" + svc.SystemdUnit
+	case svc.ManualID != "":
+		id = "manual:" + svc.ManualID
+	case svc.PID > 0:
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(strings.TrimSpace(svc.Cmdline)))
+		id = fmt.Sprintf("pid:%d:%08x", svc.PID, h.Sum32())
+	default:
+		id = svc.ID
+	}
+	return strings.TrimSpace(svc.NodeID) + "|" + id
+}
+
+func aiSampleFromMetrics(ts int64, m *protocol.AIMetricsSnapshot) aiHistSample {
+	if m == nil {
+		return aiHistSample{T: ts}
+	}
+	return aiHistSample{
+		T:       ts,
+		Valid:   m.SampleValid,
+		Gen:     m.GenToksPerSec,
+		Prompt:  m.PromptToksPerSec,
+		TTFT:    m.AvgTTFTMs,
+		TPOT:    m.AvgTPOTMs,
+		E2E:     m.AvgE2EMs,
+		QTime:   m.AvgQueueTimeMs,
+		Prefill: m.AvgPrefillMs,
+		Run:     m.RequestsRunning,
+		Wait:    m.RequestsWaiting,
+		KV:      m.KVCacheUsagePct,
+		Prefix:  m.PrefixCacheHitRatePct,
+		Preempt: m.PreemptionTotal,
+	}
+}
+
+// recordSnapshot 归档一次节点轮询结果：出现的服务落采样，上轮出现但本轮缺失的服务落 gap 采样。
+func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIServiceRecord, now time.Time) {
+	if s == nil || nodeID == "" {
+		return
+	}
+	nowUnix := now.Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	seen := make(map[string]struct{}, len(svcs))
+	for _, svc := range svcs {
+		key := aiServiceHistoryKey(svc)
+		seen[key] = struct{}{}
+		se := s.data[key]
+		if se == nil {
+			se = &aiHistorySeries{NodeID: nodeID, Key: key}
+			s.data[key] = se
+		}
+		se.Name = svc.Name
+		se.Engine = svc.Engine
+		se.Role = svc.Role
+		se.Source = svc.Source
+		se.RecordID = svc.ID
+		se.UpdatedAt = nowUnix
+		s.appendSample(se, aiSampleFromMetrics(nowUnix, svc.Metrics))
+		if s.lastSeen[nodeID] == nil {
+			s.lastSeen[nodeID] = make(map[string]int64)
+		}
+		s.lastSeen[nodeID][key] = nowUnix
+	}
+	// 缺失即 gap：仅对最近 10 分钟内出现过的服务补记，避免为陈旧身份无限补洞。
+	for key, last := range s.lastSeen[nodeID] {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		if nowUnix-last > 10*60 {
+			delete(s.lastSeen[nodeID], key)
+			continue
+		}
+		se := s.data[key]
+		if se == nil {
+			continue
+		}
+		s.appendSample(se, aiHistSample{T: nowUnix, Gap: true})
+	}
+	s.evictLocked()
+	s.persistLocked()
+}
+
+// recordNodePollFailed 在节点轮询失败时为其全部已知服务补记 gap 采样（缺失 != 零）。
+func (s *aiHistoryStore) recordNodePollFailed(nodeID string, now time.Time) {
+	if s == nil || nodeID == "" {
+		return
+	}
+	nowUnix := now.Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, last := range s.lastSeen[nodeID] {
+		if nowUnix-last > 10*60 {
+			delete(s.lastSeen[nodeID], key)
+			continue
+		}
+		se := s.data[key]
+		if se == nil {
+			continue
+		}
+		s.appendSample(se, aiHistSample{T: nowUnix, Gap: true})
+	}
+	s.persistLocked()
+}
+
+// appendSample 追加原始采样并把已收口的分钟/15 分钟开放桶折叠进环形缓冲（调用方持锁）。
+func (s *aiHistoryStore) appendSample(se *aiHistorySeries, samp aiHistSample) {
+	se.Fine = append(se.Fine, samp)
+	if len(se.Fine) > aiHistFineMaxSamples {
+		se.Fine = se.Fine[len(se.Fine)-aiHistFineMaxSamples:]
+	}
+	minT := samp.T / aiHistMinBucketSec * aiHistMinBucketSec
+	if se.minOpenSet && minT > se.minOpen.T {
+		se.Minute = append(se.Minute, se.minOpen)
+		if len(se.Minute) > aiHistMinMaxBuckets {
+			se.Minute = se.Minute[len(se.Minute)-aiHistMinMaxBuckets:]
+		}
+		se.minOpen = aiHistBucket{}
+		se.minOpenSet = false
+	}
+	if !se.minOpenSet {
+		se.minOpen = aiHistBucket{T: minT}
+		se.minOpenSet = true
+	}
+	se.minOpen.fold(samp)
+
+	coarseT := samp.T / aiHistCoarseBucketSec * aiHistCoarseBucketSec
+	if se.coarseOpenSet && coarseT > se.coarseOpen.T {
+		se.Coarse = append(se.Coarse, se.coarseOpen)
+		if len(se.Coarse) > aiHistCoarseMaxBuckets {
+			se.Coarse = se.Coarse[len(se.Coarse)-aiHistCoarseMaxBuckets:]
+		}
+		se.coarseOpen = aiHistBucket{}
+		se.coarseOpenSet = false
+	}
+	if !se.coarseOpenSet {
+		se.coarseOpen = aiHistBucket{T: coarseT}
+		se.coarseOpenSet = true
+	}
+	se.coarseOpen.fold(samp)
+
+	// 淘汰超出保留窗口的数据。
+	fineCutoff := samp.T - aiHistFineRetentionSec
+	if len(se.Fine) > 0 && se.Fine[len(se.Fine)-1].T > fineCutoff {
+		i := 0
+		for i < len(se.Fine) && se.Fine[i].T < fineCutoff {
+			i++
+		}
+		if i > 0 {
+			se.Fine = se.Fine[i:]
+		}
+	}
+	trimBuckets(&se.Minute, samp.T-aiHistMinRetentionSec)
+	trimBuckets(&se.Coarse, samp.T-aiHistCoarseRetentionSec)
+}
+
+func trimBuckets(bs *[]aiHistBucket, cutoff int64) {
+	if len(*bs) == 0 || (*bs)[len(*bs)-1].T <= cutoff {
+		return
+	}
+	i := 0
+	for i < len(*bs) && (*bs)[i].T < cutoff {
+		i++
+	}
+	if i > 0 {
+		*bs = (*bs)[i:]
+	}
+}
+
+func (s *aiHistoryStore) evictLocked() {
+	if len(s.data) <= aiHistMaxSeries {
+		return
+	}
+	type entry struct {
+		key string
+		t   int64
+	}
+	entries := make([]entry, 0, len(s.data))
+	for k, se := range s.data {
+		entries = append(entries, entry{k, se.UpdatedAt})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].t < entries[j].t })
+	for _, e := range entries {
+		if len(s.data) <= aiHistMaxSeries {
+			break
+		}
+		delete(s.data, e.key)
+	}
+}
+
+func (s *aiHistoryStore) persistLocked() {
+	s.dirty = true
+	if s.path == "" {
+		return
+	}
+	if time.Since(s.lastSave) < aiHistPersistEvery {
+		return
+	}
+	s.flushLocked()
+}
+
+func (s *aiHistoryStore) flushLocked() {
+	if s.path == "" || !s.dirty {
+		return
+	}
+	doc := aiHistoryFileDoc{Series: make(map[string]*aiHistorySeries, len(s.data))}
+	for k, se := range s.data {
+		if len(se.Fine) == 0 && len(se.Minute) == 0 && len(se.Coarse) == 0 {
+			continue
+		}
+		// 落盘前收口开放桶，保证重启后数据完整。
+		if se.minOpenSet {
+			se.Minute = append(se.Minute, se.minOpen)
+			se.minOpen = aiHistBucket{}
+			se.minOpenSet = false
+		}
+		if se.coarseOpenSet {
+			se.Coarse = append(se.Coarse, se.coarseOpen)
+			se.coarseOpen = aiHistBucket{}
+			se.coarseOpenSet = false
+		}
+		doc.Series[k] = se
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	s.dirty = false
+	s.lastSave = time.Now()
+	_ = writeFileAtomic(s.path, raw)
+}
+
+// Flush 供 Close 时强制落盘。
+func (s *aiHistoryStore) Flush() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushLocked()
+}
+
+// queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；tier 按 step 粒度选择：
+// step>=900 用 15 分钟桶，step>=60 用分钟桶，否则用原始采样。空桶输出 gap 点（missing != zero）。
+func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64, step int64) []aiHistoryPoint {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var series []*aiHistorySeries
+	for _, se := range s.data {
+		if nodeID != "" && se.NodeID != nodeID {
+			continue
+		}
+		if serviceID != "" &&
+			se.RecordID != serviceID &&
+			se.Key != nodeID+"|"+serviceID &&
+			!strings.HasSuffix(se.Key, "|"+serviceID) {
+			continue
+		}
+		if se.UpdatedAt < from-step {
+			continue
+		}
+		series = append(series, se)
+	}
+	sort.Slice(series, func(i, j int) bool { return series[i].Key < series[j].Key })
+
+	nb := int((to-from)/step) + 1
+	accs := make([]aiHistAgg, nb)
+
+	foldBucket := func(a *aiHistAgg, b aiHistBucket) {
+		a.n += b.N
+		a.valid += b.Valid
+		a.gaps += b.Gaps
+		a.genSum += b.SumGen
+		a.promptSum += b.SumPrompt
+		a.ttftSum += b.SumTTFT
+		a.tpotSum += b.SumTPOT
+		a.e2eSum += b.SumE2E
+		a.qtimeSum += b.SumQTime
+		a.prefillSum += b.SumPrefill
+		a.kvSum += b.SumKV
+		a.prefixSum += b.SumPrefix
+		a.preemptSum += b.SumPre
+		a.runSum += b.RunSum
+		a.waitSum += b.WaitSum
+		if b.MaxTTFT > a.maxTTFT {
+			a.maxTTFT = b.MaxTTFT
+		}
+		a.seen = true
+	}
+	foldSample := func(a *aiHistAgg, samp aiHistSample) {
+		a.n++
+		a.seen = true
+		if samp.Gap {
+			a.gaps++
+			return
+		}
+		if samp.Valid {
+			a.valid++
+		}
+		a.genSum += samp.Gen
+		a.promptSum += samp.Prompt
+		a.ttftSum += samp.TTFT
+		a.tpotSum += samp.TPOT
+		a.e2eSum += samp.E2E
+		a.qtimeSum += samp.QTime
+		a.prefillSum += samp.Prefill
+		a.kvSum += samp.KV
+		a.prefixSum += samp.Prefix
+		a.preemptSum += samp.Preempt
+		a.runSum += samp.Run
+		a.waitSum += samp.Wait
+		if samp.TTFT > a.maxTTFT {
+			a.maxTTFT = samp.TTFT
+		}
+	}
+
+	for _, se := range series {
+		switch {
+		case step >= aiHistCoarseBucketSec:
+			for _, b := range se.Coarse {
+				i := int((b.T - from) / step)
+				if i >= 0 && i < nb {
+					foldBucket(&accs[i], b)
+				}
+			}
+		case step >= aiHistMinBucketSec:
+			for _, b := range se.Minute {
+				i := int((b.T - from) / step)
+				if i >= 0 && i < nb {
+					foldBucket(&accs[i], b)
+				}
+			}
+		default:
+			for _, samp := range se.Fine {
+				i := int((samp.T - from) / step)
+				if i >= 0 && i < nb {
+					foldSample(&accs[i], samp)
+				}
+			}
+		}
+	}
+
+	out := make([]aiHistoryPoint, 0, nb)
+	for i := 0; i < nb; i++ {
+		a := accs[i]
+		pt := aiHistoryPoint{TimestampUnix: from + int64(i)*step}
+		if !a.seen || a.n == 0 {
+			pt.Gap = true
+			out = append(out, pt)
+			continue
+		}
+		pt.SampleCount = a.n
+		pt.ValidSamples = a.valid
+		pt.CoveragePct = round1(float64(a.valid) * 100 / float64(a.n))
+		den := float64(a.n)
+		if a.valid > 0 {
+			vd := float64(a.valid)
+			pt.AvgTTFTMs = round1(a.ttftSum / vd)
+			pt.MaxTTFTMs = round1(a.maxTTFT)
+			pt.AvgTPOTMs = round1(a.tpotSum / vd)
+			pt.AvgE2EMs = round1(a.e2eSum / vd)
+			pt.AvgPrefillMs = round1(a.prefillSum / vd)
+			pt.AvgQueueMs = round1(a.qtimeSum / vd)
+			pt.KVCachePct = round1(a.kvSum / vd)
+			pt.PrefixHitPct = round1(a.prefixSum / vd)
+		}
+		pt.GenToksPerSec = round1(a.genSum / den)
+		pt.PromptToksSec = round1(a.promptSum / den)
+		pt.RunAvg = round1(float64(a.runSum) / den)
+		pt.WaitAvg = round1(float64(a.waitSum) / den)
+		pt.PreemptTotal = round1(a.preemptSum)
+		if a.gaps > 0 && a.valid == 0 {
+			pt.Gap = true
+		}
+		out = append(out, pt)
+	}
+	return out
+}
+
+// aiHistoryPoint 是查询层输出点。
+type aiHistoryPoint struct {
+	TimestampUnix int64   `json:"timestamp_unix"`
+	SampleCount   int     `json:"sample_count"`
+	ValidSamples  int     `json:"valid_samples"`
+	CoveragePct   float64 `json:"coverage_pct"`
+	Gap           bool    `json:"gap,omitempty"`
+	AvgTTFTMs     float64 `json:"avg_ttft_ms,omitempty"`
+	MaxTTFTMs     float64 `json:"max_ttft_ms,omitempty"`
+	AvgTPOTMs     float64 `json:"avg_tpot_ms,omitempty"`
+	AvgE2EMs      float64 `json:"avg_e2e_ms,omitempty"`
+	AvgPrefillMs  float64 `json:"avg_prefill_ms,omitempty"`
+	AvgQueueMs    float64 `json:"avg_queue_time_ms,omitempty"`
+	GenToksPerSec float64 `json:"gen_toks_per_sec,omitempty"`
+	PromptToksSec float64 `json:"prompt_toks_per_sec,omitempty"`
+	RunAvg        float64 `json:"requests_running,omitempty"`
+	WaitAvg       float64 `json:"requests_waiting,omitempty"`
+	KVCachePct    float64 `json:"kv_cache_usage_pct,omitempty"`
+	PrefixHitPct  float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
+	PreemptTotal  float64 `json:"preemption_total,omitempty"`
+}
+
+// aiHistAgg 是查询聚合中间态。
+type aiHistAgg struct {
+	n, valid, gaps                      int
+	genSum, promptSum, ttftSum, tpotSum float64
+	e2eSum, qtimeSum, prefillSum        float64
+	kvSum, prefixSum, preemptSum        float64
+	runSum, waitSum                     int
+	maxTTFT                             float64
+	seen                                bool
+}
+
+// round1AIHist 查询聚合输出用的 0.1 精度舍入（复用 ai_monitor.go 的 round1）。

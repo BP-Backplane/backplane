@@ -25,6 +25,16 @@ var (
 	aiPromState = make(map[string]promSampleState)
 )
 
+// aiPromCounterDelta computes a counter delta tolerant of counter resets (engine restarts):
+// a regression (cur < prev) yields the new value as delta and flags a reset so callers
+// never emit negative throughput or artificial spikes.
+func aiPromCounterDelta(cur, prev float64) (delta float64, reset bool) {
+	if cur >= prev {
+		return cur - prev, false
+	}
+	return cur, true
+}
+
 // computeAIMetricsFromProm translates a Prometheus scrape into an AIMetricsSnapshot,
 // deriving live tok/s and average TTFT/E2E latency from counter deltas since the prior scrape.
 func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Time) *protocol.AIMetricsSnapshot {
@@ -37,6 +47,7 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 		PromptTokensTotal:     raw.PromptTokens,
 		GenerationTokensTotal: raw.GenTokens,
 		HasPrometheusMetrics:  true,
+		SampleValid:           true,
 	}
 	if raw.KVCacheCount > 0 {
 		snap.KVCacheUsagePct = raw.KVCacheSum / float64(raw.KVCacheCount)
@@ -69,42 +80,58 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	if hadPrev {
 		dt := now.Sub(prev.at).Seconds()
 		if dt >= 1.0 && dt <= 300.0 {
-			if dGen := raw.GenTokens - prev.raw.GenTokens; dGen >= 0 {
-				snap.GenToksPerSec = dGen / dt
-			}
-			if dPrompt := raw.PromptTokens - prev.raw.PromptTokens; dPrompt >= 0 {
-				snap.PromptToksPerSec = dPrompt / dt
+			dGen, genReset := aiPromCounterDelta(raw.GenTokens, prev.raw.GenTokens)
+			snap.GenToksPerSec = dGen / dt
+			dPrompt, promptReset := aiPromCounterDelta(raw.PromptTokens, prev.raw.PromptTokens)
+			snap.PromptToksPerSec = dPrompt / dt
+			if genReset || promptReset {
+				snap.CounterResetDetected = true
 			}
 			if dCnt := raw.TTFTCount - prev.raw.TTFTCount; dCnt > 0 {
 				if dSum := raw.TTFTSum - prev.raw.TTFTSum; dSum >= 0 {
 					snap.AvgTTFTMs = (dSum / dCnt) * 1000.0
+					snap.TTFTSampleCount = int(dCnt + 0.5)
 				}
+			} else if dCnt < 0 {
+				snap.CounterResetDetected = true
 			}
 			if dCnt := raw.E2ECount - prev.raw.E2ECount; dCnt > 0 {
 				if dSum := raw.E2ESum - prev.raw.E2ESum; dSum >= 0 {
 					snap.AvgE2EMs = (dSum / dCnt) * 1000.0
 				}
+			} else if dCnt < 0 {
+				snap.CounterResetDetected = true
 			}
 			if dCnt := raw.TPOTCount - prev.raw.TPOTCount; dCnt > 0 {
 				if dSum := raw.TPOTSum - prev.raw.TPOTSum; dSum >= 0 {
 					snap.AvgTPOTMs = (dSum / dCnt) * 1000.0
+					snap.TPOTSampleCount = int(dCnt + 0.5)
 				}
+			} else if dCnt < 0 {
+				snap.CounterResetDetected = true
 			}
 			if dCnt := raw.PrefillTimeCount - prev.raw.PrefillTimeCount; dCnt > 0 {
 				if dSum := raw.PrefillTimeSum - prev.raw.PrefillTimeSum; dSum >= 0 {
 					snap.AvgPrefillMs = (dSum / dCnt) * 1000.0
 				}
+			} else if dCnt < 0 {
+				snap.CounterResetDetected = true
+			}
+			if raw.QueueTimeCount < prev.raw.QueueTimeCount {
+				snap.CounterResetDetected = true
 			}
 		}
 	}
 	if snap.AvgTTFTMs == 0 && raw.TTFTCount > 0 && raw.TTFTSum > 0 {
 		snap.AvgTTFTMs = (raw.TTFTSum / raw.TTFTCount) * 1000.0
+		snap.TTFTSampleCount = int(raw.TTFTCount + 0.5)
 	}
 	if snap.AvgE2EMs == 0 && raw.E2ECount > 0 && raw.E2ESum > 0 {
 		snap.AvgE2EMs = (raw.E2ESum / raw.E2ECount) * 1000.0
 	}
 	if snap.AvgTPOTMs == 0 && raw.TPOTCount > 0 && raw.TPOTSum > 0 {
 		snap.AvgTPOTMs = (raw.TPOTSum / raw.TPOTCount) * 1000.0
+		snap.TPOTSampleCount = int(raw.TPOTCount + 0.5)
 	}
 	if snap.AvgPrefillMs == 0 && raw.PrefillTimeCount > 0 && raw.PrefillTimeSum > 0 {
 		snap.AvgPrefillMs = (raw.PrefillTimeSum / raw.PrefillTimeCount) * 1000.0

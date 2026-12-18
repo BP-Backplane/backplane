@@ -165,6 +165,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		s.executor = s.hub
 	}
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
+	s.aiMonitor.SetHistoryStore(newAIHistoryStore(cfg.DataDir))
 	s.aiIPStats = newAIIPStatsStore(cfg.DataDir)
 	s.bmcVerifier = newBMCPowerVerificationManager(s)
 	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
@@ -286,9 +287,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverviewAttributed)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
 	s.mux.HandleFunc("GET /api/v1/ai/ip-stats", s.handleAIIPStats)
+	s.mux.HandleFunc("GET /api/v1/ai/history", s.handleAIHistory)
+	s.mux.HandleFunc("GET /api/v1/ai/regressions", s.handleAIRegressions)
 	s.mux.HandleFunc("/api/v1/ai/proxy/{service_id}/{path...}", s.handleAIProxy)
-	// 写路径改指审计包装 handler（复刻校验+store+PollNode 逻辑并在成功后记审计）；
-	// ai_monitor.go 为禁改文件，原 handler 保留未动。
+	// 写路径走审计包装 handler（复刻校验+store+PollNode 逻辑并在成功后记审计）。
 	s.mux.HandleFunc("POST /api/v1/ai/endpoints", s.handleUpsertManualAIEndpointAudit)
 	s.mux.HandleFunc("DELETE /api/v1/ai/endpoints/{id}", s.handleDeleteManualAIEndpointAudit)
 	s.mux.HandleFunc("GET /api/v1/audit", s.handleListAuditEvents)
@@ -397,6 +399,10 @@ func (s *Server) Close() error {
 		if err := auditStore.Close(); err != nil && firstErr == nil {
 			s.logger.Printf("warning: 审计存储关闭落盘失败: %v", err)
 		}
+	}
+	if s.aiMonitor != nil {
+		// F-05 AI 历史强制落盘（best-effort）。
+		s.aiMonitor.history.Flush()
 	}
 	return firstErr
 }

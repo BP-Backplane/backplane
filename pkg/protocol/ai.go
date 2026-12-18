@@ -56,6 +56,22 @@ type AIMetricsSnapshot struct {
 	KVOffloadTokensTotal float64 `json:"kv_offload_tokens_total,omitempty"`
 	// PreemptionTotal is cumulative preemption count (vllm:num_preemptions_total / sglang:num_preemptions).
 	PreemptionTotal float64 `json:"preemption_total,omitempty"`
+
+	// --- F-05 data-quality fields (omitempty: old Agents simply omit them) ---
+
+	// SampleValid marks the snapshot as carrying usable engine telemetry. Master's
+	// persistent AI history uses it to separate real samples from "service seen but
+	// no metrics" observations (missing != zero).
+	SampleValid bool `json:"sample_valid,omitempty"`
+	// TTFTSampleCount/TPOTSampleCount are the number of requests folded into the
+	// average latency in this scrape window; Master uses them to compute load-weighted
+	// means when aggregating across services or time buckets.
+	TTFTSampleCount int `json:"ttft_sample_count,omitempty"`
+	TPOTSampleCount int `json:"tpot_sample_count,omitempty"`
+	// CounterResetDetected is true when any cumulative counter regressed between
+	// scrapes (engine restart / counter reset). Deltas for reset counters are taken
+	// from the new value alone so no negative throughput or artificial spikes appear.
+	CounterResetDetected bool `json:"counter_reset_detected,omitempty"`
 }
 
 // AIIPStat is one client-IP request counter observed by Master's AI reverse proxy
