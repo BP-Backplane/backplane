@@ -84,4 +84,60 @@ describe("BmcPowerOperationProgress", () => {
     expect(p.text()).toContain("电源状态已验证");
     p.unmount();
   });
+
+  it("polls in order: the next request only starts after the previous settles", async () => {
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    let firstResolve: (() => void) | null = null;
+    const fetchMock = vi.fn(async () => {
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      if (firstResolve === null) {
+        await new Promise<void>((resolve) => {
+          firstResolve = resolve;
+        });
+      }
+      inFlight--;
+      return inspectRes({
+        operation_id: "bm_1",
+        target_ip: "10.0.0.9",
+        operation: "on",
+        dispatch_status: "dispatched",
+        verification_status: "verifying",
+        elapsed_ms: 100,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const p = renderProgress();
+    await flush();
+    // 首个请求仍在途：串行轮询绝不允许第二个请求并发发出。
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(maxConcurrent).toBe(1);
+    firstResolve!();
+    await flush();
+    expect(maxConcurrent).toBe(1);
+    p.unmount();
+  });
+
+  it("stops polling after a terminal status", async () => {
+    const fetchMock = vi.fn(async () =>
+      inspectRes({
+        operation_id: "bm_1",
+        target_ip: "10.0.0.9",
+        operation: "on",
+        dispatch_status: "dispatched",
+        verification_status: "verified",
+        elapsed_ms: 5000,
+        last_power_state: "On",
+        last_observed_at_unix: 1765990000,
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const p = renderProgress();
+    await flush();
+    // 终态后不再调度下一轮轮询（> 一个轮询周期）。
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    p.unmount();
+  });
 });

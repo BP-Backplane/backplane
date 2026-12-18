@@ -1215,3 +1215,64 @@ func TestServerCloseClosesAuditStoreOnce(t *testing.T) {
 		t.Fatalf("persisted audit events mismatch: %s err=%v", string(raw), err)
 	}
 }
+
+// TestBMCPowerAuditAttributionPreservedAcrossAsyncVerification 断言异步验证完成的
+// bmc_power_verify 审计事件沿用原始请求的 actor / auth_method / credential_id /
+// client_ip（F-02 归因在异步链路不丢失），且 detail 不含任何凭据。
+func TestBMCPowerAuditAttributionPreservedAcrossAsyncVerification(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub := NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := NewServerWithExecutor(Config{DataDir: dir}, store, hub, nil, log.New(io.Discard, "", 0))
+	t.Cleanup(func() { _ = srv.Close() })
+
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/bmc/power", nil)
+	r.RemoteAddr = "198.51.100.7:5555"
+	ctx := context.WithValue(r.Context(), consoleUserKey{}, consoleUser{Username: "alice"})
+	ctx = context.WithValue(ctx, patCredentialKey{}, &apiToken{ID: "tok_audit1"})
+	r = r.WithContext(ctx)
+
+	att := attributionFromRequest(r)
+	if att.actor != "alice" || att.authMethod != "pat" || att.credentialID != "tok_audit1" || att.clientIP != "198.51.100.7" {
+		t.Fatalf("unexpected attribution: %+v", att)
+	}
+	op, _, conflict := srv.bmcVerifier.acquire("10.9.8.7", "on", "redfish-user", "redfish-pass", att)
+	if conflict {
+		t.Fatal("unexpected acquire conflict")
+	}
+	srv.bmcVerifier.finalizeVerification(op, "verified", "新鲜 Redfish PowerState=On 已验证")
+
+	st := srv.readAuditStore()
+	if st == nil {
+		t.Fatal("audit store not initialized")
+	}
+	list := st.Query(AuditQueryFilter{Category: string(AuditCategoryBMCPower), Q: "bmc_power_verify", Limit: 10})
+	var found *AuditEvent
+	for i := range list.Events {
+		if list.Events[i].Action == "bmc_power_verify" {
+			found = &list.Events[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("bmc_power_verify audit event missing: %+v", list.Events)
+	}
+	if found.Actor != "alice" {
+		t.Errorf("actor = %q, want alice", found.Actor)
+	}
+	if found.AuthMethod != "pat" || found.CredentialID != "tok_audit1" {
+		t.Errorf("auth attribution = %q/%q, want pat/tok_audit1", found.AuthMethod, found.CredentialID)
+	}
+	if found.ClientIP != "198.51.100.7" {
+		t.Errorf("client_ip = %q, want 198.51.100.7", found.ClientIP)
+	}
+	for k, v := range found.Detail {
+		if strings.Contains(v, "redfish-pass") || strings.Contains(v, "redfish-user") {
+			t.Errorf("detail[%s] leaks credentials: %q", k, v)
+		}
+	}
+}
