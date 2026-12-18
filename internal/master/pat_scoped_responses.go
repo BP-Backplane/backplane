@@ -88,9 +88,11 @@ func aiHistoryScopedParams(r *http.Request) (from, to, step int64, rangeStr stri
 	if step > rangeSec {
 		step = rangeSec
 	}
-	// P1-02：与 handleAIHistory 同口径的分辨率校验——步长不得细于
-	// range/2016（输出规模有界），在分配/查询 ai_history_store 之前生效。
-	if minStep := (rangeSec + aiHistoryMaxPoints - 1) / aiHistoryMaxPoints; step < minStep {
+	// P1-02/P2-01：与 handleAIHistory 同口径的分辨率校验——步长不得细于
+	// range/(maxPoints-1)（queryAIHistory 输出 floor(range/step)+1 个点、含两端，
+	// 由此保证点数 ≤ maxPoints）。旧式 ceil(range/maxPoints) 在 maxPoints 整除
+	// range 时（如 7d：604800/2016=300）会产生 maxPoints+1=2017 个点。
+	if minStep := (rangeSec + aiHistoryMaxPoints - 2) / (aiHistoryMaxPoints - 1); step < minStep {
 		step = minStep
 	}
 	to = time.Now().Unix()
@@ -295,7 +297,8 @@ func (s *Server) handleAIRegressionsScoped(w http.ResponseWriter, r *http.Reques
 	}
 	var resp aiRegressionsAPIResponse
 	if err := json.Unmarshal(cap.body.Bytes(), &resp); err != nil {
-		_, _ = w.Write(cap.body.Bytes())
+		// P2-04：fail-closed——重解码失败绝不回退到未过滤的原始响应。
+		writeJSONError(w, http.StatusInternalServerError, "回归响应解码失败")
 		return
 	}
 	kept := make([]aiRegressionFinding, 0, len(resp.Findings))
@@ -461,16 +464,34 @@ func (s *Server) handleListBMCsScoped(w http.ResponseWriter, r *http.Request) {
 		DefaultAuth map[string]any    `json:"default_auth"`
 	}
 	if err := json.Unmarshal(cap.body.Bytes(), &resp); err != nil {
-		_, _ = w.Write(cap.body.Bytes())
+		// P2-04：fail-closed——重解码失败绝不回退到未过滤的原始响应。
+		writeJSONError(w, http.StatusInternalServerError, "BMC 清单响应解码失败")
 		return
+	}
+	// P1-01：SeenBy 仅保留作用域内节点的主机名（ARP 发现来自任意节点，跨节点
+	// 泄露拓扑观测）；无归属条目（ManagedNodeID 为空）一并剔除。
+	inScopeHosts := make(map[string]bool)
+	for _, n := range s.store.ListNodes() {
+		if scopeNodeAllowed(s, n.ID, scope) {
+			inScopeHosts[strings.TrimSpace(n.Host.Hostname)] = true
+		}
 	}
 	kept := make([]BmcDeviceRecord, 0, len(resp.BMCs))
 	for _, b := range resp.BMCs {
 		if b.ManagedNodeID != "" && scopeNodeAllowed(s, b.ManagedNodeID, scope) {
+			if len(b.SeenBy) > 0 {
+				trimmed := make([]string, 0, len(b.SeenBy))
+				for _, h := range b.SeenBy {
+					if inScopeHosts[strings.TrimSpace(h)] {
+						trimmed = append(trimmed, h)
+					}
+				}
+				b.SeenBy = trimmed
+			}
 			kept = append(kept, b)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"bmcs": kept, "default_auth": resp.DefaultAuth})
+	writeJSON(w, http.StatusOK, map[string]any{"bmcs": kept})
 }
 
 // ---------------- Web 服务总览（GET /api/v1/webservices/overview 作用域包装） ----------------
@@ -498,7 +519,8 @@ func (s *Server) handleWebServicesOverviewScoped(w http.ResponseWriter, r *http.
 	}
 	var resp WebOverviewResponse
 	if err := json.Unmarshal(cap.body.Bytes(), &resp); err != nil {
-		_, _ = w.Write(cap.body.Bytes())
+		// P2-04：fail-closed——重解码失败绝不回退到未过滤的原始响应。
+		writeJSONError(w, http.StatusInternalServerError, "Web 服务总览响应解码失败")
 		return
 	}
 	keptNodes := make([]WebOverviewNode, 0, len(resp.Nodes))

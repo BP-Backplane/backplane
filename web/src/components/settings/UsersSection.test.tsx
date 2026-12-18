@@ -569,6 +569,31 @@ describe("UsersSection API 令牌", () => {
     v.unmount();
   });
 
+  it("P2-02：已有令牌 tooltip 对受限令牌空维度写明匹配 0 个节点（不再是「不限」）", async () => {
+    currentTokens = [
+      { id: "tok-empty", name: "empty-scope", prefix: "bp_pat_emp0001", role: "viewer", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 0, policy: { permissions: ["nodes.read"], groups: [], node_ids: [] } },
+    ];
+    const v = renderUsers();
+    await flush();
+    const badge = Array.from(v.container.querySelectorAll("span")).find((s) => s.textContent?.startsWith("受限"));
+    expect(badge).toBeDefined();
+    const title = badge!.getAttribute("title") ?? "";
+    expect(title).toContain("分组：无（分组维度匹配 0 个节点）");
+    expect(title).toContain("节点：无（节点维度匹配 0 个节点）");
+    expect(title).not.toContain("不限");
+    v.unmount();
+  });
+
+  it("P2-02：创建表单标签写明受限令牌下留空 = 该维度匹配 0 个节点", async () => {
+    const v = renderUsers();
+    await flush();
+    toggleCheckbox(v.container, "启用权限策略");
+    await flush();
+    expect(v.container.textContent).toContain("节点分组（逗号分隔；受限令牌下留空 = 分组维度匹配 0 个节点）");
+    expect(v.container.textContent).toContain("节点 ID（逗号分隔；受限令牌下留空 = 节点维度匹配 0 个节点）");
+    v.unmount();
+  });
+
   it("审计按钮跳转 /audit?credential_id={id} 查看该令牌审计记录", async () => {
     currentTokens = [
       { id: "tok-9", name: "audit-key", prefix: "bp_pat_audit123", role: "viewer", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 0 },
