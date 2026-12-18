@@ -296,6 +296,9 @@ func enrichAIServiceFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord,
 			}
 		}
 
+	case "vllm-pjh":
+		enrichVLLMPJHFromHTTP(ctx, svc, base, apiKey, now)
+
 	default: // "openai" (vLLM, SGLang, llama.cpp, Xinference, routers, custom OpenAI)
 		modelsBody, mCode, mErr := aiHTTPGet(ctx, base+"/v1/models", apiKey, 2500*time.Millisecond)
 		if mErr == nil && mCode == http.StatusOK {
@@ -696,7 +699,7 @@ func probeManualEndpoints(ctx context.Context, existing []protocol.AIServiceReco
 			Endpoint: ep,
 			APIType:  apiType,
 			Capabilities: protocol.AIServiceCapabilities{
-				CanBenchmark:    apiType == "openai" || apiType == "ollama",
+				CanBenchmark:    apiType == "openai" || apiType == "ollama" || apiType == "vllm-pjh",
 				CanManageModels: apiType == "ollama",
 			},
 		}
@@ -708,6 +711,8 @@ func probeManualEndpoints(ctx context.Context, existing []protocol.AIServiceReco
 
 func inferAPITypeFromEngine(engine string) string {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "vllm-pjh":
+		return "vllm-pjh"
 	case "ollama":
 		return "ollama"
 	case "comfyui":
@@ -719,4 +724,107 @@ func inferAPITypeFromEngine(engine string) string {
 	default:
 		return "openai"
 	}
+}
+
+// enrichVLLMPJHFromHTTP probes a pjh456/vllm-ascend-deploy gateway using /v1/models,
+// /healthcheck, /monitor/stats, /monitor/backends, /monitor/vllm/{role}/metrics, and /metrics.
+func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, base, apiKey string, now time.Time) {
+	modelsBody, mCode, mErr := aiHTTPGet(ctx, base+"/v1/models", apiKey, 2500*time.Millisecond)
+	if mErr == nil && mCode == http.StatusOK {
+		svc.Status = "healthy"
+		if parsed := ParseOpenAIModelsJSON(modelsBody); len(parsed) > 0 {
+			svc.Models = parsed
+			if svc.MaxModelLen == 0 && parsed[0].MaxModelLen > 0 {
+				svc.MaxModelLen = parsed[0].MaxModelLen
+			}
+		}
+	} else if _, hCode, hErr := aiHTTPGet(ctx, base+"/healthcheck", apiKey, 2000*time.Millisecond); hErr == nil && hCode == http.StatusOK {
+		svc.Status = "healthy"
+	}
+
+	var activeFromStats int
+	if statsBody, sCode, sErr := aiHTTPGet(ctx, base+"/monitor/stats", apiKey, 2500*time.Millisecond); sErr == nil && sCode == http.StatusOK {
+		if stats, ok := ParseVLLMPJHMonitorStats(statsBody); ok {
+			if svc.Status != "healthy" {
+				svc.Status = "healthy"
+			}
+			activeFromStats = stats.Registry.Active
+			switch stats.Mode {
+			case "pd":
+				svc.Role = "router"
+			case "single":
+				svc.Role = "inference"
+			}
+		}
+	} else if svc.Status != "healthy" && svc.Source == "manual" {
+		svc.Status = "error"
+		if mErr != nil {
+			svc.Error = mErr.Error()
+		} else if sErr != nil {
+			svc.Error = sErr.Error()
+		} else {
+			svc.Error = fmt.Sprintf("HTTP %d", mCode)
+		}
+	}
+
+	var merged PromRawMetrics
+	if bBody, bCode, bErr := aiHTTPGet(ctx, base+"/monitor/backends", apiKey, 2500*time.Millisecond); bErr == nil && bCode == http.StatusOK {
+		if mode, backends, ok := ParseVLLMPJHMonitorBackends(bBody); ok {
+			if mode == "pd" {
+				svc.Role = "router"
+			} else if mode == "single" {
+				svc.Role = "inference"
+			}
+			for _, b := range backends {
+				if !b.Ready || !isSafeRelativeMonitorPath(b.MetricsPath) {
+					continue
+				}
+				if promBody, pCode, pErr := aiHTTPGet(ctx, base+b.MetricsPath, apiKey, 2500*time.Millisecond); pErr == nil && pCode == http.StatusOK {
+					MergeAIRawPromMetrics(&merged, ParseAIPrometheusMetrics(string(promBody)))
+				}
+			}
+		}
+	}
+
+	if gwBody, gCode, gErr := aiHTTPGet(ctx, base+"/metrics", apiKey, 2500*time.Millisecond); gErr == nil && gCode == http.StatusOK {
+		gw := ParseVLLMPJHGatewayProm(string(gwBody))
+		if gw.MatchedAnyMetric {
+			if !merged.MatchedAnyMetric {
+				merged = gw
+			} else {
+				if merged.RequestsRunning == 0 && gw.RequestsRunning > 0 {
+					merged.RequestsRunning = gw.RequestsRunning
+				}
+				if merged.TTFTCount == 0 && gw.TTFTCount > 0 {
+					merged.TTFTSum = gw.TTFTSum
+					merged.TTFTCount = gw.TTFTCount
+				}
+				if merged.PrefillTimeCount == 0 && gw.PrefillTimeCount > 0 {
+					merged.PrefillTimeSum = gw.PrefillTimeSum
+					merged.PrefillTimeCount = gw.PrefillTimeCount
+				}
+				if merged.PromptTokens == 0 && gw.PromptTokens > 0 {
+					merged.PromptTokens = gw.PromptTokens
+				}
+				if merged.GenTokens == 0 && gw.GenTokens > 0 {
+					merged.GenTokens = gw.GenTokens
+				}
+			}
+		}
+	}
+
+	if !merged.MatchedAnyMetric && activeFromStats > 0 {
+		merged.MatchedAnyMetric = true
+		merged.RequestsRunning = float64(activeFromStats)
+	}
+	if merged.MatchedAnyMetric {
+		if snap := computeAIMetricsFromProm(svc.ID, merged, now); snap != nil {
+			svc.Metrics = snap
+		}
+	}
+}
+
+func isSafeRelativeMonitorPath(p string) bool {
+	p = strings.TrimSpace(p)
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.Contains(p, "..") && !strings.ContainsAny(p, " \r\n\t")
 }

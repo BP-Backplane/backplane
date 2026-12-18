@@ -4,6 +4,7 @@
 
 export const ENGINE_META: Record<string, { label: string; badge: string }> = {
   vllm: { label: "vLLM", badge: "border-sky-500/35 bg-sky-500/15 text-sky-300" },
+  "vllm-pjh": { label: "vLLM-PJH", badge: "border-cyan-500/35 bg-cyan-500/15 text-cyan-300" },
   sglang: { label: "SGLang", badge: "border-indigo-500/35 bg-indigo-500/15 text-indigo-300" },
   ollama: { label: "Ollama", badge: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300" },
   "llama.cpp": { label: "llama.cpp", badge: "border-amber-500/35 bg-amber-500/15 text-amber-300" },
