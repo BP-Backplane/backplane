@@ -158,6 +158,63 @@ func TestGroupInspectionWithMultipleChecks(t *testing.T) {
 	}
 }
 
+func TestGroupInspectionEmptyChecksRejected(t *testing.T) {
+	server, _ := alertTestServer(t)
+	server.executor = multiCheckExecutor{calls: make(chan string, 8)}
+	node := NodeRecord{ID: "node1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}, Meta: NodeMeta{Group: "prod"}}
+	if err := server.store.SaveNode(&node); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v1/inspections", strings.NewReader(`{"group":"prod","checks":[]}`)))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestGroupInspectionDiskAliasAndDefault(t *testing.T) {
+	server, _ := alertTestServer(t)
+	executor := multiCheckExecutor{calls: make(chan string, 8)}
+	server.executor = executor
+	node := NodeRecord{ID: "node1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}, Meta: NodeMeta{Group: "prod"}}
+	if err := server.store.SaveNode(&node); err != nil {
+		t.Fatal(err)
+	}
+	// "disk" alias maps to disk_smart only.
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v1/inspections", strings.NewReader(`{"group":"prod","checks":["disk"]}`)))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("alias: want 200, got %d %s", recorder.Code, recorder.Body.String())
+	}
+	close(executor.calls)
+	var actions []string
+	for call := range executor.calls {
+		actions = append(actions, strings.SplitN(call, ":", 2)[1])
+	}
+	if len(actions) != 1 || actions[0] != "disk_smart" {
+		t.Fatalf("alias actions=%v want [disk_smart]", actions)
+	}
+
+	// Omitted checks default to all three.
+	executor2 := multiCheckExecutor{calls: make(chan string, 8)}
+	server.executor = executor2
+	recorder2 := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder2, httptest.NewRequest(http.MethodPost, "/api/v1/inspections", strings.NewReader(`{"group":"prod"}`)))
+	if recorder2.Code != http.StatusOK {
+		t.Fatalf("default: want 200, got %d %s", recorder2.Code, recorder2.Body.String())
+	}
+	close(executor2.calls)
+	seen := map[string]bool{}
+	for call := range executor2.calls {
+		seen[strings.SplitN(call, ":", 2)[1]] = true
+	}
+	for _, a := range []string{"services_snapshot", "disk_smart", "dmesg_errors"} {
+		if !seen[a] {
+			t.Fatalf("default missing %s in %v", a, seen)
+		}
+	}
+}
+
 func TestGroupInspectionSeverityClassification(t *testing.T) {
 	server, _ := alertTestServer(t)
 	executor := classifyExecutor{calls: make(chan string, 8)}
