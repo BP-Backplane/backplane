@@ -82,12 +82,15 @@ type Server struct {
 	// webhookDisp/alertEval 仅在 alertStore 非 nil 时创建，节点删除级联清理依赖二者非 nil。
 	// webhookQ 为本 Server 独占的 webhook 投递队列（与 webhookDisp.queue 同一对象），
 	// Close 时先停 alertEval（生产者）再关闭 webhookQ，杜绝关闭后新入队。
-	alertStore   *AlertStore
-	webhookDisp  *WebhookDispatcher
-	webhookQ     *alertWebhookQueue
-	alertEval    *AlertEvaluator
-	alertCloseMu sync.Mutex
-	alertClosed  bool
+	alertStore *AlertStore
+	// alertSilences 为维护窗口（维护静默）存储：nil 表示初始化降级（维护窗口 handler 一律 500），
+	// 同时注入 alertEval 供通知静默判定；alertCloseMu 对称关闭。
+	alertSilences *AlertSilenceStore
+	webhookDisp   *WebhookDispatcher
+	webhookQ      *alertWebhookQueue
+	alertEval     *AlertEvaluator
+	alertCloseMu  sync.Mutex
+	alertClosed   bool
 	// perfMu 保护 perfCache 与 perfFlight；perfFlight 按节点防重入进行中的诊断采集。
 	perfMu     sync.Mutex
 	perfCache  map[string]*protocol.PerfAnalysisReport
@@ -192,11 +195,21 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 		}
 	}
 	s.alertStore = alerts
+	// 维护窗口（静默）存储：初始化失败不阻断启动，相关 handler 降级 500；
+	// 成功时同时注入评估器供通知静默判定。
+	silences, err := newAlertSilenceStore(s.cfg.DataDir)
+	if err != nil {
+		logger.Printf("warning: 静默存储初始化失败，维护窗口 API 将不可用: %v", err)
+	}
+	s.alertSilences = silences
 	s.webhookDisp = newWebhookDispatcher(alerts)
 	s.webhookDisp.smtp = s.cfg.AlertSMTP
 	s.webhookQ = s.webhookDisp.queue
 	s.alertEval = newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events)
 	s.alertEval.hardwareExecutor = func() CommandExecutor { return s.executor }
+	if silences != nil {
+		s.alertEval.silences = silences
+	}
 }
 
 // initAuditStore 初始化审计存储。初始化失败不阻断 Master 启动：auditStore 保持 nil，
@@ -347,6 +360,8 @@ func (s *Server) Close() error {
 	// alertStore/auditStore 置 nil 与 requireAlertStore/handleListAuditEvents 的加锁读对称（必须在锁内）；
 	// 各自的落盘 Close() 仍在锁外执行，保持 store 生命周期晚于业务停止的语义。
 	s.alertStore = nil
+	silences := s.alertSilences
+	s.alertSilences = nil
 	auditStore := s.auditStore
 	s.auditStore = nil
 	s.alertCloseMu.Unlock()
@@ -356,6 +371,12 @@ func (s *Server) Close() error {
 		// 先停评估循环，确保其后不再有 DispatchAlert 入队。
 		if err := ev.Close(); err != nil {
 			firstErr = err
+		}
+	}
+	if silences != nil {
+		// 静默存储落盘失败仅记日志，绝不覆盖/中断告警侧的关闭结果（best-effort）。
+		if err := silences.Close(); err != nil && firstErr == nil {
+			s.logger.Printf("warning: 静默存储关闭落盘失败: %v", err)
 		}
 	}
 	if q != nil {

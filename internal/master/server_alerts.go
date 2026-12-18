@@ -50,6 +50,11 @@ func (s *Server) registerAlertsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/alerts/webhooks/{id}", s.handleUpsertAlertWebhookAtPath)
 	mux.HandleFunc("DELETE /api/v1/alerts/webhooks/{id}", s.handleDeleteAlertWebhook)
 	mux.HandleFunc("POST /api/v1/alerts/webhooks/{id}/test", s.handleTestAlertWebhook)
+	// 维护窗口 / 静默。
+	mux.HandleFunc("GET /api/v1/alerts/silences", s.handleListAlertSilences)
+	mux.HandleFunc("POST /api/v1/alerts/silences", s.handleCreateAlertSilence)
+	mux.HandleFunc("POST /api/v1/alerts/silences/preview", s.handlePreviewAlertSilence)
+	mux.HandleFunc("DELETE /api/v1/alerts/silences/{id}", s.handleDeleteAlertSilence)
 	// 节点生命周期联动。
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/meta", s.handleUpdateNodeMeta)
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
@@ -713,4 +718,207 @@ func (s *Server) deleteNodeWithCascade(w http.ResponseWriter, r *http.Request, i
 		out[k] = v
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// ---------------- 维护窗口 / 静默 ----------------
+
+// requireAlertSilenceStore 返回静默存储就绪状态；未初始化或已关闭时已写 500 并返回 false。
+func (s *Server) requireAlertSilenceStore(w http.ResponseWriter) (*AlertSilenceStore, bool) {
+	s.alertCloseMu.Lock()
+	st := s.alertSilences
+	s.alertCloseMu.Unlock()
+	if st == nil {
+		writeJSONError(w, http.StatusInternalServerError, "静默存储未初始化或已关闭")
+		return nil, false
+	}
+	return st, true
+}
+
+// isAlertSilenceStoreClosedErr 区分「静默存储已关闭」与其他持久化失败。
+func isAlertSilenceStoreClosedErr(err error) bool {
+	return errors.Is(err, ErrAlertSilenceStoreClosed)
+}
+
+// AlertSilenceView 是维护窗口条目的序列化视图，附带 now 时刻的生命周期状态标记。
+type AlertSilenceView struct {
+	AlertSilenceWindow
+	State string `json:"state"`
+}
+
+// handleListAlertSilences GET /api/v1/alerts/silences → {"silences": []AlertSilenceView}。
+func (s *Server) handleListAlertSilences(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertSilenceStore(w)
+	if !ok {
+		return
+	}
+	now := time.Now().Unix()
+	list := st.ListSilences()
+	views := make([]AlertSilenceView, 0, len(list))
+	for _, s := range list {
+		views = append(views, AlertSilenceView{AlertSilenceWindow: s, State: alertSilenceState(s, now)})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"silences": views})
+}
+
+// handleCreateAlertSilence POST /api/v1/alerts/silences：归一化 + 校验由存储层完成，
+// 成功后记审计（仅非敏感字段）。
+func (s *Server) handleCreateAlertSilence(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertSilenceStore(w)
+	if !ok {
+		return
+	}
+	var silence AlertSilenceWindow
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&silence); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "静默窗口请求体格式无效")
+		return
+	}
+	saved, err := st.AddSilence(silence)
+	if err != nil {
+		if isAlertSilenceStoreClosedErr(err) {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_silence_create", "", silence.ID, AuditStatusFailed,
+			"创建静默窗口失败", map[string]string{"silence_id": silence.ID, "name": silence.Name})
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditRecord(r, AuditCategoryAlerts, "alert_silence_create", "", saved.ID, AuditStatusSuccess,
+		fmt.Sprintf("创建静默窗口: %s (%s)", saved.Name, saved.Reason), map[string]string{
+			"silence_id":     saved.ID,
+			"name":           saved.Name,
+			"reason":         saved.Reason,
+			"starts_at_unix": strconv.FormatInt(saved.StartsAtUnix, 10),
+			"ends_at_unix":   strconv.FormatInt(saved.EndsAtUnix, 10),
+			"created_by":     saved.CreatedBy,
+		})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "silence": saved})
+}
+
+// handlePreviewAlertSilence POST /api/v1/alerts/silences/preview：
+// 返回命中范围的节点、受影响规则类型与当前 firing 事件。
+func (s *Server) handlePreviewAlertSilence(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAlertSilenceStore(w); !ok {
+		return
+	}
+	alarmStore, ok := s.requireAlertStore(w)
+	if !ok {
+		return
+	}
+	var window AlertSilenceWindow
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&window); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "静默窗口预览请求体格式无效")
+		return
+	}
+	window = normalizeAlertSilence(window)
+	if err := validateAlertSilence(window); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// 命中范围的节点：NodeIDs 维度非空时要求节点 ID 命中，Groups 维度非空时要求分组命中。
+	nodes := s.store.ListNodes()
+	matched := make([]NodeRecord, 0, len(nodes))
+	nodeSet := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if !alertSilenceMatchesNode(window, n.ID) {
+			continue
+		}
+		if !alertSilenceMatchesGroup(window, n.Meta.Group) {
+			continue
+		}
+		matched = append(matched, n)
+		nodeSet[n.ID] = true
+	}
+
+	// 受影响规则类型：RuleTypes 维度非空时为该集合，否则为全部启用规则类型。
+	ruleTypes := cloneStringSlice(window.RuleTypes)
+	if len(ruleTypes) == 0 {
+		for _, rule := range alarmStore.ListRules() {
+			if rule.Enabled {
+				ruleTypes = append(ruleTypes, rule.Type)
+			}
+		}
+	}
+	ruleSet := make(map[string]bool, len(ruleTypes))
+	for _, t := range ruleTypes {
+		ruleSet[t] = true
+	}
+
+	// 当前 firing 事件按同一范围过滤。
+	firing, _ := alarmStore.ListEvents(AlertStatusFiring)
+	events := make([]AlertEvent, 0, len(firing))
+	for _, e := range firing {
+		if !nodeSet[e.NodeID] || !ruleSet[e.RuleType] {
+			continue
+		}
+		group := ""
+		if n, ok := s.store.GetNode(e.NodeID); ok {
+			group = n.Meta.Group
+		}
+		if !alertSilenceMatchesGroup(window, group) {
+			continue
+		}
+		events = append(events, e)
+	}
+
+	previews := make([]AlertSilencePreviewNode, 0, len(matched))
+	for _, n := range matched {
+		previews = append(previews, AlertSilencePreviewNode{
+			NodeID:   n.ID,
+			Hostname: n.Host.Hostname,
+			Group:    n.Meta.Group,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"nodes":      previews,
+		"rule_types": ruleTypes,
+		"events":     events,
+		"counts": map[string]any{
+			"nodes":  len(previews),
+			"events": len(events),
+		},
+	})
+}
+
+// AlertSilencePreviewNode 是静默预览返回的节点条目。
+type AlertSilencePreviewNode struct {
+	NodeID   string `json:"node_id"`
+	Hostname string `json:"hostname"`
+	Group    string `json:"group"`
+}
+
+// handleDeleteAlertSilence DELETE /api/v1/alerts/silences/{id}：删除前取快照进审计，
+// 不存在 404。
+func (s *Server) handleDeleteAlertSilence(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.requireAlertSilenceStore(w)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "缺少静默窗口 ID")
+		return
+	}
+	snap, hasSnap := st.GetSilence(id)
+	if err := st.DeleteSilence(id); err != nil {
+		if isAlertSilenceStoreClosedErr(err) {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.auditRecord(r, AuditCategoryAlerts, "alert_silence_delete", "", id, AuditStatusFailed,
+			"删除静默窗口失败", map[string]string{"silence_id": id})
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	detail := map[string]string{"silence_id": id}
+	summary := "删除静默窗口"
+	if hasSnap {
+		detail["name"] = snap.Name
+		detail["reason"] = snap.Reason
+		summary = fmt.Sprintf("删除静默窗口: %s", snap.Name)
+	}
+	s.auditRecord(r, AuditCategoryAlerts, "alert_silence_delete", "", id, AuditStatusSuccess, summary, detail)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

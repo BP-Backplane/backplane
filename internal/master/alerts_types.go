@@ -79,6 +79,12 @@ type AlertEvent struct {
 	TriggeredAtUnix int64  `json:"triggered_at_unix"`
 	ResolvedAtUnix  *int64 `json:"resolved_at_unix,omitempty"`
 	AckedAtUnix     *int64 `json:"acked_at_unix,omitempty"`
+	// Silenced 标记该事件的通知在维护窗口内被静默：事件照常持久化与计数，
+	// 仅跳过 Webhook/邮件投递；WS 广播 payload 同样携带该标记，前端据此
+	// 抑制打断式 toast。SilenceID/SilenceName 记录命中时生效的静默窗口。
+	Silenced    bool   `json:"silenced,omitempty"`
+	SilenceID   string `json:"silence_id,omitempty"`
+	SilenceName string `json:"silence_name,omitempty"`
 }
 
 // WebhookTarget stores the internal persisted webhook configuration including secrets.

@@ -829,3 +829,122 @@ func nodeRecOf(t *testing.T, store Store, id string) *NodeRecord {
 	}
 	return rec
 }
+
+// ---------------- 维护窗口 / 静默 HTTP API ----------------
+
+func TestAlertSilencesHTTPCRUDPreviewAndAudit(t *testing.T) {
+	srv, _ := alertTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 前置：节点 n1（分组 g1）+ 一条 firing 事件。
+	if err := srv.store.SaveNode(&NodeRecord{
+		ID: "n1", Status: graph.StatusOnline,
+		Host: protocol.HostSummary{Hostname: "host-n1"},
+		Meta: NodeMeta{Group: "g1"},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	rule := onlyRule(srv.alertStore, AlertTypeCPUHigh)
+	if _, _, err := srv.alertStore.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 95%", time.Now().Unix()); err != nil {
+		t.Fatalf("TriggerEvent: %v", err)
+	}
+
+	now := time.Now().Unix()
+
+	// 无范围 → 400。
+	resp, raw := alertDoJSON(t, ts, http.MethodPost, "/api/v1/alerts/silences", map[string]any{
+		"name": "维护", "reason": "升级", "starts_at_unix": now - 60, "ends_at_unix": now + 3600,
+	})
+	alertRequireStatus(t, resp, raw, http.StatusBadRequest)
+
+	// 时间边界非法 → 400。
+	resp, raw = alertDoJSON(t, ts, http.MethodPost, "/api/v1/alerts/silences", map[string]any{
+		"name": "维护", "reason": "升级", "node_ids": []string{"n1"},
+		"starts_at_unix": now + 100, "ends_at_unix": now + 100,
+	})
+	alertRequireStatus(t, resp, raw, http.StatusBadRequest)
+
+	// 创建成功。
+	resp, raw = alertDoJSON(t, ts, http.MethodPost, "/api/v1/alerts/silences", map[string]any{
+		"name": "  窗口维护  ", "reason": "  升级  ", "node_ids": []string{"n1", "n1", ""},
+		"rule_types":     []string{AlertTypeCPUHigh},
+		"starts_at_unix": now - 60, "ends_at_unix": now + 3600, "created_by": "admin",
+	})
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	var created struct {
+		OK      bool               `json:"ok"`
+		Silence AlertSilenceWindow `json:"silence"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+	if !created.OK || created.Silence.ID == "" || created.Silence.Name != "窗口维护" {
+		t.Fatalf("created 响应异常: %+v", created)
+	}
+
+	// 列表：1 条，state=active，NodeIDs 已去重。
+	resp, raw = alertDoJSON(t, ts, http.MethodGet, "/api/v1/alerts/silences", nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	var list struct {
+		Silences []AlertSilenceView `json:"silences"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list.Silences) != 1 || list.Silences[0].State != AlertSilenceStateActive ||
+		len(list.Silences[0].NodeIDs) != 1 || list.Silences[0].NodeIDs[0] != "n1" {
+		t.Fatalf("list 响应异常: %+v", list.Silences)
+	}
+
+	// 预览：命中 n1、规则类型 cpu_high、含 firing 事件。
+	resp, raw = alertDoJSON(t, ts, http.MethodPost, "/api/v1/alerts/silences/preview", map[string]any{
+		"name": "预览", "reason": "p", "node_ids": []string{"n1"}, "rule_types": []string{AlertTypeCPUHigh},
+		"starts_at_unix": now, "ends_at_unix": now + 60,
+	})
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	var preview struct {
+		OK        bool                      `json:"ok"`
+		Nodes     []AlertSilencePreviewNode `json:"nodes"`
+		RuleTypes []string                  `json:"rule_types"`
+		Events    []AlertEvent              `json:"events"`
+		Counts    map[string]int            `json:"counts"`
+	}
+	if err := json.Unmarshal(raw, &preview); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if !preview.OK || len(preview.Nodes) != 1 || preview.Nodes[0].NodeID != "n1" || preview.Nodes[0].Group != "g1" {
+		t.Fatalf("preview nodes 异常: %+v", preview.Nodes)
+	}
+	if len(preview.RuleTypes) != 1 || preview.RuleTypes[0] != AlertTypeCPUHigh {
+		t.Fatalf("preview rule_types 异常: %+v", preview.RuleTypes)
+	}
+	if len(preview.Events) != 1 || preview.Events[0].NodeID != "n1" || preview.Counts["nodes"] != 1 || preview.Counts["events"] != 1 {
+		t.Fatalf("preview events 异常: %+v", preview)
+	}
+
+	// 删除：成功 → 200；再删 → 404；列表为空。
+	resp, raw = alertDoJSON(t, ts, http.MethodDelete, "/api/v1/alerts/silences/"+created.Silence.ID, nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	resp, raw = alertDoJSON(t, ts, http.MethodDelete, "/api/v1/alerts/silences/"+created.Silence.ID, nil)
+	alertRequireStatus(t, resp, raw, http.StatusNotFound)
+	resp, raw = alertDoJSON(t, ts, http.MethodGet, "/api/v1/alerts/silences", nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("decode list after delete: %v", err)
+	}
+	if len(list.Silences) != 0 {
+		t.Fatalf("delete 后列表应为空: %+v", list.Silences)
+	}
+
+	// 审计：创建与删除各记一条（alerts 分类）。
+	audit := srv.auditStore.Query(AuditQueryFilter{Category: string(AuditCategoryAlerts), Q: "silence", Limit: 50})
+	var actions []string
+	for _, ev := range audit.Events {
+		actions = append(actions, ev.Action)
+	}
+	joined := strings.Join(actions, ",")
+	if !strings.Contains(joined, "alert_silence_create") || !strings.Contains(joined, "alert_silence_delete") {
+		t.Fatalf("审计缺少静默创建/删除记录: actions=%v", actions)
+	}
+}

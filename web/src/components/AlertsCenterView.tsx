@@ -3,13 +3,15 @@ import clsx from "clsx";
 import {
   Bell,
   BellRing,
+  CalendarClock,
   ScrollText,
   Webhook,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { AlertEvent, AlertRule, WebhookTargetView } from "../types/backplane";
+import type { AlertEvent, AlertRule, AlertSilenceView, WebhookTargetView } from "../types/backplane";
 import {
   EMPTY_ALERT_FILTER,
+  alertTypeLabel,
   countByStatus,
   filterAlertEvents,
   firingCount,
@@ -17,14 +19,15 @@ import {
   rulePatchBody,
   type RuleDraftInput,
 } from "../utils/alerts";
-import { EventsSection } from "./alerts/EventsSection";
+import { EventsSection, type SilencedFilterId } from "./alerts/EventsSection";
 import { IncidentDrawer } from "./alerts/IncidentDrawer";
 import { RuleEditModal, RulesSection } from "./alerts/RulesSection";
+import { SilencesSection, type SilenceDraft, type SilencePreviewResult } from "./alerts/SilencesSection";
 import { WebhookEditModal, WebhooksSection } from "./alerts/WebhooksSection";
 import { useConsoleRole } from "./ConsoleAuth";
 
 // ---------------------------------------------------------------------------
-// 告警中心（T2B.1）：实时与历史告警 / 告警规则 / Webhook 通知渠道 三分区。
+// 告警中心（T2B.1）：实时与历史告警 / 告警规则 / Webhook 通知渠道 / 维护窗口静默 四分区。
 //
 // 后端冻结 HTTP 契约（1:1，snake_case）：
 //   GET    /api/v1/alerts/history[?status=firing|resolved|acked]
@@ -35,14 +38,19 @@ import { useConsoleRole } from "./ConsoleAuth";
 //   PUT    /api/v1/alerts/webhooks
 //   DELETE /api/v1/alerts/webhooks/{id}
 //   POST   /api/v1/alerts/webhooks/{id}/test
+//   GET    /api/v1/alerts/silences
+//   POST   /api/v1/alerts/silences
+//   POST   /api/v1/alerts/silences/preview
+//   DELETE /api/v1/alerts/silences/{id}
 // ---------------------------------------------------------------------------
 
-type TabId = "events" | "rules" | "webhooks";
+type TabId = "events" | "rules" | "webhooks" | "silences";
 
 const TABS: Array<{ id: TabId; label: string; icon: typeof Bell }> = [
   { id: "events", label: "实时与历史告警", icon: BellRing },
   { id: "rules", label: "告警规则", icon: ScrollText },
   { id: "webhooks", label: "通知渠道", icon: Webhook },
+  { id: "silences", label: "维护窗口 / 静默", icon: CalendarClock },
 ];
 
 export interface AlertsCenterViewProps {
@@ -74,6 +82,15 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   const [webhookTestPending, setWebhookTestPending] = useState<string | null>(null);
   const [editingWebhook, setEditingWebhook] = useState<WebhookTargetView | "new" | null>(null);
   const [deletingWebhookId, setDeletingWebhookId] = useState<string | null>(null);
+
+  // F-03：维护窗口 / 静默。
+  const [silences, setSilences] = useState<AlertSilenceView[]>([]);
+  const [silencesLoading, setSilencesLoading] = useState(false);
+  const [creatingSilence, setCreatingSilence] = useState(false);
+  const [deletingSilenceId, setDeletingSilenceId] = useState<string | null>(null);
+  const [silencedFilter, setSilencedFilter] = useState<SilencedFilterId>("all");
+  const silencesSeqRef = useRef(0);
+  const silencesAbortRef = useRef<AbortController | null>(null);
 
   const fetchSeqRef = useRef(0);
   // 规则 / Webhook 各自的请求序号：并发刷新时仅最新请求可写回状态，
@@ -159,6 +176,29 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
     }
   }, []);
 
+  const fetchSilences = useCallback(async () => {
+    const seq = ++silencesSeqRef.current;
+    silencesAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    silencesAbortRef.current = ctrl;
+    setSilencesLoading(true);
+    try {
+      const resp = await fetch("/api/v1/alerts/silences", { signal: ctrl.signal });
+      const json = await resp.json();
+      if (seq !== silencesSeqRef.current) return;
+      if (!resp.ok) {
+        toast.error(json.error || `加载维护窗口失败 (HTTP ${resp.status})`);
+        return;
+      }
+      setSilences((json.silences as AlertSilenceView[] | undefined) ?? []);
+    } catch (err) {
+      if ((err as { name?: string }).name === "AbortError") return;
+      if (seq === silencesSeqRef.current) toast.error(`加载维护窗口异常: ${String(err)}`);
+    } finally {
+      if (seq === silencesSeqRef.current) setSilencesLoading(false);
+    }
+  }, []);
+
   // 首载 + refreshSignal 变化时重新拉取（Stage 2 WS 触发源）
   useEffect(() => {
     if (lastSignalRef.current === null) lastSignalRef.current = refreshSignal;
@@ -167,18 +207,21 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
       void fetchEvents(true);
       void fetchRules();
       if (role === "admin") void fetchWebhooks();
+      if (role !== "viewer") void fetchSilences();
       return;
     }
     void fetchEvents();
     void fetchRules();
     if (role === "admin") void fetchWebhooks();
-  }, [refreshSignal, fetchEvents, fetchRules, fetchWebhooks, role]);
+    if (role !== "viewer") void fetchSilences();
+  }, [refreshSignal, fetchEvents, fetchRules, fetchWebhooks, fetchSilences, role]);
 
-  // 卸载时取消在途的规则 / Webhook 请求，避免卸载后 setState 与无谓等待
+  // 卸载时取消在途的规则 / Webhook / 静默请求，避免卸载后 setState 与无谓等待
   useEffect(() => {
     return () => {
       rulesAbortRef.current?.abort();
       webhooksAbortRef.current?.abort();
+      silencesAbortRef.current?.abort();
     };
   }, []);
 
@@ -188,7 +231,12 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
   }, [serverFiringCount, onFiringCountChange]);
 
   const counts = useMemo(() => countByStatus(events), [events]);
-  const filteredEvents = useMemo(() => filterAlertEvents(events, filter), [events, filter]);
+  const filteredEvents = useMemo(() => {
+    const base = filterAlertEvents(events, filter);
+    if (silencedFilter === "all") return base;
+    const want = silencedFilter === "silenced";
+    return base.filter((e) => Boolean(e.silenced) === want);
+  }, [events, filter, silencedFilter]);
 
   // == 一键确认 ================================================================
   // skipOptimistic：一键确认批量场景跳过乐观快照，避免旧快照互相覆盖；
@@ -386,12 +434,106 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
     onClose();
   };
 
+  // == 维护窗口 / 静默 ========================================================
+  const handleCreateSilence = async (draft: SilenceDraft): Promise<boolean> => {
+    if (creatingSilence) return false;
+    setCreatingSilence(true);
+    try {
+      const resp = await fetch("/api/v1/alerts/silences", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(draft),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        toast.error(json.error || `创建静默窗口失败 (HTTP ${resp.status})`);
+        return false;
+      }
+      toast.success(`静默窗口「${draft.name}」已创建`);
+      await fetchSilences();
+      return true;
+    } catch (err) {
+      toast.error(`创建静默窗口异常: ${String(err)}`);
+      return false;
+    } finally {
+      setCreatingSilence(false);
+    }
+  };
+
+  const handlePreviewSilence = async (draft: SilenceDraft): Promise<SilencePreviewResult | null> => {
+    const resp = await fetch("/api/v1/alerts/silences/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(draft),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(json.error || `预览失败 (HTTP ${resp.status})`);
+    }
+    return {
+      nodes: (json.nodes as SilencePreviewResult["nodes"]) ?? [],
+      rule_types: (json.rule_types as string[]) ?? [],
+      events: (json.events as AlertEvent[]) ?? [],
+    };
+  };
+
+  const handleDeleteSilence = async (s: AlertSilenceView) => {
+    if (deletingSilenceId) return;
+    if (!window.confirm(`确定提前结束并删除静默窗口「${s.name}」？`)) return;
+    setDeletingSilenceId(s.id);
+    try {
+      const resp = await fetch(`/api/v1/alerts/silences/${s.id}`, { method: "DELETE" });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        toast.error(json.error || `删除静默窗口失败 (HTTP ${resp.status})`);
+        return;
+      }
+      toast.success(`静默窗口「${s.name}」已结束`);
+      setSilences((list) => list.filter((x) => x.id !== s.id));
+    } catch (err) {
+      toast.error(`删除静默窗口异常: ${String(err)}`);
+    } finally {
+      setDeletingSilenceId(null);
+    }
+  };
+
+  // 事件行快捷静默：node30=静默此节点 30 分钟；rule60=静默此规则 1 小时。
+  const handleQuickSilence = async (kind: "node30" | "rule60", ev: AlertEvent) => {
+    const now = Math.floor(Date.now() / 1000);
+    const draft: SilenceDraft =
+      kind === "node30"
+        ? {
+            name: `快捷静默节点 ${ev.hostname || ev.node_id} 30 分钟`,
+            reason: `快捷静默：节点 ${ev.node_id}（${ev.hostname || ev.node_id}）`,
+            node_ids: [ev.node_id],
+            groups: [],
+            rule_types: [],
+            starts_at_unix: now,
+            ends_at_unix: now + 1800,
+          }
+        : {
+            name: `快捷静默规则 ${alertTypeLabel(ev.rule_type)} 1 小时`,
+            reason: `快捷静默：规则 ${ev.rule_type}`,
+            node_ids: [],
+            groups: [],
+            rule_types: [ev.rule_type],
+            starts_at_unix: now,
+            ends_at_unix: now + 3600,
+          };
+    const ok = await handleCreateSilence(draft);
+    if (ok) await fetchEvents(true);
+  };
+
   return (
     <div className="space-y-4">
       {/* Tab 头 + 全局 firing 徽标 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 pb-3">
         <div className="flex flex-wrap items-center gap-1.5">
-          {TABS.filter((t) => t.id !== "webhooks" || role === "admin").map((t) => {
+          {TABS.filter((t) => {
+            if (t.id === "webhooks") return role === "admin";
+            if (t.id === "silences") return role !== "viewer";
+            return true;
+          }).map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
             return (
@@ -438,6 +580,8 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           filteredEvents={filteredEvents}
           filter={filter}
           setFilter={setFilter}
+          silencedFilter={silencedFilter}
+          setSilencedFilter={setSilencedFilter}
           counts={counts}
           loading={eventsLoading}
           errorMsg={eventsError}
@@ -447,6 +591,7 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           onAckAll={role === "viewer" ? undefined : () => void handleAckAllFiring()}
           firingTotal={counts.firing}
           onOpenEvent={setSelectedEvent}
+          onQuickSilence={role === "viewer" ? undefined : (kind, e) => void handleQuickSilence(kind, e)}
         />
       )}
 
@@ -472,6 +617,20 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
           onTest={(w) => void handleTestWebhook(w)}
           onDelete={(w) => void handleDeleteWebhook(w)}
           onRefresh={() => void fetchWebhooks()}
+        />
+      )}
+
+      {tab === "silences" && (
+        <SilencesSection
+          silences={silences}
+          loading={silencesLoading}
+          canManage={role !== "viewer"}
+          creating={creatingSilence}
+          deletingId={deletingSilenceId}
+          onCreate={handleCreateSilence}
+          onDelete={(s) => void handleDeleteSilence(s)}
+          onRefresh={() => void fetchSilences()}
+          onPreview={handlePreviewSilence}
         />
       )}
 

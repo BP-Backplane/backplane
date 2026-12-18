@@ -357,8 +357,12 @@ function ConsoleApp() {
             setAlertRefreshSignal((n) => n + 1);
             const payload = evt.payload as Partial<AlertEvent> | undefined;
             if (evt.type === "alert_triggered" && payload && typeof payload === "object" && typeof payload.title === "string") {
-              const who = payload.hostname || payload.node_id || "未知节点";
-              toast.warning(`节点 ${who} 触发告警：${payload.title}`);
+              // F-03：维护窗口静默期内的事件不弹打断式 toast（事件照常持久化/计数，
+              // 告警中心列表可查 silenced 标记）。
+              if (!payload.silenced) {
+                const who = payload.hostname || payload.node_id || "未知节点";
+                toast.warning(`节点 ${who} 触发告警：${payload.title}`);
+              }
             }
             // alert_resolved 不弹 toast，避免恢复风暴骚扰
           } else if (evt.type === "topology_updated") {

@@ -58,9 +58,13 @@ type alertRuleState struct {
 type AlertEvaluator struct {
 	store  Store
 	alerts *AlertStore
-	disp   WebhookAlertDispatcher
-	bc     AlertEventPublisher
-	nowFn  func() time.Time // 时间注入点（单测可控）；默认 time.Now
+	// silences 为维护窗口（静默）存储，可为 nil（纯内存单测或未初始化降级）：
+	// 命中生效窗口时事件照常触发/持久化/计数，仅跳过 Webhook/邮件投递并在
+	// WS 广播 payload 携带 silenced 标记。
+	silences *AlertSilenceStore
+	disp     WebhookAlertDispatcher
+	bc       AlertEventPublisher
+	nowFn    func() time.Time // 时间注入点（单测可控）；默认 time.Now
 
 	mu    sync.Mutex
 	state map[string]map[string]*alertRuleState // nodeID -> ruleID -> state
@@ -211,6 +215,10 @@ func (ev *AlertEvaluator) runTick() {
 	for _, node := range ev.store.ListNodes() {
 		ev.evalNode(node, enabled, now)
 	}
+	// 静默窗口过期补发通知：维护期内被静默的 firing 事件，在最后一个匹配窗口
+	// 过期后若事件仍在 firing（仍在超阈）恰好补发一次通知；维护期内已恢复的
+	// 事件不再补发（失败路径由下次 tick 重试补发）。
+	ev.reNotifyExpiredSilencedLocked(now)
 }
 
 // evalNode 对单节点执行全部启用规则的状态机推进（持 ev.mu）。
@@ -515,6 +523,8 @@ func (ev *AlertEvaluator) checkKernelAlert(rule AlertRule, node NodeRecord, _ in
 
 // fireRuleLocked 首次触发：TriggerEvent → Publish("alert_triggered") → DispatchAlert。
 // TriggerEvent 失败（含 store 已关闭）仅记日志，不更新内存态（下轮重试）。
+// 命中生效维护窗口时：事件照常持久化并携带静默标记，WS 广播 payload 同样
+// 携带标记（前端抑制打断式 toast），跳过 Webhook/邮件投递。
 func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, st *alertRuleState, nowTS int64) {
 	title := rule.Name
 	if title == "" {
@@ -533,12 +543,78 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 		// 初始触发通知已在之前发出，不重复广播/投递。
 		return
 	}
+	if window := ev.matchingSilenceLocked(node, rule.Type, nowTS); window != nil {
+		event.Silenced = true
+		event.SilenceID = window.ID
+		event.SilenceName = window.Name
+		// 静默标记持久化：维护期内事件照常计数，历史查询同样可检索到标记。
+		if err := ev.alerts.MarkEventSilenced(event.ID, true, window.ID, window.Name); err != nil {
+			fmt.Printf("alert evaluator: 静默标记持久化失败 event=%s: %v\n", event.ID, err)
+		}
+		if ev.bc != nil {
+			ev.bc.Publish("alert_triggered", node.ID, event)
+		}
+		// 命中生效窗口：跳过 Webhook/邮件投递。
+		return
+	}
 	if ev.bc != nil {
 		ev.bc.Publish("alert_triggered", node.ID, event)
 	}
 	if ev.disp != nil {
 		ev.disp.DispatchAlert(event)
 	}
+}
+
+// matchingSilenceLocked 返回命中助手（节点/分组/规则类型 AND 匹配）且在 nowTS 时刻
+// 生效的第一个静默窗口；无命中或未初始化存储时返回 nil。调用方必须已持有 ev.mu。
+func (ev *AlertEvaluator) matchingSilenceLocked(node NodeRecord, ruleType string, nowTS int64) *AlertSilenceWindow {
+	if ev.silences == nil {
+		return nil
+	}
+	windows := ev.silences.ActiveFor(node.ID, node.Meta.Group, ruleType, nowTS)
+	if len(windows) == 0 {
+		return nil
+	}
+	return &windows[0]
+}
+
+// reNotifyExpiredSilencedLocked 静默窗口过期补发：维护期内被静默的 firing 事件，
+// 若最后一个匹配窗口已过期且事件仍在 firing，恰好补发一次通知（Publish +
+// DispatchAlert），并清除内存与持久化的静默标记；已被其他窗口覆盖或维护期内
+// 已恢复（resolved）的事件不补发。返回补发事件数。
+func (ev *AlertEvaluator) reNotifyExpiredSilencedLocked(now time.Time) int {
+	if ev.silences == nil {
+		return 0
+	}
+	events, _ := ev.alerts.ListEvents(AlertStatusFiring)
+	nowTS := now.Unix()
+	renotified := 0
+	for _, e := range events {
+		if !e.Silenced {
+			continue
+		}
+		group := ""
+		if node, ok := ev.store.GetNode(e.NodeID); ok {
+			group = node.Meta.Group
+		}
+		if len(ev.silences.ActiveFor(e.NodeID, group, e.RuleType, nowTS)) > 0 {
+			continue // 仍有覆盖该事件的生效窗口，维持静默。
+		}
+		e.Silenced = false
+		e.SilenceID = ""
+		e.SilenceName = ""
+		if err := ev.alerts.MarkEventSilenced(e.ID, false, "", ""); err != nil {
+			fmt.Printf("alert evaluator: 清除静默标记失败 event=%s: %v\n", e.ID, err)
+		}
+		if ev.bc != nil {
+			ev.bc.Publish("alert_triggered", e.NodeID, e)
+		}
+		if ev.disp != nil {
+			ev.disp.DispatchAlert(e)
+		}
+		renotified++
+	}
+	return renotified
 }
 
 // refreshActiveLocked 活跃期间刷新事件 Detail/标题（TriggerEvent 去重路径）。
