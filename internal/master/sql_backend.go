@@ -1975,6 +1975,10 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 	}
 
 	if ws := refs.wsTargets; ws != nil {
+		// R7-C（P1-03）：Web 服务配置导出前检查 ctx。
+		if err := checkMigrationCtx(mctx); err != nil {
+			return nil, fmt.Errorf("导出 Web 服务配置前被中断: %w", err)
+		}
 		ws.mu.Lock()
 		allWS := make(map[string][]protocol.WebSvcTargetConfig, len(ws.targets))
 		for k, v := range ws.targets {
@@ -1989,6 +1993,11 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 		}
 	}
 
+	// R7-C（P1-03）：提交前最终 ctx 检查——Close/请求取消到达后绝不 Commit，
+	// 整体失败回滚（defer tx.Rollback），目标库保持原状。
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("提交迁移事务前被中断: %w", err)
+	}
 	return summary, tx.Commit()
 }
 
@@ -1999,11 +2008,14 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 // 已开始关闭时拒绝（ErrServerClosing）；Close 取消 ctx 时迁移在各导出阶段之间
 // 检查 ctx.Err() 整体失败，且全程使用启动时快照的 alertStore/auditStore 引用
 // （必需子系统缺失即报错），绝不静默跳过告警/审计导出。
-func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummary, error) {
+func (s *Server) MigrateActiveStoresToLocal(ctx context.Context, dataDir string) (*SQLMigrationSummary, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return &SQLMigrationSummary{Driver: "local"}, nil
 	}
-	mctx, cancel, refs, gen, err := s.beginMigration(context.Background())
+	// R7-C（P1-03）：派生 ctx 来自调用方请求上下文（handlePutSettings 的
+	// r.Context()），而非 context.Background——请求断开即取消迁移；
+	// Server.Close 的取消经 beginMigration 叠加注入。
+	mctx, cancel, refs, gen, err := s.beginMigration(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2115,6 +2127,11 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		if err := dst.Close(); err != nil {
 			return nil, fmt.Errorf("导出本地状态文件失败: %w", err)
 		}
+		// R7-C（P1-03）：主状态落盘完成、进入告警/审计导出前检查 ctx——
+		// Close/请求取消后绝不继续导出（取消即整体失败）。
+		if err := checkMigrationCtx(mctx); err != nil {
+			return nil, fmt.Errorf("导出告警数据前被中断: %w", err)
+		}
 	}
 
 	// R6-C（P1-03）：告警/审计导出使用 beginMigration 快照的引用（Close 摘指针
@@ -2144,6 +2161,7 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 	}
 
 	aud := refs.auditStore
+	// R7-C（P1-03）：进入审计导出前检查 ctx（与告警导出前的检查对称）。
 	if err := checkMigrationCtx(mctx); err != nil {
 		return nil, fmt.Errorf("导出审计数据前被中断: %w", err)
 	}
@@ -2165,6 +2183,10 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 	}
 
 	if ws := refs.wsTargets; ws != nil {
+		// R7-C（P1-03）：Web 服务配置导出前检查 ctx。
+		if err := checkMigrationCtx(mctx); err != nil {
+			return nil, fmt.Errorf("导出 Web 服务配置前被中断: %w", err)
+		}
 		localWS := newWebservicesTargetStore(dataDir)
 		ws.mu.Lock()
 		allWS := make(map[string][]protocol.WebSvcTargetConfig, len(ws.targets))
@@ -2182,6 +2204,12 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		}
 	}
 
+	// R7-C（P1-03）：成功返回（=handlePutSettings 落盘新配置）前的最终 ctx
+	// 检查——审计导出完成后 Close/请求取消到达时，迁移必须整体失败而非
+	// 静默「成功」。
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("迁移完成前被中断: %w", err)
+	}
 	return summary, nil
 }
 

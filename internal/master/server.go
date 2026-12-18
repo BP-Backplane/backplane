@@ -373,6 +373,11 @@ type migrationRefs struct {
 // beginMigration 注册一次存储迁移：Server 已 closing 时拒绝（ErrServerClosing），
 // 否则派生可取消 ctx 并登记 migrationWG 与取消函数。返回的 cancel 由调用方在
 // 迁移结束时 defer 调用；mctx 会被 Server.Close 的 cancelMigrationContexts 取消。
+//
+// R7-C（P1-03）gen 在准入时（migrationMu 内）递增分配：并发迁移 A、B 各自拿到
+// 严格唯一的 key——旧实现 gen 在 endMigration 递增，A/B 并发时共享同一 key，
+// 先结束者 delete 掉的取消函数属于后结束者，Close 取消会丢失（B 取消后 A 的
+// ctx 仍存活，migrationWG.Wait 直至迁移自然结束才返回）。
 func (s *Server) beginMigration(ctx context.Context) (context.Context, context.CancelFunc, migrationRefs, uint64, error) {
 	s.migrationMu.Lock()
 	if s.closing {
@@ -380,6 +385,7 @@ func (s *Server) beginMigration(ctx context.Context) (context.Context, context.C
 		return nil, nil, migrationRefs{}, 0, ErrServerClosing
 	}
 	gen := s.migrationGen
+	s.migrationGen++
 	s.migrationWG.Add(1)
 	mctx, cancel := context.WithCancel(ctx)
 	s.migrationCancels[gen] = cancel
@@ -392,11 +398,11 @@ func (s *Server) beginMigration(ctx context.Context) (context.Context, context.C
 	return mctx, cancel, refs, gen, nil
 }
 
-// endMigration 注销一次迁移（与 beginMigration 的 Add(1) 配对）。
+// endMigration 注销一次迁移（与 beginMigration 的 Add(1) 配对）：仅删除自己的
+// gen 条目，gen 分配在 beginMigration 准入时已完成（R7-C）。
 func (s *Server) endMigration(gen uint64) {
 	s.migrationMu.Lock()
 	delete(s.migrationCancels, gen)
-	s.migrationGen++
 	s.migrationMu.Unlock()
 	s.migrationWG.Done()
 }
