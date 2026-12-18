@@ -163,6 +163,8 @@ function ApiTokensCard() {
   const [perms, setPerms] = useState<string[]>([]);
   const [groupsText, setGroupsText] = useState("");
   const [nodesText, setNodesText] = useState("");
+  // 节点快照（用于受限策略预览的「匹配节点数」）；加载失败时预览省略计数。
+  const [allNodes, setAllNodes] = useState<Array<{ id: string; group: string }> | null>(null);
 
   const loadTokens = useCallback(async () => {
     try {
@@ -177,6 +179,25 @@ function ApiTokensCard() {
   useEffect(() => {
     void loadTokens();
   }, [loadTokens]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/v1/nodes");
+        if (!res.ok) return;
+        const payload = (await res.json().catch(() => ({}))) as { nodes?: Array<{ id: string; meta?: { group?: string } }> };
+        if (cancelled) return;
+        const nodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+        setAllNodes(nodes.map((n) => ({ id: n.id, group: n.meta?.group ?? "" })));
+      } catch {
+        // 节点快照仅用于预览计数，失败时静默降级。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const createToken = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -210,12 +231,38 @@ function ApiTokensCard() {
     setPerms((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
   };
 
-  /** 生效权限预览：无限制模式与受限模式（权限/分组/节点三维摘要）分别给出中文摘要。 */
-  const policyPreview = scopeEnabled
-    ? `受限：权限 ${perms.length > 0 ? perms.map((p) => TOKEN_PERMISSION_LABELS[p] ?? p).join("、") : "无（全部拒绝）"}；` +
-      `分组 ${splitList(groupsText).length > 0 ? splitList(groupsText).join("、") : "不限"}；` +
-      `节点 ${splitList(nodesText).length > 0 ? `${splitList(nodesText).length} 个` : "不限"}`
-    : "无限制：沿用角色全部权限（兼容旧令牌行为）";
+  /**
+   * 生效权限预览（与后端冻结语义一致）：
+   *   - 权限之间为并集（勾选即允许对应操作），未勾选的能力类目显式列为「拒绝」；
+   *   - 节点范围为 node_ids 与 groups 的并集（OR）：命中任一节点 ID 或任一分组即可见；
+   *   - 节点快照可用时追加实时匹配节点数。
+   */
+  const policyPreview = (() => {
+    if (!scopeEnabled) return "无限制：沿用角色全部权限（兼容旧令牌行为）";
+    const groupList = splitList(groupsText);
+    const nodeList = splitList(nodesText);
+    const allowed = perms.length > 0 ? perms.map((p) => TOKEN_PERMISSION_LABELS[p] ?? p).join("、") : "无（全部拒绝）";
+    const deniedList = TOKEN_PERMISSIONS.filter((p) => !perms.includes(p.id)).map((p) => p.label);
+    const denied = deniedList.length > 0 ? deniedList.join("、") : "无";
+    let scopeText: string;
+    if (nodeList.length === 0 && groupList.length === 0) {
+      scopeText = "不限（全部节点）";
+    } else {
+      const parts: string[] = [];
+      if (nodeList.length > 0) parts.push(nodeList.join("、"));
+      if (groupList.length > 0) parts.push(`分组 ${groupList.join("、")}`);
+      scopeText = `${parts.join(" 或 ")}（并集，命中任一即可见）`;
+    }
+    let countText = "";
+    if (allNodes !== null) {
+      const matched =
+        nodeList.length === 0 && groupList.length === 0
+          ? allNodes.length
+          : allNodes.filter((n) => nodeList.includes(n.id) || groupList.includes(n.group)).length;
+      countText = `，匹配 ${matched} 个节点`;
+    }
+    return `受限：允许 ${allowed}；拒绝 ${denied}；节点范围：${scopeText}${countText}`;
+  })();
 
   const revokeToken = async (token: APIToken) => {
     setBusy(true);

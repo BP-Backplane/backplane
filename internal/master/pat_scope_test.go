@@ -1,0 +1,507 @@
+package master
+
+// WP-01 · PAT 作用域强制测试：
+//   - TestPATScopeRouteCoverage：穷举全部已注册受保护路由 vs patRequiredPermission；
+//   - TestPATScopeDefaultDenyHTTP：受限令牌对未映射/未开放路由默认 403；
+//   - TestPATScopeAlertsScopedHTTP：告警历史/计数/ack 按 node_ids/分组收窄；
+//   - TestPATScopeAIScopedHTTP：AI 历史/回归按节点作用域过滤与 403；
+//   - TestPATScopeBMCPowerGate：通用指令通道 bmc_power 收敛到专用验证端点；
+//   - TestPATScopeRoleMatrix：维护窗口（viewer/operator）与 AI 历史查询角色矩阵。
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+// patScopeTestServer 构造带 ConsoleAuth、在线节点与可注入执行器的测试 Master。
+func patScopeTestServer(t *testing.T, exec CommandExecutor) (*Server, *httptest.Server, *ConsoleAuth) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	var srv *Server
+	if exec != nil {
+		srv = NewServerWithExecutor(Config{DataDir: dir, ConsoleAuth: auth}, store, hub, exec, log.New(io.Discard, "", 0))
+	} else {
+		srv = NewServer(Config{DataDir: dir, ConsoleAuth: auth}, store, hub, log.New(io.Discard, "", 0))
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, ts, auth
+}
+
+// patScopeLogin 以 admin 登录并返回会话 Cookie。
+func patScopeLogin(t *testing.T, ts *httptest.Server) *http.Cookie {
+	t.Helper()
+	resp, raw := patDoJSON(t, ts, http.MethodPost, "/api/v1/auth/login", `{"username":"admin","password":"initial-admin-password"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login: %d %s", resp.StatusCode, raw)
+	}
+	cookies := resp.Cookies()
+	if len(cookies) == 0 {
+		t.Fatalf("login returned no cookie: %s", raw)
+	}
+	return cookies[0]
+}
+
+// patCreateToken 经管理端创建 PAT 并返回明文 secret。
+func patCreateToken(t *testing.T, ts *httptest.Server, admin *http.Cookie, body string) string {
+	t.Helper()
+	resp, raw := patDoJSONBody(t, ts, http.MethodPost, "/api/v1/auth/tokens", body, admin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create token: %d %s", resp.StatusCode, raw)
+	}
+	var out struct {
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out.Secret == "" {
+		t.Fatalf("decode token create: %v %s", err, raw)
+	}
+	return out.Secret
+}
+
+func patDoJSON(t *testing.T, ts *httptest.Server, method, path, body string) (*http.Response, string) {
+	t.Helper()
+	return patDoJSONBody(t, ts, method, path, body, nil)
+}
+
+func patDoJSONBody(t *testing.T, ts *httptest.Server, method, path, body string, cookie *http.Cookie, bearer ...string) (*http.Response, string) {
+	t.Helper()
+	var rdr io.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, ts.URL+path, rdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	for _, b := range bearer {
+		if b != "" {
+			req.Header.Set("Authorization", "Bearer "+b)
+		}
+	}
+	res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	return res, string(raw)
+}
+
+func patRequireStatus(t *testing.T, resp *http.Response, raw string, want int) {
+	t.Helper()
+	if resp.StatusCode != want {
+		t.Fatalf("expected %d, got %d body=%s", want, resp.StatusCode, raw)
+	}
+}
+
+func patRequireCode(t *testing.T, code int, want int) {
+	t.Helper()
+	if code != want {
+		t.Fatalf("expected %d, got %d", want, code)
+	}
+}
+
+// ---------------- 路由穷举覆盖 ----------------
+
+// patProtectedPatterns 穷举全部经 withConsoleAuth 把关的已注册受保护路由
+// （不含 withConsoleAuth 前置放行的 enroll/agent connect/deregister/health 与 login）。
+var patProtectedPatterns = []string{
+	"GET /api/v1/auth/session", "POST /api/v1/auth/logout", "POST /api/v1/auth/password",
+	"GET /api/v1/auth/users", "POST /api/v1/auth/users", "PUT /api/v1/auth/users/{username}", "DELETE /api/v1/auth/users/{username}",
+	"GET /api/v1/auth/tokens", "POST /api/v1/auth/tokens", "DELETE /api/v1/auth/tokens/{id}",
+	"GET /api/v1/cluster/summary", "GET /api/v1/ws/events", "GET /api/v1/nodes", "GET /api/v1/nodes/{id}",
+	"GET /api/v1/nodes/{id}/topology", "GET /api/v1/nodes/{id}/blueprint",
+	"GET /api/v1/blueprints/catalog", "GET /api/v1/blueprints/item/{path...}", "POST /api/v1/blueprints/sync",
+	"GET /api/v1/nodes/{id}/metrics/history", "GET /api/v1/versions/inventory", "PUT /api/v1/versions/baseline",
+	"GET /api/v1/nodes/{id}/kernel-logs", "GET /api/v1/nodes/{id}/ai", "GET /api/v1/nodes/{id}/terminal",
+	"GET /api/v1/nodes/{id}/files/download", "POST /api/v1/nodes/{id}/files/upload", "PUT /api/v1/nodes/{id}/topology/layout",
+	"POST /api/v1/nodes/{id}/command", "POST /api/v1/inspections",
+	"GET /api/v1/ai/overview", "GET /api/v1/ai/endpoints", "GET /api/v1/ai/ip-stats",
+	"GET /api/v1/ai/history", "GET /api/v1/ai/regressions", "/api/v1/ai/proxy/{service_id}/{path...}",
+	"POST /api/v1/ai/endpoints", "DELETE /api/v1/ai/endpoints/{id}",
+	"GET /api/v1/audit", "POST /api/v1/appliances/probe",
+	"POST /api/v1/bmc/probe-batch", "POST /api/v1/bmc/power", "GET /api/v1/bmc/operations/{id}",
+	"GET /api/v1/bmc", "PUT /api/v1/bmc/credentials",
+	"GET /api/v1/topology", "POST /api/v1/tokens",
+	"GET /api/v1/openapi.json", "GET /api/v1/commands/schema", "GET /api/docs",
+	"GET /api/v1/nodes/{id}/webservices-targets", "PUT /api/v1/nodes/{id}/webservices-targets",
+	"DELETE /api/v1/nodes/{id}/webservices-targets/{targetId}",
+	"GET /api/v1/nodes/{id}/webservices-metrics", "GET /api/v1/nodes/{id}/perf-analysis",
+	"GET /api/v1/webservices/overview",
+	"GET /api/v1/alerts/rules", "PUT /api/v1/alerts/rules", "PUT /api/v1/alerts/rules/{id}",
+	"GET /api/v1/alerts/history", "POST /api/v1/alerts/history/{id}/ack",
+	"GET /api/v1/alerts/webhooks", "PUT /api/v1/alerts/webhooks", "POST /api/v1/alerts/webhooks",
+	"PUT /api/v1/alerts/webhooks/{id}", "DELETE /api/v1/alerts/webhooks/{id}", "POST /api/v1/alerts/webhooks/{id}/test",
+	"GET /api/v1/alerts/silences", "POST /api/v1/alerts/silences", "POST /api/v1/alerts/silences/preview", "DELETE /api/v1/alerts/silences/{id}",
+	"PUT /api/v1/nodes/{id}/meta", "DELETE /api/v1/nodes/{id}",
+	"GET /api/v1/system/info", "GET /api/v1/system/settings", "PUT /api/v1/system/settings",
+	"POST /api/v1/system/intervals/broadcast", "POST /api/v1/system/restart",
+	"GET /api/v1/system/update/check", "POST /api/v1/system/update/master", "POST /api/v1/system/update/agents",
+	"POST /api/v1/system/db/test", "POST /api/v1/system/db/migrate",
+}
+
+func TestPATScopeRouteCoverage(t *testing.T) {
+	valid := map[string]bool{"": true, patRouteDenied: true}
+	for _, perm := range tokenPermissionCatalog {
+		valid[perm] = true
+	}
+	inMap := make(map[string]bool, len(patRoutePermissions))
+	for pattern, perm := range patRoutePermissions {
+		inMap[pattern] = true
+		if !valid[perm] {
+			t.Errorf("route %q mapped to invalid value %q", pattern, perm)
+		}
+		if got := patRequiredPermission(pattern); got != perm {
+			t.Errorf("patRequiredPermission(%q) = %q, map has %q", pattern, got, perm)
+		}
+	}
+	for _, pattern := range patProtectedPatterns {
+		perm, mapped := patRoutePermission(pattern)
+		if !mapped {
+			t.Errorf("protected route %q not registered in patRoutePermissions (scoped PAT would default-deny without explicit intent)", pattern)
+			continue
+		}
+		_ = perm
+	}
+	for pattern := range patRoutePermissions {
+		found := false
+		for _, p := range patProtectedPatterns {
+			if p == pattern {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("patRoutePermissions entry %q not among protected patterns (stale mapping?)", pattern)
+		}
+	}
+	// 角色矩阵关键锚点：维护窗口查看 = viewer，创建/删除 = operator；AI 历史查询 = viewer。
+	for _, c := range []struct {
+		pattern string
+		role    consoleRole
+	}{
+		{"GET /api/v1/alerts/silences", roleViewer},
+		{"POST /api/v1/alerts/silences", roleOperator},
+		{"POST /api/v1/alerts/silences/preview", roleOperator},
+		{"DELETE /api/v1/alerts/silences/{id}", roleOperator},
+		{"GET /api/v1/ai/history", roleViewer},
+		{"GET /api/v1/ai/regressions", roleViewer},
+		{"GET /api/v1/ai/endpoints", roleViewer},
+		{"GET /api/v1/ai/ip-stats", roleViewer},
+	} {
+		if got := consoleRequiredRole(c.pattern); got != c.role {
+			t.Errorf("consoleRequiredRole(%q) = %q, want %q", c.pattern, got, c.role)
+		}
+	}
+}
+
+// ---------------- 默认拒绝 ----------------
+
+func TestPATScopeDefaultDenyHTTP(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	for _, n := range []NodeRecord{{ID: "node-a", Status: graph.StatusOnline, Meta: NodeMeta{Group: "lab"}}} {
+		if err := srv.store.SaveNode(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admin := patScopeLogin(t, ts)
+
+	// 空策略 admin 令牌：映射路由缺权限 403，未开放/未映射路由一律 403，豁免路由可用。
+	empty := patCreateToken(t, ts, admin, `{"name":"empty","role":"admin","ttl_days":7,"policy":{"permissions":[],"groups":[],"node_ids":["node-a"]}}`)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/nodes", empty), http.StatusForbidden)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/system/info", empty), http.StatusForbidden)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/auth/tokens", empty), http.StatusForbidden)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/audit", empty), http.StatusForbidden)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/auth/session", empty), http.StatusOK)
+	// 指令通道豁免 PAT 权限：admin 空策略可下发（无代理会话 → 502，绝非 403）。
+	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/node-a/command", `{"action":"service_control"}`, empty), http.StatusBadGateway)
+
+	// nodes.read-only admin 令牌：已映射权限路由按权限放行/拒绝。
+	reader := patCreateToken(t, ts, admin, `{"name":"reader","role":"admin","ttl_days":7,"policy":{"permissions":["nodes.read"],"groups":[],"node_ids":[]}}`)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/nodes", reader), http.StatusOK)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/topology", reader), http.StatusForbidden)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/versions/inventory", reader), http.StatusOK)
+	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/ai/history", reader), http.StatusForbidden)
+}
+
+func patDoStatus(t *testing.T, ts *httptest.Server, method, path, bearer string) int {
+	t.Helper()
+	resp, _ := patDoJSONBody(t, ts, method, path, "", nil, bearer)
+	return resp.StatusCode
+}
+
+func patDoStatusBody(t *testing.T, ts *httptest.Server, method, path, body, bearer string) int {
+	t.Helper()
+	resp, _ := patDoJSONBody(t, ts, method, path, body, nil, bearer)
+	return resp.StatusCode
+}
+
+// ---------------- 告警作用域 ----------------
+
+func TestPATScopeAlertsScopedHTTP(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "a"}, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "b"}, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := srv.store.SaveNode(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rules := srv.alertStore.ListRules()
+	if len(rules) == 0 {
+		t.Fatal("no default alert rules")
+	}
+	rule := rules[0]
+	now := time.Now().Unix()
+	evA, _, err := srv.alertStore.TriggerEvent(rule, "node-a", "a", "CPU 高", "detail", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evB, _, err := srv.alertStore.TriggerEvent(rule, "node-b", "b", "CPU 高", "detail", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"alerts","role":"operator","ttl_days":7,"policy":{"permissions":["alerts.read","alerts.ack"],"groups":[],"node_ids":["node-a"]}}`)
+
+	// 历史：只回 node-a 事件，firing_count 基于过滤结果。
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/alerts/history", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var hist struct {
+		Events      []AlertEvent `json:"events"`
+		FiringCount int          `json:"firing_count"`
+	}
+	if err := json.Unmarshal([]byte(raw), &hist); err != nil {
+		t.Fatal(err)
+	}
+	if len(hist.Events) != 1 || hist.Events[0].NodeID != "node-a" || hist.Events[0].ID != evA.ID {
+		t.Fatalf("scoped alert history: %+v", hist.Events)
+	}
+	if hist.FiringCount != 1 {
+		t.Fatalf("scoped firing_count: %d", hist.FiringCount)
+	}
+
+	// ack：越权节点事件 403（无 ack 副作用），作用域内事件 200。
+	resp, raw = patDoJSONBody(t, ts, "POST", "/api/v1/alerts/history/"+evB.ID+"/ack", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+	resp, raw = patDoJSONBody(t, ts, "POST", "/api/v1/alerts/history/"+evA.ID+"/ack", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+}
+
+// ---------------- AI 作用域 ----------------
+
+func TestPATScopeAIScopedHTTP(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "a"}, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "b"}, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := srv.store.SaveNode(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 注入两个节点的历史序列（分钟桶，落在默认 1h 窗口内）。
+	now := time.Now().Unix()
+	minute := now - (now % 60)
+	srv.aiMonitor.history.mu.Lock()
+	for node, gen := range map[string]float64{"node-a": 100, "node-b": 900} {
+		srv.aiMonitor.history.data[node+"|svc1"] = &aiHistorySeries{
+			NodeID: node, Key: node + "|svc1", RecordID: "svc1", Name: "vllm-" + node,
+			UpdatedAt: now,
+			Minute: []aiHistBucket{{
+				T: minute, N: 4, Valid: 4, SumGen: gen * 4, SumTTFT: 40, SumTPOT: 8,
+				SumE2E: 100, SumQTime: 2, SumPrefill: 10, SumKV: 20, SumPrefix: 30, SumPre: 1,
+				RunSum: 2, WaitSum: 1, MaxTTFT: 50,
+			}},
+		}
+	}
+	srv.aiMonitor.history.mu.Unlock()
+
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"ai","role":"viewer","ttl_days":7,"policy":{"permissions":["ai.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	// 无 node_id：仅聚合作用域内节点（node-a 的 gen=100，node-b 不可见）。
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/ai/history", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var hist aiHistoryAPIResponse
+	if err := json.Unmarshal([]byte(raw), &hist); err != nil {
+		t.Fatal(err)
+	}
+	if len(hist.Points) == 0 {
+		t.Fatalf("scoped ai history empty: %s", raw)
+	}
+	for _, p := range hist.Points {
+		if p.SampleCount > 0 && p.GenToksPerSec > 200 {
+			t.Fatalf("node-b data leaked into scoped history: %+v", p)
+		}
+	}
+	// 指定越权节点 403。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?node_id=node-b", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+	// 指定作用域内节点 200 且仅含该节点数据。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?node_id=node-a", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+
+	// 回归：越权节点 403；无 node_id 时 findings 全部落在作用域内。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/regressions?node_id=node-b", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/regressions", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var reg aiRegressionsAPIResponse
+	if err := json.Unmarshal([]byte(raw), &reg); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range reg.Findings {
+		if f.NodeID != "" && f.NodeID != "node-a" {
+			t.Fatalf("out-of-scope regression finding leaked: %+v", f)
+		}
+	}
+}
+
+// ---------------- bmc_power 旁路收敛 ----------------
+
+type patBMCFakeExecutor struct {
+	mu    sync.Mutex
+	calls []protocol.CommandRequest
+	nodes []string
+}
+
+func (f *patBMCFakeExecutor) ExecuteCommand(_ context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nodes = append(f.nodes, nodeID)
+	f.calls = append(f.calls, req)
+	if req.Action == "bmc_power" {
+		return &protocol.CommandResponse{OK: true, Data: map[string]any{"bmc_power": map[string]any{"reset_type": "ForceOff", "operation": "off"}}}, nil
+	}
+	if req.Action == "bmc_power_state" {
+		return &protocol.CommandResponse{OK: true, Data: map[string]any{"bmc_power_state": map[string]any{
+			"target_ip": "192.0.2.10", "power_state": "Off", "observed_at_unix": time.Now().Unix(), "verified": true,
+		}}}, nil
+	}
+	return &protocol.CommandResponse{OK: true}, nil
+}
+
+func (f *patBMCFakeExecutor) HasSession(string) bool { return true }
+func (f *patBMCFakeExecutor) ActiveCount() int       { return 1 }
+
+func (f *patBMCFakeExecutor) powerCalls() []protocol.CommandRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []protocol.CommandRequest
+	for _, c := range f.calls {
+		if c.Action == "bmc_power" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func TestPATScopeBMCPowerGate(t *testing.T) {
+	fake := &patBMCFakeExecutor{}
+	srv, ts, _ := patScopeTestServer(t, fake)
+	if err := srv.store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "n1"}}); err != nil {
+		t.Fatal(err)
+	}
+	admin := patScopeLogin(t, ts)
+
+	// 通用指令通道 off 未带 confirm：被专用端点门禁拦截（400），且未下发。
+	resp, raw := patDoJSONBody(t, ts, "POST", "/api/v1/nodes/n1/command",
+		`{"action":"bmc_power","params":{"target_ip":"192.0.2.10","operation":"off"}}`, admin)
+	patRequireStatus(t, resp, raw, http.StatusBadRequest)
+	if len(fake.powerCalls()) != 0 {
+		t.Fatalf("off without confirm must not dispatch: %+v", fake.powerCalls())
+	}
+
+	// 带 confirm：收敛到专用端点链路（bmcVerifier 跟踪 + 嵌套参数下发）。
+	resp, raw = patDoJSONBody(t, ts, "POST", "/api/v1/nodes/n1/command",
+		`{"action":"bmc_power","params":{"target_ip":"192.0.2.10","operation":"off","confirm":true}}`, admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	calls := fake.powerCalls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 bmc_power dispatch, got %d", len(calls))
+	}
+	nested, ok := calls[0].Params["bmc_power_request"].(map[string]any)
+	if !ok || nested["target_ip"] != "192.0.2.10" || nested["operation"] != "off" || nested["confirm"] != true {
+		t.Fatalf("generic bmc_power must forward nested bmc_power_request: %+v", calls[0].Params)
+	}
+}
+
+// ---------------- 角色矩阵（维护窗口 / AI 历史） ----------------
+
+func TestPATScopeRoleMatrix(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	if err := srv.store.SaveNode(&NodeRecord{ID: "node-a", Status: graph.StatusOnline}); err != nil {
+		t.Fatal(err)
+	}
+	admin := patScopeLogin(t, ts)
+	for _, account := range []string{"viewer", "operator"} {
+		resp, raw := patDoJSONBody(t, ts, "POST", "/api/v1/auth/users",
+			`{"username":"`+account+`","role":"`+account+`","password":"test-role-password"}`, admin)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("create %s: %d %s", account, resp.StatusCode, raw)
+		}
+	}
+	login := func(name string) *http.Cookie {
+		t.Helper()
+		resp, raw := patDoJSON(t, ts, "POST", "/api/v1/auth/login", `{"username":"`+name+`","password":"test-role-password"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("login %s: %d %s", name, resp.StatusCode, raw)
+		}
+		return resp.Cookies()[0]
+	}
+	viewer, operator := login("viewer"), login("operator")
+
+	// 维护窗口：查看 = viewer，创建 = operator。
+	patRequireCode(t, patCookieStatus(t, ts, "GET", "/api/v1/alerts/silences", viewer), http.StatusOK)
+	patRequireCode(t, patCookieStatus(t, ts, "POST", "/api/v1/alerts/silences", viewer), http.StatusForbidden)
+	now := time.Now().Unix()
+	silenceBody := `{"name":"mw","reason":"维护","node_ids":["node-a"],"starts_at_unix":` + strconv.FormatInt(now, 10) + `,"ends_at_unix":` + strconv.FormatInt(now+3600, 10) + `}`
+	patRequireCode(t, patCookieStatusBody(t, ts, "POST", "/api/v1/alerts/silences", silenceBody, operator), http.StatusOK)
+	// AI 历史查询 = viewer。
+	patRequireCode(t, patCookieStatus(t, ts, "GET", "/api/v1/ai/history", viewer), http.StatusOK)
+	patRequireCode(t, patCookieStatus(t, ts, "GET", "/api/v1/ai/regressions", viewer), http.StatusOK)
+}
+
+func patCookieStatus(t *testing.T, ts *httptest.Server, method, path string, cookie *http.Cookie) int {
+	t.Helper()
+	resp, _ := patDoJSONBody(t, ts, method, path, "", cookie)
+	return resp.StatusCode
+}
+
+func patCookieStatusBody(t *testing.T, ts *httptest.Server, method, path, body string, cookie *http.Cookie) int {
+	t.Helper()
+	resp, _ := patDoJSONBody(t, ts, method, path, body, cookie)
+	return resp.StatusCode
+}

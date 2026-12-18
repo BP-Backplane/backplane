@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -62,6 +63,99 @@ func TestAPITokenLifecycle(t *testing.T) {
 	}
 }
 
+// TestAPITokenPolicyPersistenceAcrossRestarts 验证 PAT 策略无损落盘（WP-01 P0）：
+// nil（无限制旧令牌）与显式空策略（全拒绝）语义不同，必须可区分；多次 Master
+// 重启（重新 loadAPITokenStore）后策略保持；创建/撤销其他令牌不改动既有作用域。
+func TestAPITokenPolicyPersistenceAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedPolicy := &TokenPolicy{Permissions: []string{PermNodesRead}, Groups: []string{"lab"}, NodeIDs: []string{"node-a"}}
+	scoped, scopedSecret, err := auth.createAPIToken("admin", "scoped", roleViewer, 30, scopedPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, emptySecret, err := auth.createAPIToken("admin", "empty", roleAdmin, 30, &TokenPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, legacySecret, err := auth.createAPIToken("admin", "legacy", roleOperator, 30, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 重启 1：三种形态都必须原样还原。
+	auth2, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotScoped := auth2.authenticateToken(scopedSecret)
+	if gotScoped == nil || !reflect.DeepEqual(gotScoped.Policy, scoped.Policy) {
+		t.Fatalf("scoped policy lost after restart: %+v", gotScoped)
+	}
+	gotEmpty := auth2.authenticateToken(emptySecret)
+	if gotEmpty == nil || gotEmpty.Policy == nil || len(gotEmpty.Policy.Permissions) != 0 {
+		t.Fatalf("empty policy must survive as explicit deny-all: %+v", gotEmpty)
+	}
+	gotLegacy := auth2.authenticateToken(legacySecret)
+	if gotLegacy == nil || gotLegacy.Policy != nil {
+		t.Fatalf("legacy nil policy must stay nil: %+v", gotLegacy)
+	}
+	// 磁盘形态：受限/空策略带 policy 键，旧令牌不带（omitempty）。
+	raw, err := os.ReadFile(filepath.Join(dir, apiTokenFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Tokens []apiTokenRecord `json:"tokens"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range file.Tokens {
+		switch rec.ID {
+		case scoped.ID:
+			if rec.Policy == nil || len(rec.Policy.Permissions) != 1 {
+				t.Fatalf("scoped record lost policy on disk: %+v", rec)
+			}
+		case empty.ID:
+			if rec.Policy == nil {
+				t.Fatal("empty policy record missing policy key on disk")
+			}
+		case legacy.ID:
+			if rec.Policy != nil {
+				t.Fatal("legacy token must not carry policy on disk")
+			}
+		}
+	}
+
+	// 创建新令牌并撤销旧令牌，再重启：既有令牌作用域不受影响。
+	if _, _, err := auth2.createAPIToken("admin", "extra", roleAdmin, 7, &TokenPolicy{Permissions: []string{PermAIRead}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth2.revokeAPIToken(legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	auth3, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotScoped2 := auth3.authenticateToken(scopedSecret)
+	if gotScoped2 == nil || !reflect.DeepEqual(gotScoped2.Policy, scoped.Policy) || gotScoped2.Role != roleViewer {
+		t.Fatalf("scoped policy altered by unrelated token churn: %+v", gotScoped2)
+	}
+	gotEmpty2 := auth3.authenticateToken(emptySecret)
+	if gotEmpty2 == nil || gotEmpty2.Policy == nil {
+		t.Fatalf("empty policy altered by unrelated token churn: %+v", gotEmpty2)
+	}
+	if auth3.authenticateToken(legacySecret) != nil {
+		t.Fatal("revoked legacy token still authenticates")
+	}
+}
+
+// TestConsoleAuthRolesAndAuditActor 验证控制台角色矩阵与审计 Actor 归因。
 func TestConsoleAuthRolesAndAuditActor(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewFileStore(dir)

@@ -287,8 +287,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverviewAttributed)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
 	s.mux.HandleFunc("GET /api/v1/ai/ip-stats", s.handleAIIPStats)
-	s.mux.HandleFunc("GET /api/v1/ai/history", s.handleAIHistory)
-	s.mux.HandleFunc("GET /api/v1/ai/regressions", s.handleAIRegressions)
+	s.mux.HandleFunc("GET /api/v1/ai/history", s.handleAIHistoryScoped)
+	s.mux.HandleFunc("GET /api/v1/ai/regressions", s.handleAIRegressionsScoped)
 	s.mux.HandleFunc("/api/v1/ai/proxy/{service_id}/{path...}", s.handleAIProxy)
 	// 写路径走审计包装 handler（复刻校验+store+PollNode 逻辑并在成功后记审计）。
 	s.mux.HandleFunc("POST /api/v1/ai/endpoints", s.handleUpsertManualAIEndpointAudit)
@@ -693,22 +693,7 @@ func (s *Server) handleAIOverviewAttributed(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	resp := s.aiMonitor.Overview()
-	if scope := requestPATScope(r); scope.active() {
-		keptNodes := make([]AINodeSummary, 0, len(resp.Nodes))
-		for _, n := range resp.Nodes {
-			if scopeNodeAllowed(s, n.NodeID, scope) {
-				keptNodes = append(keptNodes, n)
-			}
-		}
-		resp.Nodes = keptNodes
-		keptManuals := make([]protocol.ManualAIEndpoint, 0, len(resp.ManualEndpoints))
-		for _, ep := range resp.ManualEndpoints {
-			if scopeNodeAllowed(s, ep.NodeID, scope) {
-				keptManuals = append(keptManuals, ep)
-			}
-		}
-		resp.ManualEndpoints = keptManuals
-	}
+	scopeAIOverviewResponse(s, &resp, requestPATScope(r))
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1349,6 +1334,12 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.ConsoleAuth != nil && !roleAllows(requestConsoleUser(r).Role, consoleCommandRole(req)) {
 		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
+		return
+	}
+	// bmc_power 旁路收敛：通用指令通道直达专用已验证端点（confirm 门禁/凭据解析/
+	// bmcVerifier 跟踪/审计与 POST /api/v1/bmc/power 完全一致）。
+	if req.Action == "bmc_power" {
+		s.dispatchGenericBMCPower(w, r, req)
 		return
 	}
 	var dmesgSinceIdx int
