@@ -45,6 +45,11 @@ type AlertStore struct {
 	events   []AlertEvent // 按触发时间先后追加；读取时按需排序
 	webhooks []WebhookTarget
 
+	// deliveryStates 为事件 ID → 通知投递聚合状态（pending/suppressed/delivered/failed）
+	// 的派生映射，由通知发件箱（alert_notification_outbox）在状态迁移时写回；
+	// 仅内存态（发件箱文件自身持久化，重启后重建），ListEvents 序列化时填充到事件副本。
+	deliveryStates map[string]string
+
 	persistRulesFn    func([]AlertRule) error
 	persistEventsFn   func([]AlertEvent) error
 	persistWebhooksFn func([]WebhookTarget) error
@@ -54,7 +59,7 @@ type AlertStore struct {
 // 文件缺失/为空视为空数据，解析失败仅告警不阻断启动。规则文件缺失/为空时种入 7 条内置默认规则
 // （只在缺失时种入，绝不覆盖用户已修改的规则）。
 func newAlertStore(dataDir string) (*AlertStore, error) {
-	st := &AlertStore{}
+	st := &AlertStore{deliveryStates: make(map[string]string)}
 	// 无论是否落盘，规则缺失时都种入内置默认规则（纯内存模式与单测保持一致语义）。
 	st.rules = alertDefaultRules()
 	if dataDir != "" {
@@ -343,6 +348,22 @@ func cloneAlertEvents(list []AlertEvent) []AlertEvent {
 // （1000）上限，全量重写成本可接受，可靠性优先（旧版「未满上限延迟落盘」会在
 // 进程异常退出时丢失新触发事件，已移除）。落盘失败时回滚内存到变更前状态。
 func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, detail string, now int64) (AlertEvent, bool, error) {
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, nil, now)
+}
+
+// TriggerEventWithSilence 与 TriggerEvent 语义一致，额外支持把静默标记与命中窗口
+// 信息随事件在同一次 store 操作中原子持久化（P1：事件与其 silenced/silence_id/
+// silence_name 元数据不允许分两次落盘，否则持久化失败会留下「未静默的 firing 事件」
+// 或触发多余投递）：
+//   - silence 非 nil：新建事件直接携带静默标记与窗口信息；去重路径同样刷新标记；
+//   - silence 为 nil：新建事件不带标记；去重路径保留既有标记（不清除，
+//     标记清除由 UnsilenceEventIfFiring 在窗口过期补发路径完成）。
+func (st *AlertStore) TriggerEventWithSilence(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, now int64) (AlertEvent, bool, error) {
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, now)
+}
+
+// triggerEvent 两个 Trigger 入口的共享实现，调用方持有 st.mu 写锁前进入。
+func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, now int64) (AlertEvent, bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -362,6 +383,11 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 			e.Severity = rule.Severity
 			e.RuleType = rule.Type
 			e.TriggeredAtUnix = now
+			if silence != nil {
+				e.Silenced = true
+				e.SilenceID = silence.ID
+				e.SilenceName = silence.Name
+			}
 			out := cloneAlertEvent(*e)
 			if err := st.persistEventsLocked(); err != nil {
 				st.events = snapshot
@@ -387,6 +413,11 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 		Status:          AlertStatusFiring,
 		TriggeredAtUnix: now,
 	}
+	if silence != nil {
+		ev.Silenced = true
+		ev.SilenceID = silence.ID
+		ev.SilenceName = silence.Name
+	}
 	st.events = append(st.events, ev)
 
 	// 超限：裁剪优先保留 firing（删最旧 resolved/acked）。
@@ -404,6 +435,57 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 		}
 	}
 	return AlertEvent{}, false, nil
+}
+
+// UnsilenceEventIfFiring 条件清除指定事件的静默标记（维护窗口过期补发路径专用）：
+// 在 store 锁内复查事件当前状态，仅当仍为 firing 时清除标记并落盘（P1：防止
+// ListEvents 与标记清除之间事件被并发 ack/resolve 后仍补发触发通知）。
+//   - 事件存在且 firing：清除标记，返回清除后的事件副本与 true；
+//   - 事件不存在或已 acked/resolved：返回零值事件与 false（幂等，不报错）；
+//   - 落盘失败：回滚内存并返回错误（调用方收到错误时绝不广播/投递，
+//     下一 tick 事件仍带标记且无生效窗口，会自动重试补发）。
+func (st *AlertStore) UnsilenceEventIfFiring(id string) (AlertEvent, bool, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.closed {
+		return AlertEvent{}, false, ErrAlertStoreClosed
+	}
+
+	snapshot := cloneAlertEvents(st.events)
+	for i := range st.events {
+		if st.events[i].ID != id {
+			continue
+		}
+		if st.events[i].Status != AlertStatusFiring {
+			return AlertEvent{}, false, nil
+		}
+		st.events[i].Silenced = false
+		st.events[i].SilenceID = ""
+		st.events[i].SilenceName = ""
+		out := cloneAlertEvent(st.events[i])
+		if err := st.persistEventsLocked(); err != nil {
+			st.events = snapshot
+			return AlertEvent{}, false, err
+		}
+		return out, true, nil
+	}
+	return AlertEvent{}, false, nil
+}
+
+// SetEventDeliveryState 写回事件的通知投递聚合状态（发件箱状态迁移时调用，仅内存态）。
+// state 为空串时清除该事件的聚合状态。
+func (st *AlertStore) SetEventDeliveryState(eventID, state string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.deliveryStates == nil {
+		st.deliveryStates = make(map[string]string)
+	}
+	if state == "" {
+		delete(st.deliveryStates, eventID)
+		return
+	}
+	st.deliveryStates[eventID] = state
 }
 
 // MarkEventSilenced 将指定 ID 事件的静默标记与命中窗口信息写入并落盘（维护窗口维护）。
@@ -611,6 +693,10 @@ func (st *AlertStore) ListEvents(statusFilter string) ([]AlertEvent, int) {
 	}
 	// 触发时间倒序（稳定排序：同刻事件保持内部追加顺序）。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].TriggeredAtUnix > out[j].TriggeredAtUnix })
+	// 填充发件箱派生的投递聚合状态（派生内存态，不影响事件历史持久化）。
+	for i := range out {
+		out[i].DeliveryState = st.deliveryStates[out[i].ID]
+	}
 	return out, firingCount
 }
 

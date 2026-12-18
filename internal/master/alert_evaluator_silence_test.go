@@ -4,6 +4,7 @@ package master
 // 维护期内恢复不补发、重叠窗口维持静默、非命中节点正常投递、边界时刻。
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -59,16 +60,21 @@ func TestEvaluatorSilenceSuppressesDispatch(t *testing.T) {
 	if !e.Silenced || e.SilenceID == "" || e.SilenceName != "维护" {
 		t.Fatalf("事件静默元数据异常: %+v", e)
 	}
-	// WS 广播一次且 payload 带 silenced 标记；Webhook/邮件投递跳过。
+	// WS 广播一次且 payload 带 silenced 标记；DispatchAlert 照常调用（发件箱
+	// 落 suppressed 记录），recorder 层面可见 1 次携带静默标记的投递。
 	if rec.count("alert_triggered") != 1 {
 		t.Fatalf("广播数 = %d, 期望 1", rec.count("alert_triggered"))
 	}
-	if rec.dispatchedCount() != 0 {
-		t.Fatalf("静默期内不应投递 Webhook/邮件: dispatched=%d", rec.dispatchedCount())
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("静默投递数 = %d, 期望 1（suppressed）", rec.dispatchedCount())
 	}
 	rec.mu.Lock()
+	dispatched := rec.dispatched[0]
 	payload := rec.published[0].event
 	rec.mu.Unlock()
+	if !dispatched.Silenced {
+		t.Fatalf("静默期投递事件应携带 silenced 标记: %+v", dispatched)
+	}
 	if !payload.Silenced || payload.SilenceName != "维护" {
 		t.Fatalf("WS 广播 payload 未携带静默标记: %+v", payload)
 	}
@@ -89,8 +95,8 @@ func TestEvaluatorSilenceExpirationReNotifyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evalOnce(ev) // t0：触发即静默。
-	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 0 {
+	evalOnce(ev) // t0：触发即静默（DispatchAlert 落 suppressed 投递，recorder 计 1）。
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
 		t.Fatalf("t0 状态异常: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
 	}
 
@@ -100,7 +106,7 @@ func TestEvaluatorSilenceExpirationReNotifyOnce(t *testing.T) {
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 25, CPUPct: 96}}
 	ms.mu.Unlock()
 	evalOnce(ev)
-	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 0 {
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
 		t.Fatalf("窗口生效期内不应补发: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
 	}
 
@@ -113,8 +119,8 @@ func TestEvaluatorSilenceExpirationReNotifyOnce(t *testing.T) {
 	if rec.count("alert_triggered") != 2 {
 		t.Fatalf("过期后应补发一次通知: triggered=%d, 期望 2", rec.count("alert_triggered"))
 	}
-	if rec.dispatchedCount() != 1 {
-		t.Fatalf("过期后应投递一次: dispatched=%d, 期望 1", rec.dispatchedCount())
+	if rec.dispatchedCount() != 2 {
+		t.Fatalf("过期后应补发投递一次（累计 2）: dispatched=%d, 期望 2", rec.dispatchedCount())
 	}
 	events, _ := st.ListEvents(AlertStatusFiring)
 	if len(events) != 1 || events[0].Silenced {
@@ -123,7 +129,7 @@ func TestEvaluatorSilenceExpirationReNotifyOnce(t *testing.T) {
 
 	// 再跑一轮：不重复补发。
 	evalOnce(ev)
-	if rec.count("alert_triggered") != 2 || rec.dispatchedCount() != 1 {
+	if rec.count("alert_triggered") != 2 || rec.dispatchedCount() != 2 {
 		t.Fatalf("补发后重复评估不应再补发: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
 	}
 	_ = rule
@@ -143,7 +149,7 @@ func TestEvaluatorSilenceResolvedDuringWindowNoReNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evalOnce(ev) // t0：触发即静默。
+	evalOnce(ev) // t0：触发即静默（suppressed 投递计 1）。
 
 	// 维护期内指标恢复 → 自动 resolve（照常广播/投递 resolved）。
 	ev.nowFn = func() time.Time { return base.Add(20 * time.Second) }
@@ -151,18 +157,18 @@ func TestEvaluatorSilenceResolvedDuringWindowNoReNotify(t *testing.T) {
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 15, CPUPct: 10}}
 	ms.mu.Unlock()
 	evalOnce(ev)
-	if rec.count("alert_resolved") != 1 || rec.dispatchedCount() != 1 {
-		t.Fatalf("维护期内恢复异常: resolved=%d dispatched=%d", rec.count("alert_resolved"), rec.dispatchedCount())
+	if rec.count("alert_resolved") != 1 || rec.dispatchedCount() != 2 {
+		t.Fatalf("维护期内恢复异常: resolved=%d dispatched=%d（期望 1 suppressed + 1 resolved）", rec.count("alert_resolved"), rec.dispatchedCount())
 	}
 
-	// 窗口过期后：已恢复的事件不再补发触发通知。
+	// 窗口过期后：已恢复的事件不再补发触发通知（UnsilenceEventIfFiring 复查状态非 firing）。
 	ev.nowFn = func() time.Time { return base.Add(70 * time.Second) }
 	evalOnce(ev)
 	if rec.count("alert_triggered") != 1 {
 		t.Fatalf("维护期内已恢复的事件不应补发: triggered=%d, 期望 1（仅初始静默广播）", rec.count("alert_triggered"))
 	}
-	if rec.dispatchedCount() != 1 {
-		t.Fatalf("补发不应产生投递: dispatched=%d, 期望 1", rec.dispatchedCount())
+	if rec.dispatchedCount() != 2 {
+		t.Fatalf("补发不应产生投递: dispatched=%d, 期望 2", rec.dispatchedCount())
 	}
 }
 
@@ -186,7 +192,7 @@ func TestEvaluatorSilenceOverlappingWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evalOnce(ev) // t0 触发即静默。
+	evalOnce(ev) // t0 触发即静默（suppressed 投递计 1）。
 
 	// t0+70：A 过期但 B 仍生效 → 维持静默。
 	ev.nowFn = func() time.Time { return base.Add(70 * time.Second) }
@@ -194,14 +200,14 @@ func TestEvaluatorSilenceOverlappingWindows(t *testing.T) {
 	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 65, CPUPct: 95}}
 	ms.mu.Unlock()
 	evalOnce(ev)
-	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 0 {
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
 		t.Fatalf("重叠窗口未全部过期不应补发: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
 	}
 
 	// t0+130：全部过期 → 补发一次。
 	ev.nowFn = func() time.Time { return base.Add(130 * time.Second) }
 	evalOnce(ev)
-	if rec.count("alert_triggered") != 2 || rec.dispatchedCount() != 1 {
+	if rec.count("alert_triggered") != 2 || rec.dispatchedCount() != 2 {
 		t.Fatalf("重叠窗口全部过期后应补发一次: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
 	}
 }
@@ -245,8 +251,8 @@ func TestEvaluatorSilenceBoundaryTimestamps(t *testing.T) {
 		t.Fatal(err)
 	}
 	evalOnce(ev)
-	if rec.dispatchedCount() != 0 {
-		t.Fatalf("starts_at_unix 边界含生效: dispatched=%d", rec.dispatchedCount())
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("starts_at_unix 边界含生效: dispatched=%d（期望 1 suppressed）", rec.dispatchedCount())
 	}
 
 	// 同窗口 ends_at_unix 恰为当前时刻：过期，补发。
@@ -261,7 +267,7 @@ func TestEvaluatorSilenceBoundaryTimestamps(t *testing.T) {
 		t.Fatal(err)
 	}
 	evalOnce(ev2)
-	if rec2.count("alert_triggered") != 1 || rec2.dispatchedCount() != 0 {
+	if rec2.count("alert_triggered") != 1 || rec2.dispatchedCount() != 1 {
 		t.Fatalf("t0 应触发即静默: triggered=%d dispatched=%d", rec2.count("alert_triggered"), rec2.dispatchedCount())
 	}
 	ev2.nowFn = func() time.Time { return base.Add(60 * time.Second) }
@@ -269,11 +275,146 @@ func TestEvaluatorSilenceBoundaryTimestamps(t *testing.T) {
 	ms2.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 55, CPUPct: 96}}
 	ms2.mu.Unlock()
 	evalOnce(ev2)
-	if rec2.count("alert_triggered") != 2 || rec2.dispatchedCount() != 1 {
+	if rec2.count("alert_triggered") != 2 || rec2.dispatchedCount() != 2 {
 		t.Fatalf("ends_at_unix 边界含过期应补发: triggered=%d dispatched=%d", rec2.count("alert_triggered"), rec2.dispatchedCount())
 	}
 	_ = st
 	_ = sil
 	_ = ms
 	_ = rec
+}
+
+// TestEvaluatorSilenceExpiryAckedNoReNotify 验证并发 ACK + 过期：ListEvents 与
+// 标记清除之间事件被 ack 后，UnsilenceEventIfFiring 复查状态非 firing，不补发。
+func TestEvaluatorSilenceExpiryAckedNoReNotify(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, st, sil := newSilenceEvaluator(t, base)
+	defer func() { _ = ev.Close() }()
+	seedBreachNode(t, ms, st, base)
+
+	if _, err := sil.AddSilence(AlertSilenceWindow{
+		Name: "维护", Reason: "测试", NodeIDs: []string{"n1"},
+		StartsAtUnix: base.Unix(), EndsAtUnix: base.Unix() + 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evalOnce(ev) // t0：触发即静默。
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 {
+		t.Fatalf("期望 1 条 firing 事件: %+v", events)
+	}
+	// 窗口过期前人工 ACK（模拟并发 ack 与过期竞态的 ack 先行分支）。
+	if err := st.AckEvent(events[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 窗口过期：acked 事件不补发。
+	ev.nowFn = func() time.Time { return base.Add(70 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
+		t.Fatalf("acked 事件不应补发: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+}
+
+// TestEvaluatorSilenceExpiryPersistFailureNoDispatch 验证过期转换持久化失败时
+// 不广播/不投递（防止每 tick 重复通知），恢复后下一 tick 自动重试补发恰好一次。
+func TestEvaluatorSilenceExpiryPersistFailureNoDispatch(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, st, sil := newSilenceEvaluator(t, base)
+	defer func() { _ = ev.Close() }()
+	seedBreachNode(t, ms, st, base)
+
+	if _, err := sil.AddSilence(AlertSilenceWindow{
+		Name: "维护", Reason: "测试", NodeIDs: []string{"n1"},
+		StartsAtUnix: base.Unix(), EndsAtUnix: base.Unix() + 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evalOnce(ev) // t0：触发即静默（suppressed 投递计 1）。
+
+	// 注入持久化失败：过期转换（UnsilenceEventIfFiring）落盘失败。
+	st.persistEventsFn = func([]AlertEvent) error { return fmt.Errorf("磁盘写失败") }
+	ev.nowFn = func() time.Time { return base.Add(70 * time.Second) }
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 65, CPUPct: 97}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
+		t.Fatalf("持久化失败不应广播/投递: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 || !events[0].Silenced {
+		t.Fatalf("持久化失败后事件应维持静默标记: %+v", events)
+	}
+
+	// 再跑一轮（仍失败）：不重复通知。
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
+		t.Fatalf("失败重试期间不应重复通知: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+
+	// 持久化恢复：下一 tick 补发恰好一次。
+	st.persistEventsFn = nil
+	ev.nowFn = func() time.Time { return base.Add(80 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 2 || rec.dispatchedCount() != 2 {
+		t.Fatalf("恢复后应补发一次: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+}
+
+// TestEvaluatorSilenceRecurringWindowReNotify 验证每周重复窗口：occurrence 内
+// 维持静默；occurrence 结束且下一次 occurrence 未到时补发一次。
+func TestEvaluatorSilenceRecurringWindowReNotify(t *testing.T) {
+	base := time.Unix(1700000000, 0) // 2023-11-14 22:13:20 UTC，周二
+	hour := 0
+	ev, ms, rec, st, sil := newSilenceEvaluator(t, base)
+	defer func() { _ = ev.Close() }()
+	seedBreachNode(t, ms, st, base)
+
+	if _, err := sil.AddSilence(AlertSilenceWindow{
+		Name: "每周维护", Reason: "测试", NodeIDs: []string{"n1"},
+		StartsAtUnix: base.Unix(), EndsAtUnix: base.Unix() + 3600,
+		Recur: "weekly", RecurWeekday: "tue", RecurHour: &hour, RecurTimezone: "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evalOnce(ev) // t0 在首个 occurrence 内：触发即静默。
+	if rec.count("alert_triggered") != 1 || rec.dispatchedCount() != 1 {
+		t.Fatalf("t0 状态异常: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+
+	// occurrence 间隙（首个 occurrence 结束后 1 天，下一次 occurrence 前）：补发一次。
+	gap := base.Add(24 * time.Hour)
+	ev.nowFn = func() time.Time { return gap }
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: gap.Unix() - 5, CPUPct: 97}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 2 || rec.dispatchedCount() != 2 {
+		t.Fatalf("occurrence 间隙应补发一次: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	}
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 || events[0].Silenced {
+		t.Fatalf("补发后静默标记应清除: %+v", events)
+	}
+
+	// 下一个 occurrence（base+7d 起 1 小时）内：重新静默（新 firing 周期由状态机决定，
+	// 此处事件已补发且仍在超阈，活跃期刷新携带窗口标记）。
+	next := base.Add(7 * 24 * time.Hour)
+	ev.nowFn = func() time.Time { return next.Add(30 * time.Minute) }
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: next.Unix() + 1700, CPUPct: 98}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+	events, _ = st.ListEvents(AlertStatusFiring)
+	var cpu *AlertEvent
+	for i := range events {
+		if events[i].RuleType == AlertTypeCPUHigh {
+			cpu = &events[i]
+			break
+		}
+	}
+	if cpu == nil || !cpu.Silenced || cpu.SilenceName != "每周维护" {
+		t.Fatalf("下一 occurrence 内应重新静默: %+v", events)
+	}
 }

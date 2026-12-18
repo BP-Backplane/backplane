@@ -436,10 +436,14 @@ func TestWebhookQueueFullNonBlockingDrop(t *testing.T) {
 
 	before := alertWebhookDropped.Load()
 	// 队列容量 + worker 数 + 余量：必然撑满队列触发丢弃。
+	// 每次迭代使用不同事件 ID：发件箱按 (事件, 目标, 阶段) 去重，同 ID 重复投递
+	// 只会产生一条记录，无法撑满队列。
 	total := webhookQueueCap + WebhookDispatchMaxConcurrent + 50
 	start := time.Now()
 	for i := 0; i < total; i++ {
-		d.DispatchAlert(sampleEvent())
+		ev := sampleEvent()
+		ev.ID = fmt.Sprintf("ae_full_%05d", i)
+		d.DispatchAlert(ev)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("队列满时 DispatchAlert 阻塞调用方: %v", elapsed)
@@ -473,7 +477,7 @@ func TestWebhookCloseStopsDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d.DispatchAlert(sampleEvent())
+	d.DispatchAlert(withEventID(sampleEvent(), "ae_close_1"))
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
@@ -487,7 +491,7 @@ func TestWebhookCloseStopsDelivery(t *testing.T) {
 	}
 
 	// Close 后新投递不再送达（队列已关闭，直接丢弃）。
-	d.DispatchAlert(sampleEvent())
+	d.DispatchAlert(withEventID(sampleEvent(), "ae_close_2"))
 	time.Sleep(100 * time.Millisecond)
 	select {
 	case <-entered:
@@ -497,12 +501,18 @@ func TestWebhookCloseStopsDelivery(t *testing.T) {
 
 	// 换用新队列：恢复投递能力。
 	d.queue = newAlertWebhookQueue()
-	d.DispatchAlert(sampleEvent())
+	d.DispatchAlert(withEventID(sampleEvent(), "ae_close_3"))
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("换新队列后投递未恢复")
 	}
+}
+
+// withEventID 返回替换了事件 ID 的副本（发件箱按事件 ID 去重，测试多阶段投递需区分）。
+func withEventID(ev AlertEvent, id string) AlertEvent {
+	ev.ID = id
+	return ev
 }
 
 func TestTestWebhookStatusCode(t *testing.T) {
@@ -808,8 +818,9 @@ func TestWebhookShutdownFullQueueBlockedDNS(t *testing.T) {
 	}
 
 	// 灌满队列：worker 取任务后阻塞在 lookupFn（q.ctx 尚未取消）。
+	// 每次迭代使用不同事件 ID（发件箱按事件去重，同 ID 只入队一次）。
 	for i := 0; i < webhookQueueCap+WebhookDispatchMaxConcurrent+10; i++ {
-		d.DispatchAlert(sampleEvent())
+		d.DispatchAlert(withEventID(sampleEvent(), fmt.Sprintf("ae_dns_%05d", i)))
 	}
 
 	done := make(chan struct{})
@@ -845,7 +856,8 @@ func TestWebhookConcurrentDispatchInitClose(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 500; j++ {
-				d.DispatchAlert(sampleEvent())
+				// 不同事件 ID：发件箱去重下仍能产生真实并发入队。
+				d.DispatchAlert(withEventID(sampleEvent(), fmt.Sprintf("ae_cc_%d_%d", i, j)))
 			}
 		}()
 	}
