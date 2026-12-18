@@ -5,7 +5,7 @@ import { TimeSeriesChart, type TimeSeriesPoint, type TimeSeriesPreset } from "..
 import { usePolling } from "../../utils/usePolling";
 import { isAbortError } from "../../utils/api";
 import type { AIServiceRecord, AIHistoryResponse, AITrendPoint } from "../../types/backplane";
-import { AI_HISTORY_RANGES, aiHistoryPointsToSeries, buildAiHistoryQuery } from "../../utils/aiRegression";
+import { AI_HISTORY_RANGES, aiHistoryPointsToSeries, aiServiceKey, buildAiHistoryQuery, splitAiServiceKey } from "../../utils/aiRegression";
 import { formatCompactCount } from "./aiFormat";
 
 // ===========================================================================
@@ -50,7 +50,12 @@ export function AIHistoryPanel({
   const [range, setRange] = useState("30m");
   const [historyResp, setHistoryResp] = useState<AIHistoryResponse | null>(null);
 
-  const serviceId = selectedServiceId ?? "";
+  // selectedServiceId 为 (node_id, service_id) 二元组键（aiServiceKey）；空串 = 全部聚合。
+  const selectedKey = selectedServiceId ?? "";
+  const sel = splitAiServiceKey(selectedKey);
+  const serviceId = sel.serviceId;
+  // 查询用 node_id：选中服务自带的节点优先，否则回退当前视图节点。
+  const queryNodeId = sel.nodeId || nodeId;
   const fetchMode = range !== "30m" || serviceId !== "";
   const rangeSec = AI_HISTORY_RANGES.find((r) => r.id === range)?.sec ?? 3600;
 
@@ -58,7 +63,7 @@ export function AIHistoryPanel({
     async (signal?: AbortSignal) => {
       if (!fetchMode) return;
       try {
-        const res = await fetch(buildAiHistoryQuery({ nodeId, serviceId, range }), { signal });
+        const res = await fetch(buildAiHistoryQuery({ nodeId: queryNodeId, serviceId, range }), { signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         setHistoryResp((await res.json()) as AIHistoryResponse);
       } catch (err) {
@@ -66,7 +71,7 @@ export function AIHistoryPanel({
         setHistoryResp(null);
       }
     },
-    [fetchMode, nodeId, serviceId, range]
+    [fetchMode, queryNodeId, serviceId, range]
   );
 
   usePolling((signal) => fetchHistory(signal), {
@@ -100,17 +105,20 @@ export function AIHistoryPanel({
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-3 py-2">
         {services && services.length > 0 && onSelectService ? (
           <select
-            value={serviceId}
+            value={selectedKey}
             onChange={(e) => onSelectService(e.target.value)}
             className="max-w-[260px] rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
             aria-label="选择 AI 服务"
           >
             <option value="">全部服务（聚合）</option>
-            {services.map((svc) => (
-              <option key={`${svc.node_id ?? ""}:${svc.id}`} value={svc.id}>
-                {(svc.node_id ? `[${svc.node_id}] ` : "") + svc.name} ({svc.id})
-              </option>
-            ))}
+            {services.map((svc) => {
+              const key = aiServiceKey(svc.node_id, svc.id);
+              return (
+                <option key={key} value={key}>
+                  {(svc.node_id ? `[${svc.node_id}] ` : "") + svc.name} ({svc.id})
+                </option>
+              );
+            })}
           </select>
         ) : null}
         <div className="flex items-center gap-1">

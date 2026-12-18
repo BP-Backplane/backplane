@@ -119,34 +119,52 @@ export function aiCoverageTone(pct: number): string {
 }
 
 /**
- * 历史点 → TimeSeriesChart 点。gap 桶输出 null 值由图表侧按断点处理：
- * 这里直接跳过 gap 桶的数值字段（保留时间戳，coverage=0 时图表自然断开）。
+ * 历史点 → TimeSeriesChart 点。gap/无采样桶输出 undefined（图表断点），
+ * 绝不把缺失当 0：延迟类指标字段缺省即为未知（undefined）；吞吐/并发/抢占等
+ * 计数类字段在有效桶内缺省才是真 0（引擎空闲）。coverage 始终输出供覆盖率展示。
  */
 export function aiHistoryPointsToSeries(points: AIHistoryPoint[]): TimeSeriesPoint[] {
-  return points.map((p) => ({
-    ts: p.timestamp_unix,
-    values: {
-      ttft: p.avg_ttft_ms ?? 0,
-      ttft_max: p.max_ttft_ms ?? 0,
-      tpot: p.avg_tpot_ms ?? 0,
-      ipl: p.avg_prefill_ms ?? 0,
-      queue: p.avg_queue_time_ms ?? 0,
-      e2e: p.avg_e2e_ms ?? 0,
-      prompt_toks: p.prompt_toks_per_sec ?? 0,
-      gen_toks: p.gen_toks_per_sec ?? 0,
-      running: p.requests_running ?? 0,
-      waiting: p.requests_waiting ?? 0,
-      kv: p.kv_cache_usage_pct ?? 0,
-      prefix: p.prefix_cache_hit_rate_pct ?? 0,
-      preempt: p.preemption_total ?? 0,
-      coverage: p.coverage_pct,
-    },
-  }));
+  return points.map((p) => {
+    const missing = p.gap === true || p.sample_count === 0;
+    const latency = (v?: number) => (missing ? undefined : v);
+    const counter = (v?: number) => (missing ? undefined : (v ?? 0));
+    return {
+      ts: p.timestamp_unix,
+      values: {
+        ttft: latency(p.avg_ttft_ms),
+        ttft_max: latency(p.max_ttft_ms),
+        tpot: latency(p.avg_tpot_ms),
+        ipl: latency(p.avg_prefill_ms),
+        queue: latency(p.avg_queue_time_ms),
+        e2e: latency(p.avg_e2e_ms),
+        prompt_toks: counter(p.prompt_toks_per_sec),
+        gen_toks: counter(p.gen_toks_per_sec),
+        running: counter(p.requests_running),
+        waiting: counter(p.requests_waiting),
+        kv: counter(p.kv_cache_usage_pct),
+        prefix: counter(p.prefix_cache_hit_rate_pct),
+        preempt: counter(p.preemption_total),
+        coverage: p.coverage_pct,
+      },
+    };
+  });
 }
 
-/** 聚合响应是否应展示"数据不足"提示。 */
+/** 服务选择键：(node_id, service_id) 二元组，避免不同节点同名/同 ID 服务互相合并。 */
+export function aiServiceKey(nodeId: string | undefined, serviceId: string): string {
+  const node = (nodeId ?? "").trim();
+  return node ? `${node}|${serviceId}` : serviceId;
+}
+
+/** 拆解 aiServiceKey；无前缀时 nodeId 为空串。 */
+export function splitAiServiceKey(key: string): { nodeId: string; serviceId: string } {
+  const idx = key.indexOf("|");
+  if (idx < 0) return { nodeId: "", serviceId: key };
+  return { nodeId: key.slice(0, idx), serviceId: key.slice(idx + 1) };
+}
+
+/** 聚合响应是否应展示"数据不足"提示（后端显式标记；空 findings 且未标记 = 健康）。 */
 export function aiRegressionsInsufficient(resp: AIRegressionsResponse | null): boolean {
   if (!resp) return false;
-  if (resp.insufficient_data) return true;
-  return resp.findings.length === 0;
+  return Boolean(resp.insufficient_data);
 }
