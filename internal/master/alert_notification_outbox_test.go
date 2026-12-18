@@ -197,6 +197,44 @@ func TestOutboxPumpDueAndMissingTarget(t *testing.T) {
 	}
 }
 
+// TestOutboxHasEvent 验证补投递待办消费凭据：事件存在任意状态投递记录时返回
+// true，无记录（含持久化失败回滚后）返回 false。
+func TestOutboxHasEvent(t *testing.T) {
+	st, _ := newAlertStore("")
+	now := time.Unix(1700000000, 0)
+	ob := newTestOutbox(t, st, now)
+
+	if ob.HasEvent("ae_missing") {
+		t.Fatal("无记录事件不应存在投递凭据")
+	}
+	// 持久化失败回滚：Ensure 失败后无记录。
+	fail := errors.New("磁盘写失败")
+	ob.persistFn = func([]OutboxDelivery) error { return fail }
+	if _, _, err := ob.Ensure(outboxEvent("ae_h"), outboxTarget("wh_1")); err == nil {
+		t.Fatal("Ensure 应透传持久化错误")
+	}
+	if ob.HasEvent("ae_h") {
+		t.Fatal("Ensure 落盘失败回滚后不应存在投递记录")
+	}
+	// 恢复落盘：Ensure 成功后存在记录（pending）。
+	ob.persistFn = nil
+	if _, _, err := ob.Ensure(outboxEvent("ae_h"), outboxTarget("wh_1")); err != nil {
+		t.Fatal(err)
+	}
+	if !ob.HasEvent("ae_h") {
+		t.Fatal("Ensure 落盘成功后应存在投递记录")
+	}
+	// suppressed 记录同样算投递凭据。
+	ev2 := outboxEvent("ae_s2")
+	ev2.Silenced = true
+	if _, _, err := ob.Ensure(ev2, outboxTarget("wh_1")); err != nil {
+		t.Fatal(err)
+	}
+	if !ob.HasEvent("ae_s2") {
+		t.Fatal("suppressed 记录也应视为投递凭据")
+	}
+}
+
 func TestOutboxPersistFailureRollback(t *testing.T) {
 	st, _ := newAlertStore("")
 	now := time.Unix(1700000000, 0)
