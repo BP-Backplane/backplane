@@ -1,4 +1,11 @@
-import type { BmcBatchProbeItem, BmcBatchProbeResponse, BmcErrorKind, BmcPowerOperation } from "../types/backplane";
+import type {
+  BmcBatchProbeItem,
+  BmcBatchProbeResponse,
+  BmcErrorKind,
+  BmcOperationInspect,
+  BmcOperationVerificationStatus,
+  BmcPowerOperation,
+} from "../types/backplane";
 
 /**
  * BMC 批量探测辅助纯函数。
@@ -141,6 +148,9 @@ interface BmcPowerResponse {
   output?: string;
   data?: Record<string, unknown>;
   error?: string;
+  operation_id?: string;
+  dispatch_status?: string;
+  verification_status?: BmcOperationVerificationStatus;
 }
 
 /**
@@ -168,4 +178,41 @@ export async function requestBmcPower(
     throw new Error(json.error || `HTTP ${resp.status}`);
   }
   return json;
+}
+
+/** GET /api/v1/bmc/operations/{id}：查询电源操作验证进度。 */
+export async function fetchBmcOperation(operationId: string): Promise<BmcOperationInspect | null> {
+  const resp = await fetch(`/api/v1/bmc/operations/${encodeURIComponent(operationId)}`);
+  if (!resp.ok) return null;
+  return (await resp.json()) as BmcOperationInspect;
+}
+
+/** 验证生命周期状态的中文标签与徽标着色。 */
+export const BMC_VERIFICATION_STATUS_META: Record<
+  BmcOperationVerificationStatus,
+  { label: string; badge: string }
+> = {
+  requested: { label: "已受理", badge: "border-zinc-600 bg-zinc-800 text-zinc-300" },
+  dispatched: { label: "已派发", badge: "border-sky-500/40 bg-sky-500/15 text-sky-300" },
+  verifying: { label: "已派发，正在验证电源状态...", badge: "border-amber-500/40 bg-amber-500/15 text-amber-300" },
+  verified: { label: "电源状态已验证", badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
+  waiting_agent: { label: "等待主机恢复确认", badge: "border-violet-500/40 bg-violet-500/15 text-violet-300" },
+  timed_out: { label: "验证超时", badge: "border-rose-500/40 bg-rose-500/15 text-rose-300" },
+  indeterminate: { label: "无法确认", badge: "border-zinc-600 bg-zinc-800 text-zinc-300" },
+};
+
+/** 归一化验证状态文本，未知值回退 indeterminate。 */
+export function normalizeVerificationStatus(s: string | undefined): BmcOperationVerificationStatus {
+  switch (s) {
+    case "requested":
+    case "dispatched":
+    case "verifying":
+    case "verified":
+    case "waiting_agent":
+    case "timed_out":
+    case "indeterminate":
+      return s;
+    default:
+      return "indeterminate";
+  }
 }

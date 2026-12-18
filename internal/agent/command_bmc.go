@@ -15,6 +15,8 @@ import (
 func init() {
 	registerCommand("bmc_power", handleBMCPower)
 	registerTimeout("bmc_power", 30*time.Second)
+	registerCommand("bmc_power_state", handleBMCPowerState)
+	registerTimeout("bmc_power_state", 25*time.Second)
 }
 
 // handleBMCPower 解析 protocol.BmcPowerRequest 字段（target_ip/username/password/operation）
@@ -39,6 +41,31 @@ func handleBMCPower(ctx context.Context, req protocol.CommandRequest, _ *Command
 		OK:     true,
 		Output: fmt.Sprintf("已对 BMC %s 下发电源指令 %s（ResetType=%s）", res.TargetIP, res.Operation, res.ResetType),
 		Data:   map[string]any{"bmc_power": res},
+	}
+}
+
+// handleBMCPowerState 解析 protocol.BmcPowerStateRequest（target_ip/username/password）并调用
+// topology.ProbeRedfishPowerState 做一次轻量级新鲜 PowerState 探测（只读，不采集整机资产）。
+func handleBMCPowerState(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
+	var stateReq protocol.BmcPowerStateRequest
+	raw, ok := req.Params["bmc_power_state_request"]
+	if !ok || raw == nil {
+		raw = req.Params
+	}
+	if err := reencodeInto(raw, &stateReq); err != nil {
+		return protocol.CommandResponse{OK: false, Error: "bmc_power_state 参数格式无效: " + err.Error()}
+	}
+	if stateReq.TargetIP == "" {
+		return protocol.CommandResponse{OK: false, Error: "bmc_power_state 缺少 target_ip"}
+	}
+
+	res, err := topology.ProbeRedfishPowerState(ctx, stateReq.TargetIP, stateReq.Username, stateReq.Password)
+	if err != nil {
+		return protocol.CommandResponse{OK: false, Error: err.Error()}
+	}
+	return protocol.CommandResponse{
+		OK:   true,
+		Data: map[string]any{"bmc_power_state": res},
 	}
 }
 

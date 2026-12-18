@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/master"
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -42,6 +43,14 @@ func (f *bmcPowerFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string
 	if f.agentFail != "" {
 		return &protocol.CommandResponse{OK: false, Error: f.agentFail}, nil
 	}
+	if req.Action == "bmc_power_state" {
+		return &protocol.CommandResponse{OK: true, Data: map[string]any{"bmc_power_state": map[string]any{
+			"target_ip":        "10.0.0.9",
+			"power_state":      "On",
+			"observed_at_unix": time.Now().Unix(),
+			"verified":         true,
+		}}}, nil
+	}
 	return &protocol.CommandResponse{
 		OK:     true,
 		Output: "已对 BMC 下发电源指令 on（ResetType=On）",
@@ -56,10 +65,14 @@ func (f *bmcPowerFakeExecutor) lastCall(t *testing.T) bmcPowerCall {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.calls) == 0 {
-		t.Fatal("expected executor to be called")
+	// 忽略异步验证发出的 bmc_power_state 探测调用，只返回 bmc_power 派发调用。
+	for i := len(f.calls) - 1; i >= 0; i-- {
+		if f.calls[i].Action == "bmc_power" {
+			return f.calls[i]
+		}
 	}
-	return f.calls[len(f.calls)-1]
+	t.Fatal("expected executor to be called with bmc_power")
+	return bmcPowerCall{}
 }
 
 // newBMCPowerTestServer 构造带在线节点 n1 与注入 executor 的测试 Master。
@@ -103,6 +116,47 @@ func decodeBMCPowerError(t *testing.T, resp *http.Response) string {
 	}
 	msg, _ := out["error"].(string)
 	return msg
+}
+
+// waitBMCPowerTerminal 轮询 GET /api/v1/bmc/operations/{id} 直到操作进入终态
+// （verified/timed_out/indeterminate/waiting_agent），消除验证 goroutine 与后续
+// 派发之间的竞态。resp 需携带 operation_id。
+func waitBMCPowerTerminal(t *testing.T, ts *httptest.Server, opID string) protocol.BmcOperationInspect {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get operation: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("decode operation %q: %v", string(raw), err)
+		}
+		switch got.VerificationStatus {
+		case "verified", "timed_out", "indeterminate", "waiting_agent":
+			return got
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return got
+}
+
+// waitBMCPowerOpID 从 power 响应体解析 operation_id 并等待其进入终态。
+func waitBMCPowerOpID(t *testing.T, ts *httptest.Server, resp *http.Response) {
+	t.Helper()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return
+	}
+	opID, _ := out["operation_id"].(string)
+	if opID == "" {
+		return
+	}
+	waitBMCPowerTerminal(t, ts, opID)
 }
 
 // TestBMCPowerValidation 覆盖参数校验与 confirm 安全门槛：非法 IP、非法 operation、
@@ -151,6 +205,10 @@ func TestBMCPowerProxyForward(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for on, got %d", resp.StatusCode)
 	}
+	onBody, _ := io.ReadAll(resp.Body)
+	var onResp map[string]any
+	_ = json.Unmarshal(onBody, &onResp)
+	onOpID, _ := onResp["operation_id"].(string)
 	call := fake.lastCall(t)
 	if call.Action != "bmc_power" || call.NodeID != "n1" {
 		t.Fatalf("unexpected dispatch: %+v", call)
@@ -164,7 +222,10 @@ func TestBMCPowerProxyForward(t *testing.T) {
 		t.Fatalf("unexpected nested params: %+v", nested)
 	}
 
-	// off + confirm:true 应放行。
+	// off + confirm:true 应放行。等待 on 操作进入终态以释放每 IP 操作锁。
+	if onOpID != "" {
+		waitBMCPowerTerminal(t, ts, onOpID)
+	}
 	resp = postBMCPower(t, ts, `{"target_ip":"10.0.0.9","operation":"off","confirm":true}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for confirmed off, got %d: %s", resp.StatusCode, decodeBMCPowerError(t, resp))
@@ -212,10 +273,11 @@ func TestBMCPowerCredentialResolution(t *testing.T) {
 		t.Fatalf("expected credential save 200, got %d", credResp.StatusCode)
 	}
 
-	resp := postBMCPower(t, ts, `{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`)
+	resp := postBMCPower(t, ts, `{"target_ip":"10.0.0.9","operation":"on"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
+	waitBMCPowerOpID(t, ts, resp)
 	call := fake.lastCall(t)
 	nested := call.Params["bmc_power_request"].(map[string]any)
 	if nested["username"] != "root" || nested["password"] != "calvin" {
@@ -227,6 +289,7 @@ func TestBMCPowerCredentialResolution(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
+	waitBMCPowerOpID(t, ts, resp)
 	call = fake.lastCall(t)
 	nested = call.Params["bmc_power_request"].(map[string]any)
 	if nested["username"] != "root" || nested["password"] != "calvin" {
@@ -238,6 +301,7 @@ func TestBMCPowerCredentialResolution(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
+	waitBMCPowerOpID(t, ts, resp)
 	call = fake.lastCall(t)
 	nested = call.Params["bmc_power_request"].(map[string]any)
 	if nested["username"] != "other" || nested["password"] != "pw1" {
