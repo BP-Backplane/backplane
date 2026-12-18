@@ -293,15 +293,16 @@ func max1(v int) int {
 	return v
 }
 
-// aggregateWindow 汇总序列在 [from,to) 的采样：统一使用原始（30m 内）、分钟桶（24h 内）、
-// 15 分钟桶（30d）三层互不重叠的区间——某一层只统计落在更细层覆盖范围之外的桶/采样，
-// 保证 24h/7d 的当前窗口与前一等长基线窗口都有完整且不重复计数的数据。
+// aggregateWindow 汇总序列在 [from,to) 的采样：与 queryAIHistory 共用同一个
+// collectTieredSamples 无损分层算法（fine 原始采样优先 → minute 桶补 fine 覆盖不到
+// 的时段 → coarse 桶补 minute 也覆盖不到的更早时段；同一物理采样只计一次），
+// 保证 24h/7d 的当前窗口与前一等长基线窗口都有完整、不丢失且不重复计数的数据。
 // 区间一律半开 [start, end)：边界样本只属于一个窗口。
 //
 // 层间划分（按桶/采样的窗口起点 T）：
-//   - fine：T >= fineLo（fineLo 为首条原始采样时间，无原始层时为 +Inf）；
-//   - minute：minuteLo <= T 且 T+60 <= fineLo（无分钟层时为空）；
-//   - coarse：coarseLo <= T 且 T+900 <= minuteLo（无分钟层时上界取 fineLo）。
+//   - fine：[from, to) 内全部原始采样（最精确，优先）；
+//   - minute：minuteLo <= T < fineLo（fineLo 为首条原始采样时间，无原始层时为 +Inf）；
+//   - coarse：coarseLo <= T < minuteLo（无分钟层时上界取 fineLo）。
 func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -309,54 +310,11 @@ func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg
 	if se == nil {
 		return aiWindowAgg{}
 	}
-	fineLo := int64(math.MaxInt64)
-	if len(se.Fine) > 0 {
-		fineLo = se.Fine[0].T
-	}
-	minuteLo := int64(math.MaxInt64)
-	if len(se.Minute) > 0 {
-		minuteLo = se.Minute[0].T
-	}
-	coarseLo := int64(math.MaxInt64)
-	if len(se.Coarse) > 0 {
-		coarseLo = se.Coarse[0].T
-	}
-	// 层间不重叠：minute 覆盖 [minuteLo, fineLo-60)，coarse 覆盖 [coarseLo, minuteLo-900)；
-	// 无分钟层时 coarse 直接补到原始层起点。
-	minuteFrom := max64(from, minuteLo)
-	minuteTo := min64(to, fineLo-aiHistMinBucketSec)
-	coarseFrom := max64(from, coarseLo)
-	coarseCap := minuteLo - aiHistCoarseBucketSec
-	if minuteLo == math.MaxInt64 {
-		coarseCap = fineLo - aiHistCoarseBucketSec
-	}
-	coarseTo := min64(to, coarseCap)
-
 	var agg aiWindowAgg
-	for _, b := range se.Coarse {
-		if b.T < coarseFrom || b.T >= coarseTo {
-			continue
-		}
-		foldAIBucket(&agg, b)
-	}
-	for _, b := range se.Minute {
-		if b.T < minuteFrom || b.T >= minuteTo {
-			continue
-		}
-		foldAIBucket(&agg, b)
-	}
-	if se.MinOpen != nil && se.MinOpen.T >= minuteFrom && se.MinOpen.T < minuteTo {
-		foldAIBucket(&agg, *se.MinOpen)
-	}
-	if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
-		foldAIBucket(&agg, *se.CoarseOpen)
-	}
-	for _, samp := range se.Fine {
-		if samp.T < from || samp.T >= to || samp.T < fineLo {
-			continue
-		}
-		foldAISample(&agg, samp)
-	}
+	collectTieredSamples(se, from, to,
+		func(b aiHistBucket) { foldAIBucket(&agg, b) },
+		func(samp aiHistSample) { foldAISample(&agg, samp) },
+	)
 	return agg
 }
 
