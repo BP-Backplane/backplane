@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -113,6 +114,19 @@ type Server struct {
 	// aiProxyEnabled 镜像 settings.AI.ProxyEnabled，供代理热路径无锁读取（applySettingsToRuntime 更新）。
 	aiProxyEnabled atomic.Bool
 
+	// migrationMu 保护 closing/migrationGen/migrationCancels 的读写；migrationWG
+	// 跟踪在途存储迁移（MigrateToSQLDatabase / MigrateActiveStoresToLocal，
+	// R6-C P1-03）：Close 先置 closing 拒绝新迁移，再取消全部在途迁移 ctx 并
+	// migrationWG.Wait() join，之后才摘除 alertStore/auditStore 指针——迁移全程
+	// 持有启动时快照的子系统引用，且各导出阶段检查 ctx.Err()，被取消/失败时
+	// 整体报错，杜绝 Close 超时路径（main.go httpShutdownSec 后强制 srv.Close）
+	// 把指针中途置 nil 导致迁移静默跳过告警/审计导出并「成功」落盘新 DB 配置。
+	migrationMu      sync.Mutex
+	migrationWG      sync.WaitGroup
+	migrationCancels map[uint64]context.CancelFunc
+	migrationGen     uint64
+	closing          bool
+
 	settingsMu        sync.RWMutex
 	settingsStore     *SettingsStore
 	blueprintOnce     sync.Once
@@ -162,6 +176,8 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		perfFlight:    make(map[string]*perfAnalysisTask),
 		perfCacheTTL:  perfAnalysisRefreshTTL,
 		settingsStore: settingsStore,
+
+		migrationCancels: make(map[uint64]context.CancelFunc),
 	}
 	if cfg.WebServicesStore != nil {
 		s.wsTargets = cfg.WebServicesStore
@@ -341,6 +357,82 @@ func (s *Server) registerRoutes() {
 	}
 }
 
+// ErrServerClosing 表示 Server.Close 已开始关闭：此后新迁移一律拒绝（503），
+// 在途迁移被 cancelMigrationContexts 取消并整体失败。
+var ErrServerClosing = errors.New("server 正在关闭")
+
+// migrationRefs 是一次存储迁移启动时快照持有的全部必需子系统引用（R6-C P1-03）。
+// 迁移全程使用这份快照而非中途 Load：Close 摘除指针后迁移仍持有有效引用，
+// 且每个导出阶段检查 ctx.Err()，取消/失败时整体报错——绝不静默跳过告警/审计导出。
+type migrationRefs struct {
+	alertStore *AlertStore
+	auditStore *AuditStore
+	wsTargets  *webservicesTargetStore
+}
+
+// beginMigration 注册一次存储迁移：Server 已 closing 时拒绝（ErrServerClosing），
+// 否则派生可取消 ctx 并登记 migrationWG 与取消函数。返回的 cancel 由调用方在
+// 迁移结束时 defer 调用；mctx 会被 Server.Close 的 cancelMigrationContexts 取消。
+func (s *Server) beginMigration(ctx context.Context) (context.Context, context.CancelFunc, migrationRefs, uint64, error) {
+	s.migrationMu.Lock()
+	if s.closing {
+		s.migrationMu.Unlock()
+		return nil, nil, migrationRefs{}, 0, ErrServerClosing
+	}
+	gen := s.migrationGen
+	s.migrationWG.Add(1)
+	mctx, cancel := context.WithCancel(ctx)
+	s.migrationCancels[gen] = cancel
+	refs := migrationRefs{
+		alertStore: s.alertStore.Load(),
+		auditStore: s.auditStore.Load(),
+		wsTargets:  s.wsTargets,
+	}
+	s.migrationMu.Unlock()
+	return mctx, cancel, refs, gen, nil
+}
+
+// endMigration 注销一次迁移（与 beginMigration 的 Add(1) 配对）。
+func (s *Server) endMigration(gen uint64) {
+	s.migrationMu.Lock()
+	delete(s.migrationCancels, gen)
+	s.migrationGen++
+	s.migrationMu.Unlock()
+	s.migrationWG.Done()
+}
+
+// cancelMigrationContexts 取消全部在途迁移的 ctx（Server.Close 在置 closing 后、
+// migrationWG.Wait 前调用）：迁移内部各导出阶段检查 ctx.Err()，被取消的迁移在
+// 下一阶段整体失败返回错误，绝不静默跳过告警/审计导出。
+func (s *Server) cancelMigrationContexts() {
+	s.migrationMu.Lock()
+	defer s.migrationMu.Unlock()
+	for _, cancel := range s.migrationCancels {
+		cancel()
+	}
+}
+
+// requireMigrationStores 校验迁移必需的告警/审计子系统引用齐备（初始化降级时
+// alertStore/auditStore 为 nil）：缺失即整体失败，绝不静默跳过对应导出。
+func requireMigrationStores(refs migrationRefs) error {
+	if refs.alertStore == nil {
+		return errors.New("告警存储未初始化，无法迁移告警数据")
+	}
+	if refs.auditStore == nil {
+		return errors.New("审计存储未初始化，无法迁移审计数据")
+	}
+	return nil
+}
+
+// checkMigrationCtx 在迁移各导出阶段之间检查 ctx：被取消（含 Server.Close 取消）
+// 或调用方超时即中断迁移，返回 ctx.Err() 供上层包装为失败。
+func checkMigrationCtx(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // StartAlertEvaluator 启动告警评估后台循环（interval<=0 时用默认间隔）。
 // 幂等（内部 startOnce），未初始化 alertStore 时静默跳过。
 func (s *Server) StartAlertEvaluator(interval time.Duration) {
@@ -371,12 +463,27 @@ func (s *Server) AlertEvaluator() *AlertEvaluator {
 // （requireAlertStore/readAuditStore/节点级联清理/applySettingsToRuntime）竞态下
 // go test -race 干净。摘除后并发 handler 走降级路径（500/503/静默跳过），
 // 不会触碰已关闭的 store；落盘 Close 仍在锁外，保持「业务停止先于落盘」的语义。
+//
+// R6-C（P1-03）迁移生命周期协调：Close 先置 closing=true（拒绝新迁移，handler
+// 侧返回 503），再 migrationWG.Wait() join 全部在途存储迁移——之后才摘除
+// alertStore/alertSilences/auditStore 指针。迁移内部对子系统的引用在启动时快照
+// 持有，且每个导出阶段都检查 ctx.Err()，被取消/中途失败时整体报错（调用方
+// handlePutSettings 因此不会落盘新 DB 配置），绝不静默跳过告警/审计导出。
 func (s *Server) Close() error {
 	// cancelAll 内部 wg.Wait() 等待的验证 goroutine 会调用 readAuditStore（拿
 	// alertCloseMu），所以 cancelAll 必须在拿 alertCloseMu 之前完成，杜绝死锁。
 	if s.bmcVerifier != nil {
 		s.bmcVerifier.cancelAll()
 	}
+	// R6-C：先置 closing 拒绝新迁移（migrationMu 与迁移准入互斥），再 join 全部
+	// 在途迁移。migrationWG 必须在 alertCloseMu 之外等待：迁移导出的告警/审计
+	// 快照只拿 AlertStore/AuditStore 自身的锁，不拿 alertCloseMu，无死锁风险；
+	// 且迁移完成前指针绝不摘除，迁移全程引用有效。
+	s.migrationMu.Lock()
+	s.closing = true
+	s.migrationMu.Unlock()
+	s.cancelMigrationContexts()
+	s.migrationWG.Wait()
 	s.alertCloseMu.Lock()
 	if s.alertClosed {
 		s.alertCloseMu.Unlock()
