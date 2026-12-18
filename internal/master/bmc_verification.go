@@ -67,7 +67,12 @@ type bmcVerificationManager struct {
 	locks map[string]string        // target IP -> operation_id（验证进行中才持锁）
 
 	// wg 跟踪全部验证 goroutine，Server.Close 时 join，保证关闭路径无孤儿 goroutine。
+	// 红线：wg.Add 必须与 closed 置位一起在 m.mu 内完成（markDispatched），
+	// 否则关闭窗口内派发的操作会与 wg.Wait 竞态。
 	wg sync.WaitGroup
+	// closed 在 cancelAll 时于 m.mu 内置位：置位后 markDispatched 不再派发验证
+	// goroutine，杜绝"关闭后新验证循环与 wg.Wait 竞态"的 admission race（P1-04）。
+	closed bool
 	// loadTried 标记持久化历史是否已加载（NewServer 启动时加载一次；单测零值构造的
 	// Server 没有 bmcVerifier，ensureLoadedLocked 的懒加载兜底保留）。
 	loadTried bool
@@ -105,6 +110,11 @@ type bmcOperation struct {
 	lastObservedAt int64
 	// agentRecovery 是受控主机恢复状态快照：recovered / waiting / unavailable。
 	agentRecovery string
+
+	// auditRecorded 保证每个操作至多落一条验证完成审计事件（P2-03）：
+	// finalizeVerification 与 finalizeRecovery 共用该闸门，任何一条路径
+	// 落过审计后另一条不得重复（守卫在 m.mu 内检查并置位）。
+	auditRecorded bool
 
 	// preUptimeSec 是派发时受控主机的心跳 uptime 基线（0 表示派发时无基线）。
 	// 恢复判定要求当前 uptime 相对基线明显回落（验证重启发生），
@@ -221,6 +231,13 @@ func (m *bmcVerificationManager) acquire(targetIP, operation, username, password
 // 派发时解析的凭据快照供探测 goroutine 无锁使用（op 上的字段终态即被清空）。
 func (m *bmcVerificationManager) markDispatched(op *bmcOperation, viaID, resetType, systemID string) {
 	m.mu.Lock()
+	if m.closed {
+		// Server 关闭中（cancelAll 已置位）：不再派发验证 goroutine，避免
+		// 关闭窗口内新 worker 与 wg.Wait 竞态（P1-04）。操作保持 requested，
+		// cancelAll 已将其置 timed_out。
+		m.mu.Unlock()
+		return
+	}
 	op.dispatchStatus = protocol.BmcDispatchStatusDispatched
 	op.verificationStatus = protocol.BmcOperationStatusVerifying
 	op.viaNode = viaID
@@ -238,9 +255,11 @@ func (m *bmcVerificationManager) markDispatched(op *bmcOperation, viaID, resetTy
 	if op.operation == topology.BmcPowerOperationCycle && op.agentRecovery == "" {
 		op.agentRecovery = "waiting"
 	}
+	// wg.Add 必须在 m.mu 内完成（P1-04 admission race）：cancelAll 置 closed 后
+	// 锁内 wg.Wait，若 Add 在锁外，窗口内派发的 goroutine 会与 Wait 竞态。
+	m.wg.Add(1)
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		m.runVerification(op, username, password)
@@ -259,11 +278,13 @@ func (m *bmcVerificationManager) markDispatchFailed(op *bmcOperation, err error)
 		op.agentRecovery = m.recoveryStatusLocked(op)
 	}
 	op.scrubCredentialsLocked()
+	// P1-03：indeterminate 是终态，目标锁必须立即释放，否则目标被永久锁死 409。
+	m.releaseLockForOpLocked(op)
 	snapshot := *op
+	m.recordVerificationAuditLocked(&snapshot, protocol.BmcOperationStatusIndeterminate,
+		fmt.Sprintf("BMC 电源指令派发失败: %v", err))
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
-	m.srv.auditBMCPowerOperation(m.attributedRequest(&snapshot), &snapshot, AuditStatusFailed, "BMC 电源指令派发失败",
-		map[string]string{"error_kind": "exec_error"})
 }
 
 // get 返回指定 operation_id 的操作快照拷贝。
@@ -299,19 +320,29 @@ func (m *bmcVerificationManager) attributedRequest(op *bmcOperation) *http.Reque
 // cancelAll 在 Server.Close 时取消全部验证循环，进行中操作置 timed_out，
 // 等待全部验证 goroutine 退出后干净返回。
 func (m *bmcVerificationManager) cancelAll() {
-	m.rootCancel()
 	m.mu.Lock()
+	m.closed = true
 	for _, op := range m.ops {
 		if op.terminal() {
 			op.scrubCredentialsLocked()
 			continue
 		}
 		op.verificationStatus = protocol.BmcOperationStatusTimedOut
+		op.agentRecovery = m.recoveryStatusLocked(op)
 		op.scrubCredentialsLocked()
 	}
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
+	m.rootCancel()
 	m.wg.Wait()
+}
+
+// releaseLockForOpLocked 在操作到达终态后释放其持有的目标锁（调用方须持有 m.mu）。
+// 锁只在操作仍指向该 op 时释放（已被后续操作接管则不动）。
+func (m *bmcVerificationManager) releaseLockForOpLocked(op *bmcOperation) {
+	if prevID, held := m.locks[op.targetIP]; held && prevID == op.id {
+		delete(m.locks, op.targetIP)
+	}
 }
 
 // probeFreshPowerState 经代理节点执行 bmc_power_state，携带派发时解析的凭据与
@@ -358,9 +389,11 @@ func (m *bmcVerificationManager) probeFreshPowerState(op *bmcOperation, username
 // 早于派发时刻的陈旧观测一律拒绝。严格绑定（P1-05）：派发钉住了 systemID 时，
 // 观测必须自带一致的 System 身份；观测缺失时间戳（ObservedAtUnix=0）说明不是
 // 本次验证期间的新鲜读取，一律拒绝。
+//
+// acceptObservation 与 evaluateVerification 的调用方必须在同一临界区内完成
+// "观测接受 + 状态评估"（P1-02：sawOff 写入与后续读取若分锁，验证 goroutine
+// 与 cancelAll/GET 会构成数据竞争）。
 func (m *bmcVerificationManager) acceptObservation(op *bmcOperation, state *protocol.BmcPowerStateResult) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if strings.TrimSpace(state.PowerState) == "" {
 		return false
 	}
@@ -411,12 +444,17 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 				return
 			}
 			// 其余错误（超时/离线/认证抖动）继续轮询直到窗口结束。
-		case m.acceptObservation(op, &state):
-			if !verified && m.evaluateVerification(op, &state) {
-				m.finalizeVerification(op, protocol.BmcOperationStatusVerified,
+		default:
+			// 观测接受 + 迁移评估原子完成（P1-02）：sawOff 的写入与后续读取
+			// 必须在同一 m.mu 临界区内，否则验证 goroutine 与 cancelAll/GET
+			// 构成数据竞争。finalizeVerificationLocked 在同一临界区内落终态。
+			m.mu.Lock()
+			if !verified && m.acceptObservation(op, &state) && m.evaluateVerification(op, &state) {
+				m.finalizeVerificationLocked(op, protocol.BmcOperationStatusVerified,
 					fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", state.PowerState))
 				verified = true
 			}
+			m.mu.Unlock()
 		}
 
 		m.mu.Lock()
@@ -431,10 +469,14 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 		}
 		if time.Now().After(op.deadline) {
 			op.verificationStatus = protocol.BmcOperationStatusTimedOut
+			op.agentRecovery = m.recoveryStatusLocked(op)
 			op.scrubCredentialsLocked()
+			// P1-03：worker 退出前必须释放目标锁（终态后锁不再持有）。
+			m.releaseLockForOpLocked(op)
+			snapshot := *op
+			m.recordVerificationAuditLocked(&snapshot, protocol.BmcOperationStatusTimedOut, "验证超时（timed_out）")
 			m.saveBMCOpsRecordsLocked()
 			m.mu.Unlock()
-			m.finalizeVerification(op, protocol.BmcOperationStatusTimedOut, "验证超时（timed_out）")
 			return
 		}
 		m.mu.Unlock()
@@ -451,8 +493,19 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 // （dispatch/verify 分两条，用 operation_id 关联，归因沿用原始请求）。
 // cycle 操作物理迁移 verified 后恢复追踪仍成立时不落审计（恢复收敛时由
 // runVerification 经 finalizeRecovery 落"受控主机已恢复"审计），避免重复条目。
+// auditRecorded 闸门保证每个操作至多落一条验证完成审计（P2-03）。
+// 调用方不得持有 m.mu（内部自行加锁）。
 func (m *bmcVerificationManager) finalizeVerification(op *bmcOperation, status, summary string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.finalizeVerificationLocked(op, status, summary)
+}
+
+// finalizeVerificationLocked 是 finalizeVerification 的锁内实现（调用方须持有 m.mu）。
+// 审计调用在 m.mu 临界区内执行：auditBMCPowerOperation 拿 alertCloseMu，而 Server.Close
+// 在拿 alertCloseMu 之前已完成 cancelAll+wg.Wait（server.go Close 注释），
+// 锁内审计不会与关闭路径构成死锁。
+func (m *bmcVerificationManager) finalizeVerificationLocked(op *bmcOperation, status, summary string) {
 	op.verificationStatus = status
 	if status == protocol.BmcOperationStatusVerified {
 		op.verifiedAt = time.Now()
@@ -463,58 +516,68 @@ func (m *bmcVerificationManager) finalizeVerification(op *bmcOperation, status, 
 	if !op.needsRecoveryTracking() {
 		op.scrubCredentialsLocked()
 	}
-	snapshot := *op
-	m.saveBMCOpsRecordsLocked()
-	m.mu.Unlock()
-
-	if status == protocol.BmcOperationStatusVerified && snapshot.needsRecoveryTracking() {
+	if status == protocol.BmcOperationStatusVerified && op.needsRecoveryTracking() {
+		// cycle 物理迁移已验证但恢复追踪仍成立：不落审计、不释放锁，
+		// 恢复收敛时由 finalizeRecovery 落审计。
+		m.saveBMCOpsRecordsLocked()
 		return
 	}
-	m.srv.auditBMCPowerOperation(m.attributedRequest(&snapshot), &snapshot,
-		auditStatusForVerification(status), summary,
-		map[string]string{
-			"operation_id":        snapshot.id,
-			"verification_status": status,
-			"reset_type":          snapshot.resetType,
-			"via_node":            snapshot.viaNode,
-			"probe_count":         fmt.Sprintf("%d", snapshot.probeCount),
-			"agent_recovery":      snapshot.agentRecovery,
-		})
+	// 终态且无需恢复追踪：释放目标锁（P1-03——每个 worker 退出路径必须到达
+	// 锁释放终态，否则目标被永久锁死 409）。
+	m.releaseLockForOpLocked(op)
+	snapshot := *op
+	m.recordVerificationAuditLocked(&snapshot, status, summary)
+	m.saveBMCOpsRecordsLocked()
+}
+
+// recordVerificationAuditLocked 落一条验证完成审计事件（P2-03：auditRecorded 闸门
+// 保证每个操作至多一条；守卫在调用方持有的 m.mu 内检查并置位）。调用方须持有 m.mu。
+// 审计调用在 m.mu 临界区内执行：auditBMCPowerOperation 拿 alertCloseMu，而 Server.Close
+// 在拿 alertCloseMu 之前已完成 cancelAll+wg.Wait（server.go Close 注释），
+// 锁内审计不会与关闭路径构成死锁。
+func (m *bmcVerificationManager) recordVerificationAuditLocked(op *bmcOperation, status, summary string) {
+	if op.auditRecorded {
+		return
+	}
+	op.auditRecorded = true
+	snapshot := *op
+	req := m.attributedRequest(&snapshot)
+	detail := map[string]string{
+		"operation_id":        snapshot.id,
+		"verification_status": status,
+		"reset_type":          snapshot.resetType,
+		"via_node":            snapshot.viaNode,
+		"probe_count":         fmt.Sprintf("%d", snapshot.probeCount),
+		"agent_recovery":      snapshot.agentRecovery,
+	}
+	if status == protocol.BmcOperationStatusIndeterminate && op.dispatchStatus == protocol.BmcDispatchStatusFailed {
+		detail["error_kind"] = "exec_error"
+	}
+	m.srv.auditBMCPowerOperation(req, &snapshot, auditStatusForVerification(status), summary, detail)
 }
 
 // finalizeRecovery 在物理迁移验证后落收敛审计并释放目标锁（调用方已持有 m.mu，
 // 且 verified==true、恢复追踪已收敛）。cycle 操作的审计摘要区分恢复收敛
 // （recovered/unavailable）与无需追踪（on/off、派发时未绑定主机）。
+// auditRecorded 闸门保证每个操作至多落一条验证完成审计（P2-03）。
 func (m *bmcVerificationManager) finalizeRecovery(op *bmcOperation, summary string) {
 	op.scrubCredentialsLocked()
-	if prevID, held := m.locks[op.targetIP]; held && prevID == op.id {
-		delete(m.locks, op.targetIP)
-	}
-	snapshot := *op
-	m.saveBMCOpsRecordsLocked()
-	m.mu.Unlock()
-
+	m.releaseLockForOpLocked(op)
 	if summary == "" {
 		if op.operation == topology.BmcPowerOperationCycle {
-			if snapshot.agentRecovery == "recovered" {
+			if op.agentRecovery == "recovered" {
 				summary = "cycle 受控主机已恢复（uptime 基线回落确认重启）"
 			} else {
 				summary = "cycle 受控主机恢复追踪结束（绑定主机未确认恢复）"
 			}
 		} else {
-			summary = fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", snapshot.lastPowerState)
+			summary = fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", op.lastPowerState)
 		}
 	}
-	m.srv.auditBMCPowerOperation(m.attributedRequest(&snapshot), &snapshot,
-		auditStatusForVerification(op.verificationStatus), summary,
-		map[string]string{
-			"operation_id":        snapshot.id,
-			"verification_status": op.verificationStatus,
-			"reset_type":          snapshot.resetType,
-			"via_node":            snapshot.viaNode,
-			"probe_count":         fmt.Sprintf("%d", snapshot.probeCount),
-			"agent_recovery":      snapshot.agentRecovery,
-		})
+	snapshot := *op
+	m.recordVerificationAuditLocked(&snapshot, snapshot.verificationStatus, summary)
+	m.saveBMCOpsRecordsLocked()
+	m.mu.Unlock()
 }
 
 func auditStatusForVerification(status string) AuditStatus {
