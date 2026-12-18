@@ -720,3 +720,125 @@ func TestBMCPowerOperationSurvivesRestart(t *testing.T) {
 		t.Fatalf("expected in-flight op indeterminate after restart, got %+v", got)
 	}
 }
+
+// TestBMCPowerAuditRecordedOncePerOperation: P2-03——每个操作至多落一条验证完成
+// 审计事件。cycle 物理迁移 verified 时恢复追踪未收敛（waiting）不落审计，恢复
+// 收敛（recovered）时由 finalizeRecovery 落唯一一条；on 操作 verified 直接落
+// 唯一一条。用 audit store 查询 bmc_power_verify 事件按 operation_id 去重断言。
+func TestBMCPowerAuditRecordedOncePerOperation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "host1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now(),
+		LastHeartbeat: protocol.HeartbeatPayload{
+			TimestampUnix: time.Now().Add(-60 * time.Second).Unix(),
+			UptimeSec:     500000,
+		},
+		Host: protocol.HostSummary{Hostname: "host1", BMC: protocol.BMCInfo{IP: "10.0.0.9"}},
+	}); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	t.Cleanup(hub.CloseAll)
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post cycle: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	// 等待 verified（恢复追踪 waiting，不落审计）。
+	deadline := time.Now().Add(20 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "verified" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if got.VerificationStatus != "verified" {
+		t.Fatalf("expected verified, got %+v", got)
+	}
+	// verified 时恢复追踪未收敛：不应已有 bmc_power_verify 审计。
+	if n := countVerifyAudits(t, srv, opID); n != 0 {
+		t.Fatalf("expected 0 verify audits while recovery tracking, got %d", n)
+	}
+
+	// 恢复证据成立 -> recovered -> finalizeRecovery 落唯一一条审计。
+	rec, ok := store.GetNode("host1")
+	if !ok {
+		t.Fatal("host1 missing")
+	}
+	rec.LastSeen = time.Now()
+	rec.LastHeartbeat = protocol.HeartbeatPayload{TimestampUnix: time.Now().Unix(), UptimeSec: 120}
+	if err := store.SaveNode(rec); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.AgentRecovery == "recovered" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if got.AgentRecovery != "recovered" {
+		t.Fatalf("expected recovered, got %+v", got)
+	}
+	// 恢复收敛后：恰好一条验证完成审计（auditRecorded 闸门防重复）。
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if n := countVerifyAudits(t, srv, opID); n == 1 {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatalf("expected exactly 1 verify audit after recovery convergence, got %d", countVerifyAudits(t, srv, opID))
+}
+
+// countVerifyAudits 统计指定 operation_id 的 bmc_power_verify 审计事件条数。
+func countVerifyAudits(t *testing.T, srv *master.Server, opID string) int {
+	t.Helper()
+	st := srv.ReadAuditStoreForTest()
+	if st == nil {
+		t.Fatal("audit store not initialized")
+	}
+	list := st.Query(master.AuditQueryFilter{Category: string(master.AuditCategoryBMCPower), Q: "bmc_power_verify", Limit: 100})
+	n := 0
+	for i := range list.Events {
+		if list.Events[i].Detail["operation_id"] == opID {
+			n++
+		}
+	}
+	return n
+}
