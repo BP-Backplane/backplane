@@ -42,8 +42,10 @@ type AlertEventPublisher interface {
 }
 
 // WebhookAlertDispatcher 抽象 WebhookDispatcher.DispatchAlert，便于单测注入。
+// DispatchAlert 返回投递凭据是否已确认持久化（发件箱 Ensure 全部落盘成功）：
+// 评估器据此决定补投递待办是否清除（未确认时保留待办，下一轮 tick 重试）。
 type WebhookAlertDispatcher interface {
-	DispatchAlert(ev AlertEvent)
+	DispatchAlert(ev AlertEvent) bool
 }
 
 // alertRuleState 单节点单规则的评估内存态（全部字段由 AlertEvaluator.mu 保护）。
@@ -53,9 +55,11 @@ type alertRuleState struct {
 	lastNotifyTS int64  // 上次 TriggerEvent 通知时间（活跃期间去重刷新也更新，冷却基准取活跃窗口的最后通知）
 	lastDetail   string // 上次写入事件 Detail（活跃期间仅 Detail 变化才刷新，避免每 tick 写盘）
 	// needsOutboxReconcile 标记该活跃事件的重启后发件箱补投递待办（P1-05）：
-	// rehydrate 重建时置位，runTick 末端 reconcileOutboxLocked 消费（Ensure 补建/
-	// 迁移投递记录 + DispatchAlert 驱动一次投递）后清除。重启前已建发件箱记录的
-	// 事件同样置位：Ensure 幂等（已有 pending/suppressed 记录不重复入队），
+	// rehydrate 重建时置位，runTick 末端 reconcileOutboxLocked 消费（DispatchAlert
+	// 补建/迁移投递记录并驱动一次投递）后按发件箱持久化结果清除：投递凭据已持久化
+	// （Ensure 落盘成功或事件已有投递记录）才清除；Ensure 落盘失败（内存已回滚）
+	// 时保留待办，由下一轮 tick 重试，直到投递凭据真正落盘。重启前已建发件箱记录
+	// 的事件同样置位：Ensure 幂等（已有 pending/suppressed 记录不重复入队），
 	// suppressed 记录在窗口过期时经 Ensure 迁移为 pending 补发。
 	needsOutboxReconcile bool
 }
@@ -225,11 +229,13 @@ func (ev *AlertEvaluator) runTick() {
 			enabled = append(enabled, r)
 		}
 	}
-	if len(enabled) == 0 {
-		return
-	}
-	for _, node := range ev.store.ListNodes() {
-		ev.evalNode(node, enabled, now)
+	// 规则全停用时不能短路整轮 tick：发件箱重试扫描（PumpDue）、补投递待办
+	// （reconcileOutboxLocked）与静默过期补发（reNotifyExpiredSilencedLocked）
+	// 与规则启用与否无关——全部规则禁用时待办重试同样必须执行（P1-05）。
+	if len(enabled) > 0 {
+		for _, node := range ev.store.ListNodes() {
+			ev.evalNode(node, enabled, now)
+		}
 	}
 	// 发件箱重试扫描：过期退避时间已到且仍为 pending 的投递重新入队
 	// （WebhookDispatcher 实现 PumpAlertOutbox；recorder 等单测 fake 不实现则跳过）。
@@ -575,23 +581,26 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	st.activeEvent = true
 	st.lastNotifyTS = nowTS
 	st.lastDetail = res.detail
-	st.needsOutboxReconcile = false // 首次触发/去重补投路径已消费补投递待办
+	// 补投递待办按投递凭据落盘结果消费（P1-05）：DispatchAlert 确认发件箱记录
+	// 已持久化（返回 true 或事件已有投递记录）才清除；Ensure 落盘失败时保留待办，
+	// 由后续 runTick 重试补投递。
+	if ev.disp != nil {
+		if !ev.disp.DispatchAlert(event) && !ev.outboxHasEvent(event.ID) {
+			st.needsOutboxReconcile = true
+		} else {
+			st.needsOutboxReconcile = false
+		}
+	}
 	if !created {
 		// store 已存在同 (rule, node) 的 firing 事件（如重启重建态前的遗留事件）：
 		// 初始触发通知可能尚未投递（崩溃恢复路径：事件已落盘但发件箱无记录，
-		// 或发件箱记录仍是 suppressed），按当前静默状态补建投递记录并驱动一次
-		// 投递（Ensure 幂等 + ClaimByID 按投递 ID 认领去重，不会重复投递已 pending
-		// 的记录，也不连带租走其他到期记录）。
-		if ev.disp != nil {
-			ev.disp.DispatchAlert(event)
-		}
+		// 或发件箱记录仍是 suppressed），上方 DispatchAlert 已按当前静默状态
+		// 补建投递记录并驱动一次投递（Ensure 幂等 + ClaimByID 按投递 ID 认领
+		// 去重，不会重复投递已 pending 的记录，也不连带租走其他到期记录）。
 		return
 	}
 	if ev.bc != nil {
 		ev.bc.Publish("alert_triggered", node.ID, event)
-	}
-	if ev.disp != nil {
-		ev.disp.DispatchAlert(event)
 	}
 }
 
@@ -700,8 +709,14 @@ func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, s
 // suppressed 且窗口已过期迁移 pending 补发；已有记录不重复入队），ClaimByID
 // 按投递 ID 认领保证至多一个在途投递尝试。不广播（纯展示通道，重复 toast 无
 // 收益）；节点已删除/规则已停用的事件同样补投：事件仍持久化在 store 且 firing
-// 状态是事实，误投代价远小于漏投（重启即恢复）。每事件至多驱动一次，无论
-// DispatchAlert 成功与否均清除待办（失败由发件箱重试扫描兜底）。
+// 状态是事实，误投代价远小于漏投（重启即恢复）。
+//
+// 待办消费条件（P1-05 持久化失败不丢待办）：仅当投递凭据确认已持久化才清除
+// needsOutboxReconcile——DispatchAlert 返回 true（全部匹配目标 Ensure 落盘成功），
+// 或事件在发件箱已有投递记录（HasEvent，含 suppressed/delivered 等既有凭据）。
+// Ensure 落盘失败时 DispatchAlert 返回 false 且事件无记录：待办保留，由下一轮
+// runTick 重试，直到投递凭据真正落盘；发件箱不可用（无记录且 DispatchAlert 未
+// 确认）时同样保留待办。事件在 store 中已消失（被 resolve/ack/删除）时待办作废。
 //
 // 锁约定：函数内部持 ev.mu（与 evalNode/advanceRuleLocked 同锁），调用方
 // runTick 不得预先持锁。
@@ -718,15 +733,33 @@ func (ev *AlertEvaluator) reconcileOutboxLocked(now time.Time) {
 			}
 			st.needsOutboxReconcile = false
 			events, _ := ev.alerts.ListEvents(AlertStatusFiring)
+			var pending *alertRuleState
 			for i := range events {
 				e := events[i]
 				if e.NodeID == nodeID && e.RuleID == ruleID {
-					ev.disp.DispatchAlert(e)
+					pending = st
+					ok := ev.disp.DispatchAlert(e)
+					// 投递凭据未确认落盘（Ensure 失败且发件箱无该事件记录）：
+					// 保留待办，下一轮 runTick 重试补投递。
+					if !ok && !ev.outboxHasEvent(e.ID) {
+						st.needsOutboxReconcile = true
+					}
 					break
 				}
 			}
+			_ = pending // 事件在 store 中已消失（resolve/ack/删除）：待办作废
 		}
 	}
+}
+
+// outboxHasEvent 报告发件箱是否存在该事件的投递记录；发件箱不可用（无记录可查）
+// 时返回 false——调用方据此保守保留补投递待办。
+func (ev *AlertEvaluator) outboxHasEvent(eventID string) bool {
+	type eventOutbox interface{ HasEvent(string) bool }
+	if ob, ok := ev.disp.(eventOutbox); ok {
+		return ob.HasEvent(eventID)
+	}
+	return false
 }
 
 // 编译期断言：真实 EventBroadcaster/WebhookDispatcher 满足抽象接口。

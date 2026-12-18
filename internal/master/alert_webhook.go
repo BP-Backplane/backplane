@@ -601,21 +601,28 @@ func webhookMatchesEvent(t WebhookTarget, ev AlertEvent) bool {
 // 事件携带 silenced 标记（维护窗口）时只落 suppressed 记录不入队。
 // 投递失败经发件箱有界重试（指数退避），重试耗尽置 failed。store 为 nil 时静默跳过。
 //
+// 返回值 ok 报告投递凭据是否已确认持久化：存在发件箱时，全部匹配目标 Ensure
+// 落盘成功（新建/已有记录/suppressed）返回 true，任一目标 Ensure 落盘失败返回
+// false（内存已回滚，调用方据此保留补投递待办由下一轮 tick 重试）；无发件箱
+// （纯内存降级）时返回 false——投递凭据无从持久化，同样由调用方保留待办。
+// 队列入队失败不影响返回值（pending 记录已持久化，由退避扫描兜底）。
+//
 // 防并发重复投递（P1-08/P1-06）：入队前经 ClaimByID 只认领本投递 ID——同一
 // 记录 ID 在退避扫描（PumpDue）与初始触发路径（DispatchAlert）之间至多只有
 // 一个在途投递尝试；认领失败（租约未过期/记录非 pending）说明已有在途尝试，
 // 跳过本次入队。关键：不连带扫描其他到期记录——若用 ClaimDue 全表认领，
 // 并发 PumpAlertOutbox 先认领的无关记录会被本调用租走 10 分钟却无人入队
 // （本路径只入队自己的记录），无关重试被凭空搁置。
-func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
+func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) bool {
 	if d == nil || d.store == nil {
-		return
+		return false
 	}
 	q := d.queue
 	if q == nil {
-		return // 队列未初始化/已关闭：丢弃新投递
+		return false // 队列未初始化/已关闭：丢弃新投递
 	}
 	dropped := 0
+	outboxOK := d.outbox != nil
 	for _, t := range d.store.ListWebhooksInternal() {
 		if !webhookMatchesEvent(t, ev) {
 			continue
@@ -624,6 +631,7 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 			rec, _, err := d.outbox.Ensure(ev, t)
 			if err != nil {
 				fmt.Printf("alert outbox: 投递记录写入失败 event=%s target=%s: %v\n", ev.ID, t.ID, err)
+				outboxOK = false
 				continue
 			}
 			if rec.State != OutboxDeliveryPending {
@@ -652,6 +660,7 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 		fmt.Printf("alert webhook queue full (%d/%d buffered): dropped %d pending deliveries (total dropped %d)\n",
 			webhookQueueCap-dropped, webhookQueueCap, dropped, n)
 	}
+	return outboxOK
 }
 
 // PumpAlertOutbox 发件箱重试扫描：退避时间已到的 pending 投递经 ClaimDue
