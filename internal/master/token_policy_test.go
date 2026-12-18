@@ -3,6 +3,8 @@ package master
 import (
 	"slices"
 	"testing"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func TestTokenPolicyValidateAndNormalize(t *testing.T) {
@@ -156,6 +158,33 @@ func TestTokenPolicyNodeIDFromPath(t *testing.T) {
 	for path, want := range cases {
 		if got := patNodeIDFromPath(path); got != want {
 			t.Fatalf("patNodeIDFromPath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// TestTokenPolicyPatCommandDenial 验证 R4-A P0-01：patCommandDenial 只针对
+// 严格解析后的命令判定——bmc_power 对受限令牌一律拒绝，其余动作放行；
+// Cookie 会话（cred nil）与无限制旧令牌（policy nil）不受影响。
+func TestTokenPolicyPatCommandDenial(t *testing.T) {
+	bmc := protocol.CommandRequest{Action: "bmc_power", Params: map[string]any{"confirm": true}}
+	other := protocol.CommandRequest{Action: "service_control"}
+
+	// Cookie 会话（cred nil）不受影响。
+	if denied, _ := patCommandDenial(nil, bmc); denied {
+		t.Fatal("cookie session should not be denied")
+	}
+	// 无限制旧令牌（policy nil）不受影响。
+	if denied, _ := patCommandDenial(&apiToken{}, bmc); denied {
+		t.Fatal("unrestricted token should not be denied")
+	}
+	// 受限令牌（含空策略与显式权限）：bmc_power 一律拒绝，其余动作放行。
+	for _, p := range []*TokenPolicy{{}, {Permissions: []string{PermNodesRead}, NodeIDs: []string{"n1"}}} {
+		cred := &apiToken{Role: roleAdmin, Policy: p}
+		if denied, reason := patCommandDenial(cred, bmc); !denied || reason == "" {
+			t.Fatalf("restricted token bmc_power should be denied: policy=%+v", p)
+		}
+		if denied, _ := patCommandDenial(cred, other); denied {
+			t.Fatalf("restricted token other actions should pass: policy=%+v", p)
 		}
 	}
 }

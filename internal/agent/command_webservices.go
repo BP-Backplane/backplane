@@ -39,7 +39,7 @@ func handleWebSvcMetrics(ctx context.Context, req protocol.CommandRequest, _ *Co
 		Output: fmt.Sprintf("采集 %d 个 Web 服务指标", len(metrics)),
 		Data: map[string]any{
 			"discoveries":       discoveries,
-			"metrics":            metrics,
+			"metrics":           metrics,
 			"collected_at_unix": time.Now().UTC().Unix(),
 		},
 	}
