@@ -1286,7 +1286,7 @@ func TestSQLP112MigrationRoundTrip(t *testing.T) {
 	}
 
 	srv2 := NewServer(Config{DataDir: dir2}, reloaded, nil, log.New(io.Discard, "", 0))
-	rev, err := srv2.MigrateActiveStoresToLocal(dir2)
+	rev, err := srv2.MigrateActiveStoresToLocal(context.Background(), dir2)
 	if err != nil {
 		t.Fatalf("MigrateActiveStoresToLocal: %v", err)
 	}
@@ -1801,7 +1801,7 @@ func TestSQLP106SQLToSQLRoundTrip(t *testing.T) {
 	// SQL -> Local.
 	dir2 := t.TempDir()
 	srv2 := NewServer(Config{DataDir: dir2}, reloaded, nil, log.New(io.Discard, "", 0))
-	if _, err := srv2.MigrateActiveStoresToLocal(dir2); err != nil {
+	if _, err := srv2.MigrateActiveStoresToLocal(context.Background(), dir2); err != nil {
 		t.Fatalf("MigrateActiveStoresToLocal: %v", err)
 	}
 

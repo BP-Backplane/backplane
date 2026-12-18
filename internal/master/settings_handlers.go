@@ -130,7 +130,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			migration = sum
 		} else if activeDriver != "local" {
-			sum, mErr := s.MigrateActiveStoresToLocal(s.cfg.DataDir)
+			// R7-C（P1-03）：回迁 ctx 派生自请求上下文（与 SQL 迁移的 mctx
+			// 同源）：请求断开即取消回迁，Server.Close 取消经 beginMigration
+			// 叠加注入；迁移内部各导出阶段检查 ctx，取消即整体失败不落盘。
+			sum, mErr := s.MigrateActiveStoresToLocal(mctx, s.cfg.DataDir)
 			if mErr != nil {
 				// R6-C（P1-03）：回迁失败/被取消时配置一律不落盘，杜绝
 				// 「迁移半途中断却保存 local 配置」。
