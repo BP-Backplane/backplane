@@ -38,12 +38,10 @@ var _ = protocol.ActionNetFirewallStatus
 // ---------------- 查询接口 ----------------
 
 // readAuditStore 返回 auditStore（可能为 nil）；与 requireAlertStore 对称，
-// 加锁读保证与 Close 中「锁内置 nil + 锁外落盘」的时序对称（Close 后绝不触碰已关闭 store）。
+// 指针经 atomic.Load 读取（R5-C）：与 Close 的 Swap(nil) 无 data race，
+// 保证与 Close 中「锁内摘指针 + 锁外落盘」的时序对称（Close 后绝不触碰已关闭 store）。
 func (s *Server) readAuditStore() *AuditStore {
-	s.alertCloseMu.Lock()
-	st := s.auditStore
-	s.alertCloseMu.Unlock()
-	return st
+	return s.auditStore.Load()
 }
 
 // ReadAuditStoreForTest 导出 readAuditStore 供 master_test 外部测试包查询审计事件。
