@@ -22,7 +22,7 @@ a { color: #0969da; }
 </head>
 <body>
 <h1>Backplane Master API 文档</h1>
-<p>Base URL：<code>http://srv-backplane.lan:8080</code>。认证：Cookie <code>backplane_session</code>（控制台登录）或 Bearer <code>bp_pat_...</code>（<code>POST /api/v1/tokens</code> 生成）。免认证：<code>/api/v1/health</code>、<code>/llms.txt</code>、<code>/docs</code>。</p>
+<p>Base URL：<code>http://srv-backplane.lan:8080</code>。认证：Cookie <code>backplane_session</code>（控制台登录）或 Bearer <code>bp_pat_...</code>（<code>POST /api/v1/auth/tokens</code> 生成 PAT）。Agent 注册口令走 <code>POST /api/v1/tokens</code>。免认证：<code>/api/v1/health</code>、<code>/llms.txt</code>、<code>/docs</code>。</p>
 <p>机器可读目录：<a href="/api/v1/openapi.json">OpenAPI 3.1 规范</a>、<a href="/api/v1/commands/schema">命令动作目录</a>、<code>bpctl --json</code> CLI。</p>
 <h2>主要端点</h2>
 <table>
@@ -46,7 +46,12 @@ a { color: #0969da; }
 <tr><td class="method">POST</td><td>/api/v1/bmc/probe-batch</td><td>批量 BMC 探测</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/bmc/power</td><td>BMC 电源控制</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/audit</td><td>审计事件查询</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/tokens</td><td>创建注册口令</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/tokens</td><td>创建 Agent 注册口令</td></tr>
+<tr><td class="method">GET/POST</td><td>/api/v1/auth/tokens</td><td>PAT 令牌列表 / 创建（DELETE /api/v1/auth/tokens/{id} 撤销）</td></tr>
+<tr><td class="method">GET/PUT</td><td>/api/v1/alerts/rules</td><td>告警规则列表 / 更新（PUT /api/v1/alerts/rules/{id}）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/versions/inventory</td><td>固件/驱动版本清单</td></tr>
+<tr><td class="method">PUT</td><td>/api/v1/versions/baseline</td><td>设置版本基线</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/ai</td><td>节点级 AI 服务详情</td></tr>
 </table>
 <h2>标准错误</h2>
 <p><code>{"ok": false, "error": "..."}</code>。审计端点降级时回 503。</p>

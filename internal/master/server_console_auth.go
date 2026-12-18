@@ -88,6 +88,7 @@ func consoleCommandRole(command protocol.CommandRequest) consoleRole {
 	switch command.Action {
 	case "services_snapshot", "service_logs", "disk_smart", "dmesg_logs", "dmesg_errors",
 		"pkg_sources_list", "apt_sources_list", "ai_services_list", "ai_service_logs",
+		"exec_targets_list",
 		protocol.ActionNetFirewallStatus, protocol.ActionPerfDeepSnapshot, protocol.ActionRuntimeList, protocol.ActionRuntimeLogs,
 		protocol.ActionWebSvcDiscover:
 		return roleViewer
