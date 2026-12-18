@@ -302,6 +302,24 @@ func (ob *AlertNotificationOutbox) MarkFailed(id string, errMsg string) {
 	ob.recalcAggLocked(rec.EventID)
 }
 
+// HasEvent 报告该事件是否存在投递记录（任意状态：pending/suppressed/delivered/
+// failed）。补投递待办（needsOutboxReconcile）消费路径据此判断事件是否已有持久化
+// 投递凭据：已有记录说明投递凭据已建，补投待办可安全清除；无记录（含持久化失败
+// 回滚）时待办必须保留，由下一轮 tick 重试。
+func (ob *AlertNotificationOutbox) HasEvent(eventID string) bool {
+	if ob == nil {
+		return false
+	}
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	for i := range ob.records {
+		if ob.records[i].EventID == eventID {
+			return true
+		}
+	}
+	return false
+}
+
 // ClaimDue 原子认领退避时间已到的 pending 记录：扫描全部到期记录并逐个写入
 // 在途租约（outboxLeaseTTL 内不被重复认领），返回认领到的记录副本。调用方
 // 拿到返回值后才实际入队投递；入队失败不消耗 attempts，租约过期后下轮扫描
