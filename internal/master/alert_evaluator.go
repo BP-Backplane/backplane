@@ -105,6 +105,12 @@ func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatc
 // 同一 (rule, node) 理论上至多一条 firing（TriggerEvent 去重），若持久化文件中有
 // 历史残留多条，取 TriggeredAtUnix 最新一条。lastNotifyTS 取事件触发时间（冷却基准），
 // lastDetail 取事件 Detail（避免活跃期无谓的 Detail 刷新写盘）。
+//
+// 崩溃安全（P1-07）：事件落盘与发件箱投递记录分属两个文件。若事件已落盘而
+// 发件箱记录缺失/未投递（崩溃窗口），重启后该事件仍超阈时 fireRuleLocked 走
+// store 去重路径（created=false），由该路径 DispatchAlert 补建发件箱投递记录
+// 并驱动投递；若条件已恢复则照常 resolve 投递 resolved 记录。不在此处补建，
+// 避免对已停用规则/节点误投递。
 func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 	events, _ := alerts.ListEvents(AlertStatusFiring)
 	for i := len(events) - 1; i >= 0; i-- { // 倒序遍历：时间升序，最新事件最后写入覆盖残留
@@ -532,6 +538,12 @@ func (ev *AlertEvaluator) checkKernelAlert(rule AlertRule, node NodeRecord, _ in
 // 命中生效维护窗口时：事件持久化即携带静默标记（单次 store 操作），WS 广播
 // payload 同样携带标记（前端抑制打断式 toast）；DispatchAlert 照常调用，
 // 由投递器/发件箱按 silenced 标记落 suppressed 投递记录并跳过实际投递。
+//
+// 崩溃安全（P1-07）：事件落盘与发件箱投递记录分属两个文件，无法单次原子写。
+// 崩溃窗口（事件已落盘、发件箱无记录）由本函数自愈：store 去重路径（created=
+// false）说明事件已存在，此时照常 DispatchAlert——Ensure 为发件箱补建记录
+// （pending/suppressed 按当前静默状态），ClaimDue 认领保证已存在的 pending
+// 记录不被重复入队；WS 广播不补发（纯展示通道，重复 toast 无收益）。
 func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, st *alertRuleState, nowTS int64) {
 	title := rule.Name
 	if title == "" {
@@ -551,7 +563,12 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	st.lastDetail = res.detail
 	if !created {
 		// store 已存在同 (rule, node) 的 firing 事件（如重启重建态前的遗留事件）：
-		// 初始触发通知已在之前发出，不重复广播/投递。
+		// 初始触发通知可能尚未投递（崩溃恢复路径：事件已落盘但发件箱无记录，
+		// 或发件箱记录仍是 suppressed），按当前静默状态补建投递记录并驱动一次
+		// 投递（Ensure 幂等 + ClaimDue 认领去重，不会重复投递已 pending 的记录）。
+		if ev.disp != nil {
+			ev.disp.DispatchAlert(event)
+		}
 		return
 	}
 	if ev.bc != nil {

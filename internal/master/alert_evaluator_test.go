@@ -837,7 +837,9 @@ func TestEvaluatorRestartRehydrateFiringState(t *testing.T) {
 }
 
 // TestEvaluatorFireRuleLockedRespectsDedup fireRuleLocked 使用 store 返回的
-// created 布尔值判定是否广播/投递初始触发通知。
+// created 布尔值判定是否广播初始触发通知；去重路径（created=false）仍会
+// DispatchAlert 补建发件箱投递记录（P1-07 崩溃自愈：事件已落盘但发件箱记录
+// 缺失时，Ensure 幂等补建 + ClaimDue 认领去重，不产生重复投递）。
 func TestEvaluatorFireRuleLockedRespectsDedup(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, ms, rec, st := newTestEvaluator(t, base)
@@ -856,8 +858,12 @@ func TestEvaluatorFireRuleLockedRespectsDedup(t *testing.T) {
 	ev.mu.Lock()
 	ev.fireRuleLocked(rule, ms.ListNodes()[0], "host-n1", alertCheckResult{dataOK: true, breach: true, detail: "old"}, st2, base.Unix())
 	ev.mu.Unlock()
-	if rec.count("alert_triggered") != 0 || rec.dispatchedCount() != 0 {
-		t.Fatalf("去重命中时不应广播/投递: triggered=%d dispatched=%d", rec.count("alert_triggered"), rec.dispatchedCount())
+	if rec.count("alert_triggered") != 0 {
+		t.Fatalf("去重命中时不应广播: triggered=%d", rec.count("alert_triggered"))
+	}
+	// 去重路径补建发件箱记录（无 webhook 目标时 dispatched 计 1 但无实际投递）。
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("去重命中应补建投递记录: dispatched=%d", rec.dispatchedCount())
 	}
 	if !st2.activeEvent {
 		t.Fatal("去重命中时也应标记活跃，便于后续恢复")
