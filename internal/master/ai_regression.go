@@ -90,19 +90,12 @@ type aiRegressionTarget struct {
 	name     string
 }
 
-func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
-	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
-	windowStr := strings.TrimSpace(r.URL.Query().Get("window"))
-	if windowStr == "" {
-		windowStr = "1h"
-	}
-	windowSec, ok := aiHistoryRanges[windowStr]
-	if !ok || windowSec > 7*24*3600 {
-		writeJSONError(w, http.StatusBadRequest, "不支持的 window，可选 30m/1h/6h/24h/7d")
-		return
-	}
-	now := time.Now().Unix()
+// evaluateAIRegressions 构建回归检测响应。allowedNode（非 nil 时）在目标选择阶段
+// 即按节点收窄候选序列——必须发生在确定性排序与 64 上限截断之前，否则作用域外
+// 序列会挤掉作用域内序列（截断后作用域内服务整体消失），并让"作用域内全为
+// 低覆盖"的场景因作用域外健康序列计入 sufficientCount 而误报健康
+// （P1-02，R8-B）。nil 表示不过滤（无限制令牌/Cookie 会话）。
+func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID, serviceID string, allowedNode func(string) bool, now int64) aiRegressionsAPIResponse {
 	// 半开区间 [start, end)：当前窗口 [now-windowSec, now)，基线窗口 [now-2*windowSec, now-windowSec)，
 	// 边界样本（T == now-windowSec）只属于当前窗口，绝不双计。
 	curFrom, curTo := now-windowSec, now
@@ -126,15 +119,20 @@ func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
 		if se.UpdatedAt < baseFrom {
 			continue
 		}
+		if allowedNode != nil && !allowedNode(se.NodeID) {
+			continue
+		}
 		targets = append(targets, aiRegressionTarget{key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name})
 	}
 	s.aiMonitor.history.mu.Unlock()
+	resp := aiRegressionsAPIResponse{
+		Window: windowStr, Baseline: "previous", Generated: now,
+		Findings: []aiRegressionFinding{},
+	}
 	if len(targets) == 0 {
-		writeJSON(w, http.StatusOK, aiRegressionsAPIResponse{
-			Window: windowStr, Baseline: "previous", Generated: now,
-			InsufficientData: true, Message: "所选服务暂无历史数据", Findings: []aiRegressionFinding{},
-		})
-		return
+		resp.InsufficientData = true
+		resp.Message = "所选服务暂无历史数据"
+		return resp
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].key < targets[j].key })
 	if len(targets) > 64 {
@@ -229,15 +227,27 @@ func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	resp := aiRegressionsAPIResponse{
-		Window: windowStr, Baseline: "previous", Generated: now,
-		Findings: findings,
-	}
+	resp.Findings = findings
 	if sufficientCount == 0 {
 		resp.InsufficientData = true
 		resp.Message = "样本覆盖或流量不足"
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
+}
+
+func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
+	windowStr := strings.TrimSpace(r.URL.Query().Get("window"))
+	if windowStr == "" {
+		windowStr = "1h"
+	}
+	windowSec, ok := aiHistoryRanges[windowStr]
+	if !ok || windowSec > 7*24*3600 {
+		writeJSONError(w, http.StatusBadRequest, "不支持的 window，可选 30m/1h/6h/24h/7d")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.evaluateAIRegressions(windowStr, windowSec, nodeID, serviceID, nil, time.Now().Unix()))
 }
 
 // svcID 优先返回记录 ID（与前端服务选择器的 value 一致），无记录 ID 时回退历史 key。

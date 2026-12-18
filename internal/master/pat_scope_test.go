@@ -524,6 +524,95 @@ func TestPATScopeAIScopedHTTP(t *testing.T) {
 	}
 }
 
+// TestPATScopeAIRegressionTruncationBeforeFilter 验证 P1-02（R8-B）：受限令牌的
+// 回归检测必须在目标选择阶段（排序/64 截断/sufficientCount 之前）做作用域过滤。
+// 构造 70 个作用域外健康序列（确定性排序后 key 全部排在授权序列之前）+ 1 个
+// 授权的低覆盖序列：
+//   - 修复前：70 个作用域外序列占满 64 上限，授权序列被截断丢弃 → findings 为空
+//     且 sufficientCount>0 → InsufficientData=false（假健康）；
+//   - 修复后：授权序列在截断前进入目标集 → telemetry info finding + 低覆盖
+//     warn，InsufficientData=true。
+func TestPATScopeAIRegressionTruncationBeforeFilter(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	if err := srv.store.SaveNode(&NodeRecord{ID: "node-a", Status: graph.StatusOnline, Meta: NodeMeta{Group: "lab"}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	minute := now - (now % 60)
+	// 健康序列：N=10 全有效、覆盖率 100%（sufficient）；基线窗口（前一小时）
+	// 也须有覆盖（回归检测要求当前+基线双窗口充分）。
+	healthyBucket := func(t0 int64) aiHistBucket {
+		return aiHistBucket{
+			T: t0, N: 10, Valid: 10, SumGen: 1000, SumTTFT: 40, SumTPOT: 8,
+			SumE2E: 100, SumQTime: 2, SumPrefill: 10, SumKV: 20, SumPrefix: 30, SumPre: 0,
+			RunSum: 2, WaitSum: 1, MaxTTFT: 50,
+		}
+	}
+	// 低覆盖序列：N=10 仅 2 有效（覆盖率 20% < 30% → insufficient）。
+	lowBucket := aiHistBucket{
+		T: minute, N: 10, Valid: 2, SumGen: 200, SumTTFT: 20, SumTPOT: 4,
+		SumE2E: 50, SumQTime: 1, SumPrefill: 5, SumKV: 10, SumPrefix: 15, SumPre: 0,
+		RunSum: 1, WaitSum: 0, MaxTTFT: 25,
+	}
+	baseMinute := minute - 3600
+	srv.aiMonitor.history.mu.Lock()
+	for i := 0; i < 70; i++ {
+		node := fmt.Sprintf("node-o-%02d", i)
+		key := node + "|svc"
+		srv.aiMonitor.history.data[key] = &aiHistorySeries{
+			NodeID: node, Key: key, RecordID: "svc", Name: "healthy-" + node,
+			UpdatedAt: now,
+			Minute:    []aiHistBucket{healthyBucket(baseMinute), healthyBucket(minute)},
+		}
+	}
+	srv.aiMonitor.history.data["node-a|svc-auth"] = &aiHistorySeries{
+		NodeID: "node-a", Key: "node-a|svc-auth", RecordID: "svc-auth", Name: "low-cov",
+		UpdatedAt: now,
+		Minute:    []aiHistBucket{lowBucket},
+	}
+	srv.aiMonitor.history.mu.Unlock()
+
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"reg-trunc","role":"viewer","ttl_days":7,"policy":{"permissions":["ai.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	// 受限令牌：授权序列必须存活过 64 截断且如实报覆盖不足（绝非假健康）。
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/ai/regressions", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var reg aiRegressionsAPIResponse
+	if err := json.Unmarshal([]byte(raw), &reg); err != nil {
+		t.Fatal(err)
+	}
+	if !reg.InsufficientData {
+		t.Fatalf("scoped regression with only low-coverage authorized series must report insufficient_data, got %+v", reg)
+	}
+	if len(reg.Findings) == 0 {
+		t.Fatalf("authorized low-coverage series was truncated away before coverage calc: %+v", reg)
+	}
+	found := false
+	for _, f := range reg.Findings {
+		if f.NodeID != "node-a" {
+			t.Fatalf("out-of-scope regression finding leaked: %+v", f)
+		}
+		if f.ServiceID == "svc-auth" && f.Metric == "telemetry" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected telemetry finding for authorized svc-auth, got %+v", reg.Findings)
+	}
+
+	// 对照：无限制 Cookie 会话全量序列在 64 截断内，健康序列计入 sufficientCount。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/regressions", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var full aiRegressionsAPIResponse
+	if err := json.Unmarshal([]byte(raw), &full); err != nil {
+		t.Fatal(err)
+	}
+	if full.InsufficientData {
+		t.Fatalf("unrestricted regressions with healthy series should not be insufficient: %+v", full)
+	}
+}
+
 // ---------------- bmc_power 旁路收敛 ----------------
 
 type patBMCFakeExecutor struct {

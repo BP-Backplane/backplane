@@ -511,6 +511,19 @@ func TestAIProxyCollidingServiceIDsNodeQualified(t *testing.T) {
 	// 1. 歧义未消解 → 400（无限制 Cookie 会话同样要求消歧）。
 	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models", "", admin)
 	patRequireStatus(t, resp, raw, http.StatusBadRequest)
+	if !strings.Contains(raw, "node-a") || !strings.Contains(raw, "node-b") {
+		t.Fatalf("unrestricted ambiguity must list all candidate nodes, got %s", raw)
+	}
+	// P2-04（R8-B）：受限令牌（node_ids=[node-a]）的歧义 400 只列作用域内候选
+	// 节点——作用域外 node-b 不得借错误消息泄露。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusBadRequest)
+	if strings.Contains(raw, "node-b") {
+		t.Fatalf("scoped ambiguity leaked out-of-scope node, got %s", raw)
+	}
+	if !strings.Contains(raw, "node-a") {
+		t.Fatalf("scoped ambiguity must list in-scope candidate node-a, got %s", raw)
+	}
 
 	// node_id 消歧 → 精确转发到对应节点端点。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models?node_id=node-a", "", admin)

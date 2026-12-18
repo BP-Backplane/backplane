@@ -101,20 +101,31 @@ func aiHistoryScopedParams(r *http.Request) (from, to, step int64, rangeStr stri
 	return from, to, step, rangeStr, true
 }
 
-// mergeAIHistoryPoints 把多个节点的聚合点按时间戳合并：计数求和，均值按样本数加权，
-// MaxTTFT 取最大，PreemptTotal 求和，Gap 任一命中即置位。
+// mergeAIHistoryPoints 把多个节点的聚合点按时间戳合并（P2-03，R8-B）：
+//   - 计数求和（SampleCount/ValidSamples/PreemptTotal）；
+//   - 延迟类均值按有效样本数加权重算——queryAIHistory 输出的 Avg* 已是
+//     round1(Avg/valid) 舍入值，直接按总样本数再平均会引入二次舍入误差且
+//     分母口径（valid vs total）不一致：此处以 Avg*×各自 valid 还原加权和，
+//     统一除以合计 valid，与原生 queryAIHistory 的 valid 分母口径对齐；
+//   - 吞吐/并发类（GenToksPerSec/PromptToksSec/RunAvg/WaitAvg）原生分母是
+//     总样本数，按各自 SampleCount 加权还原求和后除以合计样本数；
+//   - MaxTTFT 取最大；
+//   - Gap 仅在"该时间戳所有来源序列都无有效样本"时置位（任一序列有数据即
+//     非 gap——与原生 queryAIHistory 的 gaps>0 && valid==0 语义一致，避免
+//     多节点场景下个别节点缺数就把整个合并点标成缺失）。
 func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 	type acc struct {
-		ts                       int64
-		samples, valid           int
-		gap                      bool
-		ttftSum, tpotSum, e2eSum float64
-		prefillSum, qtimeSum     float64
-		genSum, promptSum        float64
-		runSum, waitSum, kvSum   float64
-		prefixSum                float64
-		maxTTFT                  float64
-		preempt                  float64
+		ts                         int64
+		samples, valid             int
+		latWeight                  float64
+		ttftSum, tpotSum, e2eSum   float64
+		prefillSum, qtimeSum       float64
+		kvSum, prefixSum           float64
+		maxTTFT                    float64
+		genW, promptW, runW, waitW float64
+		genSum, promptSum          float64
+		runSum, waitSum            float64
+		preempt                    float64
 	}
 	byTS := make(map[int64]*acc)
 	order := make([]int64, 0)
@@ -126,21 +137,26 @@ func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 				byTS[p.TimestampUnix] = a
 				order = append(order, p.TimestampUnix)
 			}
-			w := float64(p.SampleCount)
 			a.samples += p.SampleCount
 			a.valid += p.ValidSamples
-			a.gap = a.gap || p.Gap
-			a.ttftSum += p.AvgTTFTMs * w
-			a.tpotSum += p.AvgTPOTMs * w
-			a.e2eSum += p.AvgE2EMs * w
-			a.prefillSum += p.AvgPrefillMs * w
-			a.qtimeSum += p.AvgQueueMs * w
-			a.genSum += p.GenToksPerSec * w
-			a.promptSum += p.PromptToksSec * w
-			a.runSum += p.RunAvg * w
-			a.waitSum += p.WaitAvg * w
-			a.kvSum += p.KVCachePct * w
-			a.prefixSum += p.PrefixHitPct * w
+			vw := float64(p.ValidSamples)
+			a.latWeight += vw
+			a.ttftSum += p.AvgTTFTMs * vw
+			a.tpotSum += p.AvgTPOTMs * vw
+			a.e2eSum += p.AvgE2EMs * vw
+			a.prefillSum += p.AvgPrefillMs * vw
+			a.qtimeSum += p.AvgQueueMs * vw
+			a.kvSum += p.KVCachePct * vw
+			a.prefixSum += p.PrefixHitPct * vw
+			sw := float64(p.SampleCount)
+			a.genW += sw
+			a.promptW += sw
+			a.runW += sw
+			a.waitW += sw
+			a.genSum += p.GenToksPerSec * sw
+			a.promptSum += p.PromptToksSec * sw
+			a.runSum += p.RunAvg * sw
+			a.waitSum += p.WaitAvg * sw
 			if p.MaxTTFTMs > a.maxTTFT {
 				a.maxTTFT = p.MaxTTFTMs
 			}
@@ -150,8 +166,13 @@ func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 	out := make([]aiHistoryPoint, 0, len(order))
 	for _, ts := range order {
 		a := byTS[ts]
-		w := float64(a.samples)
-		avg := func(sum float64) float64 {
+		latAvg := func(sum float64) float64 {
+			if a.latWeight <= 0 {
+				return 0
+			}
+			return sum / a.latWeight
+		}
+		sampleAvg := func(sum, w float64) float64 {
 			if w <= 0 {
 				return 0
 			}
@@ -166,19 +187,19 @@ func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 			SampleCount:   a.samples,
 			ValidSamples:  a.valid,
 			CoveragePct:   coverage,
-			Gap:           a.gap,
-			AvgTTFTMs:     avg(a.ttftSum),
+			Gap:           a.samples > 0 && a.valid == 0,
+			AvgTTFTMs:     latAvg(a.ttftSum),
 			MaxTTFTMs:     a.maxTTFT,
-			AvgTPOTMs:     avg(a.tpotSum),
-			AvgE2EMs:      avg(a.e2eSum),
-			AvgPrefillMs:  avg(a.prefillSum),
-			AvgQueueMs:    avg(a.qtimeSum),
-			GenToksPerSec: avg(a.genSum),
-			PromptToksSec: avg(a.promptSum),
-			RunAvg:        avg(a.runSum),
-			WaitAvg:       avg(a.waitSum),
-			KVCachePct:    avg(a.kvSum),
-			PrefixHitPct:  avg(a.prefixSum),
+			AvgTPOTMs:     latAvg(a.tpotSum),
+			AvgE2EMs:      latAvg(a.e2eSum),
+			AvgPrefillMs:  latAvg(a.prefillSum),
+			AvgQueueMs:    latAvg(a.qtimeSum),
+			GenToksPerSec: sampleAvg(a.genSum, a.genW),
+			PromptToksSec: sampleAvg(a.promptSum, a.promptW),
+			RunAvg:        sampleAvg(a.runSum, a.runW),
+			WaitAvg:       sampleAvg(a.waitSum, a.waitW),
+			KVCachePct:    latAvg(a.kvSum),
+			PrefixHitPct:  latAvg(a.prefixSum),
 			PreemptTotal:  a.preempt,
 		})
 	}
@@ -268,8 +289,10 @@ func (c *captureResponseWriter) Write(b []byte) (int, error) { return c.body.Wri
 func (c *captureResponseWriter) WriteHeader(code int) { c.status = code }
 
 // handleAIRegressionsScoped 是 GET /api/v1/ai/regressions 的作用域包装：
-// 受限令牌指定 node_id 时校验作用域（越权 403）；未指定时捕获原生响应并按
-// finding.node_id 过滤作用域外序列。
+// 受限令牌指定 node_id 时校验作用域（越权 403）；未指定时把作用域判定注入
+// evaluateAIRegressions 的目标选择阶段（P1-02，R8-B）——排序/64 截断/
+// sufficientCount 全部基于过滤后的作用域内序列，杜绝作用域外序列挤掉
+// 作用域内序列或让空/低覆盖作用域误报健康。
 func (s *Server) handleAIRegressionsScoped(w http.ResponseWriter, r *http.Request) {
 	scope := requestPATScope(r)
 	if !scope.active() {
@@ -284,32 +307,19 @@ func (s *Server) handleAIRegressionsScoped(w http.ResponseWriter, r *http.Reques
 		s.handleAIRegressions(w, r)
 		return
 	}
-	cap := &captureResponseWriter{status: http.StatusOK}
-	s.handleAIRegressions(cap, r)
-	if cap.status != http.StatusOK {
-		for k, vs := range cap.header {
-			for _, v := range vs {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(cap.status)
-		_, _ = w.Write(cap.body.Bytes())
+	windowStr := strings.TrimSpace(r.URL.Query().Get("window"))
+	if windowStr == "" {
+		windowStr = "1h"
+	}
+	windowSec, ok := aiHistoryRanges[windowStr]
+	if !ok || windowSec > 7*24*3600 {
+		writeJSONError(w, http.StatusBadRequest, "不支持的 window，可选 30m/1h/6h/24h/7d")
 		return
 	}
-	var resp aiRegressionsAPIResponse
-	if err := json.Unmarshal(cap.body.Bytes(), &resp); err != nil {
-		// P2-04：fail-closed——重解码失败绝不回退到未过滤的原始响应。
-		writeJSONError(w, http.StatusInternalServerError, "回归响应解码失败")
-		return
-	}
-	kept := make([]aiRegressionFinding, 0, len(resp.Findings))
-	for _, f := range resp.Findings {
-		if scopeNodeAllowed(s, f.NodeID, scope) {
-			kept = append(kept, f)
-		}
-	}
-	resp.Findings = kept
-	writeJSON(w, http.StatusOK, resp)
+	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
+	writeJSON(w, http.StatusOK, s.evaluateAIRegressions(windowStr, windowSec, "", serviceID, func(nodeID string) bool {
+		return scopeNodeAllowed(s, nodeID, scope)
+	}, time.Now().Unix()))
 }
 
 // ---------------- AI 总览（GET /api/v1/ai/overview 作用域补充） ----------------
