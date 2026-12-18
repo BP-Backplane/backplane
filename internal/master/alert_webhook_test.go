@@ -735,11 +735,11 @@ func TestWebhookServerClosePausesProducer(t *testing.T) {
 	srv := NewServer(Config{DataDir: dir}, store, hub, log.New(io.Discard, "", 0))
 	t.Cleanup(func() { _ = srv.Close() })
 	srv.webhookDisp.allowPrivateForTest = true
-	if _, err := srv.alertStore.UpsertWebhook(WebhookTarget{ID: "wh_p", Name: "p", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true}); err != nil {
+	if _, err := srv.alertStore.Load().UpsertWebhook(WebhookTarget{ID: "wh_p", Name: "p", Kind: WebhookKindSlack, URL: upstream.URL, Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 
-	q := srv.webhookQ
+	q := srv.webhookQ.Load()
 	releaseEnqueue := make(chan struct{})
 	acquired := make(chan struct{})
 	result := make(chan bool, 1)
@@ -758,7 +758,7 @@ func TestWebhookServerClosePausesProducer(t *testing.T) {
 	if got := <-result; got {
 		t.Fatal("Server.Close 后 enqueue 应被拒绝")
 	}
-	if srv.webhookQ != nil {
+	if srv.webhookQ.Load() != nil {
 		t.Fatal("Close 后 srv.webhookQ 应置空")
 	}
 }
@@ -780,17 +780,17 @@ func TestWebhookTwoServersIndependent(t *testing.T) {
 		return srv
 	}
 	s1, s2 := mk(), mk()
-	if s1.webhookQ == s2.webhookQ {
+	if s1.webhookQ.Load() == s2.webhookQ.Load() {
 		t.Fatal("两个 Server 不得共享 webhook 队列")
 	}
 	_ = s1.Close()
-	if s1.webhookQ != nil {
+	if s1.webhookQ.Load() != nil {
 		t.Fatal("已关闭 Server 的 webhookQ 应置空")
 	}
-	if s2.webhookQ == nil || s2.webhookQ.closed {
-		t.Fatalf("关闭 s1 不应影响 s2: q=%+v closed=%v", s2.webhookQ, s2.webhookQ != nil && s2.webhookQ.closed)
+	if s2.webhookQ.Load() == nil || s2.webhookQ.Load().closed {
+		t.Fatalf("关闭 s1 不应影响 s2: q=%+v closed=%v", s2.webhookQ.Load(), s2.webhookQ.Load() != nil && s2.webhookQ.Load().closed)
 	}
-	if !s2.webhookQ.enqueue(&alertWebhookTask{
+	if !s2.webhookQ.Load().enqueue(&alertWebhookTask{
 		disp:   s2.webhookDisp,
 		target: WebhookTarget{ID: "wh_2", Name: "2", Kind: WebhookKindSlack, URL: "http://hook.example.test/hook", Enabled: true},
 		ev:     sampleEvent(),

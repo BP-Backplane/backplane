@@ -41,7 +41,7 @@ func alertTestServer(t *testing.T) (*Server, *AlertStore) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() { _ = srv.Close() })
-	return srv, srv.alertStore
+	return srv, srv.alertStore.Load()
 }
 
 // alertDoJSON 发起 JSON 请求并返回响应与原始 body。
@@ -561,8 +561,9 @@ func TestNodeDeleteCascadeAndGuards(t *testing.T) {
 	}
 
 	// 造级联清理所需的各类状态。
-	rule, _ := srv.alertStore.GetRule("ar_cpu_high")
-	if _, _, err := srv.alertStore.TriggerEvent(rule, "n-off", "h-off", "t", "d", time.Now().Unix()); err != nil {
+	as := srv.alertStore.Load()
+	rule, _ := as.GetRule("ar_cpu_high")
+	if _, _, err := as.TriggerEvent(rule, "n-off", "h-off", "t", "d", time.Now().Unix()); err != nil {
 		t.Fatalf("seed event: %v", err)
 	}
 	if _, err := srv.wsTargets.upsert("n-off", protocol.WebSvcTargetConfig{ID: "wst-1", Kind: protocol.WebSvcKindNginx, Name: "nginx", Enabled: true}); err != nil {
@@ -579,7 +580,7 @@ func TestNodeDeleteCascadeAndGuards(t *testing.T) {
 	srv.applianceMu.Lock()
 	srv.bmcAuth.PerHostAuth["10.1.2.3"] = BmcCredential{Username: "root", Password: "pw"}
 	srv.applianceMu.Unlock()
-	srv.alertEval.evalNode(*nodeRecOf(t, store, "n-off"), nil, time.Now()) // 建评估内存态（无启用规则不推进状态机，仅验证清理路径）
+	srv.alertEval.Load().evalNode(*nodeRecOf(t, store, "n-off"), nil, time.Now()) // 建评估内存态（无启用规则不推进状态机，仅验证清理路径）
 
 	// 在线会话拦截：HasSession=true → 409（Status 非 online 也会被会话防线拦住）。
 	srv2Exec := &alertDelFakeExecutor{hasSession: true}
@@ -600,7 +601,7 @@ func TestNodeDeleteCascadeAndGuards(t *testing.T) {
 		t.Fatal("node still exists in store after delete")
 	}
 	// 断言告警事件已级联删除。
-	if events, _ := srv.alertStore.ListEvents(""); len(events) != 0 {
+	if events, _ := as.ListEvents(""); len(events) != 0 {
 		t.Fatalf("expected alert events purged, got %+v", events)
 	}
 	// 断言 wsTargets 已清空。
@@ -632,9 +633,10 @@ func TestNodeDeleteCascadeAndGuards(t *testing.T) {
 	}
 
 	// 断言评估器内存态已清。
-	srv.alertEval.mu.Lock()
-	_, evalGone := srv.alertEval.state["n-off"]
-	srv.alertEval.mu.Unlock()
+	aev := srv.alertEval.Load()
+	aev.mu.Lock()
+	_, evalGone := aev.state["n-off"]
+	aev.mu.Unlock()
 	if evalGone {
 		t.Fatal("evaluator state not purged")
 	}
@@ -845,8 +847,8 @@ func TestAlertSilencesHTTPCRUDPreviewAndAudit(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveNode: %v", err)
 	}
-	rule := onlyRule(srv.alertStore, AlertTypeCPUHigh)
-	if _, _, err := srv.alertStore.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 95%", time.Now().Unix()); err != nil {
+	rule := onlyRule(srv.alertStore.Load(), AlertTypeCPUHigh)
+	if _, _, err := srv.alertStore.Load().TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 95%", time.Now().Unix()); err != nil {
 		t.Fatalf("TriggerEvent: %v", err)
 	}
 
@@ -938,7 +940,7 @@ func TestAlertSilencesHTTPCRUDPreviewAndAudit(t *testing.T) {
 	}
 
 	// 审计：创建与删除各记一条（alerts 分类）。
-	audit := srv.auditStore.Query(AuditQueryFilter{Category: string(AuditCategoryAlerts), Q: "silence", Limit: 50})
+	audit := srv.auditStore.Load().Query(AuditQueryFilter{Category: string(AuditCategoryAlerts), Q: "silence", Limit: 50})
 	var actions []string
 	for _, ev := range audit.Events {
 		actions = append(actions, ev.Action)

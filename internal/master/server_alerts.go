@@ -64,10 +64,11 @@ func (s *Server) registerAlertsRoutes(mux *http.ServeMux) {
 
 // requireAlertStore 返回告警中心就绪状态；未就绪（初始化失败或已 Close 置 nil）时
 // 已写 500 响应并返回 false。所有 alertStore 依赖的 handler 首行调用。
+// 指针经 atomic.Load 读取（R5-C）：与 Close 的 Swap(nil) 无 data race；
+// alertCloseMu 仅用于把「摘指针」与「落盘关闭」的时序约束在 Close 侧，
+// handler 读路径无需持锁。
 func (s *Server) requireAlertStore(w http.ResponseWriter) (*AlertStore, bool) {
-	s.alertCloseMu.Lock()
-	st := s.alertStore
-	s.alertCloseMu.Unlock()
+	st := s.alertStore.Load()
 	if st == nil {
 		writeJSONError(w, http.StatusInternalServerError, "告警存储未初始化或已关闭")
 		return nil, false
@@ -685,13 +686,16 @@ func (s *Server) deleteNodeWithCascade(w http.ResponseWriter, r *http.Request, i
 			s.logger.Printf("alert/node delete: 清理 Web 服务目标配置失败 node=%s: %v", id, err)
 		}
 	}
-	if s.alertStore != nil {
-		if n := s.alertStore.DeleteNodeEvents(id); n > 0 {
+	// 子系统指针经 atomic.Load 单次快照读取（R5-C）：与 Server.Close 的
+	// Swap(nil) 无 data race；Close 竞态下拿到 nil 则跳过（已关闭），
+	// 拿到非 nil 则 store 尚未落盘（Close 的落盘在摘指针之后），触碰安全。
+	if st := s.alertStore.Load(); st != nil {
+		if n := st.DeleteNodeEvents(id); n > 0 {
 			s.logger.Printf("alert/node delete: 级联删除告警事件 node=%s count=%d", id, n)
 		}
 	}
-	if s.alertEval != nil {
-		s.alertEval.RemoveNodeState(id)
+	if ev := s.alertEval.Load(); ev != nil {
+		ev.RemoveNodeState(id)
 	}
 	s.perfMu.Lock()
 	delete(s.perfCache, id)
@@ -734,10 +738,9 @@ func (s *Server) deleteNodeWithCascade(w http.ResponseWriter, r *http.Request, i
 // ---------------- 维护窗口 / 静默 ----------------
 
 // requireAlertSilenceStore 返回静默存储就绪状态；未初始化或已关闭时已写 500 并返回 false。
+// 指针经 atomic.Load 读取（R5-C），与 requireAlertStore 同模式。
 func (s *Server) requireAlertSilenceStore(w http.ResponseWriter) (*AlertSilenceStore, bool) {
-	s.alertCloseMu.Lock()
-	st := s.alertSilences
-	s.alertCloseMu.Unlock()
+	st := s.alertSilences.Load()
 	if st == nil {
 		writeJSONError(w, http.StatusInternalServerError, "静默存储未初始化或已关闭")
 		return nil, false
