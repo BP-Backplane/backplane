@@ -295,3 +295,125 @@ func TestAlertSilenceEventMetadataRoundTrip(t *testing.T) {
 		t.Fatal("MarkEventSilenced 不存在事件应报错")
 	}
 }
+
+// ---------- WP-03：每周重复维护窗口 ----------
+
+func TestAlertSilenceRecurValidate(t *testing.T) {
+	hour := 2
+	minute := 30
+	base := AlertSilenceWindow{
+		Name: "w", Reason: "r", NodeIDs: []string{"n1"},
+		StartsAtUnix: 1000, EndsAtUnix: 2000,
+		Recur: "weekly", RecurWeekday: "mon", RecurHour: &hour, RecurTimezone: "Asia/Shanghai",
+	}
+	if err := validateAlertSilence(base); err != nil {
+		t.Fatalf("合法 weekly 窗口校验失败: %v", err)
+	}
+	if err := validateAlertSilence(withRecurMinute(base, &minute)); err != nil {
+		t.Fatalf("合法 minute 校验失败: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mut  func(w *AlertSilenceWindow)
+	}{
+		{"非法重复类型", func(w *AlertSilenceWindow) { w.Recur = "daily" }},
+		{"缺星期", func(w *AlertSilenceWindow) { w.RecurWeekday = "" }},
+		{"非法星期", func(w *AlertSilenceWindow) { w.RecurWeekday = "monday" }},
+		{"缺小时", func(w *AlertSilenceWindow) { w.RecurHour = nil }},
+		{"小时越界", func(w *AlertSilenceWindow) { h := 24; w.RecurHour = &h }},
+		{"分钟越界", func(w *AlertSilenceWindow) { m := 60; w.RecurMinute = &m }},
+		{"非法时区", func(w *AlertSilenceWindow) { w.RecurTimezone = "Mars/Olympus" }},
+		{"空时区", func(w *AlertSilenceWindow) { w.RecurTimezone = "" }},
+	}
+	for _, c := range cases {
+		w2 := base
+		c.mut(&w2)
+		if err := validateAlertSilence(w2); err == nil {
+			t.Fatalf("%s 应校验失败", c.name)
+		}
+	}
+
+	// 一次性窗口（Recur 空）不受周期字段约束。
+	once := base
+	once.Recur = ""
+	once.RecurWeekday, once.RecurHour, once.RecurTimezone = "", nil, ""
+	if err := validateAlertSilence(once); err != nil {
+		t.Fatalf("一次性窗口校验失败: %v", err)
+	}
+}
+
+func withRecurMinute(w AlertSilenceWindow, minute *int) AlertSilenceWindow {
+	w.RecurMinute = minute
+	return w
+}
+
+func TestAlertSilenceRecurActiveAt(t *testing.T) {
+	hour := 0
+	w := AlertSilenceWindow{
+		Name: "每周", Reason: "r", NodeIDs: []string{"n1"},
+		StartsAtUnix: 1000, EndsAtUnix: 1000 + 3600,
+		Recur: "weekly", RecurWeekday: "tue", RecurHour: &hour, RecurTimezone: "UTC",
+	}
+	const week = 7 * 24 * 3600
+
+	if alertSilenceRecurActiveAt(w, 999) {
+		t.Fatal("首次 occurrence 之前不应生效")
+	}
+	if !alertSilenceRecurActiveAt(w, 1000) || !alertSilenceRecurActiveAt(w, 1000+3599) {
+		t.Fatal("首个 occurrence 边界应生效（含开始，不含结束）")
+	}
+	if alertSilenceRecurActiveAt(w, 1000+3600) {
+		t.Fatal("occurrence 结束边界不应生效")
+	}
+	if alertSilenceRecurActiveAt(w, 1000+3600+1) {
+		t.Fatal("occurrence 间隙不应生效")
+	}
+	if !alertSilenceRecurActiveAt(w, 1000+week+100) {
+		t.Fatal("第二个 occurrence 应生效")
+	}
+	if alertSilenceRecurActiveAt(w, 1000+week+3600+1) {
+		t.Fatal("第二个 occurrence 结束后不应生效")
+	}
+
+	// 生命周期状态：间隙展示为未开始（scheduled），生效中为 active。
+	if got := alertSilenceState(w, 1000+3600+1); got != AlertSilenceStateScheduled {
+		t.Fatalf("间隙状态 = %q, 期望 scheduled", got)
+	}
+	if got := alertSilenceState(w, 1000+100); got != AlertSilenceStateActive {
+		t.Fatalf("occurrence 内状态 = %q, 期望 active", got)
+	}
+}
+
+func TestAlertSilenceStoreActiveForRecur(t *testing.T) {
+	sil, err := newAlertSilenceStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hour := 0
+	w, err := sil.AddSilence(AlertSilenceWindow{
+		Name: "每周维护", Reason: "测试", NodeIDs: []string{"n1"},
+		StartsAtUnix: 1000, EndsAtUnix: 1000 + 3600,
+		Recur: "weekly", RecurWeekday: "tue", RecurHour: &hour, RecurTimezone: "UTC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Recur != "weekly" || w.RecurWeekday != "tue" {
+		t.Fatalf("周期字段未持久归一: %+v", w)
+	}
+
+	// occurrence 内命中。
+	active := sil.ActiveFor("n1", "", "", 1000+1800)
+	if len(active) != 1 || active[0].ID != w.ID {
+		t.Fatalf("occurrence 内 ActiveFor 异常: %+v", active)
+	}
+	// 间隙不命中。
+	if got := sil.ActiveFor("n1", "", "", 1000+3600+60); len(got) != 0 {
+		t.Fatalf("间隙 ActiveFor 应为空: %+v", got)
+	}
+	// 非命中节点不返回。
+	if got := sil.ActiveFor("n2", "", "", 1000+1800); len(got) != 0 {
+		t.Fatalf("非命中节点 ActiveFor 应为空: %+v", got)
+	}
+}

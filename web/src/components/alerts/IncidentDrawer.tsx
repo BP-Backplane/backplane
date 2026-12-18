@@ -18,6 +18,7 @@ import {
   incidentWindow,
   splitIncidentKernelLogs,
 } from "../../utils/incidentTimeline";
+import { DeliveryBadge } from "./EventsSection";
 
 // ---------------------------------------------------------------------------
 // F-02：告警事件详情抽屉（IncidentDrawer）。
@@ -152,6 +153,7 @@ export function IncidentDrawer({ event, events, onClose }: IncidentDrawerProps) 
               <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-400">
                 {alertTypeLabel(event.rule_type)}
               </span>
+              <DeliveryBadge event={event} />
             </div>
             <h2 className="mt-1 truncate text-sm font-semibold text-zinc-100">{event.title}</h2>
             <p className="mt-0.5 break-all text-xs text-zinc-400">

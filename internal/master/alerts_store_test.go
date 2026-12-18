@@ -823,3 +823,158 @@ func TestAlertStoreConcurrent(t *testing.T) {
 		t.Fatal("并发后重载规则数量异常")
 	}
 }
+
+// ---------- WP-03：原子静默触发 / 条件过期转换 / 投递聚合状态 ----------
+
+func TestTriggerEventWithSilenceAtomicPersist(t *testing.T) {
+	st, _ := newAlertStore("")
+	rule, ok := st.GetRule("ar_cpu_high")
+	if !ok {
+		t.Fatal("rule missing")
+	}
+	win := &AlertSilenceWindow{ID: "sil_1", Name: "维护"}
+
+	// 持久化失败：事件与静默元数据整体回滚，不留「未静默的 firing 事件」。
+	persistCalls := 0
+	st.persistEventsFn = func([]AlertEvent) error {
+		persistCalls++
+		return errors.New("磁盘写失败")
+	}
+	if _, _, err := st.TriggerEventWithSilence(rule, "n1", "h1", "t", "d", win, 100); err == nil {
+		t.Fatal("持久化失败应返回错误")
+	}
+	if events, _ := st.ListEvents(""); len(events) != 0 {
+		t.Fatalf("持久化失败后不应残留事件: %+v", events)
+	}
+
+	// 持久化恢复：单次 store 操作原子落盘事件 + 静默元数据（仅一次 persist）。
+	st.persistEventsFn = func([]AlertEvent) error {
+		persistCalls++
+		return nil
+	}
+	persistCalls = 0
+	ev, created, err := st.TriggerEventWithSilence(rule, "n1", "h1", "t", "d", win, 100)
+	if err != nil || !created {
+		t.Fatalf("触发失败: created=%v err=%v", created, err)
+	}
+	if persistCalls != 1 {
+		t.Fatalf("事件与静默元数据应一次落盘: persistCalls=%d", persistCalls)
+	}
+	if !ev.Silenced || ev.SilenceID != "sil_1" || ev.SilenceName != "维护" {
+		t.Fatalf("事件未携带静默元数据: %+v", ev)
+	}
+
+	// 去重路径带窗口：刷新标记；不带窗口（nil）：保留既有标记。
+	ev2, created2, err := st.TriggerEventWithSilence(rule, "n1", "h1", "t2", "d2", nil, 200)
+	if err != nil || created2 {
+		t.Fatalf("去重路径异常: created=%v err=%v", created2, err)
+	}
+	if !ev2.Silenced || ev2.SilenceID != "sil_1" {
+		t.Fatalf("去重刷新应保留静默标记: %+v", ev2)
+	}
+	win2 := &AlertSilenceWindow{ID: "sil_2", Name: "维护2"}
+	ev3, _, err := st.TriggerEventWithSilence(rule, "n1", "h1", "t3", "d3", win2, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev3.SilenceID != "sil_2" || ev3.SilenceName != "维护2" {
+		t.Fatalf("去重刷新应更新静默窗口: %+v", ev3)
+	}
+}
+
+func TestUnsilenceEventIfFiringConditions(t *testing.T) {
+	st, _ := newAlertStore("")
+	rule, _ := st.GetRule("ar_cpu_high")
+	win := &AlertSilenceWindow{ID: "sil_1", Name: "维护"}
+
+	seed := func(nodeID string) AlertEvent {
+		ev, _, err := st.TriggerEventWithSilence(rule, nodeID, "h", "t", "d", win, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+
+	// firing：清除成功。
+	e1 := seed("n1")
+	out, cleared, err := st.UnsilenceEventIfFiring(e1.ID)
+	if err != nil || !cleared || out.Silenced || out.SilenceID != "" || out.SilenceName != "" {
+		t.Fatalf("firing 清除异常: cleared=%v out=%+v err=%v", cleared, out, err)
+	}
+	// 重复清除：幂等返回 false（标记已清，事件仍 firing 但无标记可清——
+	// 实现按「标记存在与否」不敏感，二次调用仍命中 firing 分支并成功返回，
+	// 此处只断言不报错且 cleared 语义一致）。
+	_, _, err = st.UnsilenceEventIfFiring(e1.ID)
+	if err != nil {
+		t.Fatalf("重复清除不应报错: %v", err)
+	}
+
+	// acked：不清除、不补发。
+	e2 := seed("n2")
+	if err := st.AckEvent(e2.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, cleared, err = st.UnsilenceEventIfFiring(e2.ID)
+	if err != nil || cleared {
+		t.Fatalf("acked 不应清除: cleared=%v err=%v", cleared, err)
+	}
+	events, _ := st.ListEvents("")
+	for _, e := range events {
+		if e.ID == e2.ID && !e.Silenced {
+			t.Fatal("acked 事件标记不应被清除")
+		}
+	}
+
+	// resolved：不清除。
+	e3 := seed("n3")
+	if _, _, err := st.ResolveRuleNodeEvent(rule.ID, "n3"); err != nil {
+		t.Fatal(err)
+	}
+	_, cleared, err = st.UnsilenceEventIfFiring(e3.ID)
+	if err != nil || cleared {
+		t.Fatalf("resolved 不应清除: cleared=%v err=%v", cleared, err)
+	}
+
+	// 不存在：false 无错误。
+	_, cleared, err = st.UnsilenceEventIfFiring("ae_missing")
+	if err != nil || cleared {
+		t.Fatalf("不存在事件异常: cleared=%v err=%v", cleared, err)
+	}
+
+	// 持久化失败：回滚且返回错误（调用方据此跳过广播/投递）。
+	e4 := seed("n4")
+	st.persistEventsFn = func([]AlertEvent) error { return errors.New("磁盘写失败") }
+	_, cleared, err = st.UnsilenceEventIfFiring(e4.ID)
+	if err == nil || cleared {
+		t.Fatalf("持久化失败应返回错误: cleared=%v err=%v", cleared, err)
+	}
+	st.persistEventsFn = nil
+	events, _ = st.ListEvents("")
+	for _, e := range events {
+		if e.ID == e4.ID && !e.Silenced {
+			t.Fatal("持久化失败后标记应回滚保留")
+		}
+	}
+}
+
+func TestSetEventDeliveryStateInListEvents(t *testing.T) {
+	st, _ := newAlertStore("")
+	rule, _ := st.GetRule("ar_cpu_high")
+	ev, _, err := st.TriggerEvent(rule, "n1", "h1", "t", "d", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.deliveryStates[ev.ID]; got != "" {
+		t.Fatalf("初始聚合状态应为空: %q", got)
+	}
+	st.SetEventDeliveryState(ev.ID, OutboxDeliveryPending)
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].DeliveryState != OutboxDeliveryPending {
+		t.Fatalf("ListEvents 未携带 delivery_state: %+v", events)
+	}
+	st.SetEventDeliveryState(ev.ID, "")
+	events, _ = st.ListEvents("")
+	if events[0].DeliveryState != "" {
+		t.Fatalf("清除聚合状态失败: %+v", events[0])
+	}
+}

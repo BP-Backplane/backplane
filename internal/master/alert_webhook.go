@@ -13,8 +13,9 @@ package master
 //     消除「校验时解析」与「连接时解析」之间的 TOCTOU 窗口（M1 修复）；
 //     所有渠道一律禁用重定向（CheckRedirect 截断 3xx），杜绝重定向目标绕过
 //     SSRF 校验/直连策略；字面量 IP 直连回退已收紧为仅在校验通过的 IP 集合内拨号；
-//   - 本轮不做失败重试队列：投递失败仅 fmt.Printf 记日志；告警事件量级有 1000 上限，
-//     丢一次投递可由下次触发/人工处理兜底；
+//   - 失败重试：投递记录落持久化通知发件箱（alert_notification_outbox.go），
+//     失败 attempts+1 并按指数退避等待，重试由 AlertEvaluator tick 经
+//     PumpAlertOutbox 驱动，重试耗尽置 failed 终态；
 //   - DispatchAlert 异步：Server 独占的有界队列（webhookQueueCap）+ 固定 worker 池
 //     （WebhookDispatchMaxConcurrent）；队列满时非阻塞丢弃并打印丢弃告警，
 //     调用方绝不阻塞、绝不无限堆 goroutine；队列由 Server.Close 关闭，
@@ -34,6 +35,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,10 +115,12 @@ type alertWebhookQueue struct {
 }
 
 // alertWebhookTask 一次待投递：目标 + 事件 + 投递器（闭包携带，worker 直接复用）。
+// deliveryID 非空时 worker 投递结果写回通知发件箱（delivered/failed + 退避重试）。
 type alertWebhookTask struct {
-	disp   *WebhookDispatcher
-	target WebhookTarget
-	ev     AlertEvent
+	disp       *WebhookDispatcher
+	target     WebhookTarget
+	ev         AlertEvent
+	deliveryID string
 }
 
 // newAlertWebhookQueue 构造队列并启动固定 worker 池；归单个 Server 独占，
@@ -132,6 +136,8 @@ func newAlertWebhookQueue() *alertWebhookQueue {
 }
 
 // run 是单个 worker 主循环：从队列取任务逐次投递，队列关闭后退出（剩余积压直接丢弃）。
+// 携带 deliveryID 的任务投递完成后把结果写回通知发件箱（成功 delivered；失败
+// attempts+1 并按退避等待下次重试，重试由 evaluator tick 经 PumpAlertOutbox 驱动）。
 func (q *alertWebhookQueue) run() {
 	defer q.wg.Done()
 	for task := range q.tasks {
@@ -144,7 +150,15 @@ func (q *alertWebhookQueue) run() {
 					fmt.Printf("alert webhook panic: target=%s event=%s: %v\n", task.target.ID, task.ev.ID, r)
 				}
 			}()
-			if code, err := task.disp.alertDeliver(q.ctx, task.target, task.ev); err != nil {
+			code, err := task.disp.alertDeliver(q.ctx, task.target, task.ev)
+			if task.deliveryID != "" && task.disp.outbox != nil {
+				if err != nil {
+					task.disp.outbox.MarkFailed(task.deliveryID, err.Error())
+				} else {
+					task.disp.outbox.MarkDelivered(task.deliveryID)
+				}
+			}
+			if err != nil {
 				fmt.Printf("alert webhook dispatch failed: target=%s(%s) event=%s status=%d: %v\n", task.target.ID, task.target.Name, task.ev.ID, code, err)
 			}
 		}()
@@ -203,15 +217,20 @@ type WebhookDispatcher struct {
 	dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	// queue 本投递器独占的有界投递队列（构造时启动 worker，Server.Close 关闭）。
 	queue *alertWebhookQueue
+	// outbox 持久化通知发件箱：每个 (事件, 目标, 阶段) 一条投递记录，承载稳定
+	// 投递 ID、有界重试退避与可观测投递状态；构造时按 AlertStore 数据目录初始化，
+	// 重试扫描由 AlertEvaluator tick 经 PumpAlertOutbox 驱动。
+	outbox *AlertNotificationOutbox
 }
 
 // alertWebhookSignatureHeaderKey 把 generic 渠道签名密钥从渲染中间态传递到
 // 投递阶段的临时 header key（仅包内使用，发出前必须删除，绝不外泄到请求头）。
 const alertWebhookSignatureHeaderKey = "X-Backplane-Signature-key"
 
-// newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步投递走独占有界队列 + 固定 worker 池。
+// newWebhookDispatcher 构造投递器：5s HTTP 超时、默认 SSRF 黑名单策略、异步投递走独占有界队列 + 固定 worker 池，
+// 并按 AlertStore 数据目录初始化持久化通知发件箱（纯内存 store 时发件箱同为纯内存模式）。
 func newWebhookDispatcher(store *AlertStore) *WebhookDispatcher {
-	return &WebhookDispatcher{
+	d := &WebhookDispatcher{
 		store:  store,
 		client: &http.Client{Timeout: 5 * time.Second},
 		nowFn:  time.Now,
@@ -229,6 +248,14 @@ func newWebhookDispatcher(store *AlertStore) *WebhookDispatcher {
 		},
 		queue: newAlertWebhookQueue(),
 	}
+	if store != nil {
+		dataDir := ""
+		if store.historyPath != "" {
+			dataDir = filepath.Dir(store.historyPath)
+		}
+		d.outbox = newAlertNotificationOutbox(dataDir, store)
+	}
+	return d
 }
 
 // webhookTargetAllowed 校验目标 URL（无 ctx 场景，等价于 context.Background()）。
@@ -566,10 +593,13 @@ func webhookMatchesEvent(t WebhookTarget, ev AlertEvent) bool {
 	return false
 }
 
-// DispatchAlert 异步投递事件到全部匹配目标：全部匹配目标一次性入本投递器独占有界队列
-// （容量 webhookQueueCap，worker 池固定 WebhookDispatchMaxConcurrent 个），
-// 调用方立即返回；队列满或已关闭时非阻塞丢弃并计数告警（alertWebhookDropped）。
-// 投递失败仅记日志不重试（本轮无重试队列）。store 为 nil 时静默跳过（纯单测场景）。
+// DispatchAlert 异步投递事件到全部匹配目标：每个 (事件, 目标) 先在通知发件箱
+// 落投递记录（稳定 ID + pending/suppressed 状态），pending 记录一次性入本投递器
+// 独占有界队列（容量 webhookQueueCap，worker 池固定 WebhookDispatchMaxConcurrent 个），
+// 调用方立即返回；队列满或已关闭时非阻塞丢弃并计数告警（alertWebhookDropped），
+// 被丢弃的 pending 记录由后续 PumpAlertOutbox 扫描重试。
+// 事件携带 silenced 标记（维护窗口）时只落 suppressed 记录不入队。
+// 投递失败经发件箱有界重试（指数退避），重试耗尽置 failed。store 为 nil 时静默跳过。
 func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 	if d == nil || d.store == nil {
 		return
@@ -583,6 +613,21 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 		if !webhookMatchesEvent(t, ev) {
 			continue
 		}
+		if d.outbox != nil {
+			rec, isNew, err := d.outbox.Ensure(ev, t)
+			if err != nil {
+				fmt.Printf("alert outbox: 投递记录写入失败 event=%s target=%s: %v\n", ev.ID, t.ID, err)
+				continue
+			}
+			if !isNew || rec.State != OutboxDeliveryPending {
+				continue // suppressed 记录不入队；已存在的 pending 由退避扫描驱动
+			}
+			if q.enqueue(&alertWebhookTask{disp: d, target: t, ev: ev, deliveryID: rec.ID}) {
+				continue
+			}
+			dropped++
+			continue
+		}
 		if q.enqueue(&alertWebhookTask{disp: d, target: t, ev: ev}) {
 			continue
 		}
@@ -593,6 +638,18 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 		fmt.Printf("alert webhook queue full (%d/%d buffered): dropped %d pending deliveries (total dropped %d)\n",
 			webhookQueueCap-dropped, webhookQueueCap, dropped, n)
 	}
+}
+
+// PumpAlertOutbox 发件箱重试扫描：退避时间已到的 pending 投递重新入队
+// （目标已删除的记录置 failed）。由 AlertEvaluator.runTick 每轮调用；
+// 队列满导致入队失败不消耗重试次数，下一轮扫描自动重试。
+func (d *WebhookDispatcher) PumpAlertOutbox(now time.Time) {
+	if d == nil || d.outbox == nil || d.queue == nil {
+		return
+	}
+	d.outbox.PumpDue(now, func(rec OutboxDelivery, target WebhookTarget) {
+		_ = d.queue.enqueue(&alertWebhookTask{disp: d, target: target, ev: rec.Event, deliveryID: rec.ID})
+	})
 }
 
 // TestWebhook 同步投递一次探测（不查 Enabled/Events 过滤，直接投递给定目标）。
