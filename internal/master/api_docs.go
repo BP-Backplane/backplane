@@ -196,18 +196,18 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		},
 		"/api/v1/inspections": map[string]any{
 			"post": map[string]any{
-				"summary":     "分组巡检（NDJSON：total + 各节点 findings/severity）",
+				"summary":     "分组巡检（NDJSON：total + 各节点 findings/severity；opt-in 健康类别输出 health[] coverage）",
 				"operationId": "runGroupInspection",
 				"requestBody": map[string]any{
 					"content": map[string]any{"application/json": map[string]any{
 						"schema": map[string]any{
 							"type":       "object",
-							"properties": map[string]any{"group": map[string]any{"type": "string"}, "checks": map[string]any{"type": "array", "items": map[string]any{"enum": []any{"services", "disks", "kernel"}}}},
+							"properties": map[string]any{"group": map[string]any{"type": "string"}, "checks": map[string]any{"type": "array", "items": map[string]any{"enum": []any{"services", "disks", "kernel", "raid", "smart", "network", "firmware", "pressure"}}}},
 							"required":   []string{"group"},
 						},
 					}},
 				},
-				"responses": map[string]any{"200": map[string]any{"description": "NDJSON"}},
+				"responses": map[string]any{"200": map[string]any{"description": "NDJSON：首行 {\"total\":N}，随后每节点一行；健康类别 raid/smart/network/firmware/pressure 附 health[] coverage（healthy|degraded|unavailable|unsupported）"}},
 			},
 		},
 		"/api/v1/ai/overview": map[string]any{
@@ -449,7 +449,7 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 2. GET /api/v1/nodes/{id}/metrics/history 查历史指标（CPU/内存/磁盘/网络/传感器）
 3. GET /api/v1/nodes/{id}/kernel-logs（或 POST 触发增量拉取）查内核错误
 4. GET /api/v1/nodes/{id}/topology 查硬件拓扑；GET /api/v1/nodes/{id} 查详情
-5. POST /api/v1/inspections {"group":"<分组>","checks":["services","disks","kernel"]} 分组巡检（NDJSON）
+5. POST /api/v1/inspections {"group":"<分组>","checks":["services","disks","kernel"]} 分组巡检（NDJSON）；opt-in 健康类别 raid/smart/network/firmware/pressure 复用 Master 观测，每节点附 health[] coverage（healthy|degraded|unavailable|unsupported）
 6. GET /api/v1/alerts/rules 查规则；GET /api/v1/alerts/history 查告警；POST /api/v1/alerts/history/{id}/ack 确认
 7. GET /api/v1/versions/inventory 查固件/驱动版本；PUT /api/v1/versions/baseline 设基线
 
@@ -471,7 +471,7 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 ## 响应格式
 - 成功 JSON：HTTP 2xx，结构依端点而定（节点列表为数组，详情为对象）
 - 失败 JSON：{"ok": false, "error": "..."}，审计端点降级回 503
-- 巡检为 NDJSON：首行 {"total":N}，随后每节点一行 {node_id,name,status,severity,findings,message}
+- 巡检为 NDJSON：首行 {"total":N}，随后每节点一行 {node_id,name,status,severity,findings,message,health?}
 
 ## 节点与告警示例
 - POST /api/v1/auth/tokens {"name":"ci","role":"admin","ttl_days":30} → {"token":{...},"secret":"bp_pat_..."}
