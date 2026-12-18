@@ -44,24 +44,10 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "巡检请求格式无效")
 		return
 	}
-	// Merge legacy single `check` with the optional `checks` list, keeping order and deduping.
-	var checks []string
-	seen := map[string]bool{}
-	for _, check := range append(append([]string{}, request.Checks...), request.Check) {
-		check = strings.TrimSpace(check)
-		if check == "" || seen[check] {
-			continue
-		}
-		seen[check] = true
-		checks = append(checks, check)
-	}
-	for _, check := range checks {
-		switch check {
-		case "services", "disks", "kernel":
-		default:
-			writeJSONError(w, http.StatusBadRequest, "请选择服务、磁盘或内核日志巡检")
-			return
-		}
+	checks, err := normalizeInspectionChecks(request.Checks, request.Check)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	group := strings.TrimSpace(request.Group)
 	if group == "" {
@@ -135,6 +121,47 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("分组巡检 %s：%d/%d 台完成", group, success, len(nodes)), map[string]string{
 			"check": request.Check, "total": strconv.Itoa(len(nodes)), "success": strconv.Itoa(success),
 		})
+}
+
+func normalizeInspectionChecks(checks []string, legacy string) ([]string, error) {
+	provided := checks != nil || strings.TrimSpace(legacy) != ""
+	var out []string
+	seen := map[string]bool{}
+	add := func(v string) error {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return nil
+		}
+		if v == "disk" {
+			v = "disks"
+		}
+		if seen[v] {
+			return nil
+		}
+		switch v {
+		case "services", "disks", "kernel":
+		default:
+			return fmt.Errorf("巡检项 %q 无效（可选 services/disks/kernel）", v)
+		}
+		seen[v] = true
+		out = append(out, v)
+		return nil
+	}
+	for _, c := range checks {
+		if err := add(c); err != nil {
+			return nil, err
+		}
+	}
+	if err := add(legacy); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		if provided {
+			return nil, errors.New("巡检项为空")
+		}
+		out = []string{"services", "disks", "kernel"}
+	}
+	return out, nil
 }
 
 func streamNodeOperations(w http.ResponseWriter, parent context.Context, nodes []NodeRecord, concurrency int, run func(context.Context, NodeRecord) nodeOperationResult) int {

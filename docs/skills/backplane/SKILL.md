@@ -24,37 +24,43 @@ bpctl --json summary         # 集群容量：CPU 核数、内存、存储、网
 bpctl --json nodes list      # 全部节点：id、hostname、status、group、agent_version
 bpctl --json nodes get <id>  # 单节点详情（PublicView）
 bpctl --json nodes topo <id>         # 硬件拓扑（可选 ?history=24h）
-bpctl --json nodes metrics <id>      # 指标历史（可选 --since-ts）
+bpctl --json nodes metrics <id> [--since-ts <unix>]   # 指标历史，since_ts 透传到 master
 bpctl --json nodes dmesg <id>        # 内核日志（可选 --since-idx / --level error）
 ```
 
 ## 巡检
 
 ```bash
-bpctl --json inspect --group <group> [--check services,disk,kernel]
+bpctl --json inspect --group <group> [--check services,disks,kernel] [--fail-on warning|error|critical] [--strict]
 ```
 
-响应为 NDJSON 流：首行 `{"total":N}`，随后每节点一行 `nodeOperationResult`（`node_id`、`name`、`status`、`message`、`severity`、`findings`）。bpctl `--json` 会聚合为 `{"total":N,"results":[...]}`。离线节点 severity=offline。
+响应为 NDJSON 流：首行 `{"total":N}`，随后每节点一行 `nodeOperationResult`（`node_id`、`name`、`status`、`message`、`severity`、`findings`）。bpctl `--json` 会聚合为 `{"total":N,"results":[...]}`；`--stream` 则逐行原样输出 NDJSON。bpctl 直接流式消费 HTTP 响应体，校验 `total` 与实际节点数一致，检测畸形行、重复 `node_id`、截断/中断流。离线节点 severity=offline。
+
+退出码：`0` 策略内正常；`1` 传输/认证/执行失败（含非 2xx、畸形行、重复、截断）；`2` CLI 参数无效；`3` `--fail-on` 严重度策略命中；`4` `--strict` 下巡检不完整或存在离线/不可用节点。
 
 ## 告警
 
 ```bash
 bpctl --json alerts list [--status firing|resolved|acked]   # events + firing_count
+bpctl --json alerts rules                                # 已配置告警规则 rules[]
 bpctl --json alerts ack <event-id>                          # {ok:true, event:{...}}
 ```
 
 ## 远程指令（经 master 代理到节点 agent）
 
 ```bash
-bpctl --json cmd schema                       # 可用动作清单（master 无 /api/v1/commands/schema 时回退本地静态清单）
-bpctl --json cmd run <node-id> <action> [--param k=v ...]
+bpctl --json cmd schema                       # 可用动作清单（master 无 /api/v1/commands/schema 时回退本地静态清单，输出带 fallback:true）
+bpctl --json cmd run <node-id> <action> [--param k=v ...] [--params-json '<json>']
 # 示例：
 bpctl --json cmd run <node-id> service_control --param unit=nginx --param operation=restart
+bpctl --json cmd run <node-id> dmesg_logs --params-json '{"tail":200}'
 bpctl --json cmd run <node-id> dmesg_logs
 bpctl --json cmd run <node-id> disk_smart
 bpctl --json cmd run <node-id> net_probe --param host=1.1.1.1 --param port=443
 bpctl --json cmd run <node-id> bmc_power --param target_ip=10.0.0.50 --param operation=off --param confirm=true
 ```
+
+`--params-json` 接收一个 JSON 对象，值保持原始 JSON 类型（数字/布尔/数组不强制转字符串），与 `--param k=v` 合并（同名以 `--params-json` 为准）。畸形 JSON 或非对象 JSON 在发送前即退出码 2。`cmd run` 响应即使 HTTP 200，若 `ok:false` 也退出码 1。
 
 常用节点动作：`services_snapshot`、`service_control`、`service_logs`、`apt_update`、`pkg_update`、`dmesg_logs`、`dmesg_errors`、`runtime_list`、`runtime_logs`、`runtime_control`、`ai_services_list`、`ai_service_control`、`ai_service_logs`、`webservices_discover`、`webservices_metrics`、`perf_deep_snapshot`、`net_firewall_status`、`config_update`、`self_refresh`、`probe_redfish`、`probe_snmp`、`chassis_identify`、`disk_smart`、`bmc_power`。
 
@@ -73,8 +79,11 @@ bpctl --json files mkdir <node-id> /opt/backplane/logs
 ```bash
 bpctl --json ai overview      # AI 服务总览
 bpctl --json ai endpoints     # 手工 AI 端点清单（脱敏）
+bpctl --json ai node <id>     # 节点级 AI 服务详情（GET /api/v1/nodes/{id}/ai）
 bpctl --json bmc list         # BMC 设备清单（含 Redfish 缓存与凭据状态）
 bpctl --json audit list [--node-id <id>] [--category <cat>] [--status success|failed] [--limit 50] [--offset 0] [--q <kw>]
+bpctl --json versions inventory          # 固件/驱动版本清单 observations[]
+bpctl --json versions drift [--group <g>] # 版本基线漂移统计（matched/mismatched/unknown/unconfigured）
 ```
 
 ## 错误处理约定

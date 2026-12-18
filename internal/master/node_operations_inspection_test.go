@@ -89,3 +89,43 @@ func TestSummarizeInspection(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeInspectionChecks(t *testing.T) {
+	cases := []struct {
+		name    string
+		checks  []string
+		legacy  string
+		want    []string
+		wantErr bool
+	}{
+		{name: "omitted defaults to all three", checks: nil, legacy: "", want: []string{"services", "disks", "kernel"}},
+		{name: "disk alias for disks", checks: []string{"disk"}, legacy: "", want: []string{"disks"}},
+		{name: "legacy check merged and deduped", checks: []string{"services", "kernel"}, legacy: "services", want: []string{"services", "kernel"}},
+		{name: "order preserved", checks: []string{"kernel", "disks"}, legacy: "", want: []string{"kernel", "disks"}},
+		{name: "empty list with no legacy rejected", checks: []string{}, legacy: "", wantErr: true},
+		{name: "unknown check rejected", checks: []string{"meminfo"}, legacy: "", wantErr: true},
+		{name: "whitespace only rejected", checks: []string{"  "}, legacy: "", wantErr: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := normalizeInspectionChecks(c.checks, c.legacy)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != len(c.want) {
+				t.Fatalf("got %v want %v", got, c.want)
+			}
+			for i := range got {
+				if got[i] != c.want[i] {
+					t.Fatalf("got %v want %v", got, c.want)
+				}
+			}
+		})
+	}
+}

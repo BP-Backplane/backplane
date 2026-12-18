@@ -77,7 +77,7 @@ func (s *Server) buildOpenAPISpec() map[string]any {
 					"type":         "http",
 					"scheme":       "bearer",
 					"bearerFormat": "bp_pat_",
-					"description":  "注册口令式 Bearer Token（POST /api/v1/tokens 生成，一次性或可复用）。",
+					"description":  "个人访问令牌（PAT）：POST /api/v1/auth/tokens 生成（name/role/ttl_days），以 bp_pat_ 为前缀；Agent 注册口令则走 POST /api/v1/tokens。",
 				},
 			},
 			"schemas": map[string]any{
@@ -288,9 +288,66 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		},
 		"/api/v1/tokens": map[string]any{
 			"post": map[string]any{
-				"summary":     "创建注册口令（reusable/ttl_seconds）",
-				"operationId": "createToken",
+				"summary":     "创建 Agent 注册口令（reusable/ttl_seconds）",
+				"operationId": "createEnrollmentToken",
 				"responses":   map[string]any{"201": map[string]any{"description": "OK"}},
+			},
+		},
+		"/api/v1/auth/tokens": map[string]any{
+			"get": map[string]any{
+				"summary":     "列出 PAT 令牌",
+				"operationId": "listAPITokens",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+			"post": map[string]any{
+				"summary":     "创建 PAT 令牌（name/role/ttl_days，返回 bp_pat_ 密钥）",
+				"operationId": "createAPIToken",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+			"delete": map[string]any{
+				"summary":     "撤销指定 PAT 令牌",
+				"operationId": "revokeAPIToken",
+				"responses":   map[string]any{"204": map[string]any{"description": "OK"}},
+			},
+		},
+		"/api/v1/alerts/rules": map[string]any{
+			"get": map[string]any{
+				"summary":     "列出已配置告警规则",
+				"operationId": "listAlertRules",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+			"put": map[string]any{
+				"summary":     "更新告警规则（body 读 id）",
+				"operationId": "upsertAlertRule",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+		},
+		"/api/v1/alerts/rules/{id}": map[string]any{
+			"put": map[string]any{
+				"summary":     "更新指定告警规则",
+				"operationId": "upsertAlertRuleAtPath",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+		},
+		"/api/v1/versions/inventory": map[string]any{
+			"get": map[string]any{
+				"summary":     "固件/驱动版本清单（observations）",
+				"operationId": "getVersionInventory",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+		},
+		"/api/v1/versions/baseline": map[string]any{
+			"put": map[string]any{
+				"summary":     "设置版本基线（key/version）",
+				"operationId": "setVersionBaseline",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+		},
+		"/api/v1/nodes/{id}/ai": map[string]any{
+			"get": map[string]any{
+				"summary":     "节点级 AI 服务详情（可选 ?refresh=1）",
+				"operationId": "getNodeAI",
+				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
 			},
 		},
 	}
@@ -361,7 +418,7 @@ func (s *Server) buildCommandSchemaEntries() []commandSchemaEntry {
 		{action: "net_probe", desc: "网络连通性探测（tcp/http/dns/ping）", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "port": map[string]any{"type": "integer"}, "mode": map[string]any{"type": "string"}}, "required": []string{"host"}}},
 		{action: "probe_redfish", desc: "Redfish BMC 探测", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "user": map[string]any{"type": "string"}, "password": map[string]any{"type": "string"}}, "required": []string{"host"}}},
 		{action: "probe_snmp", desc: "SNMP 探测 BMC", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "community": map[string]any{"type": "string"}}, "required": []string{"host"}}},
-		{action: "bmc_power", desc: "BMC 电源控制（on/off/cycle）", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "action": map[string]any{"type": "string"}}, "required": []string{"host"}}},
+		{action: "bmc_power", desc: "BMC 电源控制（on/off/cycle）", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"target_ip": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []any{"on", "off", "cycle"}}, "username": map[string]any{"type": "string"}, "password": map[string]any{"type": "string"}, "confirm": map[string]any{"type": "boolean"}}, "required": []string{"target_ip", "operation"}}},
 		{action: "chassis_identify", desc: "点亮机箱定位灯", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}}, "required": []string{"host"}}},
 		{action: "config_update", desc: "更新 Agent 配置（自升级相关）", role: "admin", readOnly: false, params: map[string]any{"type": "object"}},
 		{action: "agent_self_update", desc: "Agent 自升级（下载并替换二进制）", role: "admin", readOnly: false, params: map[string]any{"type": "object"}},
@@ -383,7 +440,8 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 - http://srv-backplane.lan:8080 （内网直连）
 - 认证二选一：
   1. 控制台会话 Cookie: Cookie: backplane_session=<token>（登录后下发，HttpOnly）
-  2. Bearer 口令: Authorization: Bearer bp_pat_...（POST /api/v1/tokens 生成，一次性或可复用 ttl_seconds）
+  2. Bearer PAT: Authorization: Bearer bp_pat_...（POST /api/v1/auth/tokens 生成，name/role/ttl_days）
+- Agent 注册口令走 POST /api/v1/tokens（reusable/ttl_seconds），与 PAT 是两套体系。
 - 免认证端点：GET /api/v1/health、GET /llms.txt、GET /docs
 
 ## 只读排障工作流（推荐顺序）
@@ -392,7 +450,8 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 3. GET /api/v1/nodes/{id}/kernel-logs（或 POST 触发增量拉取）查内核错误
 4. GET /api/v1/nodes/{id}/topology 查硬件拓扑；GET /api/v1/nodes/{id} 查详情
 5. POST /api/v1/inspections {"group":"<分组>","checks":["services","disks","kernel"]} 分组巡检（NDJSON）
-6. GET /api/v1/alerts/history 查告警；POST /api/v1/alerts/history/{id}/ack 确认
+6. GET /api/v1/alerts/rules 查规则；GET /api/v1/alerts/history 查告警；POST /api/v1/alerts/history/{id}/ack 确认
+7. GET /api/v1/versions/inventory 查固件/驱动版本；PUT /api/v1/versions/baseline 设基线
 
 ## 机器可读目录
 - OpenAPI 3.1 规范: GET /api/v1/openapi.json
@@ -400,12 +459,12 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 - HTML 文档: GET /docs
 
 ## CLI
-- bpctl --json 输出机器可读结果（节点/告警/巡检等子命令同 REST 语义）。
+- bpctl --json 输出机器可读结果（节点/告警/巡检/版本等子命令同 REST 语义）。
 
 ## 常用动作速查
 - services_snapshot / service_logs / disk_smart / dmesg_errors / perf_deep_snapshot：只读诊断
 - service_control {unit, operation} / runtime_control {engine, op, instance}：控制类
-- net_probe {host, mode} / probe_redfish / probe_snmp / bmc_power：网络与 BMC
+- net_probe {host, mode} / probe_redfish / probe_snmp / bmc_power {target_ip, operation}：网络与 BMC
 - fs_list / fs_read / fs_write {path, content} / fs_delete {path}：文件系统
 - webservices_discover / exec_targets_list / runtime_list：服务与容器枚举
 
@@ -415,7 +474,7 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 - 巡检为 NDJSON：首行 {"total":N}，随后每节点一行 {node_id,name,status,severity,findings,message}
 
 ## 节点与告警示例
-- POST /api/v1/tokens {"reusable": true, "ttl_seconds": 3600} → {"token":"bp_pat_..."}
+- POST /api/v1/auth/tokens {"name":"ci","role":"admin","ttl_days":30} → {"token":{...},"secret":"bp_pat_..."}
 - POST /api/v1/nodes/{id}/command {"action":"dmesg_errors"} → CommandResponse {ok,output,data}
 - GET /api/v1/alerts/history?limit=50 → 事件列表（rule/node/severity/状态）
 `
