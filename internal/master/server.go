@@ -267,7 +267,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("POST /api/v1/inspections", s.handleGroupInspection)
-	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverview)
+	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverviewAttributed)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpoints)
 	s.mux.HandleFunc("GET /api/v1/ai/ip-stats", s.handleAIIPStats)
 	s.mux.HandleFunc("/api/v1/ai/proxy/{service_id}/{path...}", s.handleAIProxy)
@@ -408,7 +408,7 @@ type ClusterSummary struct {
 }
 
 func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) {
-	nodes := s.store.ListNodes()
+	nodes := requestPATScope(r).filterNodes(s.store.ListNodes())
 	summary := ClusterSummary{
 		NodesTotal: len(nodes),
 		CPUModels:  []ModelInventoryItem{},
@@ -626,7 +626,7 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
-	nodes := s.store.ListNodes()
+	nodes := requestPATScope(r).filterNodes(s.store.ListNodes())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"nodes": nodes,
 		"count": len(nodes),
@@ -641,6 +641,40 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rec.PublicView())
+}
+
+// handleAIOverviewAttributed 是 GET /api/v1/ai/overview 的 PAT 作用域包装版：
+// 复刻 handleAIOverview 的刷新逻辑，并在受限令牌下按 node_ids 过滤 Nodes/ManualEndpoints。
+func (s *Server) handleAIOverviewAttributed(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh")
+	if refresh == "1" || strings.EqualFold(refresh, "true") {
+		s.aiMonitor.RefreshAll(r.Context())
+	} else {
+		s.aiMonitor.mu.RLock()
+		empty := len(s.aiMonitor.snapshots) == 0 && len(s.aiMonitor.clusterTrends) == 0
+		s.aiMonitor.mu.RUnlock()
+		if empty {
+			s.aiMonitor.RefreshAll(r.Context())
+		}
+	}
+	resp := s.aiMonitor.Overview()
+	if scope := requestPATScope(r); scope.active() {
+		keptNodes := make([]AINodeSummary, 0, len(resp.Nodes))
+		for _, n := range resp.Nodes {
+			if scopeNodeAllowed(s, n.NodeID, scope) {
+				keptNodes = append(keptNodes, n)
+			}
+		}
+		resp.Nodes = keptNodes
+		keptManuals := make([]protocol.ManualAIEndpoint, 0, len(resp.ManualEndpoints))
+		for _, ep := range resp.ManualEndpoints {
+			if scopeNodeAllowed(s, ep.NodeID, scope) {
+				keptManuals = append(keptManuals, ep)
+			}
+		}
+		resp.ManualEndpoints = keptManuals
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetNodeTopology(w http.ResponseWriter, r *http.Request) {
@@ -844,7 +878,7 @@ func (s *Server) handleSPA(webFS fs.FS) http.Handler {
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	includeChildren := r.URL.Query().Get("include") == "children"
-	nodes := s.store.ListNodes()
+	nodes := requestPATScope(r).filterNodes(s.store.ListNodes())
 	topo := graph.TopologyGraph{
 		Nodes: make([]graph.Node, 0, len(nodes)),
 		Edges: []graph.Edge{},

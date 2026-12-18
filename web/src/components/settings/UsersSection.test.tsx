@@ -30,6 +30,7 @@ interface APIToken {
   created_at_unix: number;
   expires_at_unix: number;
   last_used_unix: number;
+  policy?: { permissions: string[]; groups: string[]; node_ids: string[] } | null;
 }
 
 /** 含两名管理员，避免「最后一名管理员不可删除」干扰常规删除用例。 */
@@ -156,6 +157,24 @@ function setSearch(container: HTMLElement, value: string) {
     setter.call(input!, value);
     input!.dispatchEvent(new Event("input", { bubbles: true }));
   });
+}
+
+/** 按 aria-label 设置文本输入值（触发 React onChange）。 */
+function setInputByLabel(container: HTMLElement, ariaLabel: string, value: string) {
+  const input = container.querySelector<HTMLInputElement>(`input[aria-label="${ariaLabel}"]`);
+  expect(input, `未找到输入框: ${ariaLabel}`).not.toBeNull();
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+  act(() => {
+    setter.call(input!, value);
+    input!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+/** 按 aria-label 勾选/取消勾选复选框。 */
+function toggleCheckbox(container: HTMLElement, ariaLabel: string) {
+  const input = container.querySelector<HTMLInputElement>(`input[aria-label="${ariaLabel}"]`);
+  expect(input, `未找到复选框: ${ariaLabel}`).not.toBeNull();
+  act(() => input!.click());
 }
 
 function chooseRole(container: HTMLElement, label: string) {
@@ -447,6 +466,97 @@ describe("UsersSection API 令牌", () => {
     expect(text).toContain("bp_pat_secret1234567890abcdef");
     expect(text).toContain("仅显示一次");
     v.unmount();
+  });
+
+  it("创建受限令牌：勾选权限策略 + 预设 + 分组/节点范围 → POST body 携带 policy", async () => {
+    const v = renderUsers();
+    await flush();
+
+    const nameInput = v.container.querySelector<HTMLInputElement>('input[name="name"]');
+    expect(nameInput).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(nameInput!, "scoped-agent");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    toggleCheckbox(v.container, "启用权限策略");
+    await flush();
+    // 生效权限预览：受限模式
+    expect(v.container.textContent).toContain("受限：权限");
+    clickButton(v.container, "监控只读");
+    await flush();
+    setInputByLabel(v.container, "节点分组范围", "lab, prod");
+    setInputByLabel(v.container, "节点 ID 范围", "node-a");
+    expect(v.container.textContent).toContain("分组 lab、prod");
+
+    submitForm(v.container);
+    await flush();
+
+    const create = calls.find((c) => c.method === "POST" && c.url.endsWith("/auth/tokens"));
+    expect(create).toBeDefined();
+    expect(create!.body).toMatchObject({ name: "scoped-agent", role: "viewer", ttl_days: 0 });
+    expect(create!.body!.policy).toEqual({
+      permissions: ["nodes.read", "topology.read", "metrics.read", "ai.read", "alerts.read"],
+      groups: ["lab", "prod"],
+      node_ids: ["node-a"],
+    });
+    v.unmount();
+  });
+
+  it("未勾选权限策略时 POST body 不携带 policy（无限制，兼容旧行为）", async () => {
+    const v = renderUsers();
+    await flush();
+    const nameInput = v.container.querySelector<HTMLInputElement>('input[name="name"]');
+    expect(nameInput).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(nameInput!, "legacy-agent");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(v.container.textContent).toContain("无限制：沿用角色全部权限");
+    submitForm(v.container);
+    await flush();
+    const create = calls.find((c) => c.method === "POST" && c.url.endsWith("/auth/tokens"));
+    expect(create).toBeDefined();
+    expect(create!.body).not.toHaveProperty("policy");
+    v.unmount();
+  });
+
+  it("令牌列表范围列：无策略显示无限制，有策略显示受限徽标", async () => {
+    currentTokens = [
+      { id: "tok-1", name: "full", prefix: "bp_pat_full1234", role: "admin", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 0, policy: null },
+      { id: "tok-2", name: "scoped", prefix: "bp_pat_scoped12", role: "viewer", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 1733003600, policy: { permissions: ["nodes.read"], groups: ["lab"], node_ids: [] } },
+    ];
+    const v = renderUsers();
+    await flush();
+    const text = v.container.textContent ?? "";
+    expect(text).toContain("无限制");
+    expect(text).toContain("受限 · 1 权限 · 1 分组");
+    v.unmount();
+  });
+
+  it("审计按钮跳转 /audit?credential_id={id} 查看该令牌审计记录", async () => {
+    currentTokens = [
+      { id: "tok-9", name: "audit-key", prefix: "bp_pat_audit123", role: "viewer", created_by: "root", created_at_unix: 1733000000, expires_at_unix: 0, last_used_unix: 0 },
+    ];
+    const assign = vi.fn();
+    const originalLocation = window.location;
+    // jsdom 的 Location.assign 不可重定义，整体替换 window.location（jsdom 支持的惯用 hack）。
+    const win = window as unknown as { location?: Location };
+    delete win.location;
+    win.location = { href: originalLocation.href, assign } as unknown as Location;
+    try {
+      const v = renderUsers();
+      await flush();
+      const auditBtn = buttons(v.container).find((b) => b.textContent?.trim() === "审计");
+      expect(auditBtn).toBeDefined();
+      act(() => auditBtn!.click());
+      expect(assign).toHaveBeenCalledWith("/audit?credential_id=tok-9");
+      v.unmount();
+    } finally {
+      delete win.location;
+      win.location = originalLocation;
+    }
   });
 
   it("撤销令牌：行内按钮触发 DELETE /api/v1/auth/tokens/{id}", async () => {

@@ -146,6 +146,16 @@ func (s *Server) handleVersionInventory(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rows := s.versionInventory()
+	// PAT 作用域：受限令牌只看到 node_ids/分组命中的节点观测行。
+	if scope := requestPATScope(r); scope.active() {
+		kept := make([]versionObservation, 0, len(rows))
+		for _, row := range rows {
+			if scopeNodeAllowed(s, row.NodeID, scope) {
+				kept = append(kept, row)
+			}
+		}
+		rows = kept
+	}
 	for i := range rows {
 		rows[i].Baseline = values[rows[i].Key]
 	}

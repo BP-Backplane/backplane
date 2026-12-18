@@ -105,6 +105,22 @@ export function auditStatusTone(status: AuditStatus | string): string {
   return status in STATUS_TONES ? STATUS_TONES[status as AuditStatus] : STATUS_TONES.failed;
 }
 
+// == 2b. 凭据归因（F-02：auth_method / credential_id）========================
+
+/** 凭据类型中文标签：pat → PAT 令牌，cookie → 控制台会话；未知值原样返回。 */
+export function authMethodLabel(method: string | undefined): string {
+  if (!method) return "会话";
+  if (method === "pat") return "PAT 令牌";
+  if (method === "cookie") return "控制台会话";
+  return method;
+}
+
+/** 凭据类型徽标样式：pat 用紫色区分自动化令牌，cookie 用中性色。 */
+export function authMethodTone(method: string | undefined): string {
+  if (method === "pat") return "border-violet-500/35 bg-violet-500/10 text-violet-300";
+  return "border-zinc-700 bg-zinc-800/60 text-zinc-300";
+}
+
 // == 3. 查询参数拼接（与后端 GET /api/v1/audit 冻结契约对齐）===============
 
 export interface AuditQueryFilter {
@@ -113,6 +129,14 @@ export interface AuditQueryFilter {
   status?: StatusFilterId;
   /** 关键词：后端对 summary/target/action/detail 键值做大小写不敏感子串匹配 */
   q?: string;
+  /** 操作者用户名（精确匹配 AuditEvent.actor） */
+  actor?: string;
+  /** PAT 非秘密 id（精确匹配 AuditEvent.credential_id） */
+  credential_id?: string;
+  /** timestamp_unix >= since_ts（Unix 秒，<=0 或省略表示不限下界） */
+  since_ts?: number;
+  /** timestamp_unix <= until_ts（Unix 秒，<=0 或省略表示不限上界） */
+  until_ts?: number;
   /** limit 默认 100，clamp 1..500（与后端语义一致） */
   limit?: number;
   /** offset >= 0 */
@@ -139,8 +163,8 @@ export function clampOffset(offset?: number): number {
 }
 
 /**
- * 拼接 GET /api/v1/audit 的 query 参数对象（不含 limit/offset 之外的空值：
- * category/node_id/status/q 为空串或 "all" 时跳过）。
+ * 拼接 GET /api/v1/audit 的 query 参数对象（category/node_id/status/q/actor/credential_id
+ * 为空串时跳过；since_ts/until_ts <=0 或省略时跳过）。
  * limit/offset 始终下发（已 clamp），便于后端语义稳定。
  */
 export function buildAuditParams(filter: AuditQueryFilter): Record<string, string> {
@@ -153,12 +177,22 @@ export function buildAuditParams(filter: AuditQueryFilter): Record<string, strin
   if (status && status !== "all") params.status = status;
   const q = filter.q?.trim() ?? "";
   if (q) params.q = q;
+  const actor = filter.actor?.trim() ?? "";
+  if (actor) params.actor = actor;
+  const credentialId = filter.credential_id?.trim() ?? "";
+  if (credentialId) params.credential_id = credentialId;
+  if (filter.since_ts !== undefined && Number.isFinite(filter.since_ts) && filter.since_ts > 0) {
+    params.since_ts = String(Math.floor(filter.since_ts));
+  }
+  if (filter.until_ts !== undefined && Number.isFinite(filter.until_ts) && filter.until_ts > 0) {
+    params.until_ts = String(Math.floor(filter.until_ts));
+  }
   params.limit = String(clampLimit(filter.limit));
   params.offset = String(clampOffset(filter.offset));
   return params;
 }
 
-/** 拼接 query string（不含前导 ?）；参数顺序固定为分类/节点/状态/关键词/limit/offset。 */
+/** 拼接 query string（不含前导 ?）；参数顺序固定为分类/节点/状态/关键词/操作者/凭据/时间范围/limit/offset。 */
 export function buildAuditQuery(filter: AuditQueryFilter): string {
   return new URLSearchParams(buildAuditParams(filter)).toString();
 }

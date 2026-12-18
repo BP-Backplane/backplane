@@ -191,9 +191,9 @@ func (st *AuditStore) Record(ev AuditEvent) error {
 	return nil
 }
 
-// Query 按六维过滤查询审计事件：
-//   - category/node_id/status 精确匹配；q 对 Summary、Target、Action 及 Detail 的键与值
-//     做大小写不敏感子串匹配；
+// Query 按多维过滤查询审计事件：
+//   - category/node_id/status/actor/credential_id 精确匹配；since_ts/until_ts 限定时间范围；
+//     q 对 Summary、Target、Action 及 Detail 的键与值做大小写不敏感子串匹配；
 //   - 结果按 TimestampUnix 倒序（最新在前，同刻稳定保持追加序）；
 //   - total 为过滤后总数（分页前）；limit 默认 100，clamp 1..500；offset >= 0，
 //     超出总数返回空 events 但 total 正确。
@@ -223,6 +223,18 @@ func (st *AuditStore) Query(f AuditQueryFilter) AuditListResponse {
 			continue
 		}
 		if f.Status != "" && string(e.Status) != f.Status {
+			continue
+		}
+		if f.Actor != "" && e.Actor != f.Actor {
+			continue
+		}
+		if f.CredentialID != "" && e.CredentialID != f.CredentialID {
+			continue
+		}
+		if f.SinceTS > 0 && e.TimestampUnix < f.SinceTS {
+			continue
+		}
+		if f.UntilTS > 0 && e.TimestampUnix > f.UntilTS {
 			continue
 		}
 		if q != "" && !auditEventMatches(e, q) {

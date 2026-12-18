@@ -1379,6 +1379,10 @@ export interface AuditEvent {
   detail?: Record<string, string>;
   client_ip?: string;
   actor?: string;
+  /** 凭据类型：cookie（会话）/ pat（个人访问令牌）；旧事件可能缺省 */
+  auth_method?: string;
+  /** PAT 的非秘密 id（cookie 会话为空）；绝不存原始令牌/哈希 */
+  credential_id?: string;
 }
 
 // 审计查询响应（Go: AuditListResponse）

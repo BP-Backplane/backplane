@@ -301,6 +301,8 @@ func TestAuditQueryInvalidParamsReturn400(t *testing.T) {
 		"offset=abc", "offset=-1",
 		"category=bogus",
 		"status=bogus",
+		"since_ts=abc", "since_ts=-5",
+		"until_ts=abc", "until_ts=-1",
 	}
 	for _, q := range bad {
 		resp, raw := auditDo(t, ts, "GET", "/api/v1/audit?"+q, nil, nil)
@@ -312,6 +314,135 @@ func TestAuditQueryInvalidParamsReturn400(t *testing.T) {
 		if out["error"] == "" {
 			t.Fatalf("query %s: expect chinese error message, got %s", q, string(raw))
 		}
+	}
+}
+
+// TestAuditAttributionPATAndTimeRange 验证 F-02 归因维度：
+//   - PAT（Bearer）写操作审计 auth_method=pat + credential_id=令牌 id + actor=创建者；
+//   - Cookie 会话写操作审计 auth_method=cookie 且 credential_id 为空；
+//   - GET /api/v1/audit 支持 actor / credential_id / since_ts / until_ts 过滤。
+func TestAuditAttributionPATAndTimeRange(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(Config{DataDir: dir, ConsoleAuth: auth}, store, NewHub(store, nil), nil)
+	t.Cleanup(func() { _ = server.Close() })
+
+	do := func(method, path, body string, bearer string, cookie *http.Cookie) (*http.Response, []byte) {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, "http://localhost"+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "http://localhost")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		server.Handler().ServeHTTP(w, req)
+		return w.Result(), w.Body.Bytes()
+	}
+
+	// admin Cookie 登录。
+	res, raw := do("POST", "/api/v1/auth/login", `{"username":"admin","password":"initial-admin-password"}`, "", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("login: %d %s", res.StatusCode, raw)
+	}
+	admin := res.Cookies()[0]
+
+	// 创建 PAT（admin 角色，无策略）。
+	res, raw = do("POST", "/api/v1/auth/tokens", `{"name":"attributed","role":"admin","ttl_days":7}`, "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("create token: %d %s", res.StatusCode, raw)
+	}
+	var tokOut struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(raw, &tokOut); err != nil || tokOut.Secret == "" {
+		t.Fatalf("decode token create: %v raw=%s", err, raw)
+	}
+	patID := tokOut.Token.ID
+
+	// PAT Bearer 写操作（注册口令创建，返回 201）→ 审计 auth_method=pat。
+	res, raw = do("POST", "/api/v1/tokens", `{"reusable":false}`, tokOut.Secret, nil)
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("pat token create: %d %s", res.StatusCode, raw)
+	}
+	// Cookie 会话写操作 → 审计 auth_method=cookie。
+	res, raw = do("POST", "/api/v1/tokens", `{"reusable":true}`, "", admin)
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("cookie token create: %d %s", res.StatusCode, raw)
+	}
+
+	list := func(query string) AuditListResponse {
+		res, raw := do("GET", "/api/v1/audit?"+query, "", "", admin)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("audit list %s: %d %s", query, res.StatusCode, raw)
+		}
+		var out AuditListResponse
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode audit list: %v raw=%s", err, raw)
+		}
+		return out
+	}
+
+	// 归因字段断言：credential_id 过滤命中 PAT 写操作那一条。
+	byCred := list("credential_id=" + patID)
+	if byCred.Total != 1 || len(byCred.Events) != 1 {
+		t.Fatalf("credential_id filter: total=%d events=%+v", byCred.Total, byCred.Events)
+	}
+	ev := byCred.Events[0]
+	if ev.AuthMethod != "pat" || ev.CredentialID != patID || ev.Actor != "admin" || ev.Action != "token_create" {
+		t.Fatalf("pat attribution mismatch: %+v", ev)
+	}
+
+	// actor 过滤：四条写操作（console_login + api_token_create + 2 次 token_create）都是 admin。
+	byActor := list("actor=admin")
+	if byActor.Total != 4 {
+		t.Fatalf("actor filter total=%d want 4", byActor.Total)
+	}
+	// actor 不匹配 → 空。
+	if got := list("actor=nosuchuser"); got.Total != 0 {
+		t.Fatalf("actor nosuch total=%d", got.Total)
+	}
+	// credential_id 过滤：cookie 事件留空，PAT id 不命中。
+	if got := list("credential_id=zzz"); got.Total != 0 {
+		t.Fatalf("credential nosuch total=%d", got.Total)
+	}
+
+	// 时间范围：since_ts 取最早事件（console_login）时间戳（含），until_ts 取当前（含）。
+	now := time.Now().Unix()
+	var minTS int64 = now + 100000
+	for _, e := range byActor.Events {
+		if e.TimestampUnix < minTS {
+			minTS = e.TimestampUnix
+		}
+	}
+	win := list(fmt.Sprintf("since_ts=%d&until_ts=%d", minTS, now))
+	if win.Total != 4 {
+		t.Fatalf("time window total=%d want 4 (events=%+v)", win.Total, win.Events)
+	}
+	// since_ts 推到未来 → 空窗口。
+	if got := list(fmt.Sprintf("since_ts=%d", now+3600)); got.Total != 0 {
+		t.Fatalf("future since_ts total=%d", got.Total)
 	}
 }
 
