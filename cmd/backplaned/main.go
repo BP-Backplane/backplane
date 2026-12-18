@@ -177,7 +177,12 @@ func run(f masterFlags, getenv func(string) string, logger *log.Logger) error {
 		ReadHeaderTimeout: httpReadHeaderSec * time.Second,
 	}
 
+	// httpShutdownDone 跟踪优雅关闭 goroutine：Shutdown 完成后关闭。
+	// srv.Close() 前必须 join 它（有界等待），杜绝在途 HTTP handler 与
+	// Server.Close（alertStore/auditStore 置 nil、评估器停止）的数据竞争。
+	httpShutdownDone := make(chan struct{})
 	go func() {
+		defer close(httpShutdownDone)
 		<-ctx.Done()
 		logger.Println("shutting down master...")
 		hub.CloseAll()
@@ -194,7 +199,14 @@ func run(f masterFlags, getenv func(string) string, logger *log.Logger) error {
 		_ = store.Close()
 		return fmt.Errorf("http server failed: %w", err)
 	}
-	// 优雅退出顺序：httpSrv.Shutdown 完成 → 停告警评估器并落盘 → 关闭主 store。
+	// 优雅退出顺序：join HTTP Shutdown goroutine（有界等待）→ srv.Close → 关主 store。
+	// 有界等待防止 Shutdown 卡死（如长连接 handler）时进程无法退出；超时后
+	// 仍继续 Close，由 cancelAll 的 wg.Wait 与 handler 自身的 ctx 取消兜底。
+	select {
+	case <-httpShutdownDone:
+	case <-time.After(httpShutdownSec * time.Second):
+		logger.Printf("http shutdown did not finish within %ds, forcing close", httpShutdownSec)
+	}
 	if err := srv.Close(); err != nil {
 		logger.Printf("close alert subsystem on shutdown error: %v", err)
 	}

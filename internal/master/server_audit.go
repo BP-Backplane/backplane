@@ -46,6 +46,9 @@ func (s *Server) readAuditStore() *AuditStore {
 	return st
 }
 
+// ReadAuditStoreForTest 导出 readAuditStore 供 master_test 外部测试包查询审计事件。
+func (s *Server) ReadAuditStoreForTest() *AuditStore { return s.readAuditStore() }
+
 // handleListAuditEvents GET /api/v1/audit：多维过滤查询（category/node_id/status/actor/credential_id/since_ts/until_ts/q/limit/offset）。
 // auditStore 降级（nil）时回 503；非法 limit/offset/category/status/since_ts/until_ts 回 400 中文提示。
 // events 空时序列化为 []（AuditStore.Query 已保证非 nil，此处不自行构造 events）。
