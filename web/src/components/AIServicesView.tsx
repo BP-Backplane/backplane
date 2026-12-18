@@ -40,6 +40,7 @@ import { AIServiceCard } from "./ai/AIServiceCard";
 import { AIComparePanel } from "./ai/AIComparePanel";
 import { AI_COMPARE_MAX, serviceCompareKey } from "../utils/aiCompare";
 import { AIHistoryPanel } from "./ai/AIHistoryPanel";
+import { AIRegressionPanel } from "./ai/AIRegressionPanel";
 import { AIPStatsPanel, AIManualEndpointsPanel } from "./ai/AISidePanels";
 
 // ===========================================================================
@@ -80,6 +81,8 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [ipStats, setIpStats] = useState<AIIPStatsResponse | null>(null);
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
   const [aiPanelTab, setAIPanelTab] = useState<"services" | "charts">("services");
+  // F-05：指标历史面板选中的服务（空 = 全部聚合）；服务卡片「历史」按钮会跳到该服务。
+  const [historyServiceId, setHistoryServiceId] = useState<string>("");
 
   // F-05 并排对比：对比模式开关与选中服务 key（serviceCompareKey = node:id）
   const [compareMode, setCompareMode] = useState(false);
@@ -551,6 +554,10 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                       onControl={(service, operation) => setControlConfirm({ service, operation })}
                       onDeleteManual={(manualId, name) => void deleteManualEndpoint(manualId, name)}
                       onSelectNode={(id) => onSelectNode?.(id, "ai")}
+                      onShowHistory={(svc) => {
+                        setHistoryServiceId(svc.id);
+                        setAIPanelTab("charts");
+                      }}
                     />
                   </div>
                 );
@@ -565,15 +572,26 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
           <AIManualEndpointsPanel manualEndpoints={manualEndpoints} onDelete={(id, name) => void deleteManualEndpoint(id, name)} />
         </>
       ) : (
-        <AIHistoryPanel
-          latencyTrendPoints={latencyTrendPoints}
-          throughputTrendPoints={throughputTrendPoints}
-          queueTrendPoints={queueTrendPoints}
-          cacheTrendPoints={cacheTrendPoints}
-          counterTrendPoints={counterTrendPoints}
-          historyRows={historyRows}
-          resetKey={nodeId || "cluster"}
-        />
+        <>
+          <AIRegressionPanel
+            nodeId={nodeId}
+            serviceId={historyServiceId || undefined}
+            onSelectService={(id) => setHistoryServiceId(id)}
+          />
+          <AIHistoryPanel
+            latencyTrendPoints={latencyTrendPoints}
+            throughputTrendPoints={throughputTrendPoints}
+            queueTrendPoints={queueTrendPoints}
+            cacheTrendPoints={cacheTrendPoints}
+            counterTrendPoints={counterTrendPoints}
+            historyRows={historyRows}
+            resetKey={nodeId || "cluster"}
+            services={filteredServices}
+            nodeId={nodeId}
+            selectedServiceId={historyServiceId}
+            onSelectService={setHistoryServiceId}
+          />
+        </>
       )}
 
       {/* Modals */}
