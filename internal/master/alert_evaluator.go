@@ -64,6 +64,28 @@ type alertRuleState struct {
 	needsOutboxReconcile bool
 }
 
+// pendingResolvedReconcile 是 resolved 阶段补投递待办（P1-02）：事件已 resolve 但
+// resolved 投递凭据未确认持久化（DispatchAlert 返回 false 且该阶段无投递记录，或
+// 重启后 rehydrate 发现近期 resolved 事件缺 resolved 投递记录）时入队。投递键含
+// 事件状态阶段（firing/resolved 各自独立投递记录与投递 ID），firing 待办
+// （needsOutboxReconcile）不能覆盖 resolved 阶段——旧实现 resolve 时直接清
+// firing 待办并忽略 DispatchAlert 失败，resolved 通知随之永久丢失。
+// 由 reconcileOutboxLocked 每轮消费：对每个待办的 resolved 事件 DispatchAlert
+// 重试（Ensure 幂等补建），投递凭据确认持久化（返回 true 或该阶段已有记录）才
+// 出队；待办超龄（resolvedReconcileTTL）出队作废。
+type pendingResolvedReconcile struct {
+	ev    AlertEvent // resolve 时的 resolved 事件快照（含 ResolvedAtUnix）
+	nowTS int64      // 入队时刻（unix 秒），resolvedReconcileTTL 过期判定用
+}
+
+// resolvedReconcileTTL resolved 补投递待办的存活上限（24h）：与 rehydrate
+// 补查窗口一致，超龄待办出队作废（投递凭据长期建不起来的事件不再无限重试；
+// 重启后由 rehydrate 的 24h 窗口重新入队）。
+const resolvedReconcileTTL = 24 * time.Hour
+
+// resolvedReconcileKey 是 resolved 补投递待办的去重键（事件 ID）。
+type resolvedReconcileKey = string
+
 // AlertEvaluator 后台告警评估器。
 type AlertEvaluator struct {
 	store  Store
@@ -78,6 +100,12 @@ type AlertEvaluator struct {
 
 	mu    sync.Mutex
 	state map[string]map[string]*alertRuleState // nodeID -> ruleID -> state
+
+	// pendingResolved 为 resolved 阶段补投递待办（P1-02）：事件 ID -> 待办。
+	// 与 firing 待办（alertRuleState.needsOutboxReconcile）分轨：resolved 事件的
+	// 活跃内存态已清除，无处承载 firing 待办；投递键含阶段（firing/resolved 独立
+	// 记录），两阶段凭据互不替代。由 reconcileOutboxLocked 每轮消费。
+	pendingResolved map[resolvedReconcileKey]pendingResolvedReconcile
 
 	hardwareExecutor func() CommandExecutor
 	hardware         map[string]hardwareAlertSample // guarded by mu
@@ -96,14 +124,15 @@ type AlertEvaluator struct {
 // 却会重复广播/投递初始触发通知。
 func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatcher, bc AlertEventPublisher) *AlertEvaluator {
 	ev := &AlertEvaluator{
-		store:    store,
-		alerts:   alerts,
-		disp:     disp,
-		bc:       bc,
-		nowFn:    time.Now,
-		state:    make(map[string]map[string]*alertRuleState),
-		done:     make(chan struct{}),
-		reloadCh: make(chan time.Duration, 1),
+		store:           store,
+		alerts:          alerts,
+		disp:            disp,
+		bc:              bc,
+		nowFn:           time.Now,
+		state:           make(map[string]map[string]*alertRuleState),
+		pendingResolved: make(map[resolvedReconcileKey]pendingResolvedReconcile),
+		done:            make(chan struct{}),
+		reloadCh:        make(chan time.Duration, 1),
 	}
 	if alerts != nil {
 		ev.rehydrateFromStoreLocked(alerts)
@@ -116,14 +145,23 @@ func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatc
 // 历史残留多条，取 TriggeredAtUnix 最新一条。lastNotifyTS 取事件触发时间（冷却基准），
 // lastDetail 取事件 Detail（避免活跃期无谓的 Detail 刷新写盘）。
 //
-// 崩溃安全（P1-05/P1-07）：事件落盘与发件箱投递记录分属两个文件，存在「事件已
-// 持久化但发件箱无投递记录」的崩溃窗口（触发路径 TriggerEvent 落盘后、DispatchAlert
-// 建发件箱记录前；过期补发路径 UnsilenceEventIfFiring 清标落盘后、DispatchAlert 前）。
-// 重启后 rehydrate 置 activeEvent=true，后续 runTick 持续超阈走活跃刷新路径，
-// 永远不再进 fireRuleLocked——旧实现因此收不到补投递（fireRuleLocked 的 store
-// 去重路径形同虚设）。故此处直接置 needsOutboxReconcile=true：由 runTick 末端的
-// reconcileOutboxLocked 按当前静默状态 Ensure 补建/迁移投递记录并驱动一次投递。
+// 崩溃安全（P1-05/P1-07/P1-02）：事件落盘与发件箱投递记录分属两个文件，存在
+// 「事件已持久化但发件箱无投递记录」的崩溃窗口（触发路径 TriggerEvent 落盘后、
+// DispatchAlert 建发件箱记录前；过期补发路径 UnsilenceEventIfFiring 清标落盘后、
+// DispatchAlert 前；resolve 路径 ResolveRuleNodeEvent 落盘后、DispatchAlert 建
+// resolved 投递记录前）。重启后 rehydrate 置 activeEvent=true，后续 runTick
+// 持续超阈走活跃刷新路径，永远不再进 fireRuleLocked——旧实现因此收不到补投递
+// （fireRuleLocked 的 store 去重路径形同虚设）。故此处直接置
+// needsOutboxReconcile=true：由 runTick 末端的 reconcileOutboxLocked 按当前静默
+// 状态 Ensure 补建/迁移投递记录并驱动一次投递。
 // lastDetail 取重启前落盘值：活跃期 Detail 变化才刷新，重启瞬间不误触发刷新写盘。
+//
+// resolved 阶段补查（P1-02）：resolve 落盘与 resolved 投递记录建立同样有崩溃
+// 窗口，且 resolve 后事件不再是 firing——仅重建活跃态会永久丢失 resolved 通知。
+// 故同时扫描近期（resolvedReconcileTTL 内）resolved 事件：按当前 Webhook 目标
+// 逐一核对 resolved 阶段投递凭据（HasDelivery，投递 ID 含阶段与目标，与 firing
+// 记录天然区分），任一目标已有记录即视为凭据已建；无凭据的事件入
+// pendingResolved 待办，由 reconcileOutboxLocked 补投。
 func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 	events, _ := alerts.ListEvents(AlertStatusFiring)
 	for i := len(events) - 1; i >= 0; i-- { // 倒序遍历：时间升序，最新事件最后写入覆盖残留
@@ -143,6 +181,78 @@ func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 		st.lastDetail = e.Detail
 		st.needsOutboxReconcile = true
 	}
+
+	// resolved 阶段崩溃窗口补查：近期 resolved 且无 resolved 投递凭据的事件入待办。
+	// ListEvents(AlertStatusFiring) 只返回 firing，resolved 事件需单独拉全量历史。
+	// 时间基准：优先 ev.nowFn（单测注入的固定时钟）；构造期 rehydrate 先于
+	// 注入执行（默认 time.Now），真实重启场景两者一致。24h 窗口对「resolvedAtUnix
+	// 显著早于任一基准」的历史残留事件均判定超龄，不产生误补投。
+	nowTS := ev.nowFn().Unix()
+	if nowTS <= 0 {
+		nowTS = time.Now().Unix()
+	}
+	cutoff := nowTS - int64(resolvedReconcileTTL.Seconds())
+	targets := ev.reconcileTargetsLocked()
+	allEvents, _ := alerts.ListEvents("")
+	for _, e := range allEvents {
+		if e.Status != AlertStatusResolved {
+			continue
+		}
+		if e.ResolvedAtUnix != nil && *e.ResolvedAtUnix < cutoff {
+			continue // 超龄 resolved 事件：投递凭据缺失窗口已过，不再补投
+		}
+		// 无 Webhook 目标时无投递凭据可建（DispatchAlert 空转），无需补投。
+		if len(targets) == 0 {
+			continue
+		}
+		if ev.hasResolvedDeliveryCredential(e.ID, targets) {
+			continue // 已有 resolved 投递凭据（任一目标）：无需补投
+		}
+		if ev.pendingResolved == nil {
+			ev.pendingResolved = make(map[resolvedReconcileKey]pendingResolvedReconcile)
+		}
+		ev.pendingResolved[e.ID] = pendingResolvedReconcile{ev: e, nowTS: nowTS}
+	}
+}
+
+// reconcileTargetsLocked 返回当前 Webhook 目标列表（含密文，投递凭据核对只需
+// ID）；alerts 未注入时返回 nil（无目标可核对）。
+func (ev *AlertEvaluator) reconcileTargetsLocked() []WebhookTarget {
+	if ev.alerts == nil {
+		return nil
+	}
+	return ev.alerts.ListWebhooksInternal()
+}
+
+// hasResolvedDeliveryCredential 报告事件是否已有 resolved 阶段投递凭据：任一当前
+// Webhook 目标的 resolved 投递记录已存在（投递 ID = outboxKey(event,target,
+// "resolved") 派生，与 firing 记录独立）即返回 true；目标列表为空（store 不可用/
+// 无目标）时无凭据可核对，返回 false 保守入待办。发件箱不可查（disp 不实现
+// HasDelivery）时同样保守返回 false。
+func (ev *AlertEvaluator) hasResolvedDeliveryCredential(eventID string, targets []WebhookTarget) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	type deliveryOutbox interface{ HasDelivery(string) bool }
+	ob, ok := ev.disp.(deliveryOutbox)
+	if !ok {
+		return false
+	}
+	for _, t := range targets {
+		if ob.HasDelivery(outboxDeliveryID(outboxKey(eventID, t.ID, AlertStatusResolved))) {
+			return true
+		}
+	}
+	return false
+}
+
+// enqueueResolvedReconcileLocked 把 resolved 事件的补投递待办入队（按事件 ID
+// 去重，刷新入队时刻）。nowTS 为入队时刻（unix 秒）。
+func (ev *AlertEvaluator) enqueueResolvedReconcileLocked(e AlertEvent, nowTS int64) {
+	if ev.pendingResolved == nil {
+		ev.pendingResolved = make(map[resolvedReconcileKey]pendingResolvedReconcile)
+	}
+	ev.pendingResolved[e.ID] = pendingResolvedReconcile{ev: e, nowTS: nowTS}
 }
 
 // SetInterval dynamically updates the background alert evaluation cadence.
@@ -242,9 +352,10 @@ func (ev *AlertEvaluator) runTick() {
 	if p, ok := ev.disp.(interface{ PumpAlertOutbox(time.Time) }); ok {
 		p.PumpAlertOutbox(now)
 	}
-	// 重启后发件箱补投递（P1-05）：rehydrate 重建的活跃事件若在崩溃窗口丢了
-	// 发件箱记录（事件已落盘、DispatchAlert 未执行/未完成），此处按当前静默
-	// 状态补建/迁移投递记录并驱动一次投递。
+	// 重启后发件箱补投递（P1-05/P1-02）：rehydrate 重建的活跃事件若在崩溃窗口
+	// 丢了发件箱记录（事件已落盘、DispatchAlert 未执行/未完成），以及近期
+	// resolved 事件缺 resolved 投递凭据（resolve 落盘后 DispatchAlert 未完成）
+	// 与运行期 Ensure 落盘失败留下的待办，此处统一补建投递记录并驱动投递。
 	ev.reconcileOutboxLocked(now)
 	// 静默窗口过期补发通知：维护期内被静默的 firing 事件，在最后一个匹配窗口
 	// 过期后若事件仍在 firing（仍在超阈）恰好补发一次通知；维护期内已恢复的
@@ -625,6 +736,12 @@ func (ev *AlertEvaluator) matchingSilenceLocked(node NodeRecord, ruleType string
 // 条件转换（P1）：标记清除经 UnsilenceEventIfFiring 在 store 锁内完成并复查
 // 状态仍为 firing——并发 ack/resolve 的事件不会被补发；持久化失败时不广播/
 // 不投递（下一 tick 事件仍带标记且无生效窗口，自动重试，杜绝每 tick 重复通知）。
+//
+// 补投递待办（P1-02）：静默标记清除已落盘但 DispatchAlert 未确认投递凭据持久化
+// （Ensure 落盘失败且发件箱无该事件记录）时，置位 needsOutboxReconcile 保留
+// firing 补投递待办——旧实现忽略 DispatchAlert 返回值，suppressed 记录经 Ensure
+// 回滚后事件已 unsilenced，后续 tick 的「!e.Silenced continue」直接跳过该事件，
+// 通知丢失直到重启。待办由 reconcileOutboxLocked 下一轮 tick 重试。
 func (ev *AlertEvaluator) reNotifyExpiredSilencedLocked(now time.Time) int {
 	if ev.silences == nil {
 		return 0
@@ -656,11 +773,29 @@ func (ev *AlertEvaluator) reNotifyExpiredSilencedLocked(now time.Time) int {
 			ev.bc.Publish("alert_triggered", e.NodeID, updated)
 		}
 		if ev.disp != nil {
-			ev.disp.DispatchAlert(updated)
+			if !ev.disp.DispatchAlert(updated) && !ev.outboxHasEvent(updated.ID) {
+				// 投递凭据未落盘：静默标记已清除、本事件不会再被下方循环选中，
+				// 必须保留 firing 补投递待办由下一轮 tick 重试。
+				ev.markFiringReconcileLocked(updated.NodeID, updated.RuleID)
+			}
 		}
 		renotified++
 	}
 	return renotified
+}
+
+// markFiringReconcileLocked 置位 (nodeID, ruleID) 活跃事件的 firing 补投递待办；
+// 无对应活跃内存态时静默跳过（事件已被删除/规则状态不存在，无处承载待办）。
+func (ev *AlertEvaluator) markFiringReconcileLocked(nodeID, ruleID string) {
+	ns, ok := ev.state[nodeID]
+	if !ok {
+		return
+	}
+	st := ns[ruleID]
+	if st == nil {
+		return
+	}
+	st.needsOutboxReconcile = true
 }
 
 // refreshActiveLocked 活跃期间刷新事件 Detail/标题（TriggerEvent 去重路径）。
@@ -684,6 +819,13 @@ func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, h
 
 // resolveActiveLocked 自动恢复：ResolveRuleNodeEvent → Publish("alert_resolved") → DispatchAlert。
 // 失败（含无匹配 firing）仅记日志并清除活跃标记，防止状态卡死。
+//
+// resolved 补投递待办（P1-02）：resolve 落盘后 DispatchAlert 未确认 resolved
+// 投递凭据持久化（Ensure 落盘失败且发件箱无该阶段记录）时，事件入
+// pendingResolved 待办由 reconcileOutboxLocked 下一轮 tick 重试——旧实现直接
+// 忽略 DispatchAlert 返回值且 resolve 后无任何待办承载，resolved 通知随之
+// 永久丢失。firing 待办（needsOutboxReconcile）在 resolve 时作废：firing 阶段
+// 投递凭据已无意义（事件不再是 firing），resolved 阶段凭据由独立待办跟踪。
 func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, st *alertRuleState, nowTS int64) {
 	event, found, err := ev.alerts.ResolveRuleNodeEvent(rule.ID, node.ID)
 	if err != nil {
@@ -699,24 +841,35 @@ func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, s
 		ev.bc.Publish("alert_resolved", node.ID, event)
 	}
 	if ev.disp != nil {
-		ev.disp.DispatchAlert(event)
+		if !ev.disp.DispatchAlert(event) && !ev.outboxHasEventPhase(event.ID, event.Status) {
+			// resolved 投递凭据未落盘：入 resolved 补投递待办，下一轮 tick 重试。
+			ev.enqueueResolvedReconcileLocked(event, nowTS)
+		}
 	}
 }
 
-// reconcileOutboxLocked 重启后发件箱补投递（P1-05）：消费 rehydrate 置位的
-// needsOutboxReconcile 待办。对每个待办的活跃事件按当前静默状态 DispatchAlert
-// ——WebhookDispatcher 内部 Ensure 幂等补建/迁移投递记录（无记录补 pending；
+// reconcileOutboxLocked 重启后发件箱补投递（P1-05/P1-02）：消费两类待办——
+//  1. firing 待办（alertRuleState.needsOutboxReconcile，rehydrate/触发/过期补发
+//     路径置位）：对每个待办的活跃事件按当前静默状态 DispatchAlert；
+//  2. resolved 待办（pendingResolved，resolve 失败路径/rehydrate 补查入队）：
+//     对每个待办的 resolved 事件快照 DispatchAlert（Ensure 幂等补建 resolved
+//     阶段投递记录）。
+//
+// WebhookDispatcher 内部 Ensure 幂等补建/迁移投递记录（无记录补 pending；
 // suppressed 且窗口已过期迁移 pending 补发；已有记录不重复入队），ClaimByID
 // 按投递 ID 认领保证至多一个在途投递尝试。不广播（纯展示通道，重复 toast 无
 // 收益）；节点已删除/规则已停用的事件同样补投：事件仍持久化在 store 且 firing
 // 状态是事实，误投代价远小于漏投（重启即恢复）。
 //
 // 待办消费条件（P1-05 持久化失败不丢待办）：仅当投递凭据确认已持久化才清除
-// needsOutboxReconcile——DispatchAlert 返回 true（全部匹配目标 Ensure 落盘成功），
-// 或事件在发件箱已有投递记录（HasEvent，含 suppressed/delivered 等既有凭据）。
-// Ensure 落盘失败时 DispatchAlert 返回 false 且事件无记录：待办保留，由下一轮
-// runTick 重试，直到投递凭据真正落盘；发件箱不可用（无记录且 DispatchAlert 未
-// 确认）时同样保留待办。事件在 store 中已消失（被 resolve/ack/删除）时待办作废。
+// 待办——DispatchAlert 返回 true（全部匹配目标 Ensure 落盘成功），或事件在
+// 发件箱已有对应阶段投递记录（firing 待办查 HasEvent；resolved 待办查
+// HasEventPhase——firing 记录不能替代 resolved 凭据，投递键含阶段）。
+// Ensure 落盘失败时 DispatchAlert 返回 false 且无对应阶段记录：待办保留，由
+// 下一轮 runTick 重试，直到投递凭据真正落盘；发件箱不可用（无记录且
+// DispatchAlert 未确认）时同样保留待办。firing 事件在 store 中已消失（被
+// resolve/ack/删除）时 firing 待办作废；resolved 待办超龄（resolvedReconcileTTL）
+// 或事件历史已裁剪时出队作废。
 //
 // 锁约定：函数内部持 ev.mu（与 evalNode/advanceRuleLocked 同锁），调用方
 // runTick 不得预先持锁。
@@ -750,6 +903,34 @@ func (ev *AlertEvaluator) reconcileOutboxLocked(now time.Time) {
 			_ = pending // 事件在 store 中已消失（resolve/ack/删除）：待办作废
 		}
 	}
+	ev.reconcileResolvedLocked(now)
+}
+
+// reconcileResolvedLocked 消费 resolved 阶段补投递待办（P1-02）：对每个待办
+// 的 resolved 事件快照 DispatchAlert（Ensure 按 event|target|resolved 幂等补建
+// 投递记录）。投递凭据确认持久化（DispatchAlert 返回 true，或发件箱已有该事件
+// resolved 阶段记录）才出队；Ensure 落盘失败（返回 false 且无 resolved 记录）
+// 保留待办下一轮重试；待办超龄（resolvedReconcileTTL）出队作废。
+// 调用方必须已持有 ev.mu。
+func (ev *AlertEvaluator) reconcileResolvedLocked(now time.Time) {
+	if len(ev.pendingResolved) == 0 {
+		return
+	}
+	nowTS := now.Unix()
+	cutoff := nowTS - int64(resolvedReconcileTTL.Seconds())
+	for id, pr := range ev.pendingResolved {
+		if pr.nowTS < cutoff {
+			delete(ev.pendingResolved, id) // 超龄待办作废
+			continue
+		}
+		ok := ev.disp.DispatchAlert(pr.ev)
+		// resolved 阶段凭据确认：DispatchAlert 成功，或发件箱已有该事件
+		// resolved 阶段记录（含本轮 Ensure 落盘的记录）。
+		if ok || ev.outboxHasEventPhase(pr.ev.ID, AlertStatusResolved) {
+			delete(ev.pendingResolved, id)
+		}
+		// 未确认：保留待办，下一轮 tick 重试。
+	}
 }
 
 // outboxHasEvent 报告发件箱是否存在该事件的投递记录；发件箱不可用（无记录可查）
@@ -758,6 +939,18 @@ func (ev *AlertEvaluator) outboxHasEvent(eventID string) bool {
 	type eventOutbox interface{ HasEvent(string) bool }
 	if ob, ok := ev.disp.(eventOutbox); ok {
 		return ob.HasEvent(eventID)
+	}
+	return false
+}
+
+// outboxHasEventPhase 报告发件箱是否存在该事件指定阶段（firing/resolved）的投递
+// 记录；发件箱不可用（无记录可查）时返回 false——调用方据此保守保留补投递待办。
+// resolved 待办消费必须按阶段判定：事件存在 firing 记录不能证明 resolved 通知
+// 已建（投递键含阶段，两阶段记录独立）。
+func (ev *AlertEvaluator) outboxHasEventPhase(eventID, phase string) bool {
+	type phaseOutbox interface{ HasEventPhase(string, string) bool }
+	if ob, ok := ev.disp.(phaseOutbox); ok {
+		return ob.HasEventPhase(eventID, phase)
 	}
 	return false
 }

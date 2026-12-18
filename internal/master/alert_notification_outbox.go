@@ -320,6 +320,38 @@ func (ob *AlertNotificationOutbox) HasEvent(eventID string) bool {
 	return false
 }
 
+// HasEventPhase 报告该事件指定阶段（firing/resolved，即 AlertEvent.Status）是否存在
+// 投递记录（任意状态）。与 HasEvent（任意阶段）不同：resolved 补投递待办的消费
+// 凭据必须按阶段判定——事件存在 firing 记录不能证明 resolved 通知已建，反之亦然
+// （投递 ID 由 event|target|phase 派生，两阶段天然独立）。
+func (ob *AlertNotificationOutbox) HasEventPhase(eventID, phase string) bool {
+	if ob == nil {
+		return false
+	}
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	for i := range ob.records {
+		if ob.records[i].EventID == eventID && ob.records[i].Event.Status == phase {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDelivery 报告指定投递 ID（outboxDeliveryID 约定：event|target|phase 派生的
+// 稳定 ID）的记录是否存在（任意状态）。重启后补查「近期已 resolve 但发件箱无
+// resolved 投递记录」的崩溃窗口时按目标逐一核对：至少一个目标已有记录即说明
+// resolved 投递凭据已建，无需补投。
+func (ob *AlertNotificationOutbox) HasDelivery(id string) bool {
+	if ob == nil {
+		return false
+	}
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	_, ok := ob.findByIDLocked(id)
+	return ok
+}
+
 // ClaimDue 原子认领退避时间已到的 pending 记录：扫描全部到期记录并逐个写入
 // 在途租约（outboxLeaseTTL 内不被重复认领），返回认领到的记录副本。调用方
 // 拿到返回值后才实际入队投递；入队失败不消耗 attempts，租约过期后下轮扫描
