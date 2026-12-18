@@ -166,20 +166,22 @@ func (s *aiIPStatsStore) persist() {
 }
 
 // snapshot 返回按 serviceID 过滤（空 = 全部逐服务明细）的 IP 统计，按请求量倒序、最多 limit 条。
-func (s *aiIPStatsStore) snapshot(serviceID string, limit int) (stats []protocol.AIIPStat, shown int, total uint64, truncated bool) {
+// serviceID 通过 aiIPStatSvc 旁路携带（protocol.AIIPStat 契约冻结，不加字段）：
+// 受限令牌缺省 service_id 时据此把统计归属到服务 → 归属节点做作用域过滤。
+func (s *aiIPStatsStore) snapshot(serviceID string, limit int) (stats []aiIPStatRow, shown int, total uint64, truncated bool) {
 	if s == nil {
 		return nil, 0, 0, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var out []protocol.AIIPStat
+	var out []aiIPStatRow
 	for svc, m := range s.data {
 		if serviceID != "" && svc != serviceID {
 			continue
 		}
 		for ip, e := range m {
-			out = append(out, protocol.AIIPStat{IP: ip, Requests: e.Requests, LastSeenUnix: e.LastSeen})
+			out = append(out, aiIPStatRow{AIIPStat: protocol.AIIPStat{IP: ip, Requests: e.Requests, LastSeenUnix: e.LastSeen}, ServiceID: svc})
 			total += e.Requests
 		}
 	}
@@ -197,6 +199,13 @@ func (s *aiIPStatsStore) snapshot(serviceID string, limit int) (stats []protocol
 		truncated = true
 	}
 	return out, len(out), total, truncated
+}
+
+// aiIPStatRow 是 per-IP 统计的内存行：protocol.AIIPStat（对外契约冻结）+
+// 归属 serviceID（仅内部使用，用于受限令牌的作用域过滤，绝不序列化）。
+type aiIPStatRow struct {
+	protocol.AIIPStat
+	ServiceID string
 }
 
 // ---------------- AI 反向代理 handler ----------------
@@ -231,8 +240,11 @@ func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, api
 // handleAIProxy 任意方法 /api/v1/ai/proxy/{service_id}/{path...}：L7 转发到目标 AI 服务
 // 并记录调用方 IP。SSE/流式响应逐块透传（FlushInterval -1）。
 // 受系统设置 ai.proxy_enabled 控制（默认开启），关闭时返回 403 且不记录任何计数。
-// 头策略：请求侧剔除 Backplane 控制台会话 Cookie（Cookie 头内其余 Cookie 保留），
-// 响应侧剔除 Set-Cookie / Set-Cookie2；授权行为保持 manual endpoint APIKey 注入不变。
+// 头策略：请求侧剔除 Backplane 控制台会话 Cookie（Cookie 头内其余 Cookie 保留）、
+// 无条件剔除调用方 Authorization（P0-02：Backplane PAT 绝不随请求泄漏上游，
+// 仅注入目标服务自身配置的 APIKey）；响应侧剔除 Set-Cookie / Set-Cookie2。
+// 受限令牌：上游解析出的归属节点必须在令牌作用域内（node_ids/分组命中），
+// 快照服务无 NodeID 归属时一律 403。
 func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 	if !s.aiProxyEnabled.Load() {
 		writeJSONError(w, http.StatusForbidden, "AI 反向代理已在系统设置中关闭（ai.proxy_enabled=false）")
@@ -255,6 +267,13 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 		s.aiIPStats.record(serviceID, clientIP, time.Now())
 	}
 
+	// P0-02：上游解析出的归属节点必须在受限令牌作用域内（node_ids 命中或
+	// 节点实时分组命中）；快照服务 NodeID 为空时无法过滤，一律拒绝。
+	if denied, reason := patAIProxyServiceDenied(s, serviceID, requestPATScope(r)); denied {
+		writeJSONError(w, http.StatusForbidden, reason)
+		return
+	}
+
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(upstream)
@@ -273,6 +292,9 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 			} else {
 				pr.Out.URL.Path = orig
 			}
+			// P0-02：调用方 Authorization（Backplane PAT 或客户端自带 key）绝不
+			// 转发给上游；仅当该服务配置了自身 APIKey 时注入上游凭据。
+			pr.Out.Header.Del("Authorization")
 			if apiKey != "" {
 				pr.Out.Header.Set("Authorization", "Bearer "+apiKey)
 			}
@@ -319,17 +341,60 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 // handleAIIPStats GET /api/v1/ai/ip-stats?service_id=&node_id= 返回 per-IP 请求量。
 // service_id 可选：给定返回单服务明细；缺省返回全部服务按 IP 合并的总量。
 // node_id 仅做回显。未配置 DataDir 时 aiIPStats 为 nil，snapshot 返回空集。
+// PAT 作用域：node_id 越权 403；service_id 解析到的归属节点越权 403；
+// service_id 无归属节点（已消失的快照服务）时仅保留可过滤的服务明细。
 func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	scope := requestPATScope(r)
+	if scope.active() && nodeID != "" && !scopeNodeAllowed(s, nodeID, scope) {
+		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该节点")
+		return
+	}
+	// service_id 归属节点预检（仅显式给定 service_id 时）：manual endpoint 按
+	// NodeID、快照服务按归属节点判定；无法解析归属（服务不存在/无 NodeID）时
+	// 按越权处理（受限令牌宁可拒绝也不泄露）。缺省 service_id 的全量视图在
+	// 下方按服务逐条过滤，不在此处一刀切。
+	if serviceID != "" {
+		if denied, reason := patAIProxyServiceDenied(s, serviceID, scope); denied {
+			writeJSONError(w, http.StatusForbidden, reason)
+			return
+		}
+	}
 
-	stats, shown, total, truncated := s.aiIPStats.snapshot(serviceID, maxAIIPStatsPerService)
+	rows, shown, total, truncated := s.aiIPStats.snapshot(serviceID, maxAIIPStatsPerService)
+
+	// 受限令牌且缺省 service_id：跨服务合并会泄露全集群 IP 计数，仅保留
+	// 归属节点落在作用域内的服务（解析不到归属的服务无法过滤，一并丢弃）。
+	if scope.active() && serviceID == "" && len(rows) > 0 {
+		svcOK := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			if _, present := svcOK[row.ServiceID]; present {
+				continue
+			}
+			_, _, ownerNodeID, ok := s.resolveAIServiceEndpoint(row.ServiceID)
+			svcOK[row.ServiceID] = ok && scopeNodeAllowed(s, ownerNodeID, scope)
+		}
+		kept := make([]aiIPStatRow, 0, len(rows))
+		for _, row := range rows {
+			if svcOK[row.ServiceID] {
+				kept = append(kept, row)
+			}
+		}
+		rows, shown = kept, len(kept)
+		total = 0
+		for _, row := range rows {
+			total += row.Requests
+		}
+	}
 
 	// service_id 缺省时按 IP 跨服务合并（同一客户端可能走多个服务入口），total 重算为合并后总量。
-	if serviceID == "" && len(stats) > 0 {
-		merged := make(map[string]*protocol.AIIPStat, len(stats))
+	var stats []protocol.AIIPStat
+	if serviceID == "" && len(rows) > 0 {
+		merged := make(map[string]*protocol.AIIPStat, len(rows))
 		var order []string
-		for _, st := range stats {
+		for _, row := range rows {
+			st := row.AIIPStat
 			if e, ok := merged[st.IP]; ok {
 				e.Requests += st.Requests
 				if st.LastSeenUnix > e.LastSeenUnix {
@@ -341,24 +406,24 @@ func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 				order = append(order, st.IP)
 			}
 		}
-		out := make([]protocol.AIIPStat, 0, len(merged))
+		stats = make([]protocol.AIIPStat, 0, len(merged))
 		total = 0
 		for _, ip := range order {
-			out = append(out, *merged[ip])
+			stats = append(stats, *merged[ip])
 			total += merged[ip].Requests
 		}
-		sort.Slice(out, func(i, j int) bool {
-			if out[i].Requests != out[j].Requests {
-				return out[i].Requests > out[j].Requests
+		sort.Slice(stats, func(i, j int) bool {
+			if stats[i].Requests != stats[j].Requests {
+				return stats[i].Requests > stats[j].Requests
 			}
-			return out[i].IP < out[j].IP
+			return stats[i].IP < stats[j].IP
 		})
-		stats = out
-		shown = len(out)
-	}
-
-	if stats == nil {
-		stats = []protocol.AIIPStat{}
+		shown = len(stats)
+	} else {
+		stats = make([]protocol.AIIPStat, 0, len(rows))
+		for _, row := range rows {
+			stats = append(stats, row.AIIPStat)
+		}
 	}
 	proxyEnabled := s.aiProxyEnabled.Load()
 	proxyBase := ""

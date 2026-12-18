@@ -8,11 +8,14 @@ package master
 //     任一维度为空集合即该维度全部拒绝；策略只能在角色 RBAC 能力内做收窄，绝不能扩权。
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // PAT 权限目录（初始 7 项，冻结：新增须走契约评审）。
@@ -131,6 +134,9 @@ func (p *TokenPolicy) allowsGroup(group string) bool {
 
 // nodeInScope 判断节点是否落在策略作用域内（node_ids 命中或分组命中；
 // 分组成员在请求时实时解析，天然支持分组成员动态变化）。
+// 冻结语义：受限令牌（policy != nil）下 node_ids 与 groups 双维度都空 =
+// 匹配 0 个节点（不是"不限"——与 allowsNodeID/allowsGroup 的空集合语义一致：
+// 权限/节点/分组任一维度空集合即该维度全部拒绝）。前端策略预览须与此对齐。
 func (p *TokenPolicy) nodeInScope(n NodeRecord) bool {
 	if p == nil {
 		return true
@@ -215,7 +221,8 @@ const patRouteDenied = "deny"
 // 穷举覆盖全部已注册受保护路由（新增路由必须同步登记，见 TestPATScopeRouteCoverage）：
 //   - 值为具体权限：受限令牌须持有该权限；
 //   - 值为空串：显式豁免 PAT 权限（仅由角色 RBAC / 指令级 RBAC 把关）——
-//     身份类（auth/session、auth/logout）与指令通道（nodes/{id}/command）；
+//     身份类（auth/session、auth/logout）与指令通道（nodes/{id}/command，
+//     动作级收敛在 withConsoleAuth 的 patCommandDenial 内另行把关）；
 //   - 值为 patRouteDenied：受限令牌一律 403。
 //
 // 未列出的受保护路由对受限令牌（policy != nil）同样默认拒绝（403）。
@@ -223,7 +230,7 @@ var patRoutePermissions = map[string]string{
 	// 身份豁免（受限令牌可用）。
 	"GET /api/v1/auth/session": "",
 	"POST /api/v1/auth/logout": "",
-	// 指令通道（动作级角色校验在 withConsoleAuth 内另行把关）。
+	// 指令通道（角色 + bmc_power 动作级收敛在 withConsoleAuth 的 patCommandDenial 内把关）。
 	"POST /api/v1/nodes/{id}/command": "",
 	// 节点与集群。
 	"GET /api/v1/nodes":                PermNodesRead,
@@ -359,4 +366,41 @@ func patNodeIDFromPath(path string) string {
 		rest = rest[:q]
 	}
 	return rest
+}
+
+// patCommandDenial 对指令通道请求做受限令牌的收敛判定：
+// action=bmc_power 对受限令牌（policy != nil）一律拒绝——该动作等价
+// POST /api/v1/bmc/power（专用端点对受限令牌 patRouteDenied），包括持有
+// admin 角色的受限令牌（电源操作不在 7 项权限目录内，不存在显式允许路径）；
+// 无限制旧令牌（policy == nil）不受影响，沿用 server.go 的收敛链路
+// （confirm 门禁 + bmcVerifier + 审计）。其余动作放行（角色 RBAC 已在
+// withConsoleAuth 把关）。body 无法解析为 CommandRequest 时不在此处拦截
+// （handler 自身的解析报错语义保持不变）。
+func patCommandDenial(cred *apiToken, body []byte) (bool, string) {
+	if cred == nil || cred.Policy == nil {
+		return false, ""
+	}
+	var cmd protocol.CommandRequest
+	if json.Unmarshal(body, &cmd) != nil {
+		return false, ""
+	}
+	if strings.TrimSpace(cmd.Action) == "bmc_power" {
+		return true, "令牌权限策略未开放 BMC 电源操作"
+	}
+	return false, ""
+}
+
+// patAIProxyServiceDenied 判定 AI 反向代理的 service_id 是否落在受限令牌
+// 作用域：解析出的归属节点（manual endpoint 的 NodeID / 快照服务的 NodeID）
+// 必须在 node_ids/分组命中；解析失败或归属节点为空（快照服务无 NodeID）
+// 时无法过滤，一律拒绝（宁缺勿泄露）。无限制令牌恒放行。
+func patAIProxyServiceDenied(s *Server, serviceID string, scope tokenPolicyScope) (bool, string) {
+	if !scope.active() {
+		return false, ""
+	}
+	_, _, nodeID, ok := s.resolveAIServiceEndpoint(serviceID)
+	if !ok || !scopeNodeAllowed(s, nodeID, scope) {
+		return true, "令牌权限策略不包含该 AI 服务所属节点"
+	}
+	return false, ""
 }

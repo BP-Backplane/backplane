@@ -86,6 +86,11 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = ws.Close() }()
 	ws.SetReadLimit(64 * 1024)
 
+	// PAT 作用域：受限令牌（policy != nil）订阅时携带请求级 scope，
+	// 事件按 node_id 过滤——作用域外节点的事件直接丢弃；无 node_id 的
+	// 集群级事件（如 master 启动）对受限令牌同样丢弃（无法过滤即不泄露）。
+	scope := requestPATScope(r)
+
 	ch := s.events.subscribe()
 	defer s.events.unsubscribe(ch)
 
@@ -112,6 +117,9 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if scope.active() && !wsEventInScope(s, msg, scope) {
+				continue
+			}
 			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
 				return
@@ -123,4 +131,18 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// wsEventInScope 判断一帧已序列化的事件是否在受限令牌作用域内：
+// 解析事件的 node_id（空 = 集群级事件，受限令牌一律丢弃）；命中 node_ids
+// 或节点实时分组（scopeNodeAllowed 同口径）才放行。解析失败按越权处理。
+func wsEventInScope(s *Server, msg []byte, scope tokenPolicyScope) bool {
+	var evt Event
+	if err := json.Unmarshal(msg, &evt); err != nil {
+		return false
+	}
+	if evt.NodeID == "" {
+		return false
+	}
+	return scopeNodeAllowed(s, evt.NodeID, scope)
 }
