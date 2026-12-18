@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"math"
@@ -1328,7 +1329,13 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.CommandRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+	// P0-01 严格解析：单个 JSON 对象 + EOF（尾部数据/畸形 JSON 一律 400），
+	// 与 withConsoleAuth 的严格解析语义一致——handler 解码的就是中间件校验过的
+	// 那一个对象，杜绝尾随数据让两级解析看到不同命令。EOF 判定用第二次
+	// Decode 必须返回 io.EOF（Decoder.More() 对尾部 } / ] 返回 false，会漏放）。
+	cmdDec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024))
+	var extra json.RawMessage
+	if err := cmdDec.Decode(&req); err != nil || cmdDec.Decode(&extra) != io.EOF {
 		writeJSONError(w, http.StatusBadRequest, "远程指令请求格式无效")
 		return
 	}
@@ -1339,6 +1346,14 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.ConsoleAuth != nil && !roleAllows(requestConsoleUser(r).Role, consoleCommandRole(req)) {
 		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
 		return
+	}
+	// P0-01 双重收敛：受限令牌 bmc_power 已在 withConsoleAuth 403；此处针对
+	// 精确解码后的命令再判定一次（防御纵深，杜绝任何中间件旁路）。
+	if cred, ok := r.Context().Value(patCredentialKey{}).(*apiToken); ok && cred != nil {
+		if denied, reason := patCommandDenial(cred, req); denied {
+			writeJSONError(w, http.StatusForbidden, reason)
+			return
+		}
 	}
 	// bmc_power 旁路收敛：通用指令通道直达专用已验证端点（confirm 门禁/凭据解析/
 	// bmcVerifier 跟踪/审计与 POST /api/v1/bmc/power 完全一致）。
@@ -1367,10 +1382,35 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Action == "ai_service_benchmark" && req.Params != nil {
-		manualID, _ := req.Params["manual_id"].(string)
-		existingKey, _ := req.Params["api_key"].(string)
-		if manualID != "" && existingKey == "" {
-			if ep, ok := s.store.GetManualAIEndpoint(manualID); ok && ep.APIKey != "" {
+		// P0-03 存储凭据绑定：manual_id 解析出的端点必须属于目标节点（节点绑定时），
+		// 目标地址必须与存储端点一致（为空时以存储 URL 绑定覆写），受限令牌还须命中
+		// 端点归属节点作用域——杜绝调用方携任意 endpoint 把存储 API Key 引流到外部地址。
+		manualID := strings.TrimSpace(paramStr(req.Params, "manual_id"))
+		if manualID != "" {
+			ep, ok := s.store.GetManualAIEndpoint(manualID)
+			if !ok {
+				writeJSONError(w, http.StatusNotFound, "未找到指定的 AI 服务端点")
+				return
+			}
+			epURL := strings.TrimRight(strings.TrimSpace(ep.URL), "/")
+			if ep.NodeID != "" && ep.NodeID != nodeID {
+				writeJSONError(w, http.StatusForbidden, "AI 服务端点不属于该节点")
+				return
+			}
+			if denied, reason := patAIBenchmarkEndpointDenied(s, ep.NodeID, requestPATScope(r)); denied {
+				writeJSONError(w, http.StatusForbidden, reason)
+				return
+			}
+			dest := strings.TrimRight(strings.TrimSpace(paramStr(req.Params, "endpoint")), "/")
+			if epURL != "" {
+				if dest == "" {
+					req.Params["endpoint"] = epURL
+				} else if dest != epURL {
+					writeJSONError(w, http.StatusBadRequest, "AI 测速目标地址与存储端点不一致")
+					return
+				}
+			}
+			if paramStr(req.Params, "api_key") == "" && ep.APIKey != "" {
 				req.Params["api_key"] = ep.APIKey
 			}
 		}
