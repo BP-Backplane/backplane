@@ -91,7 +91,11 @@ type AINodeDetailResponse struct {
 type nodeAISnapshot struct {
 	Snapshot    protocol.AIServicesSnapshot
 	CollectedAt int64
-	Error       string
+	// LastGoodAt 是最近一次成功采集的时间戳；Stale 在轮询失败时置位。
+	// 失败后旧快照不得以新时间戳重复输出（F-05 stale-sample 修复）。
+	LastGoodAt int64
+	Stale      bool
+	Error      string
 }
 
 // AIMonitor polls online agents periodically for AI services/metrics and retains a 30-minute in-memory trend ring.
@@ -102,6 +106,8 @@ type AIMonitor struct {
 	pollInterval   time.Duration
 	pollReloadCh   chan time.Duration
 	maxTrendPoints int
+	// history 为 F-05 每服务持久化历史存储（由 Server 注入 DataDir 落盘实现；nil 时静默跳过）。
+	history *aiHistoryStore
 
 	pollMu     sync.Mutex
 	lastPollAt time.Time
@@ -151,6 +157,13 @@ func (m *AIMonitor) SetPollInterval(d time.Duration) {
 func (m *AIMonitor) SetExecutor(exec CommandExecutor) {
 	m.mu.Lock()
 	m.executor = exec
+	m.mu.Unlock()
+}
+
+// SetHistoryStore attaches the F-05 persistent per-service AI history store.
+func (m *AIMonitor) SetHistoryStore(st *aiHistoryStore) {
+	m.mu.Lock()
+	m.history = st
 	m.mu.Unlock()
 }
 
@@ -277,14 +290,17 @@ func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, no
 	nowUnix := time.Now().Unix()
 
 	if err != nil {
+		m.history.recordNodePollFailed(node.ID, time.Unix(nowUnix, 0))
 		m.mu.Lock()
 		prev := m.snapshots[node.ID]
 		if prev == nil {
 			m.snapshots[node.ID] = &nodeAISnapshot{
 				CollectedAt: nowUnix,
+				Stale:       true,
 				Error:       err.Error(),
 			}
 		} else {
+			prev.Stale = true
 			prev.Error = err.Error()
 		}
 		m.mu.Unlock()
@@ -296,14 +312,17 @@ func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, no
 		if resp != nil && strings.TrimSpace(resp.Error) != "" {
 			errMsg = strings.TrimSpace(resp.Error)
 		}
+		m.history.recordNodePollFailed(node.ID, time.Unix(nowUnix, 0))
 		m.mu.Lock()
 		prev := m.snapshots[node.ID]
 		if prev == nil {
 			m.snapshots[node.ID] = &nodeAISnapshot{
 				CollectedAt: nowUnix,
+				Stale:       true,
 				Error:       errMsg,
 			}
 		} else {
+			prev.Stale = true
 			prev.Error = errMsg
 		}
 		m.mu.Unlock()
@@ -335,9 +354,12 @@ func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, no
 	m.snapshots[node.ID] = &nodeAISnapshot{
 		Snapshot:    snap,
 		CollectedAt: snap.CollectedAtUnix,
+		LastGoodAt:  nowUnix,
 		Error:       "",
 	}
 	m.mu.Unlock()
+
+	m.history.recordSnapshot(node.ID, snap.Services, time.Unix(nowUnix, 0))
 }
 
 func (m *AIMonitor) recordSingleNodeTrend(node NodeRecord) {
@@ -348,6 +370,15 @@ func (m *AIMonitor) recordSingleNodeTrend(node NodeRecord) {
 	if pt != nil {
 		m.nodeTrends[node.ID] = appendTrendPoint(m.nodeTrends[node.ID], *pt, m.maxTrendPoints)
 	}
+}
+
+// aiSnapshotStaleLocked 判断节点快照是否陈旧：从未成功采集、或最近一次成功采集超过
+// 90 秒（约 6 个轮询周期）即视为陈旧。轮询失败后旧快照不得以新时间戳重复输出。
+func aiSnapshotStaleLocked(snap *nodeAISnapshot, nowUnix int64) bool {
+	if snap == nil || snap.Stale || snap.LastGoodAt == 0 {
+		return true
+	}
+	return nowUnix-snap.LastGoodAt > 90
 }
 
 func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
@@ -387,7 +418,7 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 			vramUsedMB += g.MemUsedMB
 			vramTotalMB += g.MemTotalMB
 		}
-		if snap := m.snapshots[n.ID]; snap != nil {
+		if snap := m.snapshots[n.ID]; snap != nil && !aiSnapshotStaleLocked(snap, nowUnix) {
 			for _, svc := range snap.Snapshot.Services {
 				if svc.Role == "training" || svc.Engine == "training" {
 					trainingJobs++
@@ -457,7 +488,7 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 	gpus := m.effectiveNodeGPUsLocked(n)
 	snap := m.snapshots[n.ID]
 	var services []protocol.AIServiceRecord
-	if snap != nil {
+	if snap != nil && !aiSnapshotStaleLocked(snap, nowUnix) {
 		services = snap.Snapshot.Services
 	}
 	if len(gpus) == 0 && len(services) == 0 {

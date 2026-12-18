@@ -1,5 +1,6 @@
 import clsx from "clsx";
 import {
+  Activity,
   Box,
   Check,
   Copy,
@@ -62,6 +63,7 @@ export function AIServiceCard({
   onControl,
   onDeleteManual,
   onSelectNode,
+  onShowHistory,
 }: {
   svc: AIServiceRecord;
   showNodeLink: boolean;
@@ -75,6 +77,7 @@ export function AIServiceCard({
   onControl: (svc: AIServiceRecord, operation: "restart" | "stop") => void;
   onDeleteManual: (manualId: string, name: string) => void;
   onSelectNode: (nodeId: string) => void;
+  onShowHistory?: (svc: AIServiceRecord) => void;
 }) {
   const eng = ENGINE_META[svc.engine] ?? ENGINE_META.custom;
   const role = ROLE_META[svc.role] ?? ROLE_META.inference;
@@ -162,6 +165,17 @@ export function AIServiceCard({
             >
               <Gauge className="h-3.5 w-3.5" />
               测速
+            </button>
+          )}
+          {onShowHistory && (
+            <button
+              type="button"
+              onClick={() => onShowHistory(svc)}
+              className="bp-btn inline-flex items-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1.5 text-xs font-medium text-violet-300 hover:bg-violet-500/20"
+              title="查看该服务的持久化性能历史与回归检测"
+            >
+              <Activity className="h-3.5 w-3.5" />
+              历史
             </button>
           )}
           {svc.capabilities?.can_manage_models && (

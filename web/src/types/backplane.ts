@@ -767,6 +767,13 @@ export interface AIMetricsSnapshot {
   avg_prefill_ms?: number;
   kv_offload_tokens_total?: number;
   preemption_total?: number;
+  /** F-05：本快照是否携带可用引擎遥测（旧 Agent 缺省时视为可用）。 */
+  sample_valid?: boolean;
+  /** F-05：计入本窗口平均延迟的请求数（用于跨服务/跨桶加权平均）。 */
+  ttft_sample_count?: number;
+  tpot_sample_count?: number;
+  /** F-05：两次抓取间检测到累计计数器重置（引擎重启），delta 已按新值计算。 */
+  counter_reset_detected?: boolean;
 }
 
 export interface AIIPStat {
@@ -937,6 +944,62 @@ export interface AINodeDetailResponse {
   gpu_processes?: AIGPUProcess[];
   trends: AITrendPoint[];
   manual_endpoints: ManualAIEndpoint[];
+}
+
+/** F-05 每服务持久化历史：GET /api/v1/ai/history 的单个聚合点。 */
+export interface AIHistoryPoint {
+  timestamp_unix: number;
+  sample_count: number;
+  valid_samples: number;
+  coverage_pct: number;
+  /** 该桶无任何采样（服务缺失/轮询失败），missing != zero。 */
+  gap?: boolean;
+  avg_ttft_ms?: number;
+  max_ttft_ms?: number;
+  avg_tpot_ms?: number;
+  avg_e2e_ms?: number;
+  avg_prefill_ms?: number;
+  avg_queue_time_ms?: number;
+  gen_toks_per_sec?: number;
+  prompt_toks_per_sec?: number;
+  requests_running?: number;
+  requests_waiting?: number;
+  kv_cache_usage_pct?: number;
+  prefix_cache_hit_rate_pct?: number;
+  preemption_total?: number;
+}
+
+export interface AIHistoryResponse {
+  node_id?: string;
+  service_id?: string;
+  range: string;
+  step_sec: number;
+  generated_unix: number;
+  points: AIHistoryPoint[];
+}
+
+/** F-05 回归检测单条结论。 */
+export interface AIRegressionFinding {
+  service_id: string;
+  service_name?: string;
+  node_id?: string;
+  metric: "ttft" | "tpot" | "throughput" | "queue" | "preemption" | "cache_hit" | "telemetry" | string;
+  severity: "info" | "warn" | "critical";
+  current: number;
+  baseline: number;
+  change_pct: number;
+  message: string;
+  current_coverage_pct: number;
+  baseline_coverage_pct: number;
+}
+
+export interface AIRegressionsResponse {
+  window: string;
+  baseline: string;
+  generated_unix: number;
+  insufficient_data?: boolean;
+  message?: string;
+  findings: AIRegressionFinding[];
 }
 
 export type ExecTargetType = "host" | "lxc" | "docker";
