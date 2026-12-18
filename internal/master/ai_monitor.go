@@ -112,6 +112,15 @@ type AIMonitor struct {
 	pollMu     sync.Mutex
 	lastPollAt time.Time
 
+	// P1-09b 关停时序：closeMu 守护 closed/cancelCtx/pollWG；pollWG 跟踪全部在途
+	// 采集 goroutine（PollAll fan-out 与 PollNode）。Close 先置 closed 关闭采集入口，
+	// 取消 Start 派生的 ctx 并 join 全部 poller，之后才允许 history 最终 flush——
+	// 保证最终 flush 之后不再有任何采样或异步写盘活动。
+	closeMu   sync.Mutex
+	closed    bool
+	cancelCtx context.CancelFunc
+	pollWG    sync.WaitGroup
+
 	mu            sync.RWMutex
 	snapshots     map[string]*nodeAISnapshot
 	clusterTrends []protocol.AITrendPoint
@@ -169,14 +178,23 @@ func (m *AIMonitor) SetHistoryStore(st *aiHistoryStore) {
 
 // Start runs the background AI service collector loop until ctx is canceled.
 func (m *AIMonitor) Start(ctx context.Context) {
+	// 派生可取消 ctx 供 Close 取消（幂等：重复 Start 取最后一次）。Close 取消
+	// cancelCtx 即让 Start 循环与全部在途 poller 快速退出；循环本身改用派生 ctx，
+	// 否则 Close 的 cancel 传不进去。
+	m.closeMu.Lock()
+	runCtx, cancelCtx := context.WithCancel(ctx)
+	m.cancelCtx = cancelCtx
+	m.closeMu.Unlock()
+	defer cancelCtx()
+
 	// Wait briefly on startup so reconnecting agents establish Yamux sessions first.
 	select {
-	case <-ctx.Done():
+	case <-runCtx.Done():
 		return
 	case <-time.After(3 * time.Second):
 	}
 
-	m.PollAll(ctx)
+	m.PollAll(runCtx)
 
 	m.mu.RLock()
 	initInterval := m.pollInterval
@@ -185,16 +203,37 @@ func (m *AIMonitor) Start(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return
 		case nextDur := <-m.pollReloadCh:
 			if nextDur > 0 {
 				ticker.Reset(nextDur)
 			}
 		case <-ticker.C:
-			m.PollAll(ctx)
+			m.PollAll(runCtx)
 		}
 	}
+}
+
+// Close stops and joins all AI sampling producers, then force-flushes the history store
+// (idempotent). 关停时序（P1-09b）：先置 closed 关闭采集入口（PollAll/PollNode 之后
+// 不再向 pollWG 追加 goroutine），再取消 Start 注入的主 ctx，join 全部在途 poller
+// （pollWG.Wait，进行中的 pollSingleNode 经 ctx 取消快速退出并落完 gap 采样），
+// 最后才调用 history.Flush——保证最终 flush 之后绝无任何采样或异步写盘活动。
+func (m *AIMonitor) Close() {
+	m.closeMu.Lock()
+	if m.closed {
+		m.closeMu.Unlock()
+		return
+	}
+	m.closed = true
+	cancel := m.cancelCtx
+	m.closeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.pollWG.Wait()
+	m.history.Flush()
 }
 
 // RefreshAll triggers an on-demand cluster poll with a short debounce to avoid thundering herds.
@@ -220,6 +259,14 @@ func (m *AIMonitor) PollAll(ctx context.Context) {
 		return
 	}
 
+	// P1-09b：已关闭则不再产生新采集（Close 后 PollAll 直接返回，绝不向 pollWG 追加）。
+	m.closeMu.Lock()
+	closed := m.closed
+	m.closeMu.Unlock()
+	if closed {
+		return
+	}
+
 	nodes := m.store.ListNodes()
 	var targets []NodeRecord
 	hasAnyLiveSession := exec.ActiveCount() > 0
@@ -234,11 +281,11 @@ func (m *AIMonitor) PollAll(ctx context.Context) {
 	}
 
 	sem := make(chan struct{}, maxAIPollConcurrency)
-	var wg sync.WaitGroup
+	m.closeMu.Lock()
 	for _, node := range targets {
-		wg.Add(1)
+		m.pollWG.Add(1)
 		go func(n NodeRecord) {
-			defer wg.Done()
+			defer m.pollWG.Done()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -248,7 +295,8 @@ func (m *AIMonitor) PollAll(ctx context.Context) {
 			m.pollSingleNode(ctx, exec, n)
 		}(node)
 	}
-	wg.Wait()
+	m.closeMu.Unlock()
+	m.pollWG.Wait()
 
 	m.lastPollAt = time.Now()
 	m.recordTrendsLocked(nodes)
@@ -262,6 +310,13 @@ func (m *AIMonitor) PollNode(ctx context.Context, nodeID string) {
 	if exec == nil {
 		return
 	}
+	// P1-09b：已关闭则不再产生新采集。
+	m.closeMu.Lock()
+	closed := m.closed
+	m.closeMu.Unlock()
+	if closed {
+		return
+	}
 	node, ok := m.store.GetNode(nodeID)
 	if !ok || node.Status != graph.StatusOnline {
 		return
@@ -269,6 +324,10 @@ func (m *AIMonitor) PollNode(ctx context.Context, nodeID string) {
 	if exec.ActiveCount() > 0 && !exec.HasSession(node.ID) {
 		return
 	}
+	m.closeMu.Lock()
+	m.pollWG.Add(1)
+	m.closeMu.Unlock()
+	defer m.pollWG.Done()
 	m.pollSingleNode(ctx, exec, *node)
 	m.recordSingleNodeTrend(*node)
 }
@@ -435,8 +494,10 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 						kvCount++
 					}
 					// 加权均值：分子累计 avg*权重，分母累计权重；权重为计入该均值的
-					// 请求数（无计数时回退 1，避免整服务权重失真）。avg 本身是均值，
-					// 绝不能只加一次分子而让分母按 sampleCount 膨胀。
+					// 当前窗口请求数（TTFTSampleCount/TPOTSampleCount 指针语义，P1-09a：
+					// nil=旧 Agent 无计数回退 1 每服务等权；0=当前窗口 0 新增请求，
+					// 权重 0 剔除出 active 加权均值，绝不回退 lifetime 均值）。
+					// avg 本身是均值，绝不能只加一次分子而让分母按 sampleCount 膨胀。
 					if svc.Metrics.AvgTTFTMs > 0 {
 						w := aiLatencyWeightLocked(svc.Metrics.TTFTSampleCount)
 						deepSumTTFT += svc.Metrics.AvgTTFTMs * w
@@ -543,7 +604,7 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 				kvCount++
 			}
 			// 加权均值：分子累计 avg*权重，分母累计权重；权重为计入该均值的
-			// 请求数（无计数时回退 1，避免整服务权重失真）。
+			// 当前窗口请求数（指针语义见 aiLatencyWeightLocked，P1-09a）。
 			if svc.Metrics.AvgTTFTMs > 0 {
 				w := aiLatencyWeightLocked(svc.Metrics.TTFTSampleCount)
 				deepSumTTFT += svc.Metrics.AvgTTFTMs * w
@@ -917,11 +978,21 @@ func avgOf(sum, count float64) float64 {
 	return round1(sum / count)
 }
 
-// aiLatencyWeightLocked 返回一次服务快照在某项延迟均值上的权重：该均值覆盖的请求数
-// （TTFTSampleCount/TPOTSampleCount），旧 Agent 未上报计数时回退 1（每服务等权），
-// 避免无计数服务把整个集群均值拉偏。调用方仅在 avg>0 时使用。
-func aiLatencyWeightLocked(sampleCount int) float64 {
-	return math.Max(1, float64(sampleCount))
+// aiLatencyWeightLocked 返回一次服务快照在某项延迟均值上的权重（P1-09a 指针语义）：
+//   - nil（旧 Agent 未上报计数）：回退 1（每服务等权），避免无计数服务把整个集群均值拉偏；
+//   - 0（当前窗口 0 新增请求，idle 服务）：权重 0，剔除出 active 加权均值——绝不回退
+//     lifetime 均值（Agent 在 idle 时仍上报 lifetime Avg*，但其窗口计数为 0，语义由此区分）；
+//   - n>0：权重为该均值覆盖的当前窗口请求数。
+//
+// 调用方仅在 avg>0 时使用；w==0 时分子分母均不加，等价于该服务不参与本窗口均值。
+func aiLatencyWeightLocked(sampleCount *int) float64 {
+	if sampleCount == nil {
+		return 1
+	}
+	if *sampleCount <= 0 {
+		return 0
+	}
+	return float64(*sampleCount)
 }
 
 func boolCount(b bool) float64 {

@@ -71,9 +71,13 @@ type AIMetricsSnapshot struct {
 	SampleValid bool `json:"sample_valid,omitempty"`
 	// TTFTSampleCount/TPOTSampleCount are the number of requests folded into the
 	// average latency in this scrape window; Master uses them to compute load-weighted
-	// means when aggregating across services or time buckets.
-	TTFTSampleCount int `json:"ttft_sample_count,omitempty"`
-	TPOTSampleCount int `json:"tpot_sample_count,omitempty"`
+	// means when aggregating across services or time buckets. Nil distinguishes a legacy
+	// Agent (no per-window histogram counts; Master falls back to equal per-service
+	// weight) from an explicit current-window observation of 0 new requests (idle service:
+	// weight 0, excluded from active latency averaging; the Agent keeps reporting the
+	// lifetime average but flags the empty window via these pointers).
+	TTFTSampleCount *int `json:"ttft_sample_count,omitempty"`
+	TPOTSampleCount *int `json:"tpot_sample_count,omitempty"`
 	// CounterResetDetected is true when any cumulative counter regressed between
 	// scrapes (engine restart / counter reset). Deltas for reset counters are taken
 	// from the new value alone so no negative throughput or artificial spikes appear.
