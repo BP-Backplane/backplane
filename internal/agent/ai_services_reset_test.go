@@ -61,3 +61,35 @@ vllm:time_to_first_token_seconds_count 10
 		t.Fatalf("no reset expected: %+v", snap3)
 	}
 }
+
+func TestComputeAIMetricsFromPromPreemptionDelta(t *testing.T) {
+	aiPromMu.Lock()
+	aiPromState = make(map[string]promSampleState)
+	aiPromMu.Unlock()
+
+	t0 := time.Now()
+	// 首条：仅累计值，无基线 → 增量 0。
+	raw1 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 100\nvllm:num_preemptions_total 50\n")
+	snap1 := computeAIMetricsFromProm("svc-preempt", raw1, t0)
+	if snap1 == nil || snap1.PreemptionsDelta != 0 {
+		t.Fatalf("first observation delta must be 0: %+v", snap1)
+	}
+	// 常量累计计数器 → 0 新增抢占。
+	raw2 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 200\nvllm:num_preemptions_total 50\n")
+	snap2 := computeAIMetricsFromProm("svc-preempt", raw2, t0.Add(10*time.Second))
+	if snap2 == nil || snap2.PreemptionsDelta != 0 {
+		t.Fatalf("constant counter must yield 0 preemption delta: %+v", snap2)
+	}
+	// 增长 → 差值。
+	raw3 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 300\nvllm:num_preemptions_total 65\n")
+	snap3 := computeAIMetricsFromProm("svc-preempt", raw3, t0.Add(20*time.Second))
+	if snap3 == nil || snap3.PreemptionsDelta != 15 {
+		t.Fatalf("expected delta 15, got %+v", snap3)
+	}
+	// 引擎重启复位 → 取新值，不为负、无尖刺。
+	raw4 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 10\nvllm:num_preemptions_total 3\n")
+	snap4 := computeAIMetricsFromProm("svc-preempt", raw4, t0.Add(30*time.Second))
+	if snap4 == nil || snap4.PreemptionsDelta != 3 || !snap4.CounterResetDetected {
+		t.Fatalf("reset must yield new value as delta + reset flag: %+v", snap4)
+	}
+}

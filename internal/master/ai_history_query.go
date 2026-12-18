@@ -48,6 +48,10 @@ var aiHistoryRanges = map[string]int64{
 	"30d": 30 * 24 * 3600,
 }
 
+// aiHistoryMaxPoints 限制单次查询输出点数：30d 范围最细步长也被抬到 ~21 分钟，
+// 避免 step=1 之类请求产生数十万点压垮序列化与前端。
+const aiHistoryMaxPoints = 2016
+
 func (s *Server) handleAIHistory(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
 	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
@@ -84,6 +88,10 @@ func (s *Server) handleAIHistory(w http.ResponseWriter, r *http.Request) {
 		default:
 			stepSec = 3600
 		}
+	}
+	// 分辨率校验：步长不得细于范围/最大点数（输出规模有界），也不得粗于整个范围。
+	if minStep := (rangeSec + aiHistoryMaxPoints - 1) / aiHistoryMaxPoints; stepSec < minStep {
+		stepSec = minStep
 	}
 	if stepSec > rangeSec {
 		stepSec = rangeSec

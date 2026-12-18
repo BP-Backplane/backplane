@@ -119,11 +119,14 @@ type aiHistorySeries struct {
 	Fine   []aiHistSample `json:"fine,omitempty"`
 	Minute []aiHistBucket `json:"min,omitempty"`
 	Coarse []aiHistBucket `json:"coarse,omitempty"`
-	// 未收口的开放桶（下一样本进入新窗口或落盘时折叠进环形缓冲）。
-	minOpen       aiHistBucket
-	minOpenSet    bool
-	coarseOpen    aiHistBucket
-	coarseOpenSet bool
+	// 未收口的开放桶随盘持久化（min_open/coarse_open）：flush 不再折叠开放桶，
+	// 重启后继续在原窗口累计，桶时间戳保持唯一。
+	MinOpen    *aiHistBucket `json:"min_open,omitempty"`
+	CoarseOpen *aiHistBucket `json:"coarse_open,omitempty"`
+
+	// preemptCum 记录最近一次累计抢占计数（用于旧 Agent 无 delta 字段时求窗口增量）。
+	preemptCum    float64
+	hasPreemptCum bool
 }
 
 type aiHistoryStore struct {
@@ -133,6 +136,9 @@ type aiHistoryStore struct {
 	lastSeen map[string]map[string]int64 // nodeID -> historyKey -> 最近一次出现时间
 	dirty    bool
 	lastSave time.Time
+	// gen 每次采样递增；落盘成功后仅当 gen 未变才清 dirty（写盘期间有新采样则保留）。
+	flushing bool
+	gen      uint64
 }
 
 func newAIHistoryStore(dataDir string) *aiHistoryStore {
@@ -169,6 +175,7 @@ func (s *aiHistoryStore) load() {
 			continue
 		}
 		se.Key = k
+		normalizeLoadedSeries(se)
 		s.data[k] = se
 		if se.NodeID != "" && se.UpdatedAt > now-aiHistCoarseRetentionSec {
 			if s.lastSeen[se.NodeID] == nil {
@@ -176,6 +183,53 @@ func (s *aiHistoryStore) load() {
 			}
 			s.lastSeen[se.NodeID][k] = se.UpdatedAt
 		}
+	}
+}
+
+// normalizeLoadedSeries 对从磁盘恢复的序列执行确定性保留限制：各层截断到上限、
+// 开放桶与最后一个已收口桶时间戳重复时合并（旧版 flush 折叠产物），保证桶唯一。
+func normalizeLoadedSeries(se *aiHistorySeries) {
+	if len(se.Fine) > aiHistFineMaxSamples {
+		se.Fine = se.Fine[len(se.Fine)-aiHistFineMaxSamples:]
+	}
+	if len(se.Minute) > aiHistMinMaxBuckets {
+		se.Minute = se.Minute[len(se.Minute)-aiHistMinMaxBuckets:]
+	}
+	if len(se.Coarse) > aiHistCoarseMaxBuckets {
+		se.Coarse = se.Coarse[len(se.Coarse)-aiHistCoarseMaxBuckets:]
+	}
+	if se.MinOpen != nil && len(se.Minute) > 0 && se.Minute[len(se.Minute)-1].T == se.MinOpen.T {
+		mergeAIBuckets(&se.Minute[len(se.Minute)-1], *se.MinOpen)
+		se.MinOpen = nil
+	}
+	if se.CoarseOpen != nil && len(se.Coarse) > 0 && se.Coarse[len(se.Coarse)-1].T == se.CoarseOpen.T {
+		mergeAIBuckets(&se.Coarse[len(se.Coarse)-1], *se.CoarseOpen)
+		se.CoarseOpen = nil
+	}
+}
+
+// mergeAIBuckets 把 src 桶累计进 dst（开放桶与同窗已收口桶合并时用）。
+func mergeAIBuckets(dst *aiHistBucket, src aiHistBucket) {
+	dst.N += src.N
+	dst.Valid += src.Valid
+	dst.Gaps += src.Gaps
+	dst.SumGen += src.SumGen
+	dst.SumPrompt += src.SumPrompt
+	dst.SumTTFT += src.SumTTFT
+	dst.SumTPOT += src.SumTPOT
+	dst.SumE2E += src.SumE2E
+	dst.SumQTime += src.SumQTime
+	dst.SumPre += src.SumPre
+	dst.SumPrefill += src.SumPrefill
+	dst.SumKV += src.SumKV
+	dst.SumPrefix += src.SumPrefix
+	dst.RunSum += src.RunSum
+	dst.WaitSum += src.WaitSum
+	if src.MaxTTFT > dst.MaxTTFT {
+		dst.MaxTTFT = src.MaxTTFT
+	}
+	if src.MaxGen > dst.MaxGen {
+		dst.MaxGen = src.MaxGen
 	}
 }
 
@@ -230,6 +284,7 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 	nowUnix := now.Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gen++
 
 	seen := make(map[string]struct{}, len(svcs))
 	for _, svc := range svcs {
@@ -246,7 +301,12 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 		se.Source = svc.Source
 		se.RecordID = svc.ID
 		se.UpdatedAt = nowUnix
-		s.appendSample(se, aiSampleFromMetrics(nowUnix, svc.Metrics))
+		samp := aiSampleFromMetrics(nowUnix, svc.Metrics)
+		if svc.Metrics != nil {
+			// 抢占按窗口增量归档：常量计数器 -> 0，复位 -> 取新值，绝不为负。
+			samp.Preempt = aiPreemptSampleDelta(se, svc.Metrics)
+		}
+		s.appendSample(se, samp)
 		if s.lastSeen[nodeID] == nil {
 			s.lastSeen[nodeID] = make(map[string]int64)
 		}
@@ -271,6 +331,33 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 	s.persistLocked()
 }
 
+// aiPreemptSampleDelta 计算本次采样落入历史的抢占增量：优先用 Agent 上报的窗口增量
+// （preemptions_delta，已做复位处理）；旧 Agent 缺省时按累计值自行求差并处理复位
+// （回退取新值，首个累计观测记 0，避免重启/首采产生人为尖刺）。
+func aiPreemptSampleDelta(se *aiHistorySeries, m *protocol.AIMetricsSnapshot) float64 {
+	if m.PreemptionsDelta > 0 {
+		if m.PreemptionTotal > 0 {
+			se.preemptCum = m.PreemptionTotal
+			se.hasPreemptCum = true
+		}
+		return m.PreemptionsDelta
+	}
+	if m.PreemptionTotal <= 0 {
+		return 0
+	}
+	if se.hasPreemptCum {
+		d := m.PreemptionTotal - se.preemptCum
+		if d < 0 {
+			d = m.PreemptionTotal // 计数器复位：取新值，不产生负增量
+		}
+		se.preemptCum = m.PreemptionTotal
+		return d
+	}
+	se.preemptCum = m.PreemptionTotal
+	se.hasPreemptCum = true
+	return 0
+}
+
 // recordNodePollFailed 在节点轮询失败时为其全部已知服务补记 gap 采样（缺失 != 零）。
 func (s *aiHistoryStore) recordNodePollFailed(nodeID string, now time.Time) {
 	if s == nil || nodeID == "" {
@@ -279,6 +366,7 @@ func (s *aiHistoryStore) recordNodePollFailed(nodeID string, now time.Time) {
 	nowUnix := now.Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gen++
 	for key, last := range s.lastSeen[nodeID] {
 		if nowUnix-last > 10*60 {
 			delete(s.lastSeen[nodeID], key)
@@ -294,40 +382,38 @@ func (s *aiHistoryStore) recordNodePollFailed(nodeID string, now time.Time) {
 }
 
 // appendSample 追加原始采样并把已收口的分钟/15 分钟开放桶折叠进环形缓冲（调用方持锁）。
+// 开放桶用指针表示且随盘持久化：折叠只发生在窗口推进时，flush 不再触碰开放桶，
+// 因此桶时间戳严格唯一（折叠后的桶 T 小于新开放桶 T）。
 func (s *aiHistoryStore) appendSample(se *aiHistorySeries, samp aiHistSample) {
 	se.Fine = append(se.Fine, samp)
 	if len(se.Fine) > aiHistFineMaxSamples {
 		se.Fine = se.Fine[len(se.Fine)-aiHistFineMaxSamples:]
 	}
 	minT := samp.T / aiHistMinBucketSec * aiHistMinBucketSec
-	if se.minOpenSet && minT > se.minOpen.T {
-		se.Minute = append(se.Minute, se.minOpen)
+	if se.MinOpen != nil && minT > se.MinOpen.T {
+		se.Minute = append(se.Minute, *se.MinOpen)
 		if len(se.Minute) > aiHistMinMaxBuckets {
 			se.Minute = se.Minute[len(se.Minute)-aiHistMinMaxBuckets:]
 		}
-		se.minOpen = aiHistBucket{}
-		se.minOpenSet = false
+		se.MinOpen = nil
 	}
-	if !se.minOpenSet {
-		se.minOpen = aiHistBucket{T: minT}
-		se.minOpenSet = true
+	if se.MinOpen == nil {
+		se.MinOpen = &aiHistBucket{T: minT}
 	}
-	se.minOpen.fold(samp)
+	se.MinOpen.fold(samp)
 
 	coarseT := samp.T / aiHistCoarseBucketSec * aiHistCoarseBucketSec
-	if se.coarseOpenSet && coarseT > se.coarseOpen.T {
-		se.Coarse = append(se.Coarse, se.coarseOpen)
+	if se.CoarseOpen != nil && coarseT > se.CoarseOpen.T {
+		se.Coarse = append(se.Coarse, *se.CoarseOpen)
 		if len(se.Coarse) > aiHistCoarseMaxBuckets {
 			se.Coarse = se.Coarse[len(se.Coarse)-aiHistCoarseMaxBuckets:]
 		}
-		se.coarseOpen = aiHistBucket{}
-		se.coarseOpenSet = false
+		se.CoarseOpen = nil
 	}
-	if !se.coarseOpenSet {
-		se.coarseOpen = aiHistBucket{T: coarseT}
-		se.coarseOpenSet = true
+	if se.CoarseOpen == nil {
+		se.CoarseOpen = &aiHistBucket{T: coarseT}
 	}
-	se.coarseOpen.fold(samp)
+	se.CoarseOpen.fold(samp)
 
 	// 淘汰超出保留窗口的数据。
 	fineCutoff := samp.T - aiHistFineRetentionSec
@@ -378,56 +464,85 @@ func (s *aiHistoryStore) evictLocked() {
 	}
 }
 
+// persistLocked 标记脏数据并按节流异步落盘（调用方持锁）。序列化与磁盘 I/O
+// 在锁外进行：锁内仅构建不可变快照；落盘失败保留 dirty，等待下次节流重试。
 func (s *aiHistoryStore) persistLocked() {
 	s.dirty = true
-	if s.path == "" {
+	if s.path == "" || s.flushing {
 		return
 	}
 	if time.Since(s.lastSave) < aiHistPersistEvery {
 		return
 	}
-	s.flushLocked()
+	s.flushing = true
+	gen := s.gen
+	go s.writeSnapshot(gen)
 }
 
-func (s *aiHistoryStore) flushLocked() {
-	if s.path == "" || !s.dirty {
-		return
-	}
+// snapshotDocLocked 在持锁期间构建落盘文档的不可变快照（调用方持锁）。
+func (s *aiHistoryStore) snapshotDocLocked() aiHistoryFileDoc {
 	doc := aiHistoryFileDoc{Series: make(map[string]*aiHistorySeries, len(s.data))}
 	for k, se := range s.data {
-		if len(se.Fine) == 0 && len(se.Minute) == 0 && len(se.Coarse) == 0 {
+		if len(se.Fine) == 0 && len(se.Minute) == 0 && len(se.Coarse) == 0 &&
+			se.MinOpen == nil && se.CoarseOpen == nil {
 			continue
 		}
-		// 落盘前收口开放桶，保证重启后数据完整。
-		if se.minOpenSet {
-			se.Minute = append(se.Minute, se.minOpen)
-			se.minOpen = aiHistBucket{}
-			se.minOpenSet = false
+		cp := *se
+		cp.Fine = append([]aiHistSample(nil), se.Fine...)
+		cp.Minute = append([]aiHistBucket(nil), se.Minute...)
+		cp.Coarse = append([]aiHistBucket(nil), se.Coarse...)
+		if se.MinOpen != nil {
+			open := *se.MinOpen
+			cp.MinOpen = &open
 		}
-		if se.coarseOpenSet {
-			se.Coarse = append(se.Coarse, se.coarseOpen)
-			se.coarseOpen = aiHistBucket{}
-			se.coarseOpenSet = false
+		if se.CoarseOpen != nil {
+			open := *se.CoarseOpen
+			cp.CoarseOpen = &open
 		}
-		doc.Series[k] = se
+		doc.Series[k] = &cp
 	}
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		return
-	}
-	s.dirty = false
-	s.lastSave = time.Now()
-	_ = writeFileAtomic(s.path, raw)
+	return doc
 }
 
-// Flush 供 Close 时强制落盘。
+// writeSnapshot 序列化快照并原子写盘（锁外执行）；成功后仅当期间无新采样
+// （gen 未变）才清除 dirty，写盘期间的新采样保持 dirty 待下轮落盘。
+func (s *aiHistoryStore) writeSnapshot(gen uint64) {
+	s.mu.Lock()
+	doc := s.snapshotDocLocked()
+	path := s.path
+	s.mu.Unlock()
+
+	var writeErr error
+	raw, err := json.Marshal(doc)
+	if err == nil {
+		writeErr = writeFileAtomic(path, raw)
+	}
+
+	s.mu.Lock()
+	s.flushing = false
+	if err == nil && writeErr == nil {
+		s.lastSave = time.Now()
+		if s.gen == gen {
+			s.dirty = false
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Flush 供 Close 时强制落盘（同步执行）。
 func (s *aiHistoryStore) Flush() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.flushLocked()
+	if s.path == "" || !s.dirty {
+		s.mu.Unlock()
+		return
+	}
+	s.flushing = true
+	gen := s.gen
+	s.mu.Unlock()
+	s.writeSnapshot(gen)
 }
 
 // queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；tier 按 step 粒度选择：
