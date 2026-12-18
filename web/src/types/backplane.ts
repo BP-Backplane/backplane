@@ -774,6 +774,46 @@ export interface AIMetricsSnapshot {
   tpot_sample_count?: number;
   /** F-05：两次抓取间检测到累计计数器重置（引擎重启），delta 已按新值计算。 */
   counter_reset_detected?: boolean;
+  /** 网关累计请求数与错误率（如 vllm-pjh pd_proxy_requests_total）。 */
+  requests_total?: number;
+  request_errors_total?: number;
+  error_rate_pct?: number;
+}
+
+export interface AIGatewayRequestSample {
+  request_id: string;
+  api?: string;
+  status: number;
+  error_code?: string;
+  client_ip?: string;
+  elapsed_ms?: number;
+  ttft_ms?: number;
+  prefill_ms?: number;
+  decode_ms?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_tokens?: number;
+  cache_hit_ratio?: number;
+  stream?: boolean;
+  finished_at_unix?: number;
+}
+
+export interface AIGatewayClientIPStat {
+  ip: string;
+  requests: number;
+  errors?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  last_seen_unix: number;
+}
+
+export interface AIGatewayMonitor {
+  mode?: string;
+  active_count?: number;
+  active_by_api?: Record<string, number>;
+  backends_ready?: Record<string, boolean>;
+  recent_requests?: AIGatewayRequestSample[];
+  client_ips?: AIGatewayClientIPStat[];
 }
 
 export interface AIIPStat {
@@ -834,6 +874,7 @@ export interface AIServiceRecord {
   uptime_sec?: number;
   cmdline?: string;
   capabilities: AIServiceCapabilities;
+  gateway?: AIGatewayMonitor;
   error?: string;
   manual_id?: string;
 }
