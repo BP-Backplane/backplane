@@ -566,24 +566,35 @@ func (s *aiHistoryStore) Flush() {
 }
 
 // collectTieredSamples 收集序列在 [from, to) 内全部采样，按「原始层优先」的无损
-// 分层算法（P1-08）：fine 原始采样优先使用（保留窗口内最精确）；fine 覆盖不到的
-// 时段由 minute 桶补齐（仅取 T < fineLo 的桶）；minute 也覆盖不到的更早时段由
-// coarse 桶补齐（仅取 T < minuteLo 的桶）。同一物理采样在任一来源只计一次：
-//   - minute 桶只覆盖 [minuteLo, fineLo) —— fineLo 为最老 fine 采样时间戳；
-//   - coarse 桶只覆盖 [coarseLo, minuteLo) —— minuteLo 为最老已收口 minute 桶时间戳。
+// 分层算法（P1-08 / R5-E P1-06）：fine 原始采样优先使用（保留窗口内最精确）；
+// fine 覆盖不到的时段由 minute 桶补齐；minute 也覆盖不到的更早时段由 coarse 桶
+// 补齐。层归属以「更细层实际覆盖起点」对齐到桶格点划界，任意非对齐偏移（如
+// +15s 相位）下保证 [from, to) 内每条物理采样恰好被计一次（无双计、无丢失）：
+//   - fine 层：[from, to) 内全部原始采样；
+//   - minute 层：桶起点 T 落在 [minuteLo, min(to, minuteFineBound)) 的已收口桶
+//     （含开放桶）。minuteFineBound = min(查询上界, max(查询下界, fine 覆盖桶起点
+//     向上对齐到分钟格点))——fine 无覆盖时取查询上界（minute 全计）；对齐界 ≤ 查询
+//     下界时取查询下界（fine 覆盖整个窗口，minute 全跳）；对齐界在窗口内部时只计
+//     fine 未覆盖的桶（对齐界之后的桶整桶被 fine 完整覆盖，跳过避免双计）。
+//   - coarse 层：桶起点 T 落在 [coarseLo, min(to, coarseBound)) 的已收口桶（含
+//     开放桶）。coarseBound 取更细层实际覆盖起点向上对齐到 15 分钟格点：有 minute
+//     层时 minuteLo（minute 覆盖 [minuteLo, minuteFineBound)），否则 fineLo（fine
+//     覆盖 [from, to)）。对齐界之后的 15 分钟桶与更细层覆盖完全重叠，全部跳过。
 //
-// 开放桶（MinOpen/CoarseOpen）与已收口桶同等对待：MinOpen.T >= fineLo 时其采样
-// 已在 fine 层，跳过避免双计；MinOpen.T < fineLo 时与 minute 桶同规则。
-//
-// 每桶/采样按窗口起点 T 确定性归属查询桶 i=(T-from)/step；调用方负责按各自聚合
-// 结构 fold（foldBucket/foldSample）。这是 queryAIHistory 与 aggregateWindow 共用
-// 的唯一分层算法，保证两者对同一窗口的样本计数完全一致且无丢失、无双计。
+// 开放桶（MinOpen/CoarseOpen）与已收口桶同等对待。每桶/采样按窗口起点 T 确定性
+// 归属查询桶 i=(T-from)/step；调用方负责按各自聚合结构 fold（foldBucket/
+// foldSample）。这是 queryAIHistory 与 aggregateWindow 共用的唯一分层算法，保证
+// 两者对同一窗口的样本计数完全一致且无丢失、无双计。
 func collectTieredSamples(se *aiHistorySeries, from, to int64,
 	foldBucket func(aiHistBucket), foldSample func(aiHistSample)) {
+	// fine 覆盖起点：最老 fine 采样时间戳；无原始层时为 +Inf。
 	fineLo := int64(math.MaxInt64)
 	if len(se.Fine) > 0 {
 		fineLo = se.Fine[0].T
 	}
+	// minuteFineBound：fine 覆盖桶起点向上对齐到分钟格点（fine 无覆盖时为 +Inf）。
+	// 桶起点 >= 该界时整桶已被 fine 完整覆盖，跳过避免双计。
+	minuteFineBound := alignBucketUp(fineLo, aiHistMinBucketSec)
 	minuteLo := int64(math.MaxInt64)
 	if len(se.Minute) > 0 {
 		minuteLo = se.Minute[0].T
@@ -601,9 +612,10 @@ func collectTieredSamples(se *aiHistorySeries, from, to int64,
 		foldSample(samp)
 	}
 
-	// minute 层：仅补 fine 覆盖不到的时段 [minuteLo, fineLo)（与查询窗口取交集）。
+	// minute 层：只计 fine 未覆盖的桶 [max(from, minuteLo), min(to, minuteFineBound))。
+	// from 下界防早于查询窗口的桶越界计入；minuteFineBound 对齐界超出窗口时取窗口上界。
 	minuteFrom := max64(from, minuteLo)
-	minuteTo := min64(to, fineLo)
+	minuteTo := min64(to, minuteFineBound)
 	for _, b := range se.Minute {
 		if b.T < minuteFrom || b.T >= minuteTo {
 			continue
@@ -614,14 +626,18 @@ func collectTieredSamples(se *aiHistorySeries, from, to int64,
 		foldBucket(*se.MinOpen)
 	}
 
-	// coarse 层：仅补 minute 也覆盖不到的更早时段 [coarseLo, minuteLo)（无 minute
-	// 层时上界取 fineLo）。
-	coarseFrom := max64(from, coarseLo)
-	coarseCap := minuteLo
-	if minuteLo == math.MaxInt64 {
-		coarseCap = fineLo
+	// coarse 层：只计更细层未覆盖的桶 [max(from, coarseLo), min(to, coarseBound))。
+	// coarseBound 取更细层实际覆盖起点向上对齐到 15 分钟格点：有 minute 层时
+	// minuteLo（minute 覆盖 [minuteLo, minuteFineBound)），否则 fineLo（fine 覆盖
+	// [from, to)）；均无时 +Inf。对齐界之后的桶与更细层覆盖完全重叠，全部跳过。
+	coarseBound := int64(math.MaxInt64)
+	if minuteLo != math.MaxInt64 {
+		coarseBound = alignBucketUp(minuteLo, aiHistCoarseBucketSec)
+	} else if fineLo != math.MaxInt64 {
+		coarseBound = alignBucketUp(fineLo, aiHistCoarseBucketSec)
 	}
-	coarseTo := min64(to, coarseCap)
+	coarseFrom := max64(from, coarseLo)
+	coarseTo := min64(to, coarseBound)
 	for _, b := range se.Coarse {
 		if b.T < coarseFrom || b.T >= coarseTo {
 			continue
@@ -631,6 +647,18 @@ func collectTieredSamples(se *aiHistorySeries, from, to int64,
 	if se.CoarseOpen != nil && se.CoarseOpen.T >= coarseFrom && se.CoarseOpen.T < coarseTo {
 		foldBucket(*se.CoarseOpen)
 	}
+}
+
+// alignBucketUp 把时间戳 t 向上对齐到 bucketSec 格点（t 已对齐时原样返回；
+// t=+Inf 时原样返回 +Inf，作为「无覆盖层」哨兵）。
+func alignBucketUp(t, bucketSec int64) int64 {
+	if t == math.MaxInt64 {
+		return t
+	}
+	if r := t % bucketSec; r != 0 {
+		return t + (bucketSec - r)
+	}
+	return t
 }
 
 // queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；三层采样来源由
@@ -661,7 +689,13 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 	}
 	sort.Slice(series, func(i, j int) bool { return series[i].Key < series[j].Key })
 
+	// 点数与 handleAIHistory / aiHistoryScopedParams 同口径上界：输出点数
+	// = floor((to-from)/step)+1，步长保证 ≥ ceil(range/(maxPoints-1)) 时点数
+	// ≤ maxPoints；此处再收敛一次防御性上限（如 7d + step=300 的调用方）。
 	nb := int((to-from)/step) + 1
+	if nb > aiHistoryMaxPoints {
+		nb = aiHistoryMaxPoints
+	}
 	accs := make([]aiHistAgg, nb)
 
 	foldBucket := func(a *aiHistAgg, b aiHistBucket) {
