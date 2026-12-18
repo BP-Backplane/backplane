@@ -328,6 +328,81 @@ func TestPATScopeAlertsScopedHTTP(t *testing.T) {
 	patRequireStatus(t, resp, raw, http.StatusOK)
 }
 
+// TestPATScopeAlertSilencesScoped 验证 P1-01 维护窗口作用域：
+//   - 全集群窗口（双维度空）对受限令牌不可见；
+//   - 仅节点令牌（groups 空）不再因 allowsGroup「空分组=不限」语义对全部分组
+//     静默可见：分组窗口仅对 groups 非空的令牌可见；
+//   - 混合作用域窗口剔除作用域外目标（节点/分组）后输出。
+func TestPATScopeAlertSilencesScoped(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "a"}, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "b"}, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := srv.store.SaveNode(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Unix()
+	addSilence := func(w AlertSilenceWindow) {
+		w.StartsAtUnix = now - 60
+		w.EndsAtUnix = now + 3600
+		if _, err := srv.alertSilences.AddSilence(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addSilence(AlertSilenceWindow{Name: "cluster-wide", Reason: "r", RuleTypes: []string{"cpu_high"}})
+	addSilence(AlertSilenceWindow{Name: "mixed-nodes", Reason: "r", NodeIDs: []string{"node-a", "node-b"}, RuleTypes: []string{"cpu_high"}})
+	addSilence(AlertSilenceWindow{Name: "lab-group", Reason: "r", Groups: []string{"lab"}, RuleTypes: []string{"cpu_high"}})
+	addSilence(AlertSilenceWindow{Name: "prod-group", Reason: "r", Groups: []string{"prod"}, RuleTypes: []string{"cpu_high"}})
+
+	admin := patScopeLogin(t, ts)
+	listSilences := func(bearer string) map[string]AlertSilenceView {
+		t.Helper()
+		resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/alerts/silences", "", nil, bearer)
+		patRequireStatus(t, resp, raw, http.StatusOK)
+		var out struct {
+			Silences []AlertSilenceView `json:"silences"`
+		}
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatal(err)
+		}
+		byName := make(map[string]AlertSilenceView, len(out.Silences))
+		for _, v := range out.Silences {
+			byName[v.Name] = v
+		}
+		return byName
+	}
+
+	// 仅节点令牌（groups 空，node_ids=[node-a]）：只见 mixed-nodes（NodeIDs 已
+	// 剔除 node-b）；全集群/lab/prod 分组窗口全部不可见。
+	nodeOnly := patCreateToken(t, ts, admin, `{"name":"node-only","role":"viewer","ttl_days":7,"policy":{"permissions":["alerts.read"],"groups":[],"node_ids":["node-a"]}}`)
+	got := listSilences(nodeOnly)
+	if len(got) != 1 {
+		t.Fatalf("node-only token should see exactly mixed-nodes, got %+v", got)
+	}
+	mixed := got["mixed-nodes"]
+	if len(mixed.NodeIDs) != 1 || mixed.NodeIDs[0] != "node-a" {
+		t.Fatalf("mixed window not trimmed to in-scope nodes: %+v", mixed.NodeIDs)
+	}
+
+	// 分组令牌（groups=[lab]，node_ids 空）：mixed-nodes 可见且 NodeIDs 仅保留
+	// 分组命中的 node-a（node-b 属 prod 剔除）；lab-group 可见；prod-group 与
+	// 全集群窗口不可见。
+	groupTok := patCreateToken(t, ts, admin, `{"name":"grp","role":"viewer","ttl_days":7,"policy":{"permissions":["alerts.read"],"groups":["lab"],"node_ids":[]}}`)
+	got = listSilences(groupTok)
+	if len(got) != 2 {
+		t.Fatalf("group token should see mixed-nodes + lab-group, got %+v", got)
+	}
+	mixed = got["mixed-nodes"]
+	if len(mixed.NodeIDs) != 1 || mixed.NodeIDs[0] != "node-a" {
+		t.Fatalf("mixed window not trimmed for group token: %+v", mixed.NodeIDs)
+	}
+	if len(got["lab-group"].Groups) != 1 || got["lab-group"].Groups[0] != "lab" {
+		t.Fatalf("lab window unexpected: %+v", got["lab-group"])
+	}
+}
+
 // ---------------- AI 作用域 ----------------
 
 func TestPATScopeAIScopedHTTP(t *testing.T) {
@@ -381,15 +456,15 @@ func TestPATScopeAIScopedHTTP(t *testing.T) {
 	// 指定作用域内节点 200 且仅含该节点数据。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?node_id=node-a", "", nil, scoped)
 	patRequireStatus(t, resp, raw, http.StatusOK)
-	// P1-02：step=1 在 30d 范围被抬到 ~21 分钟（2016 点上限）——响应 step_sec
-	// 必须为 ceil(30d/2016)，且点数有界（≤2016），绝不按 step=1 输出百万点。
+	// P1-02/P2-01：step=1 在 30d 范围被抬到 ceil(30d/2015)（queryAIHistory 输出
+	// floor(range/step)+1 个点，点数有界 ≤2016）——响应 step_sec 必须为该值。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?range=30d&step=1", "", nil, scoped)
 	patRequireStatus(t, resp, raw, http.StatusOK)
 	var bounded aiHistoryAPIResponse
 	if err := json.Unmarshal([]byte(raw), &bounded); err != nil {
 		t.Fatal(err)
 	}
-	wantStep := int64((30*24*3600 + aiHistoryMaxPoints - 1) / aiHistoryMaxPoints)
+	wantStep := int64((30*24*3600 + aiHistoryMaxPoints - 2) / (aiHistoryMaxPoints - 1))
 	if bounded.StepSec != wantStep {
 		t.Fatalf("scoped history step not bounded: got %d, want %d", bounded.StepSec, wantStep)
 	}
@@ -495,6 +570,95 @@ func TestPATScopeBMCPowerGate(t *testing.T) {
 	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/n1/command", `{"action":"service_control"}`, scoped), http.StatusOK)
 }
 
+// ---------------- BMC 清单作用域 ----------------
+
+// TestPATScopeBMCListScoped 验证 P1-01 BMC 清单的受限令牌收窄：
+//   - 仅保留 ManagedNodeID 落在作用域内的条目（无归属的手工探测条目剔除）；
+//   - SeenBy 剔除作用域外节点的主机名（ARP 观测跨节点不泄露）；
+//   - 全局默认凭据元数据（default_auth）对受限令牌整体省略。
+func TestPATScopeBMCListScoped(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	if err := srv.store.SaveNode(&NodeRecord{
+		ID: "node-a", Status: graph.StatusOnline,
+		Host: protocol.HostSummary{Hostname: "gpu-a", BMC: protocol.BMCInfo{IP: "192.0.2.10", MAC: "aa:bb:cc:dd:ee:01"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.SaveNode(&NodeRecord{
+		ID: "node-b", Status: graph.StatusOnline,
+		Host: protocol.HostSummary{Hostname: "gpu-b"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 两节点 ARP 都发现同一 BMC → SeenBy 含两个主机名。
+	arpReport := func(nodeID string) protocol.NodeTopologyReport {
+		return protocol.NodeTopologyReport{
+			NodeID: nodeID,
+			Graph: graph.TopologyGraph{Nodes: []graph.Node{{
+				ID:   nodeID,
+				Name: nodeID,
+				Metadata: map[string]any{"arp_neighbors": []any{
+					map[string]any{"role": "BMC", "ip": "192.0.2.10", "mac": "aa:bb:cc:dd:ee:01", "vendor": "acme"},
+				}},
+			}}},
+		}
+	}
+	if err := srv.store.SaveTopologyReport("node-a", arpReport("node-a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.SaveTopologyReport("node-b", arpReport("node-b")); err != nil {
+		t.Fatal(err)
+	}
+	// 手工探测的无归属 BMC + 全局默认凭据。
+	srv.applianceMu.Lock()
+	srv.applianceCache["192.0.2.99"] = map[string]any{"redfish": map[string]any{"target_ip": "192.0.2.99"}}
+	srv.bmcAuth.DefaultAuth = BmcCredential{Username: "root", Password: "calvin"}
+	srv.applianceMu.Unlock()
+
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"bmc","role":"viewer","ttl_days":7,"policy":{"permissions":["nodes.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	type bmcListResponse struct {
+		BMCs        []BmcDeviceRecord `json:"bmcs"`
+		DefaultAuth map[string]any    `json:"default_auth"`
+	}
+	// 受限令牌：仅 node-a 归属条目保留，SeenBy 只剩 gpu-a，default_auth 省略。
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/bmc", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var scopedOut bmcListResponse
+	if err := json.Unmarshal([]byte(raw), &scopedOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(scopedOut.BMCs) != 1 || scopedOut.BMCs[0].IP != "192.0.2.10" || scopedOut.BMCs[0].ManagedNodeID != "node-a" {
+		t.Fatalf("scoped BMC list unexpected: %+v", scopedOut.BMCs)
+	}
+	if len(scopedOut.BMCs[0].SeenBy) != 1 || scopedOut.BMCs[0].SeenBy[0] != "gpu-a" {
+		t.Fatalf("SeenBy not trimmed to in-scope hosts: %+v", scopedOut.BMCs[0].SeenBy)
+	}
+	if scopedOut.DefaultAuth != nil {
+		t.Fatalf("scoped BMC list must omit default_auth, got %+v", scopedOut.DefaultAuth)
+	}
+
+	// 无限制：两条目都在（含无归属手工条目），SeenBy 全量，default_auth 在。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/bmc", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var fullOut bmcListResponse
+	if err := json.Unmarshal([]byte(raw), &fullOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(fullOut.BMCs) != 2 {
+		t.Fatalf("unrestricted BMC list expected 2 entries, got %+v", fullOut.BMCs)
+	}
+	for _, b := range fullOut.BMCs {
+		if b.IP == "192.0.2.10" && (len(b.SeenBy) != 2 || b.SeenBy[0] != "gpu-a" || b.SeenBy[1] != "gpu-b") {
+			t.Fatalf("unrestricted SeenBy unexpected: %+v", b.SeenBy)
+		}
+	}
+	if fullOut.DefaultAuth == nil || fullOut.DefaultAuth["username"] != "root" {
+		t.Fatalf("unrestricted default_auth unexpected: %+v", fullOut.DefaultAuth)
+	}
+}
+
 // ---------------- WebSocket 事件流作用域 ----------------
 
 // TestPATScopeWSEventsScoped 验证 GET /api/v1/ws/events 的受限令牌过滤：
@@ -547,14 +711,26 @@ func TestPATScopeWSEventsScoped(t *testing.T) {
 	}
 
 	// 受限令牌订阅：node-a 事件放行，node-b 事件与集群级事件丢弃。
+	// P1-01：appliance 事件按目标 BMC 归属节点（payload.owner_node_id）判定——
+	// owner=node-a 放行（即使代理节点是 scope 外的 node-proxy-x），owner=node-b
+	// 与无归属（owner 缺省）一律丢弃。
 	conn := dial(scoped)
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 1})
 	srv.events.Publish("cluster_reset", "", nil)
 	srv.events.Publish("node_updated", "node-a", map[string]any{"x": 2})
-	gotA := false
+	srv.events.Publish("appliance_updated", "node-proxy-x", map[string]any{
+		"target_ip": "192.0.2.10", "owner_node_id": "node-a", "data": map[string]any{},
+	})
+	srv.events.Publish("appliance_updated", "node-proxy-x", map[string]any{
+		"target_ip": "192.0.2.99", "owner_node_id": "node-b", "data": map[string]any{},
+	})
+	srv.events.Publish("appliance_updated", "node-proxy-x", map[string]any{
+		"target_ip": "192.0.2.77", "data": map[string]any{},
+	})
+	gotA, gotAppliance := false, false
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	for !(gotA && gotAppliance) && time.Now().Before(deadline) {
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
@@ -564,14 +740,28 @@ func TestPATScopeWSEventsScoped(t *testing.T) {
 		if err := json.Unmarshal(msg, &evt); err != nil {
 			t.Fatalf("decode ws frame: %v", err)
 		}
-		if evt.NodeID != "node-a" || evt.Type != "node_updated" {
+		switch {
+		case evt.Type == "node_updated":
+			if evt.NodeID != "node-a" {
+				t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", evt)
+			}
+			gotA = true
+		case evt.Type == "appliance_updated":
+			payload, _ := evt.Payload.(map[string]any)
+			owner, _ := payload["owner_node_id"].(string)
+			if owner != "node-a" {
+				t.Fatalf("out-of-scope appliance event leaked to scoped PAT: %+v", evt)
+			}
+			gotAppliance = true
+		default:
 			t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", evt)
 		}
-		gotA = true
-		break
 	}
 	if !gotA {
 		t.Fatal("scoped PAT did not receive in-scope node-a event")
+	}
+	if !gotAppliance {
+		t.Fatal("scoped PAT did not receive appliance event owned by node-a")
 	}
 
 	// 无限制 Cookie 会话：全量透传（含集群级事件）。携带 admin 会话 Cookie。
