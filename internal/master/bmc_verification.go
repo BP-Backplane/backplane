@@ -464,6 +464,18 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 		case err != nil:
 			// Agent 不识别 bmc_power_state（旧 Agent）：verification_unavailable -> indeterminate。
 			if isUnknownBmcProbeAction(err) {
+				// P2-01：探测返回后、落任何状态前先复查关闭/终态闸门——cancelAll
+				// 已把操作置 timed_out 时，迟到的 unsupported-command 探测错误绝不许
+				// 把 timed_out 覆盖成 indeterminate（与迟到 verified 观测同口径）。
+				m.mu.Lock()
+				if m.closed || op.terminal() {
+					op.scrubCredentialsLocked()
+					m.releaseLockForOpLocked(op)
+					m.saveBMCOpsRecordsLocked()
+					m.mu.Unlock()
+					return
+				}
+				m.mu.Unlock()
 				m.finalizeVerification(op, protocol.BmcOperationStatusIndeterminate, "Agent 不支持 bmc_power_state（verification_unavailable）")
 				return
 			}

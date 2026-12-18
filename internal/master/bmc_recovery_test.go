@@ -528,17 +528,23 @@ func TestBMCCycleShutdownReleasesTargetLocks(t *testing.T) {
 	}
 }
 
-// TestBMCCycleLateVerifiedProbeAfterShutdown: R7-D P2-01——cancelAll 把 in-flight
+// TestBMCCycleLateVerifiedProbeAfterShutdown: R8-C——cancelAll 把 in-flight
 // cycle 置 timed_out + unavailable 并释放目标锁后，迟到的 verified 探测
 // （sawOff + On）返回时绝不许覆盖关闭态：验证状态保持 timed_out、恢复轴保持
 // unavailable（不落 verified + waiting），凭据已脱敏。同 DataDir 重启后锁
 // 必须为空（m.locks 无残留，acquire 无冲突放行）。
+// 时序（R8-C 确定性修正）：第一轮 Off 探测正常返回（记 sawOff，证明迁移证据
+// 已在关闭前成立），第二轮 On 探测被 gate 阻塞；cancelAll 置 timed_out 后
+// wg.Wait 必须等满 gate 释放才返回（证明 shutdown 真实观察到了取消等待），
+// 随后释放 gate：迟到 On 观测被 P2-01 闸门拦截，只脱敏退出。
 func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
 	dir := t.TempDir()
 	gate := make(chan struct{})
-	// probeSeq Off->On：第一轮探测记 sawOff 后被 gate 阻塞；cancelAll 释放后
-	// 第二轮探测返回 On，sawOff=true => 若无 P2-01 拦截将 finalize verified。
-	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}, probeGate: gate}
+	// probeSeq Off->On + probeGateFrom=1：第一轮 Off 立即返回（关闭前记 sawOff），
+	// 第二轮 On 进入 gate 阻塞；cancelAll 释放后返回 On，sawOff=true => 若无
+	// P2-01 拦截将 finalize verified。
+	gateFrom := 1
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}, probeGate: gate, probeGateFrom: &gateFrom}
 	store, err := master.NewFileStore(dir)
 	if err != nil {
 		t.Fatalf("NewFileStore: %v", err)
@@ -564,6 +570,7 @@ func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
 	}
 	hub := master.NewHub(store, log.New(io.Discard, "", 0))
 	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
 
 	opID, _, conflict, acquireErr := srv.BmcAcquireForTest("10.0.0.9", "cycle", "admin", "s3cret")
 	if acquireErr != nil {
@@ -574,21 +581,58 @@ func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
 	}
 	srv.BmcMarkDispatchedForTest(opID, "n1", "ForceRestart", "")
 
-	// 等第一轮探测（Off）进入 gate 阻塞，worker 存活在探测中。
+	// 等第一轮探测（Off）返回并被接受（LastPowerState=Off，sawOff 随之记录），
+	// 第二轮（On）进入 gate 阻塞。sawOff 本身只在终态落盘时持久化，verifying
+	// 期间以 inspect 的 LastPowerState=Off 作为"迁移证据已成立"的锚点。
 	deadline := time.Now().Add(10 * time.Second)
-	for fake.probeCalls() < 1 && time.Now().Before(deadline) {
+	var sawOffAccepted bool
+	for time.Now().Before(deadline) {
+		if fake.probeCalls() >= 2 {
+			gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+			if err == nil {
+				got := decodeOp(t, gresp)
+				gresp.Body.Close()
+				if got.LastPowerState == "Off" {
+					sawOffAccepted = true
+					break
+				}
+			}
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if n := fake.probeCalls(); n < 1 {
-		t.Fatalf("expected first probe in flight before close, got %d calls", n)
+	if n := fake.probeCalls(); n < 2 {
+		t.Fatalf("expected first probe (Off) accepted and second probe (On) blocked before close, got %d calls", n)
+	}
+	if !sawOffAccepted {
+		t.Fatal("expected Off observation accepted (sawOff evidence) before close")
 	}
 
 	// cancelAll：置 timed_out + unavailable、清 m.locks、rootCancel，然后
-	// wg.Wait——worker 的迟到探测被 gate 阻塞，Close 在此等待。
+	// wg.Wait——worker 的第二轮探测被 gate 阻塞，Close 必须在此等待。
 	closed := make(chan error, 1)
 	go func() { closed <- srv.Close() }()
 
-	// 释放 gate：worker 的探测返回 On（sawOff=true），P2-01 闸门必须拦截
+	// 观察 shutdown 取消真实发生：cancelAll 置 timed_out 后 m.locks 已清空，
+	// 且 Close 被 gate 阻塞未返回（第二轮 On 探测仍在途）。
+	deadline = time.Now().Add(10 * time.Second)
+	var sawTimedOut bool
+	for time.Now().Before(deadline) {
+		if st := srv.BmcOperationStatusForTest(opID); st == "timed_out" {
+			sawTimedOut = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawTimedOut {
+		t.Fatal("expected timed_out set by cancelAll before gate release")
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned before gate release: cancelAll did not wait for the blocked probe")
+	default:
+	}
+
+	// 释放 gate：worker 的迟到 On 探测返回（sawOff=true），P2-01 闸门必须拦截
 	// verified 落盘，只脱敏退出；cancelAll 的 wg.Wait 随即完成。
 	close(gate)
 	select {
