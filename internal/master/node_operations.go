@@ -23,6 +23,8 @@ type nodeOperationResult struct {
 	Message  string                  `json:"message,omitempty"`
 	Severity string                  `json:"severity,omitempty"`
 	Findings []nodeInspectionFinding `json:"findings,omitempty"`
+	// Health 为 opt-in 健康类别（raid/smart/network/firmware/pressure）的结构化 coverage。
+	Health []inspectionHealthCoverage `json:"health,omitempty"`
 }
 
 type nodeInspectionFinding struct {
@@ -67,17 +69,38 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	success := streamNodeOperations(w, r.Context(), nodes, 6, func(ctx context.Context, node NodeRecord) nodeOperationResult {
+		legacyChecks, healthChecks := splitInspectionChecks(checks)
 		if node.Status != graph.StatusOnline || s.executor == nil || !s.executor.HasSession(node.ID) {
-			return nodeOperationResult{Status: "offline", Severity: "offline", Message: "节点离线"}
+			// 离线节点仍可用 store 侧观测计算健康类别（smart 需要实采，记 unavailable）。
+			covs := s.computeInspectionHealth(node, healthChecks, nil)
+			return nodeOperationResult{Status: "offline", Severity: "offline", Message: "节点离线",
+				Findings: healthCoverageFindings(covs), Health: covs}
 		}
 		var (
-			mu       sync.Mutex
-			findings []nodeInspectionFinding
-			messages []string
-			outcomes []inspectionOutcome
-			wg       sync.WaitGroup
+			mu          sync.Mutex
+			findings    []nodeInspectionFinding
+			messages    []string
+			outcomes    []inspectionOutcome
+			smartReport *topology.DiskManagementReport
+			wg          sync.WaitGroup
 		)
-		for _, check := range checks {
+		hasLegacy := func(name string) bool {
+			for _, c := range legacyChecks {
+				if c == name {
+					return true
+				}
+			}
+			return false
+		}
+		hasHealth := func(name string) bool {
+			for _, c := range healthChecks {
+				if c == name {
+					return true
+				}
+			}
+			return false
+		}
+		runCheck := func(check string) {
 			wg.Add(1)
 			go func(check string) {
 				defer wg.Done()
@@ -89,10 +112,22 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 				findings = append(findings, outcome.findings...)
 				messages = append(messages, outcome.message)
 				outcomes = append(outcomes, outcome)
+				// smart 复用 disks 的 disk_smart 实采结果，避免重复下发。
+				if (check == "smart" || (check == "disks" && hasHealth("smart"))) && smartReport == nil {
+					smartReport = decodeSmartReport(resp)
+				}
 				mu.Unlock()
 			}(check)
 		}
+		for _, check := range legacyChecks {
+			runCheck(check)
+		}
+		if hasHealth("smart") && !hasLegacy("disks") {
+			runCheck("smart")
+		}
 		wg.Wait()
+		covs := s.computeInspectionHealth(node, healthChecks, smartReport)
+		findings = append(findings, healthCoverageFindings(covs)...)
 		severity := "ok"
 		for _, finding := range findings {
 			if finding.Severity == "critical" {
@@ -113,7 +148,7 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		return nodeOperationResult{Status: status, Severity: severity, Message: strings.Join(messages, "\n"), Findings: findings}
+		return nodeOperationResult{Status: status, Severity: severity, Message: strings.Join(messages, "\n"), Findings: findings, Health: covs}
 	})
 	status := AuditStatusSuccess
 	if success != len(nodes) {
@@ -141,9 +176,9 @@ func normalizeInspectionChecks(checks []string, legacy string) ([]string, error)
 			return nil
 		}
 		switch v {
-		case "services", "disks", "kernel":
+		case "services", "disks", "kernel", "raid", "smart", "network", "firmware", "pressure":
 		default:
-			return fmt.Errorf("巡检项 %q 无效（可选 services/disks/kernel）", v)
+			return fmt.Errorf("巡检项 %q 无效（可选 services/disks/kernel/raid/smart/network/firmware/pressure）", v)
 		}
 		seen[v] = true
 		out = append(out, v)
@@ -247,7 +282,7 @@ func inspectionAction(check string) string {
 	switch check {
 	case "services":
 		return "services_snapshot"
-	case "disks":
+	case "disks", "smart":
 		return "disk_smart"
 	default:
 		return "dmesg_errors"
@@ -293,7 +328,7 @@ func summarizeInspection(check string, resp *protocol.CommandResponse, err error
 			}
 			return inspectionOutcome{message: fmt.Sprintf("%d 个服务，未发现失败状态", len(units))}
 		}
-	case "disks":
+	case "disks", "smart":
 		var report topology.DiskManagementReport
 		raw, rawErr := json.Marshal(resp.Data["disk_management"])
 		if rawErr == nil && json.Unmarshal(raw, &report) == nil && len(report.PhysicalDisks) > 0 {

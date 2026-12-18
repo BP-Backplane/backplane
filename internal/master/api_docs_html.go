@@ -37,7 +37,7 @@ a { color: #0969da; }
 <tr><td class="method">POST</td><td>/api/v1/nodes/{id}/command</td><td>执行 Agent 指令（action 见命令目录）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/files/download</td><td>下载节点文件</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/nodes/{id}/files/upload</td><td>上传文件到节点</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/inspections</td><td>分组巡检（NDJSON，findings/severity）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/inspections</td><td>分组巡检（NDJSON，findings/severity；opt-in 健康类别 raid/smart/network/firmware/pressure 输出 health[] coverage：healthy|degraded|unavailable|unsupported）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/ai/overview</td><td>AI 服务总览</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/ai/endpoints</td><td>手工 AI 端点列表</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/ai/ip-stats</td><td>AI IP 统计</td></tr>

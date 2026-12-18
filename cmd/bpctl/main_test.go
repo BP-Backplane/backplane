@@ -98,7 +98,7 @@ func TestInspectNDJSONParsing(t *testing.T) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		_, _ = fmt.Fprint(w, ndjson)
 	})
-	code, out, _ := runBpctl(t, url, "--json inspect --group edge --check services,kernel")
+	code, out, _ := runBpctl(t, url, "--json inspect --group edge --check services,kernel --allow-partial")
 	if code != 0 {
 		t.Fatalf("exit=%d", code)
 	}

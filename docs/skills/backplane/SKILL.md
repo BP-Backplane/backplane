@@ -31,12 +31,14 @@ bpctl --json nodes dmesg <id>        # 内核日志（可选 --since-idx / --lev
 ## 巡检
 
 ```bash
-bpctl --json inspect --group <group> [--check services,disks,kernel] [--fail-on warning|error|critical] [--strict]
+bpctl --json inspect --group <group> [--check services,disks,kernel,raid,smart,network,firmware,pressure] [--fail-on warning|error|critical] [--strict] [--allow-partial] [--stream]
 ```
 
-响应为 NDJSON 流：首行 `{"total":N}`，随后每节点一行 `nodeOperationResult`（`node_id`、`name`、`status`、`message`、`severity`、`findings`）。bpctl `--json` 会聚合为 `{"total":N,"results":[...]}`；`--stream` 则逐行原样输出 NDJSON。bpctl 直接流式消费 HTTP 响应体，校验 `total` 与实际节点数一致，检测畸形行、重复 `node_id`、截断/中断流。离线节点 severity=offline。
+响应为 NDJSON 流：首行 `{"total":N}`，随后每节点一行 `nodeOperationResult`（`node_id`、`name`、`status`、`message`、`severity`、`findings`、可选 `health`）。bpctl 直接流式消费 HTTP 响应体：`--stream` 下每条通过校验的节点结果到达即写 stdout（含首行 total 信封），不等流结束；默认模式 `--json` 聚合为 `{"total":N,"results":[...]}`，且在退出码 3/4/1 时同样输出（stdout 始终保留机器可读 findings）。校验空流、缺失/负数 `total`、畸形行、重复 `node_id`、截断/中断流，均退出非零。离线节点 severity=offline。
 
-退出码：`0` 策略内正常；`1` 传输/认证/执行失败（含非 2xx、畸形行、重复、截断）；`2` CLI 参数无效；`3` `--fail-on` 严重度策略命中；`4` `--strict` 下巡检不完整或存在离线/不可用节点。
+opt-in 健康类别（默认 `services,disks,kernel` 不变）：`raid`（拓扑 RAID 阵列）、`smart`（disk_smart SMART 实采，与 `disks` 同选时只执行一次）、`network`（拓扑 NIC 链路状态）、`firmware`（BIOS/BMC/GPU 驱动版本与基线漂移）、`pressure`（perf 诊断缓存 PSI，需先跑过 perf 诊断/Webservices 指标采集）。复用 Master 已有观测，每节点输出 `health[]` coverage：`healthy` / `degraded` / `unavailable`（观测源缺失或节点离线）/ `unsupported`（节点无该能力）。degraded/unavailable 产生 warning finding 并将节点 severity 抬至 warning。
+
+退出码优先级（首个命中者生效）：`2` CLI 参数无效（缺 --group、非法 flag/巡检项/fail-on、未知 flag、`--params-json` 尾随内容）→ `1` 传输/契约失败（非 2xx、空流、缺 total、畸形/重复行、截断，及无 `--allow-partial` 时的节点执行失败/离线）→ `4` `--strict` 下巡检不完整或存在离线/不可用节点 → `3` `--fail-on` 严重度策略命中 → `0` 全部干净。
 
 ## 告警
 
@@ -60,7 +62,7 @@ bpctl --json cmd run <node-id> net_probe --param host=1.1.1.1 --param port=443
 bpctl --json cmd run <node-id> bmc_power --param target_ip=10.0.0.50 --param operation=off --param confirm=true
 ```
 
-`--params-json` 接收一个 JSON 对象，值保持原始 JSON 类型（数字/布尔/数组不强制转字符串），与 `--param k=v` 合并（同名以 `--params-json` 为准）。畸形 JSON 或非对象 JSON 在发送前即退出码 2。`cmd run` 响应即使 HTTP 200，若 `ok:false` 也退出码 1。
+`--params-json` 接收一个 JSON 对象，值保持原始 JSON 类型（数字/布尔/数组不强制转字符串），与 `--param k=v` 合并（同名以 `--params-json` 为准）。畸形 JSON、非对象 JSON 或含尾随内容的 JSON 在发送前即退出码 2；未知 flag 与多余位置参数同样退出码 2。`cmd run` 响应即使 HTTP 200，若 `ok:false` 也退出码 1。
 
 常用节点动作：`services_snapshot`、`service_control`、`service_logs`、`apt_update`、`pkg_update`、`dmesg_logs`、`dmesg_errors`、`runtime_list`、`runtime_logs`、`runtime_control`、`ai_services_list`、`ai_service_control`、`ai_service_logs`、`webservices_discover`、`webservices_metrics`、`perf_deep_snapshot`、`net_firewall_status`、`config_update`、`self_refresh`、`probe_redfish`、`probe_snmp`、`chassis_identify`、`disk_smart`、`bmc_power`。
 
