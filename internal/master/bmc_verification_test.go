@@ -34,14 +34,30 @@ type bmcVerifyFakeExecutor struct {
 	// probeGate（R7-D P2-01）非 nil 时，每次 bmc_power_state 探测先等待其释放
 	// （阻塞验证 worker 的探测返回），用于 barrier 控制迟到观测的落点。
 	probeGate chan struct{}
+	// probeGateFrom（R8-C）非 nil 时只阻塞第 probeGateFrom 次起的 bmc_power_state
+	// 探测（0-based 序号）：用于"第一轮 Off 正常返回、第二轮 On 被阻塞"的迟到
+	// On 观测 barrier 场景。与 probeGate 并存时同时生效。
+	probeGateFrom *int
 }
 
 func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, bmcPowerCall{NodeID: nodeID, Action: req.Action, Params: req.Params})
 	gate := f.probeGate
+	gateFrom := -1
+	if req.Action == "bmc_power_state" && f.probeGateFrom != nil {
+		gateFrom = *f.probeGateFrom
+	}
+	probeN := 0
+	if req.Action == "bmc_power_state" {
+		for _, c := range f.calls {
+			if c.Action == "bmc_power_state" {
+				probeN++
+			}
+		}
+	}
 	f.mu.Unlock()
-	if gate != nil && req.Action == "bmc_power_state" {
+	if req.Action == "bmc_power_state" && gate != nil && (probeN-1 >= gateFrom) {
 		<-gate
 	}
 	f.mu.Lock()
