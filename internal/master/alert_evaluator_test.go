@@ -726,12 +726,22 @@ func TestEvaluatorRestartRehydrateFiringState(t *testing.T) {
 		defer func() { _ = ev.Close() }()
 
 		evalOnce(ev)
-		if rec.count("alert_triggered") != 0 || rec.dispatchedCount() != 0 {
-			t.Fatalf("重启后持续超阈不应重复初始触发: triggered=%d dispatched=%d",
-				rec.count("alert_triggered"), rec.dispatchedCount())
+		// 重启后持续超阈不重复广播（纯展示通道不补发）；但发件箱补投递恰好
+		// 驱动一次（P1-05：rehydrate 置 needsOutboxReconcile，runTick 消费），
+		// 保证崩溃窗口丢失的通知在重启后被恢复投递。
+		if rec.count("alert_triggered") != 0 {
+			t.Fatalf("重启后持续超阈不应重复初始广播: triggered=%d", rec.count("alert_triggered"))
+		}
+		if rec.dispatchedCount() != 1 {
+			t.Fatalf("重启后应补投递一次（P1-05 崩溃恢复）: dispatched=%d", rec.dispatchedCount())
 		}
 		if _, firing := st.ListEvents(AlertStatusFiring); firing != 1 {
 			t.Fatalf("期望 1 条 firing 事件, got %d", firing)
+		}
+		// 再跑一轮：待办已消费，不重复补投。
+		evalOnce(ev)
+		if rec.dispatchedCount() != 1 {
+			t.Fatalf("补投递待办应只消费一次: dispatched=%d", rec.dispatchedCount())
 		}
 	})
 

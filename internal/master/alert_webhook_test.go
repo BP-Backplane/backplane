@@ -960,9 +960,9 @@ func TestWebhookIPv6DialBracketed(t *testing.T) {
 	}
 }
 
-// TestWebhookDispatchAlertClaimDedup 验证 P1-08 初始触发路径的 ClaimDue 认领：
-// 同一 (事件, 目标) 并发 DispatchAlert 时，发件箱 Ensure 去重（isNew=false）
-// 后仅一条记录入队；不同事件并发投递正常。
+// TestWebhookDispatchAlertClaimDedup 验证 P1-08/P1-06 初始触发路径的按投递 ID
+// 认领：同一 (事件, 目标) 并发 DispatchAlert 时，发件箱 Ensure 去重（同一条
+// 稳定投递 ID）后 ClaimByID 认领保证至多一次入队；不同事件并发投递正常。
 func TestWebhookDispatchAlertClaimDedup(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
@@ -984,7 +984,7 @@ func TestWebhookDispatchAlertClaimDedup(t *testing.T) {
 	d := newTestDispatcher(t, st)
 
 	// 同一事件并发 8 路 DispatchAlert：Ensure 去重后只有一条 pending 记录，
-	// ClaimDue 认领保证至多一次入队。
+	// ClaimByID 按投递 ID 认领保证至多一次入队。
 	ev := sampleEvent()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -1012,4 +1012,105 @@ func TestWebhookDispatchAlertClaimDedup(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	// 8 路并发竞态下至多一个认领成功：恰好一次入队投递（hits==1，release 阻塞
+	// 保证 worker 不完成、不产生额外投递）。
+	if hits != 1 {
+		t.Fatalf("并发认领应恰好一次入队: hits=%d", hits)
+	}
+}
+
+// TestWebhookDispatchAlertDoesNotStrandOtherRecords 验证 P1-06：初始触发
+// DispatchAlert 只认领自己的投递 ID，不连带把其他到期 pending 记录租走
+// 10 分钟——无关记录仍能被 PumpAlertOutbox 正常认领投递（旧实现用 ClaimDue
+// 全表认领，只入队自己的记录，其余被租走的记录凭空搁置一个租约周期）。
+func TestWebhookDispatchAlertDoesNotStrandOtherRecords(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.URL.Path]++
+		mu.Unlock()
+		<-release
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	st, _ := newAlertStore("")
+	for _, tgt := range []WebhookTarget{
+		{ID: "wh_s1", Name: "s1", Kind: WebhookKindSlack, URL: srv.URL + "/s1", Enabled: true},
+		{ID: "wh_s2", Name: "s2", Kind: WebhookKindSlack, URL: srv.URL + "/s2", Enabled: true},
+	} {
+		if _, err := st.UpsertWebhook(tgt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := newTestDispatcher(t, st)
+
+	// 事件 B 先落两条 pending 投递记录（模拟已入队但尚未投递/崩溃残留），
+	// 两条记录退避均已到期。
+	evB := withEventID(sampleEvent(), "ae_strand_b")
+	recB1, _, err := d.outbox.Ensure(evB, WebhookTarget{ID: "wh_s1", Name: "s1", Kind: WebhookKindSlack, URL: srv.URL + "/s1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recB2, _, err := d.outbox.Ensure(evB, WebhookTarget{ID: "wh_s2", Name: "s2", Kind: WebhookKindSlack, URL: srv.URL + "/s2", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 事件 A 的初始触发：只认领自己的投递 ID。
+	evA := withEventID(sampleEvent(), "ae_strand_a")
+	d.DispatchAlert(evA)
+
+	// 等 A 的两次投递到达（s1/s2 各一次）。
+	deadline := time.After(3 * time.Second)
+	for {
+		mu.Lock()
+		got := map[string]int{}
+		for p, n := range hits {
+			got[p] = n
+		}
+		mu.Unlock()
+		if got["/s1"] >= 1 && got["/s2"] >= 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("A 初始触发未投递: hits=%+v", got)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	// A 的初始触发不得连带租走 B 的两条记录：显式跑一轮 PumpAlertOutbox，
+	// B 的两条到期记录应被正常认领投递（旧实现 ClaimDue 全表认领时 B 已被
+	// A 的调用租走 10 分钟，pump 扫不到，凭空搁置）。
+	d.PumpAlertOutbox(time.Now())
+	deadline2 := time.After(3 * time.Second)
+	for {
+		mu.Lock()
+		n1, n2 := hits["/s1"], hits["/s2"]
+		mu.Unlock()
+		if n1 >= 2 && n2 >= 2 {
+			break
+		}
+		select {
+		case <-deadline2:
+			t.Fatalf("无关记录被搁置：PumpAlertOutbox 未投递 B: s1=%d s2=%d", n1, n2)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// 恰好各 2 次（A 一次 + B pump 一次），无重复投递。
+	mu.Lock()
+	gotHits := map[string]int{}
+	for p, n := range hits {
+		gotHits[p] = n
+	}
+	mu.Unlock()
+	if gotHits["/s1"] != 2 || gotHits["/s2"] != 2 {
+		t.Fatalf("A 初始触发 + B pump 补投应各 path 恰好 2 次: %+v", gotHits)
+	}
+	_ = recB1
+	_ = recB2
 }

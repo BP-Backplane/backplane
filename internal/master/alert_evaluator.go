@@ -52,6 +52,12 @@ type alertRuleState struct {
 	activeEvent  bool   // 存在活跃（firing）告警事件
 	lastNotifyTS int64  // 上次 TriggerEvent 通知时间（活跃期间去重刷新也更新，冷却基准取活跃窗口的最后通知）
 	lastDetail   string // 上次写入事件 Detail（活跃期间仅 Detail 变化才刷新，避免每 tick 写盘）
+	// needsOutboxReconcile 标记该活跃事件的重启后发件箱补投递待办（P1-05）：
+	// rehydrate 重建时置位，runTick 末端 reconcileOutboxLocked 消费（Ensure 补建/
+	// 迁移投递记录 + DispatchAlert 驱动一次投递）后清除。重启前已建发件箱记录的
+	// 事件同样置位：Ensure 幂等（已有 pending/suppressed 记录不重复入队），
+	// suppressed 记录在窗口过期时经 Ensure 迁移为 pending 补发。
+	needsOutboxReconcile bool
 }
 
 // AlertEvaluator 后台告警评估器。
@@ -106,11 +112,14 @@ func newAlertEvaluator(store Store, alerts *AlertStore, disp WebhookAlertDispatc
 // 历史残留多条，取 TriggeredAtUnix 最新一条。lastNotifyTS 取事件触发时间（冷却基准），
 // lastDetail 取事件 Detail（避免活跃期无谓的 Detail 刷新写盘）。
 //
-// 崩溃安全（P1-07）：事件落盘与发件箱投递记录分属两个文件。若事件已落盘而
-// 发件箱记录缺失/未投递（崩溃窗口），重启后该事件仍超阈时 fireRuleLocked 走
-// store 去重路径（created=false），由该路径 DispatchAlert 补建发件箱投递记录
-// 并驱动投递；若条件已恢复则照常 resolve 投递 resolved 记录。不在此处补建，
-// 避免对已停用规则/节点误投递。
+// 崩溃安全（P1-05/P1-07）：事件落盘与发件箱投递记录分属两个文件，存在「事件已
+// 持久化但发件箱无投递记录」的崩溃窗口（触发路径 TriggerEvent 落盘后、DispatchAlert
+// 建发件箱记录前；过期补发路径 UnsilenceEventIfFiring 清标落盘后、DispatchAlert 前）。
+// 重启后 rehydrate 置 activeEvent=true，后续 runTick 持续超阈走活跃刷新路径，
+// 永远不再进 fireRuleLocked——旧实现因此收不到补投递（fireRuleLocked 的 store
+// 去重路径形同虚设）。故此处直接置 needsOutboxReconcile=true：由 runTick 末端的
+// reconcileOutboxLocked 按当前静默状态 Ensure 补建/迁移投递记录并驱动一次投递。
+// lastDetail 取重启前落盘值：活跃期 Detail 变化才刷新，重启瞬间不误触发刷新写盘。
 func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 	events, _ := alerts.ListEvents(AlertStatusFiring)
 	for i := len(events) - 1; i >= 0; i-- { // 倒序遍历：时间升序，最新事件最后写入覆盖残留
@@ -128,6 +137,7 @@ func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 		st.activeEvent = true
 		st.lastNotifyTS = e.TriggeredAtUnix
 		st.lastDetail = e.Detail
+		st.needsOutboxReconcile = true
 	}
 }
 
@@ -226,6 +236,10 @@ func (ev *AlertEvaluator) runTick() {
 	if p, ok := ev.disp.(interface{ PumpAlertOutbox(time.Time) }); ok {
 		p.PumpAlertOutbox(now)
 	}
+	// 重启后发件箱补投递（P1-05）：rehydrate 重建的活跃事件若在崩溃窗口丢了
+	// 发件箱记录（事件已落盘、DispatchAlert 未执行/未完成），此处按当前静默
+	// 状态补建/迁移投递记录并驱动一次投递。
+	ev.reconcileOutboxLocked(now)
 	// 静默窗口过期补发通知：维护期内被静默的 firing 事件，在最后一个匹配窗口
 	// 过期后若事件仍在 firing（仍在超阈）恰好补发一次通知；维护期内已恢复的
 	// 事件不再补发（失败路径由下次 tick 重试补发）。
@@ -539,11 +553,11 @@ func (ev *AlertEvaluator) checkKernelAlert(rule AlertRule, node NodeRecord, _ in
 // payload 同样携带标记（前端抑制打断式 toast）；DispatchAlert 照常调用，
 // 由投递器/发件箱按 silenced 标记落 suppressed 投递记录并跳过实际投递。
 //
-// 崩溃安全（P1-07）：事件落盘与发件箱投递记录分属两个文件，无法单次原子写。
+// 崩溃安全（P1-05/P1-07）：事件落盘与发件箱投递记录分属两个文件，无法单次原子写。
 // 崩溃窗口（事件已落盘、发件箱无记录）由本函数自愈：store 去重路径（created=
 // false）说明事件已存在，此时照常 DispatchAlert——Ensure 为发件箱补建记录
-// （pending/suppressed 按当前静默状态），ClaimDue 认领保证已存在的 pending
-// 记录不被重复入队；WS 广播不补发（纯展示通道，重复 toast 无收益）。
+// （pending/suppressed 按当前静默状态），ClaimByID 按投递 ID 认领保证已存在的
+// pending 记录不被重复入队；WS 广播不补发（纯展示通道，重复 toast 无收益）。
 func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, st *alertRuleState, nowTS int64) {
 	title := rule.Name
 	if title == "" {
@@ -561,11 +575,13 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	st.activeEvent = true
 	st.lastNotifyTS = nowTS
 	st.lastDetail = res.detail
+	st.needsOutboxReconcile = false // 首次触发/去重补投路径已消费补投递待办
 	if !created {
 		// store 已存在同 (rule, node) 的 firing 事件（如重启重建态前的遗留事件）：
 		// 初始触发通知可能尚未投递（崩溃恢复路径：事件已落盘但发件箱无记录，
 		// 或发件箱记录仍是 suppressed），按当前静默状态补建投递记录并驱动一次
-		// 投递（Ensure 幂等 + ClaimDue 认领去重，不会重复投递已 pending 的记录）。
+		// 投递（Ensure 幂等 + ClaimByID 按投递 ID 认领去重，不会重复投递已 pending
+		// 的记录，也不连带租走其他到期记录）。
 		if ev.disp != nil {
 			ev.disp.DispatchAlert(event)
 		}
@@ -666,6 +682,7 @@ func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, s
 		return
 	}
 	st.activeEvent = false
+	st.needsOutboxReconcile = false // 事件已 resolve：firing 补投递待办作废
 	if !found {
 		return // 事件已被人工 ack/删除：无广播与投递必要
 	}
@@ -674,6 +691,41 @@ func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, s
 	}
 	if ev.disp != nil {
 		ev.disp.DispatchAlert(event)
+	}
+}
+
+// reconcileOutboxLocked 重启后发件箱补投递（P1-05）：消费 rehydrate 置位的
+// needsOutboxReconcile 待办。对每个待办的活跃事件按当前静默状态 DispatchAlert
+// ——WebhookDispatcher 内部 Ensure 幂等补建/迁移投递记录（无记录补 pending；
+// suppressed 且窗口已过期迁移 pending 补发；已有记录不重复入队），ClaimByID
+// 按投递 ID 认领保证至多一个在途投递尝试。不广播（纯展示通道，重复 toast 无
+// 收益）；节点已删除/规则已停用的事件同样补投：事件仍持久化在 store 且 firing
+// 状态是事实，误投代价远小于漏投（重启即恢复）。每事件至多驱动一次，无论
+// DispatchAlert 成功与否均清除待办（失败由发件箱重试扫描兜底）。
+//
+// 锁约定：函数内部持 ev.mu（与 evalNode/advanceRuleLocked 同锁），调用方
+// runTick 不得预先持锁。
+func (ev *AlertEvaluator) reconcileOutboxLocked(now time.Time) {
+	if ev.disp == nil {
+		return
+	}
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	for nodeID, rules := range ev.state {
+		for ruleID, st := range rules {
+			if !st.needsOutboxReconcile {
+				continue
+			}
+			st.needsOutboxReconcile = false
+			events, _ := ev.alerts.ListEvents(AlertStatusFiring)
+			for i := range events {
+				e := events[i]
+				if e.NodeID == nodeID && e.RuleID == ruleID {
+					ev.disp.DispatchAlert(e)
+					break
+				}
+			}
+		}
 	}
 }
 
