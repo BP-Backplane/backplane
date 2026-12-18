@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -77,6 +79,15 @@ func handleAIServiceBenchmark(ctx context.Context, req protocol.CommandRequest, 
 	model, _ := req.Params["model"].(string)
 	prompt, _ := req.Params["prompt"].(string)
 	apiKey, _ := req.Params["api_key"].(string)
+	endpoint = strings.TrimSpace(endpoint)
+	// P0-03 防御纵深：携带 API Key 时端点必须是带主机名的绝对 http(s) 地址，
+	// 杜绝密钥被发往相对/畸形目标（Master 侧已将端点绑定到存储 URL，此处兜底）。
+	if apiKey != "" {
+		u, err := url.Parse(endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return protocol.CommandResponse{OK: false, Error: "携带 API Key 的测速端点必须为绝对 http(s) 地址"}
+		}
+	}
 	maxTokens := 64
 	if v, ok := req.Params["max_tokens"].(float64); ok && v > 0 {
 		maxTokens = int(v)

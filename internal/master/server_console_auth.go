@@ -204,15 +204,26 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
 		if err == nil {
 			r.Body = io.NopCloser(bytes.NewReader(body))
+			// P0-01 严格解析：单个 JSON 对象 + EOF（尾部数据/畸形 JSON 一律 400），
+			// 中间件与 handleNodeCommand 看到完全相同的命令体，杜绝
+			// "中间件解析失败=放行、handler 解码首个对象成功" 的旁路。
+			// EOF 判定用第二次 Decode 必须返回 io.EOF——Decoder.More() 对尾部
+			// 闭合定界符（} / ]）返回 false，会漏放 {"action":...}} 这类尾随垃圾。
 			var cmd protocol.CommandRequest
-			if json.Unmarshal(body, &cmd) == nil && !roleAllows(user.Role, consoleCommandRole(cmd)) {
+			dec := json.NewDecoder(bytes.NewReader(body))
+			var extra json.RawMessage
+			if dec.Decode(&cmd) != nil || dec.Decode(&extra) != io.EOF {
+				writeJSONError(w, http.StatusBadRequest, "远程指令请求格式无效")
+				return
+			}
+			if !roleAllows(user.Role, consoleCommandRole(cmd)) {
 				writeJSONError(w, http.StatusForbidden, "当前角色无权执行此指令")
 				return
 			}
 			// 受限令牌动作级收敛：action=bmc_power 等价 POST /api/v1/bmc/power
 			// （受限令牌 patRouteDenied），必须在分发进 handleNodeCommand 的
 			// bmc_power 收敛链路之前拦截，杜绝通用指令通道旁路。
-			if denied, reason := patCommandDenial(cred, body); denied {
+			if denied, reason := patCommandDenial(cred, cmd); denied {
 				writeJSONError(w, http.StatusForbidden, reason)
 				return
 			}
