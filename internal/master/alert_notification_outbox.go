@@ -14,9 +14,11 @@ package master
 //     ListEvents 序列化时携带 delivery_state 供前端徽标展示；
 //   - 重启恢复：记录落盘 alerts_outbox.json（与其他告警存储同模式，写盘走
 //     writeFileAtomic，加载失败仅告警不阻断启动），加载后重建事件级聚合状态；
-//   - 在途租约（P1-08）：ClaimDue 认领到期 pending 记录时写入租约
-//     （outboxLeaseTTL），同一记录 ID 在租约有效期内不会被重复认领——初始
-//     触发（DispatchAlert）与重试扫描（PumpDue）并发时至多一个在途投递尝试；
+//   - 在途租约（P1-08/P1-06）：ClaimDue 扫描认领到期 pending 记录时写入租约
+//     （outboxLeaseTTL），ClaimByID 按投递 ID 原子认领（P1-06：初始触发路径
+//     DispatchAlert 只认领自己的投递 ID，不连带把其他到期记录租走 10 分钟），
+//     同一记录 ID 在租约有效期内不会被重复认领——初始触发（DispatchAlert）与
+//     重试扫描（PumpDue）并发时至多一个在途投递尝试；
 //     MarkDelivered/MarkFailed 落终态时释放，进程崩溃后租约自然过期可重领；
 //   - 重试驱动：不依赖后台 goroutine，由 AlertEvaluator.runTick 经
 //     WebhookDispatcher.PumpAlertOutbox 周期驱动（fake-clock 单测确定性可控）。
@@ -324,6 +326,31 @@ func (ob *AlertNotificationOutbox) ClaimDue(now time.Time) []OutboxDelivery {
 		claimed = append(claimed, rec)
 	}
 	return claimed
+}
+
+// ClaimByID 按投递 ID 原子认领单条 pending 记录（P1-06）：仅当记录存在、
+// 状态为 pending、退避时间已到且无未过期在途租约时写入租约并返回记录副本；
+// 否则返回 false（记录不存在/非 pending/未到期/已有在途投递）。初始触发
+// 路径（DispatchAlert）据此只认领自己的投递 ID，不连带租走其他到期记录。
+func (ob *AlertNotificationOutbox) ClaimByID(id string, now time.Time) (OutboxDelivery, bool) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ob.closed {
+		return OutboxDelivery{}, false
+	}
+	rec, ok := ob.findByIDLocked(id)
+	if !ok {
+		return OutboxDelivery{}, false
+	}
+	nowTS := now.Unix()
+	if rec.State != OutboxDeliveryPending || rec.NextAttemptAtUnix > nowTS {
+		return OutboxDelivery{}, false
+	}
+	if exp, busy := ob.inFlight[rec.ID]; busy && exp > nowTS {
+		return OutboxDelivery{}, false // 租约未过期：已有在途投递尝试
+	}
+	ob.inFlight[rec.ID] = nowTS + int64(outboxLeaseTTL.Seconds())
+	return *rec, true
 }
 
 // PumpDue 扫描退避时间已到的 pending 记录：先经 ClaimDue 原子认领（同一记录
