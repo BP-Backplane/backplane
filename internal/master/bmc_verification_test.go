@@ -31,12 +31,21 @@ type bmcVerifyFakeExecutor struct {
 	probeData   map[string]any // full bmc_power_state data override
 	probeSeq    []string       // successive probe state sequence
 	dispatchSys string         // bmc_power 响应中回填的 system_id（模拟多 System 刀箱钉住）
+	// probeGate（R7-D P2-01）非 nil 时，每次 bmc_power_state 探测先等待其释放
+	// （阻塞验证 worker 的探测返回），用于 barrier 控制迟到观测的落点。
+	probeGate chan struct{}
 }
 
 func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, bmcPowerCall{NodeID: nodeID, Action: req.Action, Params: req.Params})
+	gate := f.probeGate
+	f.mu.Unlock()
+	if gate != nil && req.Action == "bmc_power_state" {
+		<-gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if req.Action == "bmc_power_state" {
 		if f.probeErr != "" {
 			return nil, &errString{f.probeErr}
@@ -68,6 +77,19 @@ func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID strin
 
 func (f *bmcVerifyFakeExecutor) HasSession(nodeID string) bool { return true }
 func (f *bmcVerifyFakeExecutor) ActiveCount() int              { return 1 }
+
+// probeCalls 统计已发起的 bmc_power_state 探测次数（R7-D barrier 测试用）。
+func (f *bmcVerifyFakeExecutor) probeCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c.Action == "bmc_power_state" {
+			n++
+		}
+	}
+	return n
+}
 
 func (f *bmcVerifyFakeExecutor) powerCalls() int {
 	f.mu.Lock()

@@ -528,6 +528,128 @@ func TestBMCCycleShutdownReleasesTargetLocks(t *testing.T) {
 	}
 }
 
+// TestBMCCycleLateVerifiedProbeAfterShutdown: R7-D P2-01——cancelAll 把 in-flight
+// cycle 置 timed_out + unavailable 并释放目标锁后，迟到的 verified 探测
+// （sawOff + On）返回时绝不许覆盖关闭态：验证状态保持 timed_out、恢复轴保持
+// unavailable（不落 verified + waiting），凭据已脱敏。同 DataDir 重启后锁
+// 必须为空（m.locks 无残留，acquire 无冲突放行）。
+func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
+	dir := t.TempDir()
+	gate := make(chan struct{})
+	// probeSeq Off->On：第一轮探测记 sawOff 后被 gate 阻塞；cancelAll 释放后
+	// 第二轮探测返回 On，sawOff=true => 若无 P2-01 拦截将 finalize verified。
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}, probeGate: gate}
+	store, err := master.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "host1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now(),
+		LastHeartbeat: protocol.HeartbeatPayload{
+			TimestampUnix: time.Now().Add(-60 * time.Second).Unix(),
+			UptimeSec:     500000,
+		},
+		Host: protocol.HostSummary{Hostname: "host1", BMC: protocol.BMCInfo{IP: "10.0.0.9"}},
+	}); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+
+	opID, _, conflict, acquireErr := srv.BmcAcquireForTest("10.0.0.9", "cycle", "admin", "s3cret")
+	if acquireErr != nil {
+		t.Fatalf("acquire: %v", acquireErr)
+	}
+	if conflict {
+		t.Fatalf("unexpected conflict before close")
+	}
+	srv.BmcMarkDispatchedForTest(opID, "n1", "ForceRestart", "")
+
+	// 等第一轮探测（Off）进入 gate 阻塞，worker 存活在探测中。
+	deadline := time.Now().Add(10 * time.Second)
+	for fake.probeCalls() < 1 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := fake.probeCalls(); n < 1 {
+		t.Fatalf("expected first probe in flight before close, got %d calls", n)
+	}
+
+	// cancelAll：置 timed_out + unavailable、清 m.locks、rootCancel，然后
+	// wg.Wait——worker 的迟到探测被 gate 阻塞，Close 在此等待。
+	closed := make(chan error, 1)
+	go func() { closed <- srv.Close() }()
+
+	// 释放 gate：worker 的探测返回 On（sawOff=true），P2-01 闸门必须拦截
+	// verified 落盘，只脱敏退出；cancelAll 的 wg.Wait 随即完成。
+	close(gate)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Close blocked: late probe path did not exit")
+	}
+
+	// 内存态：timed_out 保持，绝不回写 verified。
+	if st := srv.BmcOperationStatusForTest(opID); st != "timed_out" {
+		t.Fatalf("expected timed_out after late verified probe, got %q", st)
+	}
+	// 凭据已脱敏（迟到退出路径无条件 scrub）。
+	if u, p := srv.BmcOperationCredentialForTest(opID); u != "" || p != "" {
+		t.Fatalf("credentials must be scrubbed on late exit, got username=%q password=%q", u, p)
+	}
+
+	// 落盘记录：timed_out + unavailable，无 verified 痕迹。
+	raw, err := os.ReadFile(filepath.Join(dir, "bmc_operations.json"))
+	if err != nil {
+		t.Fatalf("read bmc_operations.json: %v", err)
+	}
+	var f struct {
+		Records []bmcPersistedRecord `json:"records"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("decode persisted history %q: %v", string(raw), err)
+	}
+	var rec *bmcPersistedRecord
+	for i := range f.Records {
+		if f.Records[i].ID == opID {
+			rec = &f.Records[i]
+			break
+		}
+	}
+	if rec == nil {
+		t.Fatalf("persisted record missing for %s: %s", opID, string(raw))
+	}
+	if rec.VerificationStatus != "timed_out" {
+		t.Fatalf("expected persisted timed_out (late verified must not overwrite), got %+v", rec)
+	}
+	if rec.AgentRecovery != "unavailable" {
+		t.Fatalf("expected agent_recovery=unavailable, got %+v", rec)
+	}
+
+	// m.locks 为空：同 DataDir 重启后同 BMC acquire 无冲突放行。
+	hub2 := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub2, fake, log.New(io.Discard, "", 0))
+	defer srv2.Close()
+	_, conflictID, conflict, acquireErr := srv2.BmcAcquireForTest("10.0.0.9", "off", "admin", "s3cret")
+	if acquireErr != nil {
+		t.Fatalf("re-acquire after shutdown: %v", acquireErr)
+	}
+	if conflict {
+		t.Fatalf("expected m.locks empty after shutdown, got conflict with %s", conflictID)
+	}
+}
+
 // TestBMCCycleRestartIndeterminateNormalizesRecovery: R6-D——重启恢复的 cycle
 // 操作置 indeterminate 时，agent_recovery 残留 waiting 必须归一化为
 // unavailable（无存活 worker 推进恢复追踪），绝不报告 indeterminate + waiting。
