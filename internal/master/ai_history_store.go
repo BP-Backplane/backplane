@@ -57,9 +57,14 @@ type aiHistSample struct {
 }
 
 // aiHistBucket 是分钟/15 分钟聚合桶：保存各指标的和与样本计数，查询时还原均值/最大值。
+// FirstTS/LastTS 记录桶内第一条/最后一条原始采样的时间戳（含 gap；随盘持久化）：
+// 桶按窗口边界划界时用确定性 cum 划分精确归属每条采样（R7-A P1-01），无该字段的
+// 旧数据回退均匀比例划分。
 type aiHistBucket struct {
 	T          int64   `json:"t"`
 	N          int     `json:"n"`
+	FirstTS    int64   `json:"fts,omitempty"`
+	LastTS     int64   `json:"lts,omitempty"`
 	Valid      int     `json:"v,omitempty"`
 	Gaps       int     `json:"gaps,omitempty"`
 	MaxTTFT    float64 `json:"mt,omitempty"`
@@ -80,6 +85,12 @@ type aiHistBucket struct {
 
 func (b *aiHistBucket) fold(s aiHistSample) {
 	b.N++
+	if b.FirstTS == 0 || s.T < b.FirstTS {
+		b.FirstTS = s.T
+	}
+	if s.T > b.LastTS {
+		b.LastTS = s.T
+	}
 	if s.Gap {
 		b.Gaps++
 		return
@@ -219,6 +230,12 @@ func normalizeLoadedSeries(se *aiHistorySeries) {
 // mergeAIBuckets 把 src 桶累计进 dst（开放桶与同窗已收口桶合并时用）。
 func mergeAIBuckets(dst *aiHistBucket, src aiHistBucket) {
 	dst.N += src.N
+	if dst.FirstTS == 0 || (src.FirstTS != 0 && src.FirstTS < dst.FirstTS) {
+		dst.FirstTS = src.FirstTS
+	}
+	if src.LastTS != 0 && src.LastTS > dst.LastTS {
+		dst.LastTS = src.LastTS
+	}
 	dst.Valid += src.Valid
 	dst.Gaps += src.Gaps
 	dst.SumGen += src.SumGen
@@ -700,51 +717,109 @@ func aiHistClampCoverage(bT, dur, lo, hiExc int64) (int64, int64) {
 }
 
 // aiHistBucketProportionalOutside 把已减去更细层重叠的桶 eff 按「更细层未覆盖
-// 时长中落在 [from, to) 之外」的比例缩减（clamp >=0）。桶 [b.T, b.T+dur) 中
-// [fLo, fHi) 由更细层覆盖，未覆盖部分为 [b.T, fLo) ∪ [fHi, b.T+dur)；跨越窗口
-// 边界 [from, to) 的桶，其边界外且更细层未覆盖的时长按比例扣除（均匀采样下
-// 精确，非均匀采样下近似）。MaxTTFT/MaxGen 保留原值（查询层近似）。
+// 采样中落在窗口 [from, to) 之内」的占比精确划分（R7-A P1-01）。桶 [b.T, b.T+dur)
+// 中 [fLo, fHi) 由更细层覆盖，未覆盖采样为 T < fLo 或 T >= fHi 的样本。划分用
+// 确定性 cum 划分：cum(x) 单调不减，x <= b.FirstTS 时为 0、x > b.LastTS 时为
+// eff.N；窗口内计数 = cum(to) - cum(from)，且 countLeft + countRight == eff.N 对
+// 任意划分精确成立（不再对两侧独立四舍五入造成双计，如 1 条采样 T=30、桶
+// [0,60)、窗口 [0,30)/[30,60) 旧版两侧各得 round(1*0.5)=1 → 合计 2）。无
+// FirstTS/LastTS 的旧数据回退均匀比例划分。MaxTTFT/MaxGen 保留原值（查询层近似）。
 func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, to int64) aiHistBucket {
 	bEnd := bT + dur
-	// 未覆盖片段：[bT, fLo) 与 [fHi, bEnd)。
-	var uncDur, outDur int64
-	addFrag := func(lo, hi int64) {
-		if hi <= lo {
-			return
+	var kept int
+	if eff.FirstTS != 0 && eff.LastTS != 0 && eff.FirstTS <= eff.LastTS {
+		// cum 精确划分：eff（未覆盖 remainder）中 T < x 的计数。remainder 的实际
+		// 时间跨度未知（subtract 保留 b 的 FirstTS/LastTS，可能宽于 remainder），
+		// 用保守跨度 [FirstTS, LastTS] 线性内插：x <= FirstTS 为 0、x > LastTS 为
+		// N。单样本桶（FirstTS==LastTS）阶跃在 FirstTS：x <= FirstTS 为 0、
+		// x > FirstTS 为 N（cum 语义为 T < x 的计数）。内插用 ceil 保证单调不减
+		// 且 x 越过 FirstTS 后至少计 1（round/floor 会把小偏移抹零：1*20/45=0）。
+		cum := func(x int64) int64 {
+			if eff.LastTS == eff.FirstTS {
+				if x <= eff.FirstTS {
+					return 0
+				}
+				return int64(eff.N)
+			}
+			if x <= eff.FirstTS {
+				return 0
+			}
+			if x > eff.LastTS {
+				return int64(eff.N)
+			}
+			span := eff.LastTS - eff.FirstTS
+			return int64((int64(eff.N)*(x-eff.FirstTS) + span - 1) / span)
 		}
-		uncDur += hi - lo
-		// 片段内落在 [from, to) 的时长。
-		oLo, oHi := max64(lo, from), min64(hi, to)
-		if oLo < oHi {
-			outDur += (hi - lo) - (oHi - oLo)
-		} else {
-			outDur += hi - lo
+		// 窗口内计数 = [from, to) 内未覆盖采样数 = cum(to) - cum(from)。
+		in := cum(to) - cum(from)
+		if in < 0 {
+			in = 0
+		}
+		if in > int64(eff.N) {
+			in = int64(eff.N)
+		}
+		kept = int(in)
+	} else {
+		// 旧数据（无 FirstTS/LastTS）：均匀比例划分（近似）。
+		var uncDur, inUncDur int64
+		addFrag := func(lo, hi int64) {
+			if hi <= lo {
+				return
+			}
+			uncDur += hi - lo
+			oLo, oHi := max64(lo, from), min64(hi, to)
+			if oLo < oHi {
+				inUncDur += oHi - oLo
+			}
+		}
+		addFrag(bT, fLo)
+		addFrag(fHi, bEnd)
+		if uncDur <= 0 || inUncDur <= 0 {
+			return eff
+		}
+		frac := float64(inUncDur) / float64(uncDur)
+		kept = max0i(int(float64(eff.N)*frac + 0.5))
+		if kept > eff.N {
+			kept = eff.N
 		}
 	}
-	addFrag(bT, fLo)
-	addFrag(fHi, bEnd)
-	if uncDur <= 0 || outDur <= 0 {
-		return eff
+	out := aiHistBucketScale(eff, kept)
+	return out
+}
+
+// aiHistBucketScale 把桶 eff 按 kept/eff.N 的比例精确缩放到 kept 条采样：N 取
+// kept，各计数/加权和按 frac = kept/N 缩放（N==0 时全零）。
+func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
+	var out aiHistBucket
+	if eff.N <= 0 || kept <= 0 {
+		out.T = eff.T
+		return out
 	}
-	frac := float64(uncDur-outDur) / float64(uncDur) // 窗口内占比
-	scale := func(v float64) float64 { return max0f(v * frac) }
-	scaleI := func(v int) int { return max0i(int(float64(v)*frac + 0.5)) }
-	out := eff
-	out.N = scaleI(eff.N)
-	out.Valid = scaleI(eff.Valid)
-	out.Gaps = scaleI(eff.Gaps)
-	out.SumGen = scale(eff.SumGen)
-	out.SumPrompt = scale(eff.SumPrompt)
-	out.SumTTFT = scale(eff.SumTTFT)
-	out.SumTPOT = scale(eff.SumTPOT)
-	out.SumE2E = scale(eff.SumE2E)
-	out.SumQTime = scale(eff.SumQTime)
-	out.SumPre = scale(eff.SumPre)
-	out.SumPrefill = scale(eff.SumPrefill)
-	out.SumKV = scale(eff.SumKV)
-	out.SumPrefix = scale(eff.SumPrefix)
-	out.RunSum = scaleI(eff.RunSum)
-	out.WaitSum = scaleI(eff.WaitSum)
+	frac := float64(kept) / float64(eff.N)
+	out.T = eff.T
+	out.N = kept
+	out.Valid = max0i(int(float64(eff.Valid)*frac + 0.5))
+	if out.Valid > eff.Valid {
+		out.Valid = eff.Valid
+	}
+	out.Gaps = max0i(int(float64(eff.Gaps)*frac + 0.5))
+	if out.Gaps > eff.Gaps {
+		out.Gaps = eff.Gaps
+	}
+	out.MaxTTFT = eff.MaxTTFT
+	out.MaxGen = eff.MaxGen
+	out.SumGen = max0f(eff.SumGen * frac)
+	out.SumPrompt = max0f(eff.SumPrompt * frac)
+	out.SumTTFT = max0f(eff.SumTTFT * frac)
+	out.SumTPOT = max0f(eff.SumTPOT * frac)
+	out.SumE2E = max0f(eff.SumE2E * frac)
+	out.SumQTime = max0f(eff.SumQTime * frac)
+	out.SumPre = max0f(eff.SumPre * frac)
+	out.SumPrefill = max0f(eff.SumPrefill * frac)
+	out.SumKV = max0f(eff.SumKV * frac)
+	out.SumPrefix = max0f(eff.SumPrefix * frac)
+	out.RunSum = max0i(int(float64(eff.RunSum)*frac + 0.5))
+	out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
 	return out
 }
 
@@ -959,7 +1034,13 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 	for _, se := range series {
 		collectTieredSamples(se, from, to,
 			func(b aiHistBucket) {
+				// 跨越窗口下界 from 的边界桶（b.T < from 且 b.T+dur > from，窗口内
+				// 有 contribution）：有效时间戳 clamp 到 max(b.T, from) = from，归入
+				// 首个输出桶 [from, from+step)，而非按 b.T 落负索引被整体丢弃。
 				i := int((b.T - from) / step)
+				if b.T < from && i < 0 {
+					i = 0
+				}
 				if i >= 0 && i < nb {
 					foldBucket(&accs[i], b)
 				}
