@@ -447,7 +447,9 @@ func (a *ConsoleAuth) loadAPITokenStore() error {
 func (a *ConsoleAuth) persistAPITokens() error {
 	tokens := make([]apiTokenRecord, 0, len(a.tokens))
 	for _, token := range a.tokens {
-		tokens = append(tokens, apiTokenRecord{ID: token.ID, Name: token.Name, Prefix: token.Prefix, Hash: hex.EncodeToString(token.Hash[:]), Role: token.Role, CreatedBy: token.CreatedBy, CreatedAt: token.CreatedAt, ExpiresAt: token.ExpiresAt, LastUsed: token.LastUsed})
+		// Policy 必须随记录落盘：nil（无限制旧令牌）与显式空策略（全拒绝）语义不同，
+		// omitempty 只在 nil 时省略键，重载后可无损还原两种形态。
+		tokens = append(tokens, apiTokenRecord{ID: token.ID, Name: token.Name, Prefix: token.Prefix, Hash: hex.EncodeToString(token.Hash[:]), Role: token.Role, CreatedBy: token.CreatedBy, CreatedAt: token.CreatedAt, ExpiresAt: token.ExpiresAt, LastUsed: token.LastUsed, Policy: token.Policy})
 	}
 	raw, err := json.MarshalIndent(map[string]any{"tokens": tokens}, "", "  ")
 	if err != nil {

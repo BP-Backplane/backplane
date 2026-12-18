@@ -44,6 +44,7 @@ const fixture: ConsoleUser[] = [
 let calls: CallRec[] = [];
 let currentUsers: ConsoleUser[] = fixture;
 let currentTokens: APIToken[] = [];
+let currentNodes: Array<{ id: string; meta?: { group?: string } }> = [];
 let holdUsers = false;
 let heldResolves: Array<(r: FakeRes) => void> = [];
 
@@ -55,12 +56,16 @@ beforeEach(() => {
   calls = [];
   currentUsers = fixture;
   currentTokens = [];
+  currentNodes = [];
   holdUsers = false;
   heldResolves = [];
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
       const method = init?.method ?? "GET";
+      if (url.startsWith("/api/v1/nodes")) {
+        return Promise.resolve(resJson({ nodes: currentNodes }));
+      }
       if (url.startsWith("/api/v1/auth/users")) {
         calls.push({
           method,
@@ -469,6 +474,12 @@ describe("UsersSection API 令牌", () => {
   });
 
   it("创建受限令牌：勾选权限策略 + 预设 + 分组/节点范围 → POST body 携带 policy", async () => {
+    // 节点快照在挂载时拉取，须在渲染前预置。
+    currentNodes = [
+      { id: "node-a", meta: { group: "lab" } },
+      { id: "node-b", meta: { group: "prod" } },
+      { id: "node-c" },
+    ];
     const v = renderUsers();
     await flush();
 
@@ -481,13 +492,17 @@ describe("UsersSection API 令牌", () => {
     });
     toggleCheckbox(v.container, "启用权限策略");
     await flush();
-    // 生效权限预览：受限模式
-    expect(v.container.textContent).toContain("受限：权限");
+    // 生效权限预览：受限模式（允许/拒绝能力类目 + 节点范围并集语义 + 匹配节点数）。
     clickButton(v.container, "监控只读");
     await flush();
     setInputByLabel(v.container, "节点分组范围", "lab, prod");
     setInputByLabel(v.container, "节点 ID 范围", "node-a");
-    expect(v.container.textContent).toContain("分组 lab、prod");
+    await flush();
+    const preview = v.container.querySelector('[data-testid="policy-preview"]')?.textContent ?? "";
+    expect(preview).toContain("受限：允许 节点列表、拓扑、监控指标、AI 服务、告警查看");
+    expect(preview).toContain("拒绝 告警确认、巡检执行");
+    expect(preview).toContain("node-a 或 分组 lab、prod（并集，命中任一即可见）");
+    expect(preview).toContain("匹配 2 个节点");
 
     submitForm(v.container);
     await flush();

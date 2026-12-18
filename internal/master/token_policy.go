@@ -208,27 +208,125 @@ func scopeNodeAllowed(s *Server, id string, scope tokenPolicyScope) bool {
 	return false
 }
 
+// patRouteDenied 是 patRoutePermissions 的哨兵值：该路由对受限令牌显式不开放。
+const patRouteDenied = "deny"
+
+// patRoutePermissions 是受保护路由 → PAT 所需权限的显式映射（受限令牌的白名单），
+// 穷举覆盖全部已注册受保护路由（新增路由必须同步登记，见 TestPATScopeRouteCoverage）：
+//   - 值为具体权限：受限令牌须持有该权限；
+//   - 值为空串：显式豁免 PAT 权限（仅由角色 RBAC / 指令级 RBAC 把关）——
+//     身份类（auth/session、auth/logout）与指令通道（nodes/{id}/command）；
+//   - 值为 patRouteDenied：受限令牌一律 403。
+//
+// 未列出的受保护路由对受限令牌（policy != nil）同样默认拒绝（403）。
+var patRoutePermissions = map[string]string{
+	// 身份豁免（受限令牌可用）。
+	"GET /api/v1/auth/session": "",
+	"POST /api/v1/auth/logout": "",
+	// 指令通道（动作级角色校验在 withConsoleAuth 内另行把关）。
+	"POST /api/v1/nodes/{id}/command": "",
+	// 节点与集群。
+	"GET /api/v1/nodes":                PermNodesRead,
+	"GET /api/v1/nodes/{id}":           PermNodesRead,
+	"GET /api/v1/cluster/summary":      PermNodesRead,
+	"GET /api/v1/versions/inventory":   PermNodesRead,
+	"GET /api/v1/nodes/{id}/blueprint": PermNodesRead,
+	"GET /api/v1/ws/events":            PermNodesRead,
+	"GET /api/v1/bmc":                  PermNodesRead,
+	// 拓扑。
+	"GET /api/v1/topology":            PermTopologyRead,
+	"GET /api/v1/nodes/{id}/topology": PermTopologyRead,
+	// 指标与日志。
+	"GET /api/v1/nodes/{id}/metrics/history":     PermMetricsRead,
+	"GET /api/v1/nodes/{id}/kernel-logs":         PermMetricsRead,
+	"GET /api/v1/nodes/{id}/webservices-targets": PermMetricsRead,
+	"GET /api/v1/nodes/{id}/webservices-metrics": PermMetricsRead,
+	"GET /api/v1/nodes/{id}/perf-analysis":       PermMetricsRead,
+	"GET /api/v1/webservices/overview":           PermMetricsRead,
+	// AI。
+	"GET /api/v1/ai/overview":                 PermAIRead,
+	"GET /api/v1/nodes/{id}/ai":               PermAIRead,
+	"GET /api/v1/ai/endpoints":                PermAIRead,
+	"GET /api/v1/ai/ip-stats":                 PermAIRead,
+	"GET /api/v1/ai/history":                  PermAIRead,
+	"GET /api/v1/ai/regressions":              PermAIRead,
+	"/api/v1/ai/proxy/{service_id}/{path...}": PermAIRead,
+	// 告警。
+	"GET /api/v1/alerts/rules":             PermAlertsRead,
+	"GET /api/v1/alerts/history":           PermAlertsRead,
+	"GET /api/v1/alerts/silences":          PermAlertsRead,
+	"POST /api/v1/alerts/history/{id}/ack": PermAlertsAck,
+	// 巡检。
+	"POST /api/v1/inspections": PermInspectionsRun,
+	// 其余受保护路由：对受限令牌显式不开放。
+	"POST /api/v1/auth/password":                               patRouteDenied,
+	"GET /api/v1/auth/users":                                   patRouteDenied,
+	"POST /api/v1/auth/users":                                  patRouteDenied,
+	"PUT /api/v1/auth/users/{username}":                        patRouteDenied,
+	"DELETE /api/v1/auth/users/{username}":                     patRouteDenied,
+	"GET /api/v1/auth/tokens":                                  patRouteDenied,
+	"POST /api/v1/auth/tokens":                                 patRouteDenied,
+	"DELETE /api/v1/auth/tokens/{id}":                          patRouteDenied,
+	"GET /api/v1/blueprints/catalog":                           patRouteDenied,
+	"GET /api/v1/blueprints/item/{path...}":                    patRouteDenied,
+	"POST /api/v1/blueprints/sync":                             patRouteDenied,
+	"PUT /api/v1/versions/baseline":                            patRouteDenied,
+	"GET /api/v1/nodes/{id}/terminal":                          patRouteDenied,
+	"GET /api/v1/nodes/{id}/files/download":                    patRouteDenied,
+	"POST /api/v1/nodes/{id}/files/upload":                     patRouteDenied,
+	"PUT /api/v1/nodes/{id}/topology/layout":                   patRouteDenied,
+	"POST /api/v1/ai/endpoints":                                patRouteDenied,
+	"DELETE /api/v1/ai/endpoints/{id}":                         patRouteDenied,
+	"GET /api/v1/audit":                                        patRouteDenied,
+	"POST /api/v1/appliances/probe":                            patRouteDenied,
+	"POST /api/v1/bmc/probe-batch":                             patRouteDenied,
+	"POST /api/v1/bmc/power":                                   patRouteDenied,
+	"GET /api/v1/bmc/operations/{id}":                          patRouteDenied,
+	"PUT /api/v1/bmc/credentials":                              patRouteDenied,
+	"POST /api/v1/tokens":                                      patRouteDenied,
+	"GET /api/v1/openapi.json":                                 patRouteDenied,
+	"GET /api/v1/commands/schema":                              patRouteDenied,
+	"GET /api/docs":                                            patRouteDenied,
+	"PUT /api/v1/nodes/{id}/webservices-targets":               patRouteDenied,
+	"DELETE /api/v1/nodes/{id}/webservices-targets/{targetId}": patRouteDenied,
+	"PUT /api/v1/alerts/rules":                                 patRouteDenied,
+	"PUT /api/v1/alerts/rules/{id}":                            patRouteDenied,
+	"GET /api/v1/alerts/webhooks":                              patRouteDenied,
+	"PUT /api/v1/alerts/webhooks":                              patRouteDenied,
+	"POST /api/v1/alerts/webhooks":                             patRouteDenied,
+	"PUT /api/v1/alerts/webhooks/{id}":                         patRouteDenied,
+	"DELETE /api/v1/alerts/webhooks/{id}":                      patRouteDenied,
+	"POST /api/v1/alerts/webhooks/{id}/test":                   patRouteDenied,
+	"POST /api/v1/alerts/silences":                             patRouteDenied,
+	"POST /api/v1/alerts/silences/preview":                     patRouteDenied,
+	"DELETE /api/v1/alerts/silences/{id}":                      patRouteDenied,
+	"PUT /api/v1/nodes/{id}/meta":                              patRouteDenied,
+	"DELETE /api/v1/nodes/{id}":                                patRouteDenied,
+	"GET /api/v1/system/info":                                  patRouteDenied,
+	"GET /api/v1/system/settings":                              patRouteDenied,
+	"PUT /api/v1/system/settings":                              patRouteDenied,
+	"POST /api/v1/system/intervals/broadcast":                  patRouteDenied,
+	"POST /api/v1/system/restart":                              patRouteDenied,
+	"GET /api/v1/system/update/check":                          patRouteDenied,
+	"POST /api/v1/system/update/master":                        patRouteDenied,
+	"POST /api/v1/system/update/agents":                        patRouteDenied,
+	"POST /api/v1/system/db/test":                              patRouteDenied,
+	"POST /api/v1/system/db/migrate":                           patRouteDenied,
+}
+
+// patRoutePermission 返回路由 pattern 映射的 PAT 权限；第二返回值 false 表示
+// 该路由未显式映射（受限令牌默认拒绝）。
+func patRoutePermission(pattern string) (string, bool) {
+	perm, ok := patRoutePermissions[pattern]
+	return perm, ok
+}
+
 // patRequiredPermission 把路由 pattern 映射到其所需的 PAT 权限
-// （空串表示该路由无需 PAT 权限，仅靠角色 RBAC 把关）。
+// （空串表示该路由无需 PAT 权限，仅靠角色 RBAC 把关；未映射路由同样返回空串，
+// 默认拒绝语义由 patRoutePermission 的第二返回值承载）。
 func patRequiredPermission(pattern string) string {
-	switch pattern {
-	case "GET /api/v1/nodes", "GET /api/v1/nodes/{id}", "GET /api/v1/versions/inventory", "GET /api/v1/cluster/summary":
-		return PermNodesRead
-	case "GET /api/v1/topology", "GET /api/v1/nodes/{id}/topology":
-		return PermTopologyRead
-	case "GET /api/v1/nodes/{id}/metrics/history", "GET /api/v1/nodes/{id}/kernel-logs":
-		return PermMetricsRead
-	case "GET /api/v1/ai/overview", "GET /api/v1/nodes/{id}/ai":
-		return PermAIRead
-	case "GET /api/v1/alerts/rules", "GET /api/v1/alerts/history":
-		return PermAlertsRead
-	case "POST /api/v1/alerts/history/{id}/ack":
-		return PermAlertsAck
-	case "POST /api/v1/inspections":
-		return PermInspectionsRun
-	default:
-		return ""
-	}
+	perm, _ := patRoutePermission(pattern)
+	return perm
 }
 
 // patNodeScopedPatterns 收集含 {id} 指向受管节点、需要强制节点作用域的路由 pattern。
