@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 // newAPIDocsTestServer builds a server for the AI docs routes with console auth on.
@@ -126,6 +127,12 @@ func TestOpenAPISpecShape(t *testing.T) {
 		"/api/v1/bmc/power",
 		"/api/v1/audit",
 		"/api/v1/tokens",
+		"/api/v1/auth/tokens",
+		"/api/v1/alerts/rules",
+		"/api/v1/alerts/rules/{id}",
+		"/api/v1/versions/inventory",
+		"/api/v1/versions/baseline",
+		"/api/v1/nodes/{id}/ai",
 	} {
 		if _, ok := spec.Paths[path]; !ok {
 			t.Errorf("missing path %q", path)
@@ -229,6 +236,29 @@ func TestCommandSchemaCatalog(t *testing.T) {
 		}
 		if got.Role != w2.Role || got.ReadOnly != w2.ReadOnly {
 			t.Errorf("%s: want %+v, got %+v", action, w2, got)
+		}
+	}
+}
+
+// TestCommandSchemaRolesMatchConsole verifies every advertised catalog role
+// equals the role enforced by consoleCommandRole for that action.
+func TestCommandSchemaRolesMatchConsole(t *testing.T) {
+	server := newAPIDocsTestServer(t, apiDocsTestPassword)
+	cookie := apiDocsAdminCookie(t, server)
+	w := doAPI(t, server, http.MethodGet, "/api/v1/commands/schema", "", cookie)
+	var reply struct {
+		Catalog []struct {
+			Action string `json:"action"`
+			Role   string `json:"role"`
+		} `json:"catalog"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	for _, e := range reply.Catalog {
+		want := consoleCommandRole(protocol.CommandRequest{Action: e.Action})
+		if e.Role != string(want) {
+			t.Errorf("%s: advertised role %q, console enforces %q", e.Action, e.Role, want)
 		}
 	}
 }
