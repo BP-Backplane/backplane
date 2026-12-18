@@ -342,11 +342,18 @@ func (m *bmcVerificationManager) cancelAll() {
 	for _, op := range m.ops {
 		if op.terminal() {
 			op.scrubCredentialsLocked()
+			// 终态操作的锁必须同步清理：m.ops 保留历史，但关闭后 m.locks
+			// 不再有任何消费路径，残留会指向已终态操作（孤儿锁）。
+			m.releaseLockForOpLocked(op)
 			continue
 		}
 		op.verificationStatus = protocol.BmcOperationStatusTimedOut
 		op.agentRecovery = m.recoveryStatusLocked(op)
 		op.scrubCredentialsLocked()
+		// 进行中操作被置 timed_out（终态）：立即释放其持有的目标锁，
+		// 与 worker 退出路径（runVerification 的 deadline/取消分支）一致，
+		// 不让 m.locks 残留指向已终态操作的孤儿锁。
+		m.releaseLockForOpLocked(op)
 	}
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()

@@ -255,7 +255,16 @@ func (s *Server) handleGetBmcOperation(w http.ResponseWriter, r *http.Request) {
 		case "unavailable":
 			out.AgentRecovery = "unavailable"
 		default:
-			out.AgentRecovery = "waiting"
+			// 归一化：验证状态已终态（indeterminate/timed_out/waiting_agent）但
+			// agent_recovery 残留 waiting（如重启恢复的落盘记录）时收敛为
+			// unavailable——没有存活 worker 推进恢复追踪，绝不报告 waiting。
+			switch op.verificationStatus {
+			case protocol.BmcOperationStatusIndeterminate, protocol.BmcOperationStatusTimedOut,
+				protocol.BmcOperationStatusWaitingAgent:
+				out.AgentRecovery = "unavailable"
+			default:
+				out.AgentRecovery = "waiting"
+			}
 		}
 	}
 	// 最近一次通过绑定校验的新鲜 PowerState 观测（bmc_power_state 探测快照）。
