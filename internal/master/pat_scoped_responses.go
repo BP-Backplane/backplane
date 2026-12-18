@@ -88,10 +88,11 @@ func aiHistoryScopedParams(r *http.Request) (from, to, step int64, rangeStr stri
 	if step > rangeSec {
 		step = rangeSec
 	}
-	// P1-02/P2-01：与 handleAIHistory 同口径的分辨率校验——步长不得细于
-	// range/(maxPoints-1)（queryAIHistory 输出 floor(range/step)+1 个点、含两端，
-	// 由此保证点数 ≤ maxPoints）。旧式 ceil(range/maxPoints) 在 maxPoints 整除
-	// range 时（如 7d：604800/2016=300）会产生 maxPoints+1=2017 个点。
+	// P1-02/P2-01（R5-E P2 统一口径）：与 handleAIHistory 同公式的分辨率校验——
+	// 步长不得细于 ceil(range/(maxPoints-1))（queryAIHistory 输出
+	// floor(range/step)+1 个点、含两端，由此保证点数 ≤ maxPoints）。旧式
+	// ceil(range/maxPoints) 在 maxPoints 整除 range 时（如 7d：604800/2016=300）
+	// 会产生 maxPoints+1=2017 个点。
 	if minStep := (rangeSec + aiHistoryMaxPoints - 2) / (aiHistoryMaxPoints - 1); step < minStep {
 		step = minStep
 	}
