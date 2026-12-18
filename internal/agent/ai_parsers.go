@@ -192,6 +192,13 @@ type PromRawMetrics struct {
 	// (IPL: input prefill latency). Engines without the histogram leave them at 0.
 	PrefillTimeSum   float64
 	PrefillTimeCount float64
+
+	// Gateway-level request/error/cache-hit-ratio/readiness metrics (vllm-pjh).
+	RequestsTotal      float64
+	RequestErrorsTotal float64
+	CacheHitRatioSum   float64
+	CacheHitRatioCount float64
+	BackendsReady      map[string]bool
 }
 
 // ParseAIPrometheusMetrics parses text-exposition `/metrics` from vLLM, SGLang, llama.cpp, or Triton.
@@ -291,6 +298,27 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 	return m
 }
 
+// promLabelValue extracts a quoted Prometheus label value (e.g. status="200") from a metric line.
+func promLabelValue(line, key string) string {
+	b := strings.IndexByte(line, '{')
+	e := strings.IndexByte(line, '}')
+	if b < 0 || e <= b {
+		return ""
+	}
+	labels := line[b+1 : e]
+	pat := key + `="`
+	idx := strings.Index(labels, pat)
+	if idx < 0 {
+		return ""
+	}
+	rest := labels[idx+len(pat):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
 // ParseVLLMPJHGatewayProm parses Prometheus /metrics exposed by pjh456/vllm-ascend-deploy's gateway.
 func ParseVLLMPJHGatewayProm(body string) PromRawMetrics {
 	var m PromRawMetrics
@@ -320,6 +348,12 @@ func ParseVLLMPJHGatewayProm(body string) PromRawMetrics {
 		case "pd_proxy_ttft_seconds_count":
 			m.TTFTCount += val
 			m.MatchedAnyMetric = true
+		case "pd_proxy_request_seconds_sum":
+			m.E2ESum += val
+			m.MatchedAnyMetric = true
+		case "pd_proxy_request_seconds_count":
+			m.E2ECount += val
+			m.MatchedAnyMetric = true
 		case "pd_proxy_prefill_seconds_sum":
 			m.PrefillTimeSum += val
 			m.MatchedAnyMetric = true
@@ -335,6 +369,26 @@ func ParseVLLMPJHGatewayProm(body string) PromRawMetrics {
 		case "gateway_cached_tokens_total":
 			m.PrefixCacheHits += val
 			m.MatchedAnyMetric = true
+		case "gateway_cache_hit_ratio_sum":
+			m.CacheHitRatioSum += val
+			m.MatchedAnyMetric = true
+		case "gateway_cache_hit_ratio_count":
+			m.CacheHitRatioCount += val
+			m.MatchedAnyMetric = true
+		case "pd_proxy_requests_total":
+			m.RequestsTotal += val
+			if code, err := strconv.Atoi(promLabelValue(line, "status")); err == nil && code >= 400 {
+				m.RequestErrorsTotal += val
+			}
+			m.MatchedAnyMetric = true
+		case "pd_proxy_backend_ready":
+			if backend := promLabelValue(line, "backend"); backend != "" {
+				if m.BackendsReady == nil {
+					m.BackendsReady = make(map[string]bool)
+				}
+				m.BackendsReady[backend] = val > 0.5
+				m.MatchedAnyMetric = true
+			}
 		}
 	}
 	return m
@@ -417,6 +471,140 @@ func ParseVLLMPJHMonitorBackends(body []byte) (string, []VLLMPJHMonitorBackend, 
 		return "", nil, false
 	}
 	return doc.Mode, doc.Backends, true
+}
+
+// ParseVLLMPJHMonitorActive parses GET /monitor/active JSON responses.
+func ParseVLLMPJHMonitorActive(body []byte) (mode string, count int, byAPI map[string]int, ok bool) {
+	var doc struct {
+		Mode  string         `json:"mode"`
+		Count int            `json:"count"`
+		ByAPI map[string]int `json:"by_api"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return "", 0, nil, false
+	}
+	if doc.Mode == "" && doc.ByAPI == nil {
+		return "", 0, nil, false
+	}
+	return doc.Mode, doc.Count, doc.ByAPI, true
+}
+
+// ParseVLLMPJHMonitorRequests parses GET /monitor/requests JSON responses, returning
+// recent completed/active samples (capped to recentCap) and aggregated per-client-IP stats (capped to ipCap).
+func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []protocol.AIGatewayRequestSample, ips []protocol.AIGatewayClientIPStat, ok bool) {
+	var doc struct {
+		Requests []struct {
+			RequestID        string   `json:"request_id"`
+			API              string   `json:"api"`
+			Status           int      `json:"status"`
+			ErrorCode        *string  `json:"error_code"`
+			ClientIP         string   `json:"client_ip"`
+			ElapsedMs        *float64 `json:"elapsed_ms"`
+			TTFTMs           *float64 `json:"ttft_ms"`
+			PrefillMs        *float64 `json:"prefill_ms"`
+			DecodeMs         *float64 `json:"decode_ms"`
+			PromptTokens     int      `json:"prompt_tokens"`
+			CompletionTokens int      `json:"completion_tokens"`
+			CachedTokens     int      `json:"cached_tokens"`
+			CacheHitRatio    *float64 `json:"cache_hit_ratio"`
+			Stream           bool     `json:"stream"`
+			StartedAt        float64  `json:"started_at"`
+			FinishedAt       *float64 `json:"finished_at"`
+		} `json:"requests"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, nil, false
+	}
+	if recentCap <= 0 {
+		recentCap = 10
+	}
+	if ipCap <= 0 {
+		ipCap = 32
+	}
+
+	byIP := make(map[string]*protocol.AIGatewayClientIPStat)
+	for _, r := range doc.Requests {
+		sample := protocol.AIGatewayRequestSample{
+			RequestID:        r.RequestID,
+			API:              r.API,
+			Status:           r.Status,
+			ClientIP:         strings.TrimSpace(r.ClientIP),
+			PromptTokens:     r.PromptTokens,
+			CompletionTokens: r.CompletionTokens,
+			CachedTokens:     r.CachedTokens,
+			Stream:           r.Stream,
+		}
+		if r.ErrorCode != nil {
+			sample.ErrorCode = *r.ErrorCode
+		}
+		if r.ElapsedMs != nil {
+			sample.ElapsedMs = *r.ElapsedMs
+		}
+		if r.TTFTMs != nil {
+			sample.TTFTMs = *r.TTFTMs
+		}
+		if r.PrefillMs != nil {
+			sample.PrefillMs = *r.PrefillMs
+		}
+		if r.DecodeMs != nil {
+			sample.DecodeMs = *r.DecodeMs
+		}
+		if r.CacheHitRatio != nil {
+			sample.CacheHitRatio = *r.CacheHitRatio
+		}
+		if r.FinishedAt != nil {
+			sample.FinishedAtUnix = *r.FinishedAt
+		} else {
+			sample.FinishedAtUnix = r.StartedAt
+		}
+		recent = append(recent, sample)
+
+		if sample.ClientIP != "" {
+			st, exists := byIP[sample.ClientIP]
+			if !exists {
+				st = &protocol.AIGatewayClientIPStat{IP: sample.ClientIP}
+				byIP[sample.ClientIP] = st
+			}
+			st.Requests++
+			if r.Status >= 400 {
+				st.Errors++
+			}
+			if r.PromptTokens > 0 {
+				st.PromptTokens += uint64(r.PromptTokens)
+			}
+			if r.CompletionTokens > 0 {
+				st.CompletionTokens += uint64(r.CompletionTokens)
+			}
+			if ts := int64(sample.FinishedAtUnix); ts > st.LastSeenUnix {
+				st.LastSeenUnix = ts
+			}
+		}
+	}
+
+	// Keep the most recent requests (API returns newest-first or chronological; sort by FinishedAtUnix desc).
+	sort.SliceStable(recent, func(i, j int) bool {
+		return recent[i].FinishedAtUnix > recent[j].FinishedAtUnix
+	})
+	if len(recent) > recentCap {
+		recent = recent[:recentCap]
+	}
+
+	if len(byIP) > 0 {
+		ips = make([]protocol.AIGatewayClientIPStat, 0, len(byIP))
+		for _, st := range byIP {
+			ips = append(ips, *st)
+		}
+		sort.Slice(ips, func(i, j int) bool {
+			if ips[i].Requests != ips[j].Requests {
+				return ips[i].Requests > ips[j].Requests
+			}
+			return ips[i].IP < ips[j].IP
+		})
+		if len(ips) > ipCap {
+			ips = ips[:ipCap]
+		}
+	}
+	return recent, ips, true
 }
 
 // ParseOpenAIModelsJSON parses OpenAI-compatible `GET /v1/models` responses (vLLM, SGLang, llama.cpp, Xinference, routers).

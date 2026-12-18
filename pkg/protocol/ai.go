@@ -82,6 +82,50 @@ type AIMetricsSnapshot struct {
 	// scrapes (engine restart / counter reset). Deltas for reset counters are taken
 	// from the new value alone so no negative throughput or artificial spikes appear.
 	CounterResetDetected bool `json:"counter_reset_detected,omitempty"`
+
+	// Gateway-level request/error totals (e.g. vllm-pjh pd_proxy_requests_total).
+	RequestsTotal      float64 `json:"requests_total,omitempty"`
+	RequestErrorsTotal float64 `json:"request_errors_total,omitempty"`
+	ErrorRatePct       float64 `json:"error_rate_pct,omitempty"`
+}
+
+// AIGatewayRequestSample captures one recent request from a gateway/router monitor (e.g. vllm-pjh /monitor/requests).
+type AIGatewayRequestSample struct {
+	RequestID        string  `json:"request_id"`
+	API              string  `json:"api,omitempty"`
+	Status           int     `json:"status"`
+	ErrorCode        string  `json:"error_code,omitempty"`
+	ClientIP         string  `json:"client_ip,omitempty"`
+	ElapsedMs        float64 `json:"elapsed_ms,omitempty"`
+	TTFTMs           float64 `json:"ttft_ms,omitempty"`
+	PrefillMs        float64 `json:"prefill_ms,omitempty"`
+	DecodeMs         float64 `json:"decode_ms,omitempty"`
+	PromptTokens     int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens int     `json:"completion_tokens,omitempty"`
+	CachedTokens     int     `json:"cached_tokens,omitempty"`
+	CacheHitRatio    float64 `json:"cache_hit_ratio,omitempty"`
+	Stream           bool    `json:"stream,omitempty"`
+	FinishedAtUnix   float64 `json:"finished_at_unix,omitempty"`
+}
+
+// AIGatewayClientIPStat summarizes per-client-IP activity reported by a gateway (e.g. vllm-pjh /monitor/requests).
+type AIGatewayClientIPStat struct {
+	IP               string `json:"ip"`
+	Requests         uint64 `json:"requests"`
+	Errors           uint64 `json:"errors,omitempty"`
+	PromptTokens     uint64 `json:"prompt_tokens,omitempty"`
+	CompletionTokens uint64 `json:"completion_tokens,omitempty"`
+	LastSeenUnix     int64  `json:"last_seen_unix"`
+}
+
+// AIGatewayMonitor holds gateway-level observability details (mode, backend readiness, active/recent requests, client IPs).
+type AIGatewayMonitor struct {
+	Mode           string                   `json:"mode,omitempty"`
+	ActiveCount    int                      `json:"active_count,omitempty"`
+	ActiveByAPI    map[string]int           `json:"active_by_api,omitempty"`
+	BackendsReady  map[string]bool          `json:"backends_ready,omitempty"`
+	RecentRequests []AIGatewayRequestSample `json:"recent_requests,omitempty"`
+	ClientIPs      []AIGatewayClientIPStat  `json:"client_ips,omitempty"`
 }
 
 // AIIPStat is one client-IP request counter observed by Master's AI reverse proxy
@@ -149,6 +193,7 @@ type AIServiceRecord struct {
 	UptimeSec     uint64                `json:"uptime_sec,omitempty"`
 	Cmdline       string                `json:"cmdline,omitempty"`
 	Capabilities  AIServiceCapabilities `json:"capabilities"`
+	Gateway       *AIGatewayMonitor     `json:"gateway,omitempty"`
 	Error         string                `json:"error,omitempty"`
 	ManualID      string                `json:"manual_id,omitempty"`
 }

@@ -482,45 +482,75 @@ func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rows, shown, total, truncated := s.aiIPStats.snapshot(keep, maxAIIPStatsPerService)
+	rows, _, _, truncated := s.aiIPStats.snapshot(keep, maxAIIPStatsPerService)
 
-	// service_id 缺省时按 IP 跨服务合并（同一客户端可能走多个服务入口），total 重算为合并后总量。
-	var stats []protocol.AIIPStat
-	if serviceID == "" && len(rows) > 0 {
-		merged := make(map[string]*protocol.AIIPStat, len(rows))
-		var order []string
-		for _, row := range rows {
-			st := row.AIIPStat
-			if e, ok := merged[st.IP]; ok {
-				e.Requests += st.Requests
-				if st.LastSeenUnix > e.LastSeenUnix {
-					e.LastSeenUnix = st.LastSeenUnix
-				}
-			} else {
-				cp := st
-				merged[st.IP] = &cp
-				order = append(order, st.IP)
-			}
+	// Merge proxy-attributed IP stats with gateway-reported client IPs (e.g. vllm-pjh /monitor/requests)
+	// while enforcing the exact same nodeID/serviceID/PAT scope filters.
+	merged := make(map[string]*protocol.AIIPStat, len(rows))
+	var order []string
+	mergeIP := func(ip string, reqs uint64, lastSeen int64) {
+		if ip == "" || reqs == 0 {
+			return
 		}
-		stats = make([]protocol.AIIPStat, 0, len(merged))
-		total = 0
-		for _, ip := range order {
-			stats = append(stats, *merged[ip])
-			total += merged[ip].Requests
-		}
-		sort.Slice(stats, func(i, j int) bool {
-			if stats[i].Requests != stats[j].Requests {
-				return stats[i].Requests > stats[j].Requests
+		if e, ok := merged[ip]; ok {
+			e.Requests += reqs
+			if lastSeen > e.LastSeenUnix {
+				e.LastSeenUnix = lastSeen
 			}
-			return stats[i].IP < stats[j].IP
-		})
-		shown = len(stats)
-	} else {
-		stats = make([]protocol.AIIPStat, 0, len(rows))
-		for _, row := range rows {
-			stats = append(stats, row.AIIPStat)
+			return
+		}
+		merged[ip] = &protocol.AIIPStat{
+			IP:           ip,
+			Requests:     reqs,
+			LastSeenUnix: lastSeen,
+		}
+		order = append(order, ip)
+	}
+
+	for _, row := range rows {
+		mergeIP(row.IP, row.Requests, row.LastSeenUnix)
+	}
+
+	if s.aiMonitor != nil {
+		ov := s.aiMonitor.Overview()
+		for _, svc := range ov.Services {
+			if svc.Gateway == nil || len(svc.Gateway.ClientIPs) == 0 {
+				continue
+			}
+			if scope.active() && !scopeNodeAllowed(s, svc.NodeID, scope) {
+				continue
+			}
+			if nodeID != "" && svc.NodeID != nodeID {
+				continue
+			}
+			if serviceID != "" && svc.ID != serviceID && svc.ManualID != serviceID {
+				continue
+			}
+			for _, cip := range svc.Gateway.ClientIPs {
+				mergeIP(cip.IP, cip.Requests, cip.LastSeenUnix)
+			}
 		}
 	}
+
+	stats := make([]protocol.AIIPStat, 0, len(merged))
+	for _, ip := range order {
+		stats = append(stats, *merged[ip])
+	}
+	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Requests != stats[j].Requests {
+			return stats[i].Requests > stats[j].Requests
+		}
+		return stats[i].IP < stats[j].IP
+	})
+	if len(stats) > maxAIIPStatsPerService {
+		stats = stats[:maxAIIPStatsPerService]
+		truncated = true
+	}
+	var total uint64
+	for _, st := range stats {
+		total += st.Requests
+	}
+	shown := len(stats)
 	proxyEnabled := s.aiProxyEnabled.Load()
 	proxyBase := ""
 	if serviceID != "" && proxyEnabled {
