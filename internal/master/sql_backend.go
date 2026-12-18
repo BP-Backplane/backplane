@@ -1898,22 +1898,22 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 		summary.SensorSamples += len(sn.snapshots)
 	}
 
-	if s.alertStore != nil {
-		rules := s.alertStore.ListRules()
+	if as := s.alertStore.Load(); as != nil {
+		rules := as.ListRules()
 		if len(rules) > 0 {
 			if err := repo.replaceAlertRules(ctx, tx, rules); err != nil {
 				return nil, fmt.Errorf("迁移告警规则失败: %w", err)
 			}
 			summary.AlertRules = len(rules)
 		}
-		events, _ := s.alertStore.ListEvents("")
+		events, _ := as.ListEvents("")
 		if len(events) > 0 {
 			if err := repo.replaceAlertEvents(ctx, tx, events); err != nil {
 				return nil, fmt.Errorf("迁移告警事件失败: %w", err)
 			}
 			summary.AlertEvents = len(events)
 		}
-		hooks := s.alertStore.ListWebhooksInternal()
+		hooks := as.ListWebhooksInternal()
 		if len(hooks) > 0 {
 			if err := repo.replaceAlertWebhooks(ctx, tx, hooks); err != nil {
 				return nil, fmt.Errorf("迁移 Webhook 失败: %w", err)
@@ -1922,10 +1922,10 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 		}
 	}
 
-	if s.auditStore != nil {
-		s.auditStore.mu.RLock()
-		audits := append([]AuditEvent(nil), s.auditStore.events...)
-		s.auditStore.mu.RUnlock()
+	if aud := s.auditStore.Load(); aud != nil {
+		aud.mu.RLock()
+		audits := append([]AuditEvent(nil), aud.events...)
+		aud.mu.RUnlock()
 		if len(audits) > 0 {
 			if err := repo.replaceAuditEvents(ctx, tx, audits); err != nil {
 				return nil, fmt.Errorf("迁移审计日志失败: %w", err)
@@ -2061,15 +2061,15 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		}
 	}
 
-	if s.alertStore != nil {
+	if as := s.alertStore.Load(); as != nil {
 		localAlerts, err := newAlertStore(dataDir)
 		if err != nil {
 			return nil, err
 		}
 		localAlerts.mu.Lock()
-		localAlerts.rules = s.alertStore.ListRules()
-		localAlerts.events, _ = s.alertStore.ListEvents("")
-		localAlerts.webhooks = s.alertStore.ListWebhooksInternal()
+		localAlerts.rules = as.ListRules()
+		localAlerts.events, _ = as.ListEvents("")
+		localAlerts.webhooks = as.ListWebhooksInternal()
 		summary.AlertRules = len(localAlerts.rules)
 		summary.AlertEvents = len(localAlerts.events)
 		summary.AlertWebhooks = len(localAlerts.webhooks)
@@ -2083,14 +2083,14 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		}
 	}
 
-	if s.auditStore != nil {
+	if aud := s.auditStore.Load(); aud != nil {
 		localAudit, err := newAuditStore(dataDir)
 		if err != nil {
 			return nil, err
 		}
-		s.auditStore.mu.RLock()
-		audits := append([]AuditEvent(nil), s.auditStore.events...)
-		s.auditStore.mu.RUnlock()
+		aud.mu.RLock()
+		audits := append([]AuditEvent(nil), aud.events...)
+		aud.mu.RUnlock()
 		localAudit.mu.Lock()
 		localAudit.events = audits
 		summary.AuditEvents = len(audits)

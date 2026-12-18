@@ -429,8 +429,10 @@ func (s *Server) applySettingsToRuntime(cur SystemSettings) {
 	if s.aiMonitor != nil {
 		s.aiMonitor.SetPollInterval(time.Duration(cur.Intervals.AIPollIntervalSec) * time.Second)
 	}
-	if s.alertEval != nil {
-		s.alertEval.SetInterval(time.Duration(cur.Intervals.AlertEvalIntervalSec) * time.Second)
+	// 评估器指针经 atomic.Load 快照读取（R5-C）：与 Server.Close 的 Swap(nil)
+	// 无 data race；Close 竞态下拿到 nil 则跳过——评估循环已停，无需再调节奏。
+	if ev := s.alertEval.Load(); ev != nil {
+		ev.SetInterval(time.Duration(cur.Intervals.AlertEvalIntervalSec) * time.Second)
 	}
 	s.SetWebOverviewCacheTTL(time.Duration(cur.Intervals.WebOverviewCacheTTLSec) * time.Second)
 	s.SetPerfCacheTTLForTest(time.Duration(cur.Intervals.PerfCacheTTLSec) * time.Second)

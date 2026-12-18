@@ -293,17 +293,18 @@ func TestPATScopeAlertsScopedHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rules := srv.alertStore.ListRules()
+	as := srv.alertStore.Load()
+	rules := as.ListRules()
 	if len(rules) == 0 {
 		t.Fatal("no default alert rules")
 	}
 	rule := rules[0]
 	now := time.Now().Unix()
-	evA, _, err := srv.alertStore.TriggerEvent(rule, "node-a", "a", "CPU 高", "detail", now)
+	evA, _, err := as.TriggerEvent(rule, "node-a", "a", "CPU 高", "detail", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	evB, _, err := srv.alertStore.TriggerEvent(rule, "node-b", "b", "CPU 高", "detail", now)
+	evB, _, err := as.TriggerEvent(rule, "node-b", "b", "CPU 高", "detail", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +355,7 @@ func TestPATScopeAlertSilencesScoped(t *testing.T) {
 	addSilence := func(w AlertSilenceWindow) {
 		w.StartsAtUnix = now - 60
 		w.EndsAtUnix = now + 3600
-		if _, err := srv.alertSilences.AddSilence(w); err != nil {
+		if _, err := srv.alertSilences.Load().AddSilence(w); err != nil {
 			t.Fatal(err)
 		}
 	}
