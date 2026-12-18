@@ -15,6 +15,13 @@ import (
 
 type consoleUserKey struct{}
 
+// patScopeKey 承载请求级 PAT 策略作用域（tokenPolicyScope）。
+type patScopeKey struct{}
+
+// patCredentialKey 承载命中的 PAT 记录（*apiToken，仅用于审计归因，
+// 绝不含明文令牌/哈希/Authorization 头）。
+type patCredentialKey struct{}
+
 func requestConsoleUser(r *http.Request) consoleUser {
 	user, _ := r.Context().Value(consoleUserKey{}).(consoleUser)
 	return user
@@ -112,8 +119,8 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	// Bearer PAT 请求无浏览器 Cookie 自动携带，天然免疫 CSRF，跳过 Origin 校验；
 	// Cookie 会话请求仍严格校验来源。
-	bearer := s.cfg.ConsoleAuth.authenticateToken(requestBearerToken(r))
-	if bearer == nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) && !consoleOriginAllowed(r) {
+	bearerToken := s.cfg.ConsoleAuth.authenticateToken(requestBearerToken(r))
+	if bearerToken == nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) && !consoleOriginAllowed(r) {
 		writeJSONError(w, http.StatusForbidden, "请求来源与控制台地址不符")
 		return
 	}
@@ -121,9 +128,13 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
-	user := bearer
+	var user *consoleUser
 	var session *consoleSession
-	if user == nil {
+	var cred *apiToken
+	if bearerToken != nil {
+		user = &consoleUser{Username: bearerToken.CreatedBy, Role: bearerToken.Role}
+		cred = bearerToken
+	} else {
 		session = s.cfg.ConsoleAuth.session(requestSessionToken(r))
 		if session == nil {
 			writeJSONError(w, http.StatusUnauthorized, "请登录 Backplane 控制台")
@@ -134,6 +145,35 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 	if !roleAllows(user.Role, consoleRequiredRole(pattern)) {
 		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此操作")
 		return
+	}
+	// PAT 策略强制（F-02）：policy 只能在角色 RBAC 能力内收窄；
+	// nil 策略（旧令牌/Cookie 会话）不产生任何额外限制。
+	scope := tokenPolicyScope{}
+	if cred != nil {
+		scope.policy = cred.Policy
+	}
+	if perm := patRequiredPermission(pattern); perm != "" && !scope.allowPermission(perm) {
+		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含所需权限")
+		return
+	}
+	if patNodeScopedPatterns[pattern] {
+		if id := patNodeIDFromPath(r.URL.Path); id != "" && !scopeNodeAllowed(s, id, scope) {
+			writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该节点")
+			return
+		}
+	}
+	if pattern == "POST /api/v1/inspections" && cred != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var req struct {
+				Group string `json:"group"`
+			}
+			if json.Unmarshal(body, &req) == nil && !scope.allowGroup(req.Group) {
+				writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该节点分组")
+				return
+			}
+		}
 	}
 	if pattern == "POST /api/v1/nodes/{id}/command" {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
@@ -148,6 +188,10 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), consoleUserKey{}, *user))
 	defer cancel()
+	ctx = context.WithValue(ctx, patScopeKey{}, scope)
+	if cred != nil {
+		ctx = context.WithValue(ctx, patCredentialKey{}, cred)
+	}
 	if session != nil {
 		stop := context.AfterFunc(session.ctx, cancel)
 		defer stop()
@@ -275,20 +319,27 @@ func (s *Server) handleConsoleUserDelete(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAPITokenCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name    string      `json:"name"`
-		Role    consoleRole `json:"role"`
-		TTLDays int         `json:"ttl_days"`
+		Name    string       `json:"name"`
+		Role    consoleRole  `json:"role"`
+		TTLDays int          `json:"ttl_days"`
+		Policy  *TokenPolicy `json:"policy"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "令牌请求格式无效")
 		return
 	}
-	token, secret, err := s.cfg.ConsoleAuth.createAPIToken(requestConsoleUser(r).Username, strings.TrimSpace(req.Name), req.Role, req.TTLDays)
+	token, secret, err := s.cfg.ConsoleAuth.createAPIToken(requestConsoleUser(r).Username, strings.TrimSpace(req.Name), req.Role, req.TTLDays, req.Policy)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.auditRecord(r, AuditCategoryOperations, "api_token_create", "", token.ID, AuditStatusSuccess, "创建 API 令牌", map[string]string{"name": token.Name, "role": string(token.Role)})
+	detail := map[string]string{"name": token.Name, "role": string(token.Role)}
+	if token.Policy != nil {
+		detail["permissions"] = strings.Join(token.Policy.Permissions, ",")
+		detail["groups"] = strings.Join(token.Policy.Groups, ",")
+		detail["node_ids"] = strings.Join(token.Policy.NodeIDs, ",")
+	}
+	s.auditRecord(r, AuditCategoryOperations, "api_token_create", "", token.ID, AuditStatusSuccess, "创建 API 令牌", detail)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token.view(), "secret": secret})
 }
 

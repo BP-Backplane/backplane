@@ -18,6 +18,8 @@ import {
   auditRelativeTimeLabel,
   auditStatusTone,
   auditStatusLabel,
+  authMethodLabel,
+  authMethodTone,
   buildAuditQuery,
   categoryLabel,
   categoryTone,
@@ -32,17 +34,25 @@ import {
 // 操作审计（T7）：Master 侧全部写操作的审计流水查询页。
 //
 // 后端冻结 HTTP 契约（1:1，snake_case，internal/master/audit_store.go）：
-//   GET /api/v1/audit?category=...&node_id=...&status=...&q=...&limit=...&offset=...
+//   GET /api/v1/audit?category=...&node_id=...&status=...&actor=...&credential_id=...&since_ts=...&until_ts=...&q=...&limit=...&offset=...
 //   响应 AuditListResponse：{ events: AuditEvent[], total: number }
 //   - 结果按 timestamp_unix 倒序
 //   - total 为过滤后总数；limit 默认 100 clamp 1..500；offset >= 0
 //   - q 对 summary/target/action/detail 键值做大小写不敏感子串匹配
+//   - actor/credential_id 精确匹配；since_ts/until_ts 为 Unix 秒闭区间
 // ---------------------------------------------------------------------------
 
 const PAGE_SIZE_OPTIONS = [
   { value: "20", label: "每页 20 条" },
   { value: "50", label: "每页 50 条" },
 ];
+
+/** datetime-local 字符串（本地时区）→ Unix 秒；空/非法返回 undefined（不下发该参数）。 */
+function localDatetimeToUnix(value: string): number | undefined {
+  if (!value) return undefined;
+  const t = new Date(value).getTime();
+  return Number.isFinite(t) ? Math.floor(t / 1000) : undefined;
+}
 
 export interface AuditLogViewProps {
   /** 节点下拉选项来源（来自 App 的节点列表） */
@@ -56,6 +66,20 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
   const [q, setQ] = useState("");
   // 输入框即时值与已提交关键词分离（回车/按钮提交，避免逐键请求）
   const [qDraft, setQDraft] = useState("");
+  // F-02 归因过滤：actor / credential_id（PAT 非秘密 id）/ 时间范围（datetime-local 字符串）。
+  // credential_id 初值可由 URL 注入（令牌卡片「审计」入口跳 /audit?credential_id=xxx）。
+  const [actor, setActor] = useState("");
+  const [actorDraft, setActorDraft] = useState("");
+  const [credentialId, setCredentialId] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get("credential_id") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [credentialDraft, setCredentialDraft] = useState(credentialId);
+  const [sinceLocal, setSinceLocal] = useState("");
+  const [untilLocal, setUntilLocal] = useState("");
   const [limit, setLimit] = useState(20);
   const [offset, setOffset] = useState(0);
 
@@ -95,10 +119,21 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
     []
   );
 
-  // 当前筛选状态快照（筛选/分页变化即拉取；q 仅在提交后变化，因已提交值单独 state）
+  // 当前筛选状态快照（筛选/分页变化即拉取；q/actor/credential_id 仅在提交后变化，因已提交值单独 state）
   const filterSnapshot = useMemo<AuditQueryFilter>(
-    () => ({ category, node_id: nodeId, status, q, limit, offset }),
-    [category, nodeId, status, q, limit, offset]
+    () => ({
+      category,
+      node_id: nodeId,
+      status,
+      q,
+      actor,
+      credential_id: credentialId,
+      since_ts: localDatetimeToUnix(sinceLocal),
+      until_ts: localDatetimeToUnix(untilLocal),
+      limit,
+      offset,
+    }),
+    [category, nodeId, status, q, actor, credentialId, sinceLocal, untilLocal, limit, offset]
   );
 
   useEffect(() => {
@@ -110,6 +145,20 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
     if (next === q) return;
     setOffset(0);
     setQ(next);
+  };
+
+  const submitActor = () => {
+    const next = actorDraft.trim();
+    if (next === actor) return;
+    setOffset(0);
+    setActor(next);
+  };
+
+  const submitCredential = () => {
+    const next = credentialDraft.trim();
+    if (next === credentialId) return;
+    setOffset(0);
+    setCredentialId(next);
   };
 
   const changeCategory = (v: string) => {
@@ -163,7 +212,15 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
     [nodes]
   );
 
-  const hasFilter = category !== "all" || status !== "all" || nodeId !== "" || q !== "";
+  const hasFilter =
+    category !== "all" ||
+    status !== "all" ||
+    nodeId !== "" ||
+    q !== "" ||
+    actor !== "" ||
+    credentialId !== "" ||
+    sinceLocal !== "" ||
+    untilLocal !== "";
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + events.length, total);
 
@@ -194,6 +251,52 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
               ariaLabel="选择节点"
               options={nodeOptions}
             />
+
+            <input
+              type="text"
+              value={actorDraft}
+              onChange={(e) => setActorDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") submitActor();
+              }}
+              placeholder="操作者..."
+              aria-label="按操作者过滤"
+              className="w-28 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+            />
+            <input
+              type="text"
+              value={credentialDraft}
+              onChange={(e) => setCredentialDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") submitCredential();
+              }}
+              placeholder="令牌 ID..."
+              aria-label="按凭据 id 过滤"
+              className="w-32 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+            />
+            <div className="flex items-center gap-1 text-xs text-zinc-500">
+              <input
+                type="datetime-local"
+                value={sinceLocal}
+                onChange={(e) => {
+                  setOffset(0);
+                  setSinceLocal(e.target.value);
+                }}
+                aria-label="时间范围起点"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300 focus:border-blue-500 focus:outline-none"
+              />
+              <span>~</span>
+              <input
+                type="datetime-local"
+                value={untilLocal}
+                onChange={(e) => {
+                  setOffset(0);
+                  setUntilLocal(e.target.value);
+                }}
+                aria-label="时间范围终点"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
 
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
@@ -229,6 +332,34 @@ export function AuditLogView({ nodes = [] }: AuditLogViewProps) {
                 title="清除关键词"
               >
                 清除关键词「{q}」
+              </button>
+            )}
+            {actor && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActorDraft("");
+                  setOffset(0);
+                  setActor("");
+                }}
+                className="bp-btn rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                title="清除操作者过滤"
+              >
+                操作者「{actor}」
+              </button>
+            )}
+            {credentialId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCredentialDraft("");
+                  setOffset(0);
+                  setCredentialId("");
+                }}
+                className="bp-btn rounded-lg border border-violet-500/40 bg-violet-500/10 px-2.5 py-1.5 text-xs text-violet-300 hover:bg-violet-500/20"
+                title="清除令牌凭据过滤"
+              >
+                令牌「{credentialId}」
               </button>
             )}
           </div>
@@ -378,6 +509,25 @@ function AuditEventRow({
         <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-xs text-zinc-400">
           {event.action}
         </span>
+        {event.auth_method && (
+          <span
+            className={clsx(
+              "mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-xs font-semibold",
+              authMethodTone(event.auth_method)
+            )}
+            title="凭据类型"
+          >
+            {authMethodLabel(event.auth_method)}
+          </span>
+        )}
+        {event.credential_id && (
+          <span
+            className="mt-0.5 shrink-0 rounded border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 font-mono text-xs text-violet-300"
+            title="凭据 id（PAT 非秘密标识）"
+          >
+            {event.credential_id}
+          </span>
+        )}
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -431,6 +581,12 @@ function AuditEventRow({
             </dl>
           )}
           {event.actor && <div className="text-xs text-zinc-400">操作者 <span className="font-mono text-zinc-200">{event.actor}</span></div>}
+          {event.credential_id && (
+            <div className="text-xs text-zinc-400">
+              凭据 <span className="font-mono text-zinc-200">{event.credential_id}</span>
+              {event.auth_method ? `（${authMethodLabel(event.auth_method)}）` : ""}
+            </div>
+          )}
           {event.client_ip && (
             <p className="mt-1.5 text-[13px] text-zinc-500">
               来源 IP：<span className="font-mono text-zinc-300">{event.client_ip}</span>

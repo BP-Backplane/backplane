@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import clsx from "clsx";
-import { KeyRound, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, UserPlus, X } from "lucide-react";
+import { KeyRound, Pencil, Plus, RefreshCw, ScrollText, Search, ShieldCheck, Trash2, UserPlus, X } from "lucide-react";
 import { toast } from "sonner";
 import { consoleRequest, CONSOLE_ROLE_LABEL, CONSOLE_ROLE_ORDER, useConsoleUser, type ConsoleRole, type ConsoleUser } from "../ConsoleAuth";
 import { CustomSelect } from "../CustomSelect";
@@ -71,6 +71,13 @@ function RoleSelect({ name, defaultRole, ariaLabel = "角色" }: { name: string;
 
 type UserFormState = { mode: "create" } | { mode: "edit"; user: ConsoleUser };
 
+/** PAT 权限策略（与后端 TokenPolicy 1:1；null/缺省表示无限制）。 */
+type TokenPolicy = {
+  permissions: string[];
+  groups: string[];
+  node_ids: string[];
+};
+
 /** 后端对外输出的 API 令牌条目（GET /api/v1/auth/tokens）。 */
 type APIToken = {
   id: string;
@@ -81,6 +88,7 @@ type APIToken = {
   created_at_unix: number;
   expires_at_unix: number;
   last_used_unix: number;
+  policy?: TokenPolicy | null;
 };
 
 const TOKEN_TTL_OPTIONS = [
@@ -90,12 +98,59 @@ const TOKEN_TTL_OPTIONS = [
   { value: "90", label: "90天" },
 ];
 
+/** PAT 权限目录（与后端 tokenPermissionCatalog 一一对应，顺序一致）。 */
+const TOKEN_PERMISSIONS: Array<{ id: string; label: string }> = [
+  { id: "nodes.read", label: "节点列表" },
+  { id: "topology.read", label: "拓扑" },
+  { id: "metrics.read", label: "监控指标" },
+  { id: "ai.read", label: "AI 服务" },
+  { id: "alerts.read", label: "告警查看" },
+  { id: "alerts.ack", label: "告警确认" },
+  { id: "inspections.run", label: "巡检执行" },
+];
+
+const TOKEN_PERMISSION_LABELS: Record<string, string> = Object.fromEntries(
+  TOKEN_PERMISSIONS.map((p) => [p.id, p.label])
+);
+
+/** 常用权限预设：一键填充权限集合（分组/节点范围仍由用户自行收窄）。 */
+const TOKEN_PERMISSION_PRESETS: Array<{ id: string; label: string; permissions: string[] }> = [
+  {
+    id: "monitoring",
+    label: "监控只读",
+    permissions: ["nodes.read", "topology.read", "metrics.read", "ai.read", "alerts.read"],
+  },
+  { id: "inspection", label: "巡检执行", permissions: ["nodes.read", "inspections.run"] },
+  { id: "alert-response", label: "告警处理", permissions: ["alerts.read", "alerts.ack"] },
+];
+
+/** 逗号/空白分隔列表 → 去空去重数组。 */
+function splitList(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[,，\s]+/)) {
+    const v = part.trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
 function formatUnix(ts: number): string {
   if (!ts) return "从未";
   return new Date(ts * 1000).toLocaleString();
 }
 
-/** API 令牌（PAT）管理卡片：创建表单 + 一次性明文横幅 + 令牌列表。 */
+/** 令牌策略摘要（title 提示）：权限/分组/节点三维中文摘要。 */
+function policyTitle(policy: TokenPolicy): string {
+  const perms = policy.permissions.map((p) => TOKEN_PERMISSION_LABELS[p] ?? p).join("、") || "无";
+  const groups = policy.groups.length > 0 ? policy.groups.join("、") : "不限";
+  const nodes = policy.node_ids.length > 0 ? policy.node_ids.join("、") : "不限";
+  return `权限：${perms}；分组：${groups}；节点：${nodes}`;
+}
+
+/** API 令牌（PAT）管理卡片：创建表单（含权限策略）+ 一次性明文横幅 + 令牌列表。 */
 function ApiTokensCard() {
   const [tokens, setTokens] = useState<APIToken[] | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -103,6 +158,11 @@ function ApiTokensCard() {
   const [formError, setFormError] = useState("");
   const [secret, setSecret] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  // F-02 策略表单状态：scopeEnabled=false 时下发无 policy（无限制，兼容旧行为）。
+  const [scopeEnabled, setScopeEnabled] = useState(false);
+  const [perms, setPerms] = useState<string[]>([]);
+  const [groupsText, setGroupsText] = useState("");
+  const [nodesText, setNodesText] = useState("");
 
   const loadTokens = useCallback(async () => {
     try {
@@ -127,7 +187,15 @@ function ApiTokensCard() {
     setFormError("");
     setBusy(true);
     try {
-      const res = await consoleRequest<{ token: APIToken; secret: string }>("tokens", "POST", { name, role, ttl_days: ttlDays });
+      const body: Record<string, unknown> = { name, role, ttl_days: ttlDays };
+      if (scopeEnabled) {
+        body.policy = {
+          permissions: perms,
+          groups: splitList(groupsText),
+          node_ids: splitList(nodesText),
+        };
+      }
+      const res = await consoleRequest<{ token: APIToken; secret: string }>("tokens", "POST", body);
       setSecret(res.secret);
       setCopied(false);
       await loadTokens();
@@ -137,6 +205,17 @@ function ApiTokensCard() {
       setBusy(false);
     }
   };
+
+  const togglePerm = (id: string) => {
+    setPerms((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
+  };
+
+  /** 生效权限预览：无限制模式与受限模式（权限/分组/节点三维摘要）分别给出中文摘要。 */
+  const policyPreview = scopeEnabled
+    ? `受限：权限 ${perms.length > 0 ? perms.map((p) => TOKEN_PERMISSION_LABELS[p] ?? p).join("、") : "无（全部拒绝）"}；` +
+      `分组 ${splitList(groupsText).length > 0 ? splitList(groupsText).join("、") : "不限"}；` +
+      `节点 ${splitList(nodesText).length > 0 ? `${splitList(nodesText).length} 个` : "不限"}`
+    : "无限制：沿用角色全部权限（兼容旧令牌行为）";
 
   const revokeToken = async (token: APIToken) => {
     setBusy(true);
@@ -199,7 +278,76 @@ function ApiTokensCard() {
             ))}
           </select>
         </div>
-        <div className="flex items-end justify-end">
+        <div className="sm:col-span-4 space-y-2 rounded-lg border border-zinc-800/70 bg-zinc-950/40 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs font-medium text-zinc-300">
+              <input
+                type="checkbox"
+                checked={scopeEnabled}
+                onChange={(e) => setScopeEnabled(e.target.checked)}
+                className="h-3.5 w-3.5"
+                aria-label="启用权限策略"
+              />
+              权限策略（仅在角色权限内收窄）
+            </label>
+            <span className="text-xs text-zinc-500" data-testid="policy-preview">{policyPreview}</span>
+          </div>
+          {scopeEnabled && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-zinc-500">预设：</span>
+                {TOKEN_PERMISSION_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setPerms(preset.permissions)}
+                    className="rounded-full border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 hover:border-sky-500/50 hover:text-sky-200"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap gap-x-3 gap-y-1.5">
+                {TOKEN_PERMISSIONS.map((p) => (
+                  <label key={p.id} className="flex items-center gap-1.5 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={perms.includes(p.id)}
+                      onChange={() => togglePerm(p.id)}
+                      className="h-3.5 w-3.5"
+                      aria-label={`权限 ${p.label}`}
+                    />
+                    {p.label}
+                    <code className="font-mono text-[11px] text-zinc-500">{p.id}</code>
+                  </label>
+                ))}
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-zinc-400">节点分组（逗号分隔，空为不限分组）</label>
+                  <input
+                    value={groupsText}
+                    onChange={(e) => setGroupsText(e.target.value)}
+                    placeholder="例如：lab,prod"
+                    className={INPUT_CLASS}
+                    aria-label="节点分组范围"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-zinc-400">节点 ID（逗号分隔，空为不限节点）</label>
+                  <input
+                    value={nodesText}
+                    onChange={(e) => setNodesText(e.target.value)}
+                    placeholder="例如：node-a,node-b"
+                    className={INPUT_CLASS}
+                    aria-label="节点 ID 范围"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="flex items-end justify-end sm:col-span-4">
           <button type="submit" disabled={busy} className={BTN_PRIMARY}>
             {busy ? "创建中…" : "创建令牌"}
           </button>
@@ -226,6 +374,7 @@ function ApiTokensCard() {
                 <th className="py-2 pl-3 pr-3">名称</th>
                 <th className="py-2 pr-3">前缀</th>
                 <th className="py-2 pr-3">角色</th>
+                <th className="py-2 pr-3">范围</th>
                 <th className="py-2 pr-3">创建人</th>
                 <th className="py-2 pr-3">过期时间</th>
                 <th className="py-2 pr-3">最近使用</th>
@@ -235,7 +384,7 @@ function ApiTokensCard() {
             <tbody className="divide-y divide-zinc-800/60">
               {tokens.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="py-4 text-center text-zinc-500">暂无 API 令牌</td>
+                  <td colSpan={8} className="py-4 text-center text-zinc-500">暂无 API 令牌</td>
                 </tr>
               )}
               {tokens.map((t) => (
@@ -243,11 +392,36 @@ function ApiTokensCard() {
                   <td className="py-2 pl-3 pr-3"><span className="font-medium text-zinc-200">{t.name}</span></td>
                   <td className="py-2 pr-3"><span className="font-mono text-zinc-400">{t.prefix}...</span></td>
                   <td className="py-2 pr-3"><RoleBadge role={t.role} /></td>
+                  <td className="py-2 pr-3">
+                    {t.policy ? (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-xs text-violet-300"
+                        title={policyTitle(t.policy)}
+                      >
+                        受限 · {t.policy.permissions.length} 权限
+                        {t.policy.groups.length > 0 ? ` · ${t.policy.groups.length} 分组` : ""}
+                        {t.policy.node_ids.length > 0 ? ` · ${t.policy.node_ids.length} 节点` : ""}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center rounded-md border border-zinc-700 bg-zinc-800/60 px-1.5 py-0.5 text-xs text-zinc-300" title="无策略：沿用角色全部权限">
+                        无限制
+                      </span>
+                    )}
+                  </td>
                   <td className="py-2 pr-3"><span className="text-zinc-300">{t.created_by}</span></td>
                   <td className="py-2 pr-3 text-zinc-400">{t.expires_at_unix ? formatUnix(t.expires_at_unix) : "永久"}</td>
                   <td className="py-2 pr-3 text-zinc-400">{formatUnix(t.last_used_unix)}</td>
                   <td className="py-2 pr-3">
-                    <div className="flex justify-end">
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => window.location.assign(`/audit?credential_id=${encodeURIComponent(t.id)}`)}
+                        className={BTN_SECONDARY}
+                        title="查看该令牌触发的审计记录"
+                      >
+                        <ScrollText className="h-3 w-3" />
+                        审计
+                      </button>
                       <button type="button" disabled={busy} onClick={() => void revokeToken(t)} className={BTN_DANGER}>
                         <Trash2 className="h-3 w-3" />
                         撤销
