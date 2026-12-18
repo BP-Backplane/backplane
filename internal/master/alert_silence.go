@@ -8,11 +8,14 @@ package master
 //   - 事件的规则类型位于 RuleTypes（RuleTypes 非空时）。
 // 三个维度至少配置一个，否则窗口静默无效（公共规则无效，见 validateAlertSilence）。
 //
-// 周期维护（recur="weekly"）：StartsAtUnix/EndsAtUnix 表示首个occurrence，
-// 时长 = EndsAtUnix - StartsAtUnix，此后按 RecurTimezone 时区的每周
-// RecurWeekday RecurHour:RecurMinute 时刻重复展开（时区日历算术，DST 安全：
-// occurrence 起点始终是配置时区的本地 HH:MM，而非固定 7*24h Unix 秒偏移）；
-// 匹配/生命周期判定均按「任一 occurrence 覆盖 now」计算（alertSilenceRecurActiveAt）。
+// 周期维护（recur="weekly"）：[StartsAtUnix, EndsAtUnix) 仅是一次性首个
+// occurrence，其后按 RecurTimezone 时区的每周 RecurWeekday RecurHour:RecurMinute
+// 格点重复展开，窗口时长 = EndsAtUnix - StartsAtUnix。StartsAtUnix 不对齐格点
+// 时（如首个 occurrence 在周一、格点配置为周三）首个 occurrence 仍按原始区间
+// 生效，且格点序列只从配置格点生成——不推进 StartsAtUnix 制造第二条周排程；
+// occurrence 起点始终是配置时区的本地 HH:MM（time.Location 日历算术，DST 安全，
+// 无固定 7*24h Unix 秒偏移）；匹配/生命周期判定均按「任一 occurrence 覆盖
+// now」计算（alertSilenceRecurActiveAt）。
 
 import (
 	"fmt"
@@ -33,9 +36,9 @@ type AlertSilenceWindow struct {
 	CreatedBy     string   `json:"created_by,omitempty"`
 	CreatedAtUnix int64    `json:"created_at_unix,omitempty"`
 	// 周期排程（可选）：Recur 为空 = 一次性窗口；"weekly" = 每周重复。
-	// weekly 时 StartsAtUnix 为首次 occurrence 开始时刻，窗口时长按
-	// EndsAtUnix-StartsAtUnix 计算，在 RecurTimezone 时区的每周
-	// RecurWeekday 的 RecurHour:RecurMinute 重复。
+	// weekly 时 [StartsAtUnix, EndsAtUnix) 为一次性首个 occurrence，窗口时长
+	// 按 EndsAtUnix-StartsAtUnix 计算，此后每周在 RecurTimezone 时区的
+	// RecurWeekday RecurHour:RecurMinute 格点重复。
 	Recur         string `json:"recur,omitempty"`          // "" | "weekly"
 	RecurWeekday  string `json:"recur_weekday,omitempty"`  // mon/tue/wed/thu/fri/sat/sun
 	RecurHour     *int   `json:"recur_hour,omitempty"`     // 0-23（RecurTimezone 时区本地小时）
@@ -182,14 +185,19 @@ func alertSilenceActiveAt(w AlertSilenceWindow, now int64) bool {
 }
 
 // alertSilenceRecurActiveAt 判断每周重复窗口在 now 时刻是否落在某个
-// occurrence 内。occurrence 起点按 RecurTimezone 时区的日历算术展开（DST
-// 安全，P1-09）：首个 occurrence 起点 = StartsAtUnix（首次 occurrence 语义，
-// StartsAtUnix 之前的 occurrence 不存在）；之后为每周重复格点 = StartsAtUnix
-// 本地日历对齐到 RecurWeekday 的 RecurHour:RecurMinute 后按周展开
-// （time.Date + AddDate(0,0,7k) 日历算术，切换周的实际挂钟跨度不同是「每周
-// 本地 HH:MM 重复」的自然语义）。窗口时长 = EndsAtUnix - StartsAtUnix，区间
-// 为 [起点, 起点+时长)。只检查覆盖 now 的至多两个候选起点（当前 occurrence
-// 与上一个），避免线性扫描。
+// occurrence 内（P1-07）。occurrence 分两类：
+//  1. 首个 occurrence：一次性窗口 [StartsAtUnix, EndsAtUnix)，与格点对齐
+//     与否无关（StartsAtUnix 不对齐格点时仍按原始区间生效一次）；
+//  2. 后续 occurrence：仅由配置格点生成——RecurTimezone 时区的每周
+//     RecurWeekday RecurHour:RecurMinute（time.Date 归一化 + AddDate(0,0,7k)
+//     日历算术，DST 安全：起点始终是配置时区的本地 HH:MM，切换周的实际
+//     挂钟跨度不同是「每周本地 HH:MM 重复」的自然语义），窗口时长 =
+//     EndsAtUnix - StartsAtUnix，区间为 [起点, 起点+时长)。StartsAtUnix
+//     不推进格点序列：不对齐格点的首个 occurrence（如周一开始、格点周三）
+//     不会在 subsequent 周一重复（不产生第二条周排程）。
+//
+// 检查覆盖 now 的至多两个格点候选（当前与上一个），只检查 now >= StartsAtUnix
+// 的候选（StartsAtUnix 之前的格点 occurrence 不存在），避免线性扫描。
 func alertSilenceRecurActiveAt(w AlertSilenceWindow, now int64) bool {
 	if w.Recur != "weekly" || w.StartsAtUnix <= 0 || w.EndsAtUnix <= w.StartsAtUnix {
 		return false
@@ -206,47 +214,29 @@ func alertSilenceRecurActiveAt(w AlertSilenceWindow, now int64) bool {
 	if !ok {
 		return false
 	}
-	// 首个 occurrence 格点：以 StartsAtUnix 本地日历为锚，对齐到 ≤ StartsAtUnix
-	// 的最近 RecurWeekday 本地 HH:MM；早于 StartsAtUnix 的格点不算首个
-	// occurrence（生效起点取 StartsAtUnix，首次 occurrence 语义）。
-	first := alertSilenceRecurAnchor(time.Unix(w.StartsAtUnix, 0).In(loc), weekday, w)
-	effectiveFirst := first.Unix()
-	if effectiveFirst < w.StartsAtUnix {
-		effectiveFirst = w.StartsAtUnix
+	// 首个 occurrence：一次性原始区间，与格点对齐无关。
+	if now < w.EndsAtUnix {
+		return true
 	}
-	// now 之前的最近每周格点（含 now 恰为格点）。
+	// now 之前的最近格点（含 now 恰为格点）。base 为 00:00 时其 Unix()
+	// 即该格点日的本地午夜（本地挂钟），跨 DST 周按 AddDate 日历算术展开。
 	base := alertSilenceRecurAnchor(time.Unix(now, 0).In(loc), weekday, w)
-	// 候选起点序列：格点序列（base、base-7d、…）与首次 occurrence 起点
-	// StartsAtUnix（当 StartsAtUnix 不对齐格点时）。检查覆盖 now 的至多两个
-	// 候选：当前 occurrence 与上一个。StartsAtUnix 候选按周推进到覆盖 now 的
-	// 最近一周（首次 occurrence 语义：起点序列 = StartsAtUnix + k*week 的
-	// DST 安全展开，用 AddDate 周算术）。
 	candidates := []int64{base.Unix(), base.AddDate(0, 0, -7).Unix()}
-	if effectiveFirst != first.Unix() {
-		// StartsAtUnix 不对齐格点：首次 occurrence 起点 StartsAtUnix 单独成候选。
-		// now 超过首个 occurrence 一周以上时，按周推进 StartsAtUnix 锚（DST 安全）。
-		start := time.Unix(w.StartsAtUnix, 0).In(loc)
-		for now-start.Unix() >= alertSilenceWeekSec {
-			start = start.AddDate(0, 0, 7)
-		}
-		candidates = append(candidates, start.Unix())
-	}
 	for _, startTS := range candidates {
-		if startTS < effectiveFirst && startTS != w.StartsAtUnix {
-			continue
+		if startTS < w.StartsAtUnix {
+			continue // StartsAtUnix 之前的格点 occurrence 不存在（首次 occurrence 语义）
 		}
 		if now >= startTS && now < startTS+dur {
 			return true
 		}
 	}
-	// now 早于本周格点（now 位于周初、格点 HH:MM 尚未到来）：首个 occurrence
-	// 按 [StartsAtUnix, StartsAtUnix+dur) 生效（首次 occurrence 语义）。
-	if base.Unix() < effectiveFirst && now < w.StartsAtUnix+dur {
-		return true
-	}
 	// 极端病态窗口（dur > 一周）：按周回溯到上限，覆盖 now 的任一 occurrence 即生效。
 	maxLookback := int64(alertSilenceMaxLookbackDays * 24 * 3600)
-	for startTS := base.Unix() - alertSilenceWeekSec; startTS >= now-maxLookback && startTS >= effectiveFirst; startTS -= alertSilenceWeekSec {
+	for k := 2; ; k++ {
+		startTS := base.AddDate(0, 0, -7*k).Unix()
+		if startTS < now-maxLookback || startTS < w.StartsAtUnix {
+			break
+		}
 		if now >= startTS && now < startTS+dur {
 			return true
 		}
