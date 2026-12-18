@@ -119,7 +119,13 @@ func TestInspectEnvelopeValidation(t *testing.T) {
 	}
 }
 
-// TestInspectExitCodePrecedence pins the deterministic 0-4 exit code ladder.
+// TestInspectExitCodePrecedence pins the deterministic 2→1→4→3→0 exit code
+// ladder against the published contract (inspect.go 顶部注释与 SKILL.md)，
+// 阶段 1 严格先于阶段 4（零例外）：
+// 2 参数错误；1 传输/契约失败（截断流恒为 1，即使 --strict；无 --allow-partial
+// 时的节点执行失败/离线节点恒为 1，即使 --strict）；
+// 4 --strict 下离线/不可用节点（仅当 --allow-partial 放行阶段 1 后）；
+// 3 --fail-on 严重度命中；0 干净。
 func TestInspectExitCodePrecedence(t *testing.T) {
 	ndjsonOK := `{"total":2}
 {"node_id":"n1","name":"a","status":"success","severity":"ok","message":"ok"}
@@ -132,24 +138,51 @@ func TestInspectExitCodePrecedence(t *testing.T) {
 {"node_id":"n2","name":"b","status":"offline","severity":"offline","message":"off"}`
 	ndjsonWarning := `{"total":1}
 {"node_id":"n1","name":"a","status":"success","severity":"warning","message":"w"}`
+	ndjsonCritical := `{"total":1}
+{"node_id":"n1","name":"a","status":"success","severity":"critical","message":"c"}`
+	truncated := `{"total":2}` + "\n" + `{"node_id":"n1","name":"a","status":"success","severity":"ok"}`
+	dupOK := ndjsonOK + "\n" + `{"node_id":"n1","name":"a","status":"success","severity":"ok"}`
 
 	cases := []struct {
-		name string
-		body string
-		args string
-		want int
+		name  string
+		body  string
+		args  string
+		want  int
+		hints []string // 退出码 1/3/4 时 stderr 应包含的提示子串
 	}{
-		{"all ok", ndjsonOK, `inspect --group edge`, 0},
-		{"failed node default", ndjsonFailed, `inspect --group edge`, 1},
-		{"failed node allow-partial", ndjsonFailed, `inspect --group edge --allow-partial`, 0},
-		{"offline node default", ndjsonOffline, `inspect --group edge`, 1},
-		{"offline strict", ndjsonOffline, `inspect --group edge --strict`, 4},
-		{"offline beats fail-on", ndjsonOffline, `inspect --group edge --strict --fail-on warning`, 4},
-		{"fail-on warning", ndjsonWarning, `inspect --group edge --fail-on warning`, 3},
-		{"fail-on error on failed node", ndjsonFailed, `inspect --group edge --fail-on error`, 3},
-		{"truncated", `{"total":2}` + "\n" + `{"node_id":"n1","name":"a","status":"success","severity":"ok"}`, `inspect --group edge`, 1},
-		{"truncated strict", `{"total":2}` + "\n" + `{"node_id":"n1","name":"a","status":"success","severity":"ok"}`, `inspect --group edge --strict`, 4},
-		{"duplicate node", ndjsonOK + "\n" + `{"node_id":"n1","name":"a","status":"success","severity":"ok"}`, `inspect --group edge`, 1},
+		// --- 0：全部干净 ---
+		{"all ok", ndjsonOK, `inspect --group edge`, 0, nil},
+		{"all ok strict", ndjsonOK, `inspect --group edge --strict`, 0, nil},
+		{"all ok stream", ndjsonOK, `inspect --group edge --stream`, 0, nil},
+		// --- 2：参数错误 ---
+		{"missing group", ndjsonOK, `inspect`, 2, []string{"--group"}},
+		{"unknown check", ndjsonOK, `inspect --group edge --check bogus`, 2, []string{"巡检项"}},
+		{"bad fail-on", ndjsonOK, `inspect --group edge --fail-on loud`, 2, []string{"--fail-on"}},
+		{"unknown flag", ndjsonOK, `inspect --group edge --nope`, 2, nil},
+		// --- 1：无 --allow-partial 时的节点执行失败/离线（严格压过 4/3，零例外）---
+		{"failed node default", ndjsonFailed, `inspect --group edge`, 1, []string{"执行失败"}},
+		{"failed node beats fail-on", ndjsonFailed, `inspect --group edge --fail-on error`, 1, []string{"执行失败"}},
+		{"failed node beats strict", ndjsonFailed, `inspect --group edge --strict --fail-on error`, 1, []string{"执行失败"}},
+		{"failed node allow-partial falls through to fail-on", ndjsonFailed, `inspect --group edge --allow-partial --fail-on error`, 3, []string{"--fail-on"}},
+		{"offline node default", ndjsonOffline, `inspect --group edge`, 1, []string{"离线"}},
+		{"offline node beats fail-on", ndjsonOffline, `inspect --group edge --fail-on warning`, 1, []string{"离线"}},
+		{"offline node beats strict", ndjsonOffline, `inspect --group edge --strict`, 1, []string{"离线"}},
+		{"offline node beats strict and fail-on", ndjsonOffline, `inspect --group edge --strict --fail-on warning`, 1, []string{"离线"}},
+		// --- 4：--allow-partial 放行阶段 1 后，--strict 下离线/不可用节点 ---
+		{"offline strict allow-partial", ndjsonOffline, `inspect --group edge --strict --allow-partial`, 4, []string{"--strict"}},
+		{"offline strict allow-partial beats fail-on", ndjsonOffline, `inspect --group edge --strict --allow-partial --fail-on warning`, 4, []string{"--strict"}},
+		// --- 1：截断流恒为阶段 1（即使 --strict，零例外）---
+		{"truncated default incomplete", truncated, `inspect --group edge`, 1, []string{"不完整"}},
+		{"truncated strict incomplete", truncated, `inspect --group edge --strict`, 1, []string{"不完整"}},
+		{"envelope only strict incomplete", `{"total":1}`, `inspect --group edge --strict`, 1, []string{"不完整"}},
+		// --- 3：--fail-on 严重度策略命中 ---
+		{"fail-on warning", ndjsonWarning, `inspect --group edge --fail-on warning`, 3, []string{"--fail-on"}},
+		{"fail-on critical", ndjsonCritical, `inspect --group edge --fail-on critical`, 3, []string{"--fail-on"}},
+		{"fail-on warning not hit by critical threshold", ndjsonWarning, `inspect --group edge --fail-on critical`, 0, nil},
+		// --- 1：传输/契约失败 ---
+		{"empty stream", "", `inspect --group edge`, 1, []string{"巡检流为空"}},
+		{"duplicate node", dupOK, `inspect --group edge`, 1, []string{"重复"}},
+		{"malformed result line", ndjsonOK + "\n" + `not json`, `inspect --group edge`, 1, []string{"格式无效"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,9 +190,14 @@ func TestInspectExitCodePrecedence(t *testing.T) {
 				w.Header().Set("Content-Type", "application/x-ndjson")
 				_, _ = fmt.Fprint(w, tc.body)
 			})
-			code, _, _ := runBpctl(t, url, tc.args)
+			code, _, errBuf := runBpctl(t, url, tc.args)
 			if code != tc.want {
-				t.Errorf("exit=%d want %d", code, tc.want)
+				t.Errorf("exit=%d want %d (stderr=%q)", code, tc.want, errBuf)
+			}
+			for _, h := range tc.hints {
+				if !strings.Contains(errBuf, h) {
+					t.Errorf("exit=%d stderr=%q missing hint %q", code, errBuf, h)
+				}
 			}
 		})
 	}
@@ -243,14 +281,18 @@ func TestInspectHealthCoveragePassthrough(t *testing.T) {
 	}
 }
 
-// TestCmdRunParamsJSONTrailingGarbage rejects trailing content after the object.
+// TestCmdRunParamsJSONTrailingGarbage rejects trailing content after the object,
+// including trailing closing delimiters that dec.More() alone would miss.
 func TestCmdRunParamsJSONTrailingGarbage(t *testing.T) {
 	_, url := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("should not send request")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"ok":true}`)
 	})
-	for _, bad := range []string{`{"a":1}garbage`, `{"a":1}{"b":2}`, `{"a":1}123`} {
+	for _, bad := range []string{
+		`{"a":1}garbage`, `{"a":1}{"b":2}`, `{"a":1}123`,
+		`{"a":1}}`, `{"a":1}]`, `{"a":1}[`, `{"a":1}]}`, `{"a":1}\n\n{"b":2}`,
+	} {
 		code, _, errBuf := runBpctl(t, url, `cmd run n1 dmesg_errors --params-json=`+bad)
 		if code != 2 {
 			t.Errorf("%q: exit=%d want 2", bad, code)
@@ -258,6 +300,40 @@ func TestCmdRunParamsJSONTrailingGarbage(t *testing.T) {
 		if !strings.Contains(errBuf, "--params-json") {
 			t.Errorf("%q: stderr missing hint: %q", bad, errBuf)
 		}
+	}
+}
+
+// TestCmdRunParamsJSONEmptyAndMissingFlag verifies empty --params-json values
+// are rejected with exit 2 (both space-separated and = forms), while omitting
+// the flag entirely is valid.
+func TestCmdRunParamsJSONEmptyAndMissingFlag(t *testing.T) {
+	var sent bool
+	_, url := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"ok":true,"output":"done"}`)
+	})
+	for _, bad := range []string{
+		`cmd run n1 dmesg_errors --params-json=`,
+		`cmd run n1 dmesg_errors --params-json " "`,
+	} {
+		sent = false
+		code, _, errBuf := runBpctl(t, url, bad)
+		if code != 2 {
+			t.Errorf("%q: exit=%d want 2", bad, code)
+		}
+		if sent {
+			t.Errorf("%q: request sent despite invalid --params-json", bad)
+		}
+		if !strings.Contains(errBuf, "--params-json") {
+			t.Errorf("%q: stderr missing hint: %q", bad, errBuf)
+		}
+	}
+	// Omitting --params-json entirely is valid.
+	sent = false
+	code, _, errBuf := runBpctl(t, url, `cmd run n1 dmesg_errors`)
+	if code != 0 || !sent {
+		t.Errorf("no-flag: exit=%d sent=%v stderr=%q", code, sent, errBuf)
 	}
 }
 
