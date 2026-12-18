@@ -386,6 +386,82 @@ func TestOutboxClaimDueLeaseExclusive(t *testing.T) {
 	_ = rec2
 }
 
+// TestOutboxClaimByIDAtomic 验证 P1-06 按投递 ID 原子认领：ClaimByID 只认领
+// 指定投递 ID 的单条 pending 记录，不连带租走其他到期记录；同一记录在租约
+// 有效期内不可重复认领（并发竞态败者），MarkFailed 释放退避到期后可重新认领。
+func TestOutboxClaimByIDAtomic(t *testing.T) {
+	st, _ := newAlertStore("")
+	now := time.Unix(1700000000, 0)
+	ob := newTestOutbox(t, st, now)
+
+	recA, _, err := ob.Ensure(outboxEvent("ae_a"), outboxTarget("wh_a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recB, _, err := ob.Ensure(outboxEvent("ae_b"), outboxTarget("wh_b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 注册 pump 所需目标（PumpDue 校验目标当前存在，缺失记录置 failed 终态）。
+	if _, err := st.UpsertWebhook(outboxTarget("wh_a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWebhook(outboxTarget("wh_b")); err != nil {
+		t.Fatal(err)
+	}
+
+	// ClaimByID(recA) 只认领 A，B 保持未租约（可被 PumpDue 正常认领）。
+	claimedA, ok := ob.ClaimByID(recA.ID, now)
+	if !ok || claimedA.ID != recA.ID {
+		t.Fatalf("ClaimByID(A) 应命中: ok=%v rec=%+v", ok, claimedA)
+	}
+	// B 未被连带租走：PumpDue 仍能认领 B。
+	var pumpedB []OutboxDelivery
+	ob.PumpDue(now, func(r OutboxDelivery, _ WebhookTarget) { pumpedB = append(pumpedB, r) })
+	if len(pumpedB) != 1 || pumpedB[0].ID != recB.ID {
+		t.Fatalf("B 不应被 A 的认领连带租走: %+v", pumpedB)
+	}
+
+	// 同一记录租约有效期内不可重复认领（并发竞态败者）。
+	if _, ok := ob.ClaimByID(recA.ID, now.Add(time.Minute)); ok {
+		t.Fatal("租约有效期内不应重复认领同一记录")
+	}
+
+	// MarkFailed 释放租约并退避：退避到期后可重新认领。
+	ob.MarkFailed(recA.ID, "boom")
+	gotA, _ := ob.findByIDLocked(recA.ID)
+	if gotA.State != OutboxDeliveryPending || gotA.Attempts != 1 {
+		t.Fatalf("MarkFailed 后记录异常: %+v", gotA)
+	}
+	retryAt := time.Unix(gotA.NextAttemptAtUnix, 0)
+	if _, ok := ob.ClaimByID(recA.ID, retryAt); !ok {
+		t.Fatal("MarkFailed 释放租约且退避到期后应可重新认领")
+	}
+
+	// 不存在的记录 / suppressed 记录 / 未到期记录均认领失败。
+	if _, ok := ob.ClaimByID("out_missing", now); ok {
+		t.Fatal("不存在的记录应认领失败")
+	}
+	st2, _ := newAlertStore("")
+	ob2 := newTestOutbox(t, st2, now)
+	evSil := outboxEvent("ae_sil")
+	evSil.Silenced = true
+	recSil, _, _ := ob2.Ensure(evSil, outboxTarget("wh_sil"))
+	if _, ok := ob2.ClaimByID(recSil.ID, now); ok {
+		t.Fatal("suppressed 记录应认领失败")
+	}
+	recFuture, _, _ := ob2.Ensure(outboxEvent("ae_future"), outboxTarget("wh_future"))
+	// 把记录置为未到期（模拟退避中）。
+	ob2.mu.Lock()
+	fut, _ := ob2.findByIDLocked(recFuture.ID)
+	fut.NextAttemptAtUnix = now.Unix() + 3600
+	ob2.mu.Unlock()
+	if _, ok := ob2.ClaimByID(recFuture.ID, now); ok {
+		t.Fatal("未到期记录应认领失败")
+	}
+}
+
 // TestOutboxPumpDueTargetDisabledOrUnsubscribed 验证 P1-08 重试目标状态复查：
 // 目标停用（Enabled=false）或订阅不再匹配事件时，重试扫描直接置 failed 终态
 // 不再投递（不消耗重试次数）；目标恢复启用/重新订阅后新记录正常投递。
