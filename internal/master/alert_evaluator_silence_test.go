@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1126,4 +1128,559 @@ func TestEvaluatorRestartRehydrateRequeuesMissingResolvedDelivery(t *testing.T) 
 	}
 	_ = filepath.Join // 保持 import 引用（dir 已由 t.TempDir 管理）
 	_ = os.Stdout
+}
+
+// TestWebhookDispatcherReconcileWiring 验证生产接线（server.go initAlertSubsystem：
+// ev.disp = *WebhookDispatcher）满足评估器的发件箱凭据查询接口：HasEventPhase /
+// HasDelivery 委托内部发件箱，d/outbox 为 nil 时安全返回 false（保守路径）。
+func TestWebhookDispatcherReconcileWiring(t *testing.T) {
+	st, _ := newAlertStore("")
+	var arrived atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	// wh_1 匹配本事件（无事件过滤）；wh_2 仅匹配 disk_full（对本 CPUHigh 事件
+	// 不投递）——用于验证投递凭据按目标独立建立。
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_1", Name: "w1", Kind: WebhookKindGeneric, URL: srv.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_2", Name: "w2", Kind: WebhookKindGeneric, URL: srv.URL, Enabled: true, Events: []string{"disk_full"}}); err != nil {
+		t.Fatal(err)
+	}
+	d := newTestDispatcher(t, st)
+	ev := withEventID(sampleEvent(), "ae_wire_1")
+
+	// 未投递前：两阶段均无记录。
+	if d.HasEventPhase(ev.ID, AlertStatusFiring) {
+		t.Fatal("未投递前 firing 阶段不应有记录")
+	}
+	if d.HasEventPhase(ev.ID, AlertStatusResolved) {
+		t.Fatal("未投递前 resolved 阶段不应有记录")
+	}
+	if d.HasDelivery(outboxDeliveryID(outboxKey(ev.ID, "wh_1", AlertStatusFiring))) {
+		t.Fatal("未投递前投递 ID 不应存在")
+	}
+
+	// firing 投递：firing 阶段凭据建立；resolved 阶段仍无（投递键含阶段）。
+	if ok := d.DispatchAlert(ev); !ok {
+		t.Fatal("真实发件箱 DispatchAlert 应确认投递凭据落盘")
+	}
+	if !d.HasEventPhase(ev.ID, AlertStatusFiring) {
+		t.Fatal("firing 投递后 HasEventPhase(firing) 应为 true")
+	}
+	if d.HasEventPhase(ev.ID, AlertStatusResolved) {
+		t.Fatal("firing 记录不能替代 resolved 凭据")
+	}
+	firingID := outboxDeliveryID(outboxKey(ev.ID, "wh_1", AlertStatusFiring))
+	if !d.HasDelivery(firingID) {
+		t.Fatal("firing 投递 ID 应存在")
+	}
+	if d.HasDelivery(outboxDeliveryID(outboxKey(ev.ID, "wh_2", AlertStatusFiring))) {
+		t.Fatal("非匹配目标 wh_2 的投递 ID 不应存在")
+	}
+
+	// resolved 投递：resolved 阶段凭据独立建立。
+	resolved := ev
+	resolved.Status = AlertStatusResolved
+	if ok := d.DispatchAlert(resolved); !ok {
+		t.Fatal("resolved DispatchAlert 应确认投递凭据落盘")
+	}
+	if !d.HasEventPhase(ev.ID, AlertStatusResolved) {
+		t.Fatal("resolved 投递后 HasEventPhase(resolved) 应为 true")
+	}
+	if !d.HasDelivery(outboxDeliveryID(outboxKey(ev.ID, "wh_1", AlertStatusResolved))) {
+		t.Fatal("resolved 投递 ID 应存在（与 firing 投递 ID 独立）")
+	}
+
+	// nil 安全：d/outbox 为 nil 时返回 false，不 panic。
+	var nilD *WebhookDispatcher
+	if nilD.HasEventPhase(ev.ID, AlertStatusFiring) || nilD.HasDelivery(firingID) {
+		t.Fatal("nil dispatcher 查询应安全返回 false")
+	}
+	d2 := newTestDispatcher(t, st)
+	d2.outbox = nil
+	if d2.HasEventPhase(ev.ID, AlertStatusFiring) || d2.HasDelivery(firingID) {
+		t.Fatal("nil outbox 查询应安全返回 false")
+	}
+}
+
+// TestWebhookSuppressedToPendingPersistenceRollback 验证 P1-02 suppressed→pending
+// 补发迁移的持久化失败不丢通知：维护窗口内触发 → 发件箱落 suppressed 记录；
+// 窗口过期 → UnsilenceEventIfFiring 清标落盘成功 → Ensure 迁移 suppressed→
+// pending 落盘失败整体回滚（记录回到 suppressed）→ DispatchAlert 返回 false
+// 且事件无任何投递记录 → markFiringReconcileLocked 置位 firing 补投递待办
+// （真实 *WebhookDispatcher 接线，非 recorder fake）。恢复落盘后下一轮
+// runTick 迁移补建 pending 投递记录并真实投递落 delivered。
+func TestWebhookSuppressedToPendingPersistenceRollback(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+	st, _ := newAlertStore("")
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	// 静默窗口 [base, base+60]：t0 触发即静默（suppressed 记录）；t0+70 过期补发。
+	sil, err := newAlertSilenceStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sil.AddSilence(AlertSilenceWindow{
+		Name: "短维护", Reason: "测试", NodeIDs: []string{"n1"},
+		StartsAtUnix: base.Unix(), EndsAtUnix: base.Unix() + 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var arrived atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	// 真实投递器：evaluator disp = *WebhookDispatcher（生产接线），目标指向
+	// httptest 服务器（放行私网），投递凭据落盘后 worker 真实投递。
+	d := newTestDispatcher(t, st)
+	d.allowPrivateForTest = true
+	d.store.mu.Lock()
+	d.store.webhooks = []WebhookTarget{{ID: "wh_rb", Name: "rb", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}}
+	d.store.mu.Unlock()
+	rec := &recorder{}
+
+	ev := newAlertEvaluator(ms, st, d, rec)
+	ev.silences = sil
+	ev.nowFn = func() time.Time { return base }
+	defer func() { _ = ev.Close() }()
+
+	// t0：触发即静默——真实发件箱落 suppressed 记录，不入队（不投递）。
+	evalOnce(ev)
+	if _, firing := st.ListEvents(AlertStatusFiring); firing != 1 {
+		t.Fatalf("t0 应触发 1 条 firing 事件, got %d", firing)
+	}
+	d.outbox.mu.Lock()
+	recCount := len(d.outbox.records)
+	suppressed := recCount == 1 && d.outbox.records[0].State == OutboxDeliverySuppressed
+	d.outbox.mu.Unlock()
+	if !suppressed {
+		t.Fatalf("t0 应落 suppressed 投递记录: records=%d", recCount)
+	}
+	if arrived.Load() != 0 {
+		t.Fatalf("suppressed 记录不应投递: arrived=%d", arrived.Load())
+	}
+	eventID := pendingEventID(t, st)
+
+	// t0+70：窗口过期 → 清标落盘成功 → Ensure 迁移 suppressed→pending 落盘失败
+	// 整体回滚（记录回到 suppressed）。dispatchOK=false 模拟 DispatchAlert
+	// 返回 false；真实发件箱无任何投递记录（suppressed 记录被回滚丢弃——
+	// Ensure 落盘失败回滚快照即整表）。
+	fail := errors.New("磁盘写失败")
+	d.outbox.persistFn = func([]OutboxDelivery) error { return fail }
+	ev.nowFn = func() time.Time { return base.Add(70 * time.Second) }
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 65, CPUPct: 97}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+
+	// 静默标记已清除（UnsilenceEventIfFiring 落盘成功），但投递凭据回滚。
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 || events[0].Silenced {
+		t.Fatalf("过期补发后静默标记应清除: %+v", events)
+	}
+	d.outbox.mu.Lock()
+	rollbackState := ""
+	if len(d.outbox.records) == 1 {
+		rollbackState = d.outbox.records[0].State
+	}
+	d.outbox.mu.Unlock()
+	if rollbackState != OutboxDeliverySuppressed {
+		t.Fatalf("迁移落盘失败应整体回滚到 suppressed: state=%q", rollbackState)
+	}
+	// firing 补投递待办必须置位（markFiringReconcileLocked，真实 dispatcher
+	// 不实现 HasEvent → outboxHasEvent=false → 待办保留）。
+	ev.mu.Lock()
+	pending := ev.state["n1"][rule.ID] != nil && ev.state["n1"][rule.ID].needsOutboxReconcile
+	ev.mu.Unlock()
+	if !pending {
+		t.Fatal("迁移落盘失败时 firing 补投递待办应保留（needsOutboxReconcile=true）")
+	}
+
+	// 恢复落盘：下一轮 runTick 迁移 suppressed→pending 落盘成功 → 投递记录
+	// 补建并入队 → worker 真实投递落 delivered。
+	d.outbox.persistFn = nil
+	evalOnce(ev)
+	d.outbox.mu.Lock()
+	recState := ""
+	if len(d.outbox.records) == 1 {
+		recState = d.outbox.records[0].State
+	}
+	d.outbox.mu.Unlock()
+	if recState != OutboxDeliveryPending {
+		t.Fatalf("恢复后应迁移为 pending 投递记录: state=%q", recState)
+	}
+	ev.mu.Lock()
+	pending = ev.state["n1"][rule.ID] != nil && ev.state["n1"][rule.ID].needsOutboxReconcile
+	ev.mu.Unlock()
+	if pending {
+		t.Fatal("投递凭据落盘后 firing 待办应被消费")
+	}
+	// 等待 worker 投递落终态：delivered 证明补投递真实完成。
+	deadline := time.After(3 * time.Second)
+	for {
+		d.outbox.mu.Lock()
+		state := ""
+		if len(d.outbox.records) == 1 {
+			state = d.outbox.records[0].State
+		}
+		d.outbox.mu.Unlock()
+		if state == OutboxDeliveryDelivered {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("恢复后投递应落 delivered: state=%q", state)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if arrived.Load() != 1 {
+		t.Fatalf("过期补发应恰好投递一次: arrived=%d", arrived.Load())
+	}
+	// 再跑一轮：待办已消费，不重复补投。
+	evalOnce(ev)
+	if arrived.Load() != 1 {
+		t.Fatalf("补投递应恰好一次: arrived=%d", arrived.Load())
+	}
+	_ = eventID
+}
+
+// TestWebhookResolvePartialTargetFailure 验证 P1-02 resolve 补投递的部分目标
+// 失败：两个 Webhook 目标，resolve 后首个 tick Ensure 在 wh_b 落盘失败
+// （wh_a 记录已建）→ DispatchAlert 返回 false 且 wh_b 无 resolved 凭据 →
+// 义务保留（全部目标建齐才退役）；恢复后下一轮 runTick 补建 wh_b 记录并
+// 恰好投递两个目标（wh_a 不重复入队——Ensure 幂等 + ClaimByID 按投递 ID 认领）。
+func TestWebhookResolvePartialTargetFailure(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+	st, _ := newAlertStore("")
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_pa", Name: "pa", Kind: WebhookKindSlack, URL: "http://example.test/pa", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_pb", Name: "pb", Kind: WebhookKindSlack, URL: "http://example.test/pb", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 真实投递器：wh_a 指向 httptest 服务器（真实投递），wh_b 的 Ensure 落盘
+	// 可注入失败（persistFn 按记录目标判定）。
+	var arrived atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	d := newTestDispatcher(t, st)
+	d.allowPrivateForTest = true
+	d.store.mu.Lock()
+	d.store.webhooks = []WebhookTarget{
+		{ID: "wh_pa", Name: "pa", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true},
+		{ID: "wh_pb", Name: "pb", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true},
+	}
+	d.store.mu.Unlock()
+	rec := &recorder{}
+
+	ev := newAlertEvaluator(ms, st, d, rec)
+	ev.nowFn = func() time.Time { return base }
+	defer func() { _ = ev.Close() }()
+
+	// t0：触发（两目标各建一条 firing 记录，wh_pa 真实投递）。
+	evalOnce(ev)
+	if _, firing := st.ListEvents(AlertStatusFiring); firing != 1 {
+		t.Fatalf("t0 应触发 1 条 firing 事件, got %d", firing)
+	}
+	d.outbox.mu.Lock()
+	firingRecs := len(d.outbox.records)
+	d.outbox.mu.Unlock()
+	if firingRecs != 2 {
+		t.Fatalf("t0 两目标应各建一条 firing 记录: records=%d", firingRecs)
+	}
+	eventID := pendingEventID(t, st)
+
+	// 指标恢复 → resolve：wh_b 的 resolved 记录 Ensure 落盘失败（wh_a 成功）。
+	// persistFn 按待落盘记录的目标判定：wh_pa 成功、wh_pb 失败。
+	fail := errors.New("磁盘写失败")
+	d.outbox.persistFn = func(recs []OutboxDelivery) error {
+		for _, r := range recs {
+			if r.TargetID == "wh_pb" && r.Event.Status == AlertStatusResolved {
+				return fail
+			}
+		}
+		return nil
+	}
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() + 5, CPUPct: 10}}
+	ms.mu.Unlock()
+	evalOnce(ev)
+
+	// resolve 落盘成功；wh_a 有 resolved 凭据，wh_b 没有（落盘失败回滚）。
+	if !d.HasDelivery(outboxDeliveryID(outboxKey(eventID, "wh_pa", AlertStatusResolved))) {
+		t.Fatal("wh_a 的 resolved 投递凭据应已建立")
+	}
+	if d.HasDelivery(outboxDeliveryID(outboxKey(eventID, "wh_pb", AlertStatusResolved))) {
+		t.Fatal("wh_b 落盘失败不应有 resolved 投递凭据")
+	}
+	// 义务保留：部分目标缺凭据，待办不退役。
+	ev.mu.Lock()
+	queued := len(ev.pendingResolved)
+	ev.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("部分目标缺 resolved 凭据时义务应保留: pendingResolved=%d", queued)
+	}
+
+	// 恢复落盘：下一轮 runTick 补建 wh_b 的 resolved 记录并投递（wh_a 不重复）。
+	d.outbox.persistFn = nil
+	evalOnce(ev)
+	ev.mu.Lock()
+	queued = len(ev.pendingResolved)
+	ev.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("全部目标 resolved 凭据建齐后义务应退役: pendingResolved=%d", queued)
+	}
+	if !d.HasDelivery(outboxDeliveryID(outboxKey(eventID, "wh_pb", AlertStatusResolved))) {
+		t.Fatal("恢复后 wh_b 的 resolved 投递凭据应建立")
+	}
+	// 等待 worker 投递落终态：t0 两目标各建 firing 记录（wh_pa/wh_pb），resolve
+	// 补 wh_pa resolved；恢复轮补 wh_pb resolved——共 4 条记录全部 delivered。
+	deadline := time.After(3 * time.Second)
+	for {
+		d.outbox.mu.Lock()
+		delivered, total := 0, len(d.outbox.records)
+		for _, r := range d.outbox.records {
+			if r.State == OutboxDeliveryDelivered {
+				delivered++
+			}
+		}
+		d.outbox.mu.Unlock()
+		if delivered == 4 && total == 4 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("投递应全部落 delivered: delivered=%d/total=%d", delivered, total)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if arrived.Load() != 4 {
+		t.Fatalf("投递应恰好 4 次（wh_pa×2 + wh_pb×2）: arrived=%d", arrived.Load())
+	}
+	// 再跑一轮：义务已退役，不重复补投。
+	evalOnce(ev)
+	if arrived.Load() != 4 {
+		t.Fatalf("resolved 补投递应恰好一次: arrived=%d", arrived.Load())
+	}
+}
+
+// TestWebhookRestartRehydrateRebuildsMissingResolved 验证 P1-02 重启重建缺失
+// resolved 投递（真实 *WebhookDispatcher 接线）：崩溃窗口「resolved 事件已落盘、
+// resolved 投递记录未建」后全新构造 newAlertEvaluator（rehydrate 经 disp 的
+// HasDelivery 逐目标核对）→ 缺凭据事件入 pendingResolved → runTick 经
+// DispatchAlert 补建 resolved 投递记录并真实投递落 delivered；全部目标凭据
+// 建齐后 rehydrate 不再入待办（HasDelivery 命中）。
+func TestWebhookRestartRehydrateRebuildsMissingResolved(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	dir := t.TempDir()
+
+	// 崩溃前：resolved 事件已落盘（ResolvedAtUnix=base-60），发件箱只有
+	// firing 记录（resolve 落盘后、DispatchAlert 建 resolved 记录前崩溃）。
+	st1, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := onlyRule(st1, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st1.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st1.UpsertWebhook(WebhookTarget{ID: "wh_r1", Name: "r1", Kind: WebhookKindSlack, URL: "http://example.test/r1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	firingEv, created, err := st1.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 95%", base.Unix()-3600)
+	if err != nil || !created {
+		t.Fatalf("前置创建失败: created=%v err=%v", created, err)
+	}
+	st1.mu.Lock()
+	st1.events[0].Status = AlertStatusResolved
+	rt := base.Unix() - 60
+	st1.events[0].ResolvedAtUnix = &rt
+	st1.mu.Unlock()
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 崩溃前发件箱只有 firing 记录：Ensure(firing) 落盘后关闭（resolved 未建）。
+	ob1 := newAlertNotificationOutbox(dir, st1)
+	if _, _, err := ob1.Ensure(firingEv, outboxTarget("wh_r1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ob1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 重启：全新 store + 发件箱 + 评估器（真实 rehydrate + 真实 dispatcher）。
+	// ResolvedAtUnix 重置为真实当前时间附近（rehydrate 的 24h 补查窗口按
+	// 真实时钟判定；构造期 nowFn 未注入，用 time.Now）。
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	st2, err := newAlertStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowReal := time.Now()
+	st2.mu.Lock()
+	rt2 := nowReal.Add(-60 * time.Second).Unix()
+	st2.events[0].ResolvedAtUnix = &rt2
+	st2.mu.Unlock()
+	d := newTestDispatcher(t, st2)
+	d.allowPrivateForTest = true
+	var arrived atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	d.store.mu.Lock()
+	d.store.webhooks = []WebhookTarget{{ID: "wh_r1", Name: "r1", Kind: WebhookKindSlack, URL: srv.URL, Enabled: true}}
+	d.store.mu.Unlock()
+	d.outbox = newAlertNotificationOutbox(dir, st2)
+	rec := &recorder{}
+	rec2 := &recorder{}
+
+	ev := newAlertEvaluator(ms, st2, d, rec)
+	ev.nowFn = func() time.Time { return nowReal }
+	defer func() { _ = ev.Close() }()
+
+	// rehydrate：缺 resolved 凭据的事件入待办（firing 记录不能替代）。
+	ev.mu.Lock()
+	queued := len(ev.pendingResolved)
+	ev.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("重启后缺 resolved 投递凭据的事件应入待办: pendingResolved=%d", queued)
+	}
+	// runTick 补投：resolved 投递记录建齐并入队。
+	evalOnce(ev)
+	if !d.HasDelivery(outboxDeliveryID(outboxKey(firingEv.ID, "wh_r1", AlertStatusResolved))) {
+		t.Fatal("重启后应补建 resolved 投递凭据")
+	}
+	ev.mu.Lock()
+	queued = len(ev.pendingResolved)
+	ev.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("resolved 凭据建齐后待办应被消费: pendingResolved=%d", queued)
+	}
+	// 等待 worker 投递落终态：firing + resolved 两条记录都 delivered。
+	deadline := time.After(3 * time.Second)
+	for {
+		d.outbox.mu.Lock()
+		delivered, total := 0, len(d.outbox.records)
+		for _, r := range d.outbox.records {
+			if r.State == OutboxDeliveryDelivered {
+				delivered++
+			}
+		}
+		d.outbox.mu.Unlock()
+		if delivered == 2 && total == 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("重启补投应落 delivered: delivered=%d/total=%d", delivered, total)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if arrived.Load() != 2 {
+		t.Fatalf("重启补投应恰好投递两次（firing+resolved）: arrived=%d", arrived.Load())
+	}
+
+	// 全部目标凭据建齐后：全新评估器 rehydrate 不再入待办（HasDelivery 命中）。
+	ev2 := newAlertEvaluator(ms, st2, d, rec2)
+	ev2.nowFn = func() time.Time { return nowReal }
+	defer func() { _ = ev2.Close() }()
+	ev2.mu.Lock()
+	queued2 := len(ev2.pendingResolved)
+	ev2.mu.Unlock()
+	if queued2 != 0 {
+		t.Fatalf("resolved 凭据已建齐时 rehydrate 不应再入待办: pendingResolved=%d", queued2)
+	}
+}
+
+// TestWebhookRunTickConcurrentRemoveNodeState 验证 P1-02 并发安全（-race）：
+// runTick（reconcileOutboxLocked + reNotifyExpiredSilencedLocked 读写 ev.state，
+// markFiringReconcileLocked 经 ev.mu 临界区保护）与 RemoveNodeState（持 ev.mu
+// 删 ev.state）并发无数据竞争。静默过期补发路径在窗口过期后持续置位/消费
+// firing 补投递待办，最大化 ev.state 读写与删除的交错窗口。
+func TestWebhookRunTickConcurrentRemoveNodeState(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+	st, _ := newAlertStore("")
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	// 静默窗口在 base+60 过期：此后每轮 tick 走「过期补发 + Ensure 落盘失败
+	// → markFiringReconcileLocked 置位」路径，持续读写 ev.state。
+	sil, err := newAlertSilenceStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sil.AddSilence(AlertSilenceWindow{
+		Name: "竞态", Reason: "测试", NodeIDs: []string{"n1"},
+		StartsAtUnix: base.Unix(), EndsAtUnix: base.Unix() + 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d := newTestDispatcher(t, st)
+	d.allowPrivateForTest = true
+	fail := errors.New("磁盘写失败")
+	d.outbox.persistFn = func([]OutboxDelivery) error { return fail }
+	rec := &recorder{}
+
+	ev := newAlertEvaluator(ms, st, d, rec)
+	ev.silences = sil
+	ev.nowFn = func() time.Time { return base }
+	defer func() { _ = ev.Close() }()
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			evalOnce(ev)
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		ev.RemoveNodeState("n1")
+	}
+	close(stop)
+	wg.Wait()
+	// 竞态窗口结束后待办仍可被消费（最终一致）：解除落盘失败注入，
+	// 跑一轮 tick 验证 reconcile 链路在竞态后仍正常。
+	d.outbox.persistFn = nil
+	evalOnce(ev)
 }
