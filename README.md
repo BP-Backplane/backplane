@@ -16,6 +16,7 @@
 <p><strong>English ｜ <a href="README.zh-CN.md">简体中文</a></strong></p>
 
 <a href="#quick-start">Quick Start</a> ｜
+<a href="#api-cli--ai-agent-integration">API &amp; CLI</a> ｜
 <a href="#roadmap">Roadmap</a> ｜
 <a href="#repository-structure--testing">Repository Structure</a>
 
@@ -70,8 +71,10 @@ make build
 make build-linux
 # Produces:
 #   bin/backplaned-linux-amd64 <- Master binary
-#   bin/bp-agent-linux-amd64 <- Agent probe binary
-#   bin/bp-agent-linux-arm64 <- Agent probe binary as well
+#   bin/bp-agent-linux-amd64   <- Agent probe binary
+#   bin/bp-agent-linux-arm64   <- Agent probe binary
+#   bin/bpctl-linux-amd64      <- Control plane CLI
+#   bin/bpctl-linux-arm64      <- Control plane CLI (ARM64)
 ```
 
 Manual build on Windows or without `make`:
@@ -195,9 +198,52 @@ scrape_configs:
       credentials_file: /etc/prometheus/backplane.token
 ```
 
+### API, CLI & AI Agent Integration
+
+Backplane provides bearer-token authentication, machine-readable API specifications, and a zero-dependency CLI so scripts and AI coding agents can inspect and operate clusters directly.
+
+#### Personal Access Tokens (PAT)
+
+Create a Personal Access Token (`bp_pat_` prefix) in **System Settings → Users & Permissions** (or via `POST /api/v1/auth/tokens`). Tokens support role scoping (`readonly`, `operator`, `admin`) and optional expiration, and the plaintext secret is displayed once at creation. Pass it on API calls via:
+
+```http
+Authorization: Bearer bp_pat_<token>
+```
+
+#### Self-Hosted API Documentation
+
+| Endpoint | Auth | Description |
+| --- | --- | --- |
+| `GET /docs` | None | Self-contained interactive API documentation page (no external CDN assets) |
+| `GET /llms.txt` | None | Concise plain-text guide and endpoint summary tailored for LLMs and agents |
+| `GET /api/v1/openapi.json` | Session / PAT | OpenAPI 3.1.0 specification covering cluster, node, inspection, alert, AI, BMC, and audit endpoints |
+| `GET /api/v1/commands/schema` | Session / PAT | Structured catalog of supported remote Agent command actions and parameters |
+
+#### `bpctl` CLI & Agent Skill
+
+Build `bpctl` with `make build-bpctl` (outputs `bin/bpctl`) or run it directly with `go run ./cmd/bpctl`. Configure connection defaults via environment variables or `--url` / `--token` flags, and pass `--json` for compact machine-readable stdout (errors go to stderr with exit code `1`):
+
+```bash
+export BPCTL_URL=http://127.0.0.1:8080
+export BPCTL_TOKEN=bp_pat_<token>
+
+bpctl --json health
+bpctl --json summary
+bpctl --json nodes list
+bpctl --json inspect --group gpu-cluster --check services,disk,kernel
+bpctl --json alerts list --status firing
+bpctl --json cmd schema
+bpctl --json cmd run <node-id> dmesg_logs
+bpctl --json files ls <node-id> /etc/nginx
+```
+
+For AI coding agents, see the ready-to-use skill guide at [`docs/skills/backplane/SKILL.md`](docs/skills/backplane/SKILL.md).
+
 ## Roadmap
 
 ### Completed Milestones
+- [x] **AI-Friendly API Docs, PAT & `bpctl` CLI**: Added Personal Access Tokens (`bp_pat_` Bearer auth) with UI & API management, OpenAPI 3.1 (`/api/v1/openapi.json`), `/api/v1/commands/schema`, `/llms.txt`, self-contained `/docs`, zero-dependency `bpctl` CLI, and [`docs/skills/backplane/SKILL.md`](docs/skills/backplane/SKILL.md).
+- [x] **Observability & Diagnostics Enhancements**: Added time-bucket aggregation with avg/max dual series, chart pause/linked zoom/previous-period overlay, S.M.A.R.T. disk local baselines & degradation tracking, alert incident ±15m timeline drawer, multi-dimensional group inspections with CSV export, and 2–6 node AI inference service comparison.
 - [x] **Extended Hardware Alert Rules & Notification Channels**: Supports S.M.A.R.T. bad sectors, drive over-temperature, dedicated MCE / PCIe AER rules, and WeCom & email notifications.
 - [x] **Group Batch Operations**: Run service, disk, and kernel log inspections by group in Cluster Overview and view per-host results.
 - [x] **Multi-User Authentication & RBAC**: Provides three console roles and account management, with operator accounts recorded in audit logs.
@@ -221,7 +267,8 @@ scrape_configs:
 backplane/
 ├── cmd/
 │   ├── backplaned/                # Master control plane entrypoint (embeds web/dist)
-│   └── bp-agent/                  # Cross-platform node probe Agent entrypoint (incl. Windows SCM support)
+│   ├── bp-agent/                  # Cross-platform node probe Agent entrypoint (incl. Windows SCM support)
+│   └── bpctl/                     # Zero-dependency AI-friendly control plane CLI
 ├── internal/
 │   ├── agent/                     # Enrollment, reverse tunnel, heartbeat, self-update, cross-platform terminal & files
 │   ├── hostinfo/                  # Cross-platform host summary, mounted partitions, and IPMI/BMC probing
@@ -233,7 +280,7 @@ backplane/
 │   ├── graph/                     # Unified topology graph data structures (Node / Edge)
 │   └── protocol/                  # Master-Agent protocol, settings broadcast, and WebSocket/Yamux framing
 ├── web/                           # React 19 + Three.js + CodeMirror 6 + Vite + Tailwind v4 frontend project
-├── docs/                          # Brand visual assets (SVG banners, etc.)
+├── docs/                          # Brand visual assets (SVG banners) and AI Agent skill guides (skills/)
 ├── .gitea/workflows/              # Automated testing and 6-target Linux/Windows/macOS build & release pipeline
 └── Makefile                       # Build, cross-compile, lint, and test entrypoints
 ```
