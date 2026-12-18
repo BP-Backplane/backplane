@@ -36,11 +36,15 @@ func NormalizeRedfishPowerState(s string) string {
 	}
 }
 
-// ProbeRedfishPowerState fetches a fresh read-only PowerState (+ Status health) from the
-// first reachable /redfish/v1/Systems member, without collecting full chassis/thermal/
-// inventory data. Reuses the shared redfishClient session/Basic auth chain so probing
-// errors keep ClassifyBMCProbeError-compatible semantics.
-func ProbeRedfishPowerState(ctx context.Context, targetIP, username, password string) (*RedfishPowerState, error) {
+// ProbeRedfishPowerState fetches a fresh read-only PowerState (+ Status health) from a
+// /redfish/v1/Systems member, without collecting full chassis/thermal/inventory data.
+// When systemID is non-empty the member whose Id matches is preferred (multi-system blade
+// servers: the observation must stay bound to the System the power action was dispatched
+// to); if no member matches, it falls back to the first member reporting a PowerState.
+// Reuses the shared redfishClient session/Basic auth chain so probing errors keep
+// ClassifyBMCProbeError-compatible semantics.
+func ProbeRedfishPowerState(ctx context.Context, targetIP, username, password, systemID string) (*RedfishPowerState, error) {
+	systemID = strings.TrimSpace(systemID)
 	cli, err := newRedfishClient(targetIP, 20*time.Second)
 	if err != nil {
 		return nil, err
@@ -68,8 +72,8 @@ func ProbeRedfishPowerState(ctx context.Context, targetIP, username, password st
 		return nil, errors.New(cli.authFailureMessage(sc))
 	}
 	if sc == 200 {
-		members := allMemberODataIDs(sysCol, 4)
-		for _, link := range members {
+		var fallback *RedfishPowerState
+		for _, link := range allMemberODataIDs(sysCol, 8) {
 			sysDoc, sc2, err2 := cli.getJSON(ctx, username, password, link, 12*time.Second)
 			if err2 != nil || sc2 != 200 || sysDoc == nil {
 				continue
@@ -83,13 +87,22 @@ func ProbeRedfishPowerState(ctx context.Context, targetIP, username, password st
 				health, _ = status["Health"].(string)
 			}
 			id, _ := sysDoc["Id"].(string)
-			return &RedfishPowerState{
+			res := &RedfishPowerState{
 				TargetIP:    strings.TrimSpace(targetIP),
 				PowerState:  NormalizeRedfishPowerState(state),
 				Health:      health,
 				SystemID:    id,
 				CollectedAt: time.Now().UTC().Unix(),
-			}, nil
+			}
+			if systemID != "" && strings.TrimSpace(id) == systemID {
+				return res, nil
+			}
+			if fallback == nil {
+				fallback = res
+			}
+		}
+		if fallback != nil {
+			return fallback, nil
 		}
 	}
 	return nil, fmt.Errorf("Redfish Systems 未返回任何带 PowerState 的成员 (HTTP %d)", sc) //nolint:staticcheck // ST1005

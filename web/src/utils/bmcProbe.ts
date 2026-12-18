@@ -187,6 +187,27 @@ export async function fetchBmcOperation(operationId: string): Promise<BmcOperati
   return (await resp.json()) as BmcOperationInspect;
 }
 
+/** localStorage 中按 BMC IP 保存最近电源操作 operation_id 的键前缀（页面刷新后可重开时间线）。 */
+const BMC_POWER_OP_STORAGE_PREFIX = "bmc-power-op-";
+
+/** 保存某 BMC IP 最近一次电源操作的 operation_id（刷新/重启后可重新打开验证时间线）。 */
+export function saveLastPowerOp(ip: string, operationId: string): void {
+  try {
+    localStorage.setItem(BMC_POWER_OP_STORAGE_PREFIX + ip.trim(), operationId);
+  } catch {
+    // localStorage 不可用（隐私模式等）时静默降级，仅失去刷新后重开能力
+  }
+}
+
+/** 读取某 BMC IP 保存的最近电源操作 operation_id（无则空串）。 */
+export function loadLastPowerOp(ip: string): string {
+  try {
+    return localStorage.getItem(BMC_POWER_OP_STORAGE_PREFIX + ip.trim()) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /** 验证生命周期状态的中文标签与徽标着色。 */
 export const BMC_VERIFICATION_STATUS_META: Record<
   BmcOperationVerificationStatus,
