@@ -486,9 +486,7 @@ func TestAuditAttributionPATAndTimeRange(t *testing.T) {
 func TestAuditQueryDegradesTo503WhenStoreNil(t *testing.T) {
 	srv, ts, _, _ := auditSetup(t)
 	// 模拟初始化降级（Close 已置 nil 的对称语义）。
-	srv.alertCloseMu.Lock()
-	srv.auditStore = nil
-	srv.alertCloseMu.Unlock()
+	srv.auditStore.Store(nil)
 	resp, raw := auditDo(t, ts, "GET", "/api/v1/audit", nil, nil)
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expect 503 got %d body=%s", resp.StatusCode, string(raw))
@@ -595,8 +593,9 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	secrets = append(secrets, noTTLOut.Token)
 
 	// 2. alerts：规则 upsert / webhook upsert（含 secret+signing_secret）/ event ack。
+	as := srv.alertStore.Load()
 	rule := AlertRule{ID: "rule_cpu", Name: "CPU 高", Enabled: true, Type: AlertTypeCPUHigh, Severity: SeverityWarning}
-	if _, err := srv.alertStore.UpsertRule(rule); err != nil {
+	if _, err := as.UpsertRule(rule); err != nil {
 		t.Fatalf("UpsertRule: %v", err)
 	}
 	_, raw = auditDo(t, ts, "PUT", "/api/v1/alerts/rules/rule_cpu", map[string]any{"enabled": false}, nil)
@@ -630,10 +629,10 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	}
 
 	// 造一条 firing 事件再 ack。
-	if _, _, err := srv.alertStore.TriggerEvent(rule, nodeA, "audit-node-a", "CPU 使用率过高", "detail", time.Now().Unix()); err != nil {
+	if _, _, err := as.TriggerEvent(rule, nodeA, "audit-node-a", "CPU 使用率过高", "detail", time.Now().Unix()); err != nil {
 		t.Fatalf("TriggerEvent: %v", err)
 	}
-	events, _ := srv.alertStore.ListEvents(AlertStatusFiring)
+	events, _ := as.ListEvents(AlertStatusFiring)
 	if len(events) == 0 {
 		t.Fatal("no firing event to ack")
 	}
@@ -1195,9 +1194,7 @@ func TestAuditRecordDegradesAndClientIP(t *testing.T) {
 	}
 
 	// 降级：auditStore 置 nil 后写操作不 panic 不阻塞（业务响应仍 201/200）。
-	srv.alertCloseMu.Lock()
-	srv.auditStore = nil
-	srv.alertCloseMu.Unlock()
+	srv.auditStore.Store(nil)
 	resp, raw := auditDo(t, ts, "POST", "/api/v1/tokens", map[string]any{"reusable": false}, nil)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("token create while audit degraded: %d %s", resp.StatusCode, string(raw))

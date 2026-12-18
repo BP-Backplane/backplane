@@ -78,20 +78,27 @@ type Server struct {
 	// 正常路径由 NewServer 初始化；webOverview() 对 nil 做兜底，
 	// 保证零值构造 *Server 的单测也能工作（状态内聚于 Server 实例）。
 	webOverview *webOverviewState
+	// 告警/审计子系统指针统一用 atomic.Pointer 承载（P1-04/R5-C）：初始化时 Store，
+	// Close 在 alertCloseMu 内 Load+Swap(nil)（发布屏障），全部读点（requireAlertStore /
+	// readAuditStore / 级联清理 / applySettingsToRuntime 等）经 Load 读——指针读写
+	// 全程无 data race，Close 与并发 handler 竞态下 go test -race 干净。
+	// 语义不变：指针为 nil 表示初始化降级（告警 handler 500 / 审计查询 503 / 埋点跳过）
+	// 或已 Close。Close 时锁内摘指针、锁外落盘，摘除后并发 handler 走降级路径而非
+	// 触碰已关闭 store。
 	// auditStore 为 nil 表示初始化降级（GET /api/v1/audit 一律 503，写路径埋点静默跳过）；
-	// 由 alertCloseMu/alertClosed 守卫与告警子系统同一路径内对称关闭（只关一次）。
-	auditStore *AuditStore
+	// 与告警子系统同一路径内对称关闭（只关一次）。
+	auditStore atomic.Pointer[AuditStore]
 	// 告警中心三件套：alertStore 为 nil 表示初始化降级（相关告警 handler 一律 500）；
 	// webhookDisp/alertEval 仅在 alertStore 非 nil 时创建，节点删除级联清理依赖二者非 nil。
 	// webhookQ 为本 Server 独占的 webhook 投递队列（与 webhookDisp.queue 同一对象），
 	// Close 时先停 alertEval（生产者）再关闭 webhookQ，杜绝关闭后新入队。
-	alertStore *AlertStore
+	alertStore atomic.Pointer[AlertStore]
 	// alertSilences 为维护窗口（维护静默）存储：nil 表示初始化降级（维护窗口 handler 一律 500），
-	// 同时注入 alertEval 供通知静默判定；alertCloseMu 对称关闭。
-	alertSilences *AlertSilenceStore
+	// 同时注入 alertEval 供通知静默判定；Close 时与告警中心对称置 nil。
+	alertSilences atomic.Pointer[AlertSilenceStore]
 	webhookDisp   *WebhookDispatcher
-	webhookQ      *alertWebhookQueue
-	alertEval     *AlertEvaluator
+	webhookQ      atomic.Pointer[alertWebhookQueue]
+	alertEval     atomic.Pointer[AlertEvaluator]
 	alertCloseMu  sync.Mutex
 	alertClosed   bool
 	// perfMu 保护 perfCache 与 perfFlight；perfFlight 按节点防重入进行中的诊断采集。
@@ -199,21 +206,21 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 			return
 		}
 	}
-	s.alertStore = alerts
+	s.alertStore.Store(alerts)
 	// 维护窗口（静默）存储：初始化失败不阻断启动，相关 handler 降级 500；
 	// 成功时同时注入评估器供通知静默判定。
 	silences, err := newAlertSilenceStore(s.cfg.DataDir)
 	if err != nil {
 		logger.Printf("warning: 静默存储初始化失败，维护窗口 API 将不可用: %v", err)
 	}
-	s.alertSilences = silences
+	s.alertSilences.Store(silences)
 	s.webhookDisp = newWebhookDispatcher(alerts)
 	s.webhookDisp.smtp = s.cfg.AlertSMTP
-	s.webhookQ = s.webhookDisp.queue
-	s.alertEval = newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events)
-	s.alertEval.hardwareExecutor = func() CommandExecutor { return s.executor }
+	s.webhookQ.Store(s.webhookDisp.queue)
+	s.alertEval.Store(newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events))
+	s.alertEval.Load().hardwareExecutor = func() CommandExecutor { return s.executor }
 	if silences != nil {
-		s.alertEval.silences = silences
+		s.alertEval.Load().silences = silences
 	}
 }
 
@@ -230,7 +237,7 @@ func (s *Server) initAuditStore(logger *log.Logger) {
 		}
 	}
 	st.SetLogger(logger)
-	s.auditStore = st
+	s.auditStore.Store(st)
 }
 
 // NewServerWithExecutor 与 NewServer 一致，但允许注入自定义指令执行器（如批量探测单测中的假 Hub 实现）。
@@ -337,15 +344,16 @@ func (s *Server) registerRoutes() {
 // StartAlertEvaluator 启动告警评估后台循环（interval<=0 时用默认间隔）。
 // 幂等（内部 startOnce），未初始化 alertStore 时静默跳过。
 func (s *Server) StartAlertEvaluator(interval time.Duration) {
-	if s.alertEval == nil {
+	ev := s.alertEval.Load()
+	if ev == nil {
 		return
 	}
-	s.alertEval.Start(interval)
+	ev.Start(interval)
 }
 
 // AlertEvaluator 返回评估器实例（可能为 nil，表示 alertStore 初始化降级）。
 func (s *Server) AlertEvaluator() *AlertEvaluator {
-	return s.alertEval
+	return s.alertEval.Load()
 }
 
 // Close 优雅关闭告警与审计子系统：先在 alertCloseMu 之外取消 BMC 电源操作验证循环并
@@ -356,6 +364,13 @@ func (s *Server) AlertEvaluator() *AlertEvaluator {
 // 降级路径而非触碰已关闭的 store；同一路径内对称关闭 auditStore（置 nil 与
 // handleListAuditEvents 的加锁读对称，落盘 Close 在锁外执行，只关一次）。
 // 幂等安全：重复调用直接返回。
+//
+// R5-C（P1-04）指针同步：五个子系统指针（alertStore/alertSilences/webhookQ/
+// alertEval/auditStore）均为 atomic.Pointer，Close 在 alertCloseMu 内 Load+Swap(nil)
+// （含发布屏障），全部读点经 Load 读——指针读写无 data race，与并发 handler
+// （requireAlertStore/readAuditStore/节点级联清理/applySettingsToRuntime）竞态下
+// go test -race 干净。摘除后并发 handler 走降级路径（500/503/静默跳过），
+// 不会触碰已关闭的 store；落盘 Close 仍在锁外，保持「业务停止先于落盘」的语义。
 func (s *Server) Close() error {
 	// cancelAll 内部 wg.Wait() 等待的验证 goroutine 会调用 readAuditStore（拿
 	// alertCloseMu），所以 cancelAll 必须在拿 alertCloseMu 之前完成，杜绝死锁。
@@ -368,17 +383,15 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.alertClosed = true
-	ev := s.alertEval
-	s.alertEval = nil
-	q := s.webhookQ
-	s.webhookQ = nil
-	// alertStore/auditStore 置 nil 与 requireAlertStore/handleListAuditEvents 的加锁读对称（必须在锁内）；
-	// 各自的落盘 Close() 仍在锁外执行，保持 store 生命周期晚于业务停止的语义。
-	s.alertStore = nil
-	silences := s.alertSilences
-	s.alertSilences = nil
-	auditStore := s.auditStore
-	s.auditStore = nil
+	ev := s.alertEval.Swap(nil)
+	q := s.webhookQ.Swap(nil)
+	// alertStore/auditStore 置 nil 与 requireAlertStore/readAuditStore 的 Load 读对称
+	// （必须在锁内，避免与并发 handler 的指针读取竞态）；各自的落盘 Close() 仍在
+	// 锁外执行，保持 store 生命周期晚于业务停止的语义。alertStore 本体由
+	// ev.Close() 内部经 alerts.Close() 落盘（评估器持有同一 store 引用）。
+	s.alertStore.Swap(nil)
+	silences := s.alertSilences.Swap(nil)
+	auditStore := s.auditStore.Swap(nil)
 	s.alertCloseMu.Unlock()
 	var firstErr error
 	if ev != nil {

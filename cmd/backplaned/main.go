@@ -180,6 +180,8 @@ func run(f masterFlags, getenv func(string) string, logger *log.Logger) error {
 	// httpShutdownDone 跟踪优雅关闭 goroutine：Shutdown 完成后关闭。
 	// srv.Close() 前必须 join 它（有界等待），杜绝在途 HTTP handler 与
 	// Server.Close（alertStore/auditStore 置 nil、评估器停止）的数据竞争。
+	// Shutdown 失败（超时/ctx 到期）时强制 Close：立即断开全部残留连接，
+	// 保证 srv.Close() 时没有 handler 还在并发运行（P1-04/R5-C）。
 	httpShutdownDone := make(chan struct{})
 	go func() {
 		defer close(httpShutdownDone)
@@ -188,7 +190,14 @@ func run(f masterFlags, getenv func(string) string, logger *log.Logger) error {
 		hub.CloseAll()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownSec*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Printf("http graceful shutdown failed after %ds: %v", httpShutdownSec, err)
+			// Shutdown 未排空在途 handler（超时/连接卡死）：强制 Close 断开全部
+			// 残留连接，避免与随后的 srv.Close() 并发访问已关闭的子系统。
+			if cErr := httpSrv.Close(); cErr != nil {
+				logger.Printf("http force close failed: %v", cErr)
+			}
+		}
 	}()
 
 	logger.Printf("listening on %s (version=%s data_dir=%s db=%s)", f.listenAddr, buildinfo.Version, f.dataDir, activeDBDriver)
@@ -201,11 +210,13 @@ func run(f masterFlags, getenv func(string) string, logger *log.Logger) error {
 	}
 	// 优雅退出顺序：join HTTP Shutdown goroutine（有界等待）→ srv.Close → 关主 store。
 	// 有界等待防止 Shutdown 卡死（如长连接 handler）时进程无法退出；超时后
-	// 仍继续 Close，由 cancelAll 的 wg.Wait 与 handler 自身的 ctx 取消兜底。
+	// 强制 httpSrv.Close() 断开全部残留连接（shutdown goroutine 内兜底），
+	// 保证 srv.Close() 时没有 handler 还在并发访问已关闭的子系统。
 	select {
 	case <-httpShutdownDone:
 	case <-time.After(httpShutdownSec * time.Second):
 		logger.Printf("http shutdown did not finish within %ds, forcing close", httpShutdownSec)
+		_ = httpSrv.Close()
 	}
 	if err := srv.Close(); err != nil {
 		logger.Printf("close alert subsystem on shutdown error: %v", err)
