@@ -443,9 +443,12 @@ func (s *Server) probeBMCTarget(ctx context.Context, viaID, targetIP, protocolNa
 	s.applianceMu.Unlock()
 
 	if resp.OK && resp.Data != nil {
+		// P1-01：owner_node_id 供受限令牌的 appliance 事件作用域过滤（见 events.go
+		// wsEventInScope）——事件按目标 BMC 的归属节点判定，而非执行探测的代理节点。
 		s.events.Publish("appliance_updated", viaID, map[string]any{
-			"target_ip": targetIP,
-			"data":      resp.Data,
+			"target_ip":     targetIP,
+			"owner_node_id": s.bmcOwnerNodeID(targetIP),
+			"data":          resp.Data,
 		})
 	}
 	return probeOutcome{resp: resp}
@@ -534,6 +537,21 @@ func (s *Server) selectProxyForTarget(targetIP string) string {
 
 	// 3. Deterministic fallback to first active node.
 	return liveOnline[0].ID
+}
+
+// bmcOwnerNodeID 解析目标 IP 的归属受管节点（Host.BMC.IP 精确匹配）。无法归属
+// （手工探测的、未配置归属节点的 BMC IP）返回 ""，调用方据此对受限令牌 fail-closed。
+func (s *Server) bmcOwnerNodeID(targetIP string) string {
+	targetIP = strings.TrimSpace(targetIP)
+	if targetIP == "" {
+		return ""
+	}
+	for _, n := range s.store.ListNodes() {
+		if strings.TrimSpace(n.Host.BMC.IP) == targetIP {
+			return n.ID
+		}
+	}
+	return ""
 }
 
 // BmcDeviceRecord combines auto-discovered BMC ARP/port metadata with cached Redfish telemetry, credential status, and owning host mapping.

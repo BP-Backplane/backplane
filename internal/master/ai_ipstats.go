@@ -165,10 +165,29 @@ func (s *aiIPStatsStore) persist() {
 	_ = writeFileAtomic(s.path, raw)
 }
 
-// snapshot 返回按 serviceID 过滤（空 = 全部逐服务明细）的 IP 统计，按请求量倒序、最多 limit 条。
-// serviceID 通过 aiIPStatSvc 旁路携带（protocol.AIIPStat 契约冻结，不加字段）：
-// 受限令牌缺省 service_id 时据此把统计归属到服务 → 归属节点做作用域过滤。
-func (s *aiIPStatsStore) snapshot(serviceID string, limit int) (stats []aiIPStatRow, shown int, total uint64, truncated bool) {
+// aiStatsKey 构造节点限定统计键：nodeID|serviceID（与 ai_history 的 node|service
+// 键同口径）。nodeID 为空（无归属的 manual endpoint 等）时退化为裸 serviceID（旧形态）。
+func aiStatsKey(nodeID, serviceID string) string {
+	if nodeID = strings.TrimSpace(nodeID); nodeID != "" {
+		return nodeID + "|" + serviceID
+	}
+	return serviceID
+}
+
+// splitAIStatsKey 把节点限定键解析回 (nodeID, serviceID)；旧式裸键（无节点前缀）
+// ok=false，调用方据此对受限令牌 fail-closed。
+func splitAIStatsKey(key string) (nodeID, serviceID string, ok bool) {
+	if i := strings.Index(key, "|"); i > 0 {
+		return key[:i], key[i+1:], true
+	}
+	return "", key, false
+}
+
+// snapshot 返回按 keep 过滤（nil = 全部逐服务明细）的 IP 统计，按请求量倒序、
+// 最多 limit 条。P0-02：keep 在排序/截断之前生效——受限令牌先按节点限定键
+// 过滤再取 top-N，作用域外服务不会把作用域内服务挤出截断窗口。键为节点限定
+// 身份 nodeID|serviceID（旧式裸键无节点归属，由调用方决定去留）。
+func (s *aiIPStatsStore) snapshot(keep func(serviceKey string) bool, limit int) (stats []aiIPStatRow, shown int, total uint64, truncated bool) {
 	if s == nil {
 		return nil, 0, 0, false
 	}
@@ -177,7 +196,7 @@ func (s *aiIPStatsStore) snapshot(serviceID string, limit int) (stats []aiIPStat
 
 	var out []aiIPStatRow
 	for svc, m := range s.data {
-		if serviceID != "" && svc != serviceID {
+		if keep != nil && !keep(svc) {
 			continue
 		}
 		for ip, e := range m {
@@ -202,7 +221,8 @@ func (s *aiIPStatsStore) snapshot(serviceID string, limit int) (stats []aiIPStat
 }
 
 // aiIPStatRow 是 per-IP 统计的内存行：protocol.AIIPStat（对外契约冻结）+
-// 归属 serviceID（仅内部使用，用于受限令牌的作用域过滤，绝不序列化）。
+// 存储键 ServiceID（节点限定 nodeID|serviceID 或旧式裸 serviceID；仅内部使用，
+// 绝不序列化）。
 type aiIPStatRow struct {
 	protocol.AIIPStat
 	ServiceID string
@@ -210,31 +230,78 @@ type aiIPStatRow struct {
 
 // ---------------- AI 反向代理 handler ----------------
 
-// resolveAIServiceEndpoint 解析 service_id → 上游 base URL：
-// 优先 manual endpoint（Master 持久化、带 APIKey 注入，ID 形如 ai_ep_xxxxxx，
-// 也接受快照风格的 manual: 前缀），其次任意节点最新 AI 快照中的服务。
-func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, apiKey string, nodeID string, ok bool) {
+// aiEndpointCandidate 是 service_id 的一次候选解析结果（manual endpoint 或某节点
+// 快照服务）。NodeID 为归属节点（快照服务由 AIMonitor 回填，map 键即节点 ID）。
+type aiEndpointCandidate struct {
+	NodeID    string
+	ServiceID string
+	BaseURL   string
+	APIKey    string
+}
+
+// resolveAIServiceEndpointCandidates 单遍解析 service_id（nodeHint 非空时只保留
+// 该节点的候选）为全部候选端点，确定性排序：manual endpoint 优先（ID 唯一），
+// 其后按节点 ID 排序的快照服务。发现类服务 ID（pid/docker/systemd）跨节点可碰撞，
+// 多候选即歧义，调用方须以 node_id 消歧或拒绝。空返回 = 服务不存在。
+func (s *Server) resolveAIServiceEndpointCandidates(serviceID, nodeHint string) []aiEndpointCandidate {
 	serviceID = strings.TrimSpace(serviceID)
 	if serviceID == "" {
-		return "", "", "", false
+		return nil
 	}
+	nodeHint = strings.TrimSpace(nodeHint)
+	var out []aiEndpointCandidate
 	manualID := strings.TrimPrefix(serviceID, "manual:")
 	if ep, found := s.store.GetManualAIEndpoint(manualID); found && strings.TrimSpace(ep.URL) != "" {
-		return strings.TrimRight(strings.TrimSpace(ep.URL), "/"), ep.APIKey, ep.NodeID, true
+		nodeID := strings.TrimSpace(ep.NodeID)
+		if nodeHint == "" || nodeID == nodeHint {
+			out = append(out, aiEndpointCandidate{
+				NodeID:    nodeID,
+				ServiceID: serviceID,
+				BaseURL:   strings.TrimRight(strings.TrimSpace(ep.URL), "/"),
+				APIKey:    ep.APIKey,
+			})
+		}
+	}
+	type snapCand struct {
+		nodeID string
+		cand   aiEndpointCandidate
 	}
 	s.aiMonitor.mu.RLock()
-	defer s.aiMonitor.mu.RUnlock()
-	for _, snap := range s.aiMonitor.snapshots {
+	var snaps []snapCand
+	for nodeID, snap := range s.aiMonitor.snapshots {
 		if snap == nil {
+			continue
+		}
+		if nodeHint != "" && nodeID != nodeHint {
 			continue
 		}
 		for _, svc := range snap.Snapshot.Services {
 			if svc.ID == serviceID && strings.TrimSpace(svc.Endpoint) != "" {
-				return strings.TrimRight(strings.TrimSpace(svc.Endpoint), "/"), "", svc.NodeID, true
+				snaps = append(snaps, snapCand{nodeID: nodeID, cand: aiEndpointCandidate{
+					NodeID:    nodeID,
+					ServiceID: serviceID,
+					BaseURL:   strings.TrimRight(strings.TrimSpace(svc.Endpoint), "/"),
+				}})
 			}
 		}
 	}
-	return "", "", "", false
+	s.aiMonitor.mu.RUnlock()
+	sort.Slice(snaps, func(i, j int) bool { return snaps[i].nodeID < snaps[j].nodeID })
+	for _, sc := range snaps {
+		out = append(out, sc.cand)
+	}
+	return out
+}
+
+// resolveAIServiceEndpoint 旧签名兼容包装（token_policy.go 的 patAIProxyServiceDenied
+// 依赖）：取确定性排序的第一个候选（manual 优先、其后按节点 ID）。
+func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, apiKey string, nodeID string, ok bool) {
+	cands := s.resolveAIServiceEndpointCandidates(serviceID, "")
+	if len(cands) == 0 {
+		return "", "", "", false
+	}
+	c := cands[0]
+	return c.BaseURL, c.APIKey, c.NodeID, true
 }
 
 // handleAIProxy 任意方法 /api/v1/ai/proxy/{service_id}/{path...}：L7 转发到目标 AI 服务
@@ -243,20 +310,35 @@ func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, api
 // 头策略：请求侧剔除 Backplane 控制台会话 Cookie（Cookie 头内其余 Cookie 保留）、
 // 无条件剔除调用方 Authorization（P0-02：Backplane PAT 绝不随请求泄漏上游，
 // 仅注入目标服务自身配置的 APIKey）；响应侧剔除 Set-Cookie / Set-Cookie2。
-// 受限令牌：上游解析出的归属节点必须在令牌作用域内（node_ids/分组命中），
-// 快照服务无 NodeID 归属时一律 403。
+// P0-02 端点解析：单次解析出不可变端点身份 (nodeID, serviceID, targetURL, apiKey)；
+// 发现类服务 ID 跨节点碰撞时须以 ?node_id= 消歧，歧义未消解一律 400。
+// 受限令牌：对解析出的那个精确 nodeID 做 scopeNodeAllowed 授权（node_ids/分组命中），
+// 归属节点为空（无 NodeID 的快照服务）时一律 403，授权通过后才开始代理。
 func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 	if !s.aiProxyEnabled.Load() {
 		writeJSONError(w, http.StatusForbidden, "AI 反向代理已在系统设置中关闭（ai.proxy_enabled=false）")
 		return
 	}
 	serviceID := strings.TrimSpace(r.PathValue("service_id"))
-	base, apiKey, _, ok := s.resolveAIServiceEndpoint(serviceID)
-	if !ok {
+	nodeHint := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	// P0-02：单次解析端点身份，URL/APIKey/归属节点/统计键全部取自同一候选，
+	// 杜绝两次解析（URL 一次、node_id 一次）在碰撞服务 ID 上落到不同节点。
+	cands := s.resolveAIServiceEndpointCandidates(serviceID, nodeHint)
+	if len(cands) == 0 {
 		writeJSONError(w, http.StatusNotFound, "未找到指定的 AI 服务或其端点地址")
 		return
 	}
-	upstream, err := url.Parse(base)
+	if len(cands) > 1 && nodeHint == "" {
+		nodes := make([]string, 0, len(cands))
+		for _, c := range cands {
+			nodes = append(nodes, c.NodeID)
+		}
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("service_id %q 在多个节点上重复（%s），请携带 node_id 查询参数指定节点", serviceID, strings.Join(nodes, ", ")))
+		return
+	}
+	ep := cands[0]
+
+	upstream, err := url.Parse(ep.BaseURL)
 	if err != nil || upstream.Host == "" {
 		writeJSONError(w, http.StatusBadGateway, "AI 服务端点地址无效")
 		return
@@ -264,16 +346,18 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 
 	clientIP := clientIPFromRequest(r)
 	if clientIP != "" {
-		s.aiIPStats.record(serviceID, clientIP, time.Now())
+		// P0-02：统计按节点限定身份 nodeID|serviceID 记录，碰撞服务 ID 跨节点不混计。
+		s.aiIPStats.record(aiStatsKey(ep.NodeID, serviceID), clientIP, time.Now())
 	}
 
-	// P0-02：上游解析出的归属节点必须在受限令牌作用域内（node_ids 命中或
-	// 节点实时分组命中）；快照服务 NodeID 为空时无法过滤，一律拒绝。
-	if denied, reason := patAIProxyServiceDenied(s, serviceID, requestPATScope(r)); denied {
-		writeJSONError(w, http.StatusForbidden, reason)
+	// P0-02：对解析出的精确归属节点做受限令牌授权；快照服务 NodeID 为空时
+	// 无法过滤，一律拒绝。
+	if scope := requestPATScope(r); scope.active() && (ep.NodeID == "" || !scopeNodeAllowed(s, ep.NodeID, scope)) {
+		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该 AI 服务所属节点")
 		return
 	}
 
+	apiKey := ep.APIKey
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(upstream)
@@ -340,9 +424,13 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 
 // handleAIIPStats GET /api/v1/ai/ip-stats?service_id=&node_id= 返回 per-IP 请求量。
 // service_id 可选：给定返回单服务明细；缺省返回全部服务按 IP 合并的总量。
-// node_id 仅做回显。未配置 DataDir 时 aiIPStats 为 nil，snapshot 返回空集。
-// PAT 作用域：node_id 越权 403；service_id 解析到的归属节点越权 403；
-// service_id 无归属节点（已消失的快照服务）时仅保留可过滤的服务明细。
+// node_id 用于消歧碰撞服务 ID 并回显。未配置 DataDir 时 aiIPStats 为 nil，snapshot 返回空集。
+// P0-02 统计键为节点限定身份 nodeID|serviceID；PAT 作用域过滤在 snapshot 内
+// 排序/截断之前生效：
+//   - service_id 给定：解析候选（node_id 可消歧），受限令牌仅保留作用域内归属
+//     节点的限定键；全部越权 403；无歧义（单候选）时一并纳入旧式裸键（历史数据）；
+//   - service_id 缺省：受限令牌仅保留节点前缀落在作用域内的限定键，旧式裸键
+//     （无节点归属）fail-closed 丢弃。
 func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
@@ -351,42 +439,47 @@ func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该节点")
 		return
 	}
-	// service_id 归属节点预检（仅显式给定 service_id 时）：manual endpoint 按
-	// NodeID、快照服务按归属节点判定；无法解析归属（服务不存在/无 NodeID）时
-	// 按越权处理（受限令牌宁可拒绝也不泄露）。缺省 service_id 的全量视图在
-	// 下方按服务逐条过滤，不在此处一刀切。
+
+	var keep func(serviceKey string) bool
 	if serviceID != "" {
-		if denied, reason := patAIProxyServiceDenied(s, serviceID, scope); denied {
-			writeJSONError(w, http.StatusForbidden, reason)
-			return
+		cands := s.resolveAIServiceEndpointCandidates(serviceID, nodeID)
+		if len(cands) == 0 {
+			// 服务不存在：受限令牌按越权处理（宁缺勿泄露），无限制令牌返回空集。
+			if scope.active() {
+				writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该 AI 服务所属节点")
+				return
+			}
+			keep = func(string) bool { return false }
+		} else {
+			keys := make(map[string]bool, len(cands)+1)
+			authorized := 0
+			for _, c := range cands {
+				if scope.active() && !scopeNodeAllowed(s, c.NodeID, scope) {
+					continue
+				}
+				keys[aiStatsKey(c.NodeID, c.ServiceID)] = true
+				authorized++
+			}
+			// 旧式裸键无节点归属：仅在服务当前无歧义（单候选）时可安全归属。
+			if len(cands) == 1 && authorized > 0 {
+				keys[serviceID] = true
+			}
+			if scope.active() && authorized == 0 {
+				writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该 AI 服务所属节点")
+				return
+			}
+			keep = func(k string) bool { return keys[k] }
+		}
+	} else if scope.active() {
+		// 缺省 service_id 的全量视图：跨服务合并会泄露全集群 IP 计数，仅保留
+		// 节点限定键中归属节点落在作用域内的条目（裸键无法过滤，一并丢弃）。
+		keep = func(k string) bool {
+			ownerNode, _, ok := splitAIStatsKey(k)
+			return ok && scopeNodeAllowed(s, ownerNode, scope)
 		}
 	}
 
-	rows, shown, total, truncated := s.aiIPStats.snapshot(serviceID, maxAIIPStatsPerService)
-
-	// 受限令牌且缺省 service_id：跨服务合并会泄露全集群 IP 计数，仅保留
-	// 归属节点落在作用域内的服务（解析不到归属的服务无法过滤，一并丢弃）。
-	if scope.active() && serviceID == "" && len(rows) > 0 {
-		svcOK := make(map[string]bool, len(rows))
-		for _, row := range rows {
-			if _, present := svcOK[row.ServiceID]; present {
-				continue
-			}
-			_, _, ownerNodeID, ok := s.resolveAIServiceEndpoint(row.ServiceID)
-			svcOK[row.ServiceID] = ok && scopeNodeAllowed(s, ownerNodeID, scope)
-		}
-		kept := make([]aiIPStatRow, 0, len(rows))
-		for _, row := range rows {
-			if svcOK[row.ServiceID] {
-				kept = append(kept, row)
-			}
-		}
-		rows, shown = kept, len(kept)
-		total = 0
-		for _, row := range rows {
-			total += row.Requests
-		}
-	}
+	rows, shown, total, truncated := s.aiIPStats.snapshot(keep, maxAIIPStatsPerService)
 
 	// service_id 缺省时按 IP 跨服务合并（同一客户端可能走多个服务入口），total 重算为合并后总量。
 	var stats []protocol.AIIPStat

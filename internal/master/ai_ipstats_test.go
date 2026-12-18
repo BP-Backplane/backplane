@@ -170,6 +170,7 @@ func TestAIProxyForwardsAndRecordsClientIP(t *testing.T) {
 	}
 
 	// 5. Persistence: force flush, reload store, verify file contains counts.
+	//    P0-02：统计键为节点限定身份 nodeID|serviceID。
 	srv.aiIPStats.persist()
 	raw, err := os.ReadFile(filepath.Join(dir, "ai-ip-stats.json"))
 	if err != nil {
@@ -179,9 +180,9 @@ func TestAIProxyForwardsAndRecordsClientIP(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("decode ip-stats file: %v", err)
 	}
-	svcMap, ok := doc.Services["docker:vllm-main"]
+	svcMap, ok := doc.Services["node-proxy|docker:vllm-main"]
 	if !ok || len(svcMap) != 2 {
-		t.Fatalf("expected persisted stats for docker:vllm-main, got %+v", doc.Services)
+		t.Fatalf("expected persisted stats for node-proxy|docker:vllm-main, got %+v", doc.Services)
 	}
 	if svcMap["203.0.113.7"].Requests != 1 || svcMap["198.51.100.9"].Requests != 1 {
 		t.Fatalf("unexpected persisted counts: %+v", svcMap)
@@ -438,6 +439,163 @@ func TestAIProxyPATScopeAndAuthStrip(t *testing.T) {
 	// node_id 越权 403。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?node_id=node-b", "", nil, scoped)
 	patRequireStatus(t, resp, raw, http.StatusForbidden)
+}
+
+// TestAIProxyCollidingServiceIDsNodeQualified 验证 P0-02：发现类服务 ID
+// （docker:vllm-main）在 node-a 与 node-b 上碰撞：
+//  1. 歧义未消解（无 node_id）→ 400；带 node_id → 精确解析到对应节点端点；
+//  2. 受限令牌（node_ids=[node-a]）代理：node-a 实例 200、node-b 实例 403，
+//     同一 service_id 无法跨节点越权；
+//  3. IP 统计按节点限定键 nodeID|serviceID 分账：受限令牌聚合视图只见 node-a
+//     计数，service_id+node_id 明细同理，跨节点不混计不泄露。
+func TestAIProxyCollidingServiceIDsNodeQualified(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatalf("NewConsoleAuth: %v", err)
+	}
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "gpu-a"}, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "gpu-b"}, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := store.SaveNode(&n); err != nil {
+			t.Fatalf("SaveNode: %v", err)
+		}
+	}
+
+	// 两个节点各自的 upstream 以响应体标记身份（A/B），验证精确路由。
+	mkUpstream := func(marker string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"node":"` + marker + `"}`))
+		}))
+	}
+	upA, upB := mkUpstream("A"), mkUpstream("B")
+	defer upA.Close()
+	defer upB.Close()
+
+	svcRec := func(endpoint string) protocol.AIServiceRecord {
+		return protocol.AIServiceRecord{
+			ID: "docker:vllm-main", Name: "vllm-main", Engine: "vllm", Role: "inference",
+			Source: "docker", Status: "healthy", Port: 8000, Endpoint: endpoint, APIType: "openai",
+		}
+	}
+	exec := &proxyIPStatsExecutor{
+		handlers: map[string]func(req protocol.CommandRequest) (*protocol.CommandResponse, error){
+			"node-a": func(req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+				return &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+					CollectedAtUnix: time.Now().Unix(), Services: []protocol.AIServiceRecord{svcRec(upA.URL)},
+				}}}, nil
+			},
+			"node-b": func(req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+				return &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+					CollectedAtUnix: time.Now().Unix(), Services: []protocol.AIServiceRecord{svcRec(upB.URL)},
+				}}}, nil
+			},
+		},
+	}
+	hub := NewHub(store, nil)
+	srv := NewServerWithExecutor(Config{DataDir: dir, ConsoleAuth: auth}, store, hub, exec, nil)
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.AIMonitor().PollAll(context.Background())
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"collide","role":"admin","ttl_days":7,"policy":{"permissions":["ai.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	// 1. 歧义未消解 → 400（无限制 Cookie 会话同样要求消歧）。
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusBadRequest)
+
+	// node_id 消歧 → 精确转发到对应节点端点。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models?node_id=node-a", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if !strings.Contains(raw, `"node":"A"`) {
+		t.Fatalf("expected node-a upstream, got %s", raw)
+	}
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models?node_id=node-b", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if !strings.Contains(raw, `"node":"B"`) {
+		t.Fatalf("expected node-b upstream, got %s", raw)
+	}
+
+	// 2. 受限令牌（node_ids=[node-a]）：node-a 实例 200，node-b 实例 403。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models?node_id=node-a", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if !strings.Contains(raw, `"node":"A"`) {
+		t.Fatalf("scoped token expected node-a upstream, got %s", raw)
+	}
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/proxy/docker:vllm-main/v1/models?node_id=node-b", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+
+	// 计数：node-a 实例 2 次（admin + scoped），node-b 实例 2 次（admin + 被拒的
+	// scoped 越权探测——计数先于授权，越权探测同样计数）。
+	// 全部来自 127.0.0.1（httptest 客户端），按节点限定键分账。
+
+	// 3a. 受限令牌聚合视图：只见 node-a 的 2 次计数。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var stats protocol.AIIPStatsResponse
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode ip-stats: %v", err)
+	}
+	if stats.TotalReqs != 2 {
+		t.Fatalf("scoped aggregate must only see node-a counts (2), got %+v", stats)
+	}
+
+	// 3b. 受限令牌明细：node_id=node-a → 2；node_id=node-b → 403。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-main&node_id=node-a", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode ip-stats detail: %v", err)
+	}
+	if stats.TotalReqs != 2 {
+		t.Fatalf("scoped detail node-a expected 2 requests, got %+v", stats)
+	}
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-main&node_id=node-b", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+
+	// 3c. 无限制明细：node_id=node-b 只见 node-b 的 2 次计数（不混入 node-a）。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-main&node_id=node-b", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode ip-stats detail b: %v", err)
+	}
+	if stats.TotalReqs != 2 {
+		t.Fatalf("unrestricted detail node-b expected 2 requests, got %+v", stats)
+	}
+
+	// 3d. 无限制聚合：两节点合计 4 次。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode merged: %v", err)
+	}
+	if stats.TotalReqs != 4 {
+		t.Fatalf("unrestricted aggregate expected 4 requests, got %+v", stats)
+	}
+
+	// 3e. 持久化分账：两个节点限定键各自独立。
+	srv.aiIPStats.persist()
+	rawFile, err := os.ReadFile(filepath.Join(dir, "ai-ip-stats.json"))
+	if err != nil {
+		t.Fatalf("read ip-stats file: %v", err)
+	}
+	var doc aiIPStatsFileDoc
+	if err := json.Unmarshal(rawFile, &doc); err != nil {
+		t.Fatalf("decode ip-stats file: %v", err)
+	}
+	if doc.Services["node-a|docker:vllm-main"]["127.0.0.1"].Requests != 2 {
+		t.Fatalf("node-a stats wrong: %+v", doc.Services["node-a|docker:vllm-main"])
+	}
+	if doc.Services["node-b|docker:vllm-main"]["127.0.0.1"].Requests != 2 {
+		t.Fatalf("node-b stats wrong: %+v", doc.Services["node-b|docker:vllm-main"])
+	}
 }
 
 func TestAIMonitorTrendDeepInferenceFields(t *testing.T) {
