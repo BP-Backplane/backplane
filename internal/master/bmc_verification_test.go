@@ -3,10 +3,13 @@ package master_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -21,12 +24,13 @@ import (
 // probeState is returned for bmc_power_state probes; powerReset drives bmc_power.
 // probeSeq, when non-empty, feeds successive probe states in order (last value sticks).
 type bmcVerifyFakeExecutor struct {
-	mu         sync.Mutex
-	calls      []bmcPowerCall
-	probeState string         // power_state for bmc_power_state probes
-	probeErr   string         // transport-ish error for bmc_power_state probes
-	probeData  map[string]any // full bmc_power_state data override
-	probeSeq   []string       // successive probe state sequence
+	mu          sync.Mutex
+	calls       []bmcPowerCall
+	probeState  string         // power_state for bmc_power_state probes
+	probeErr    string         // transport-ish error for bmc_power_state probes
+	probeData   map[string]any // full bmc_power_state data override
+	probeSeq    []string       // successive probe state sequence
+	dispatchSys string         // bmc_power 响应中回填的 system_id（模拟多 System 刀箱钉住）
 }
 
 func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
@@ -53,8 +57,12 @@ func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID strin
 		}
 		return &protocol.CommandResponse{OK: true, Data: data}, nil
 	}
+	powerData := map[string]any{"reset_type": "ForceOff", "operation": "off"}
+	if f.dispatchSys != "" {
+		powerData["system_id"] = f.dispatchSys
+	}
 	return &protocol.CommandResponse{OK: true, Output: "dispatched", Data: map[string]any{
-		"bmc_power": map[string]any{"reset_type": "ForceOff", "operation": "off"},
+		"bmc_power": powerData,
 	}}, nil
 }
 
@@ -388,6 +396,299 @@ func TestBMCPowerCycleOffThenOn(t *testing.T) {
 		t.Fatalf("expected last observation On, got %+v", got)
 	}
 }
+
+// TestBMCPowerCycleVerifiedWaitsForRecovery: cycle 物理迁移验证（Off->On）后，
+// 绑定受控主机的恢复追踪仍在进行：verified 且 agent_recovery=waiting 期间
+// 操作保持可查询、目标锁保持持有（409 冲突），恢复证据成立后才收敛。
+// 锁持有语义以"重启后历史仍可查询 + 同 BMC 冲突 409"为锚点（不依赖超时窗口）。
+func TestBMCPowerCycleVerifiedWaitsForRecovery(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "host1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now(),
+		LastHeartbeat: protocol.HeartbeatPayload{
+			TimestampUnix: time.Now().Add(-60 * time.Second).Unix(),
+			UptimeSec:     500000,
+		},
+		Host: protocol.HostSummary{Hostname: "host1", BMC: protocol.BMCInfo{IP: "10.0.0.9"}},
+	}); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post cycle: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	// 等待物理迁移验证完成（Off->On）。
+	deadline := time.Now().Add(20 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "verified" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if got.VerificationStatus != "verified" {
+		t.Fatalf("expected verified after Off->On, got %+v", got)
+	}
+	if got.AgentRecovery != "waiting" {
+		t.Fatalf("expected agent_recovery=waiting while tracking bound host, got %+v", got)
+	}
+	// 恢复追踪期间目标锁仍被持有：同 BMC 的冲突指令回 409。
+	// （acquire 的锁冲突判定：prev 非终态即冲突；verified+waiting 的 cycle 操作
+	// 在恢复收敛前始终非终态——锁由 finalizeRecovery 释放。）
+	resp2, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"off","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post2: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 while recovery tracking holds the lock, got %d", resp2.StatusCode)
+	}
+
+	// 恢复证据成立（uptime 相对基线回落）后收敛为 recovered。
+	rec, ok := store.GetNode("host1")
+	if !ok {
+		t.Fatal("host1 missing")
+	}
+	rec.LastSeen = time.Now()
+	rec.LastHeartbeat = protocol.HeartbeatPayload{TimestampUnix: time.Now().Unix(), UptimeSec: 120}
+	if err := store.SaveNode(rec); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.AgentRecovery == "recovered" {
+			return
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	t.Fatalf("expected agent_recovery=recovered after uptime reset, got %+v", got)
+}
+
+// TestBMCPowerStrictSystemBinding: 派发钉住 system_id 后，观测缺失 System 身份
+// 或 System 不符一律拒绝（操作保持 verifying，不记录观测）。
+func TestBMCPowerStrictSystemBinding(t *testing.T) {
+	cases := []struct {
+		name string
+		data map[string]any
+	}{
+		{
+			"missing system identity",
+			map[string]any{"bmc_power_state": map[string]any{
+				"target_ip":        "10.0.0.9",
+				"power_state":      "On",
+				"observed_at_unix": time.Now().Unix(),
+				"verified":         true,
+			}},
+		},
+		{
+			"mismatched system identity",
+			map[string]any{"bmc_power_state": map[string]any{
+				"target_ip":        "10.0.0.9",
+				"system_id":        "slot-2",
+				"power_state":      "On",
+				"observed_at_unix": time.Now().Unix(),
+				"verified":         true,
+			}},
+		},
+		{
+			"zero observation timestamp",
+			map[string]any{"bmc_power_state": map[string]any{
+				"target_ip":        "10.0.0.9",
+				"system_id":        "slot-1",
+				"power_state":      "On",
+				"observed_at_unix": 0,
+				"verified":         true,
+			}},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake := &bmcVerifyFakeExecutor{probeData: c.data, dispatchSys: "slot-1"}
+			hub := master.NewHub(nil, log.New(io.Discard, "", 0))
+			store, err := master.NewFileStore("")
+			if err != nil {
+				t.Fatalf("NewFileStore: %v", err)
+			}
+			if err := store.SaveNode(&master.NodeRecord{
+				ID:     "n1",
+				Status: graph.StatusOnline,
+				Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+			}); err != nil {
+				t.Fatalf("SaveNode: %v", err)
+			}
+			srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+
+			resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+				byStr(`{"target_ip":"10.0.0.9","operation":"on","system_id":"slot-1"}`))
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			opID := decodeOp(t, resp).OperationID
+			resp.Body.Close()
+
+			time.Sleep(6 * time.Second) // 至少覆盖一轮探测
+			gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+			if err != nil {
+				t.Fatalf("get op: %v", err)
+			}
+			got := decodeOp(t, gresp)
+			gresp.Body.Close()
+			if got.VerificationStatus != "verifying" {
+				t.Fatalf("expected verifying (observation rejected), got %+v", got)
+			}
+			if got.LastPowerState != "" {
+				t.Fatalf("expected no observation recorded, got %+v", got)
+			}
+		})
+	}
+}
+
+// TestBMCPowerOperationHistoryPreservedOnEmptyShutdown: 重启后没有任何新 BMC
+// 请求就关闭 Master，bmc_operations.json 的历史绝不被覆盖成 []。
+func TestBMCPowerOperationHistoryPreservedOnEmptyShutdown(t *testing.T) {
+	dir := t.TempDir()
+	fake := &bmcVerifyFakeExecutor{probeState: "Off"} // on-op 永不验证 -> 重启后 in-flight
+	ts1 := newBmcVerifyServerCfg(t, fake, master.Config{DataDir: dir})
+	resp, err := http.Post(ts1.URL+"/api/v1/bmc/power", "application/json", byStr(`{"target_ip":"10.0.0.9","operation":"on"}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+	time.Sleep(1200 * time.Millisecond) // 至少一轮探测落盘
+
+	// 模拟重启：新 Server 加载历史后直接关闭（无任何新 BMC 请求）。
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	if err := srv2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "bmc_operations.json"))
+	if err != nil {
+		t.Fatalf("read bmc_operations.json: %v", err)
+	}
+	var f struct {
+		Records []map[string]any `json:"records"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("decode persisted history %q: %v", string(raw), err)
+	}
+	if len(f.Records) == 0 {
+		t.Fatalf("history wiped on empty-session shutdown: %s", string(raw))
+	}
+	found := false
+	for _, rec := range f.Records {
+		if rec["id"] == opID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("persisted history missing op %s: %s", opID, string(raw))
+	}
+}
+
+// TestBMCPowerActiveOpsNotEvictedByRetention: 超过持久化上限时，非终态（active）
+// 操作绝不被有界保留淘汰——否则其持有的目标锁会指向不存在的操作。
+func TestBMCPowerActiveOpsNotEvictedByRetention(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	fake := &bmcVerifyFakeExecutor{probeState: "Off"} // on-op 永不验证 -> 全部 active
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// 派发 maxBMCOpsPersisted+10 个不同 BMC 的 on 操作（全部 active，永不完全验证）。
+	// 用 bmcPowerFakeExecutor 不行（probeState On 会立即 verified）——用 verify fake。
+	ops := make([]string, 0, maxBMCOpsPersistedTest+10)
+	for i := 0; i < maxBMCOpsPersistedTest+10; i++ {
+		ip := fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+			byStr(fmt.Sprintf(`{"target_ip":"%s","operation":"on"}`, ip)))
+		if err != nil {
+			t.Fatalf("post %d: %v", i, err)
+		}
+		ops = append(ops, decodeOp(t, resp).OperationID)
+		resp.Body.Close()
+	}
+	time.Sleep(1200 * time.Millisecond) // 让持久化至少落一轮
+
+	// 全部操作都应仍可查询（active 不被淘汰）。
+	for i, id := range ops {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + id)
+		if err != nil {
+			t.Fatalf("get op %d: %v", i, err)
+		}
+		got := decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.OperationID != id {
+			t.Fatalf("active op %d (%s) evicted: %+v", i, id, got)
+		}
+	}
+}
+
+const maxBMCOpsPersistedTest = 64
 
 // TestBMCPowerOperationSurvivesRestart: sanitized operation history is persisted;
 // after a Master restart the operation timeline is still queryable and in-flight

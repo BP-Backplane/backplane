@@ -10,13 +10,25 @@ import {
 } from "../utils/bmcProbe";
 
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
-  "verified",
   "timed_out",
   "indeterminate",
   "waiting_agent",
 ]);
 
 const POLL_INTERVAL_MS = 2000;
+
+/**
+ * 判定是否应停止轮询：终态即停；verified 是物理电源迁移的终态，但 cycle 操作
+ * 在 verified 且 agent_recovery == 'waiting' 时后端仍在追踪受控主机恢复证据，
+ * 前端必须继续轮询直到恢复状态收敛（recovered/unavailable）。
+ */
+export function shouldStopPolling(op: BmcOperationInspect): boolean {
+  if (TERMINAL_STATUSES.has(op.verification_status)) return true;
+  if (op.verification_status === "verified") {
+    return op.agent_recovery !== "waiting";
+  }
+  return false;
+}
 
 /** 把 unix 秒格式化为本地时间 HH:MM:SS（0 返回空串）。 */
 export function formatObservedAt(unixSeconds: number): string {
@@ -49,7 +61,7 @@ export function BmcPowerOperationProgress({ operationId }: { operationId: string
         if (disposed) return;
         setInspect(op);
         if (op === null) return; // 操作已清理/不存在：停止轮询
-        if (TERMINAL_STATUSES.has(op.verification_status)) return; // 终态：停止轮询
+        if (shouldStopPolling(op)) return; // 终态（或 verified 且恢复追踪已收敛）：停止轮询
       } catch {
         // 网络抖动忽略，下一轮重试
       } finally {

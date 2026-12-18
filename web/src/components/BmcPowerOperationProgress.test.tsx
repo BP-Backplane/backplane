@@ -140,4 +140,61 @@ describe("BmcPowerOperationProgress", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     p.unmount();
   });
+
+  it("keeps polling while verified and agent_recovery is waiting (cycle recovery tracking)", async () => {
+    const responses = [
+      inspectRes({
+        operation_id: "bm_1",
+        target_ip: "10.0.0.9",
+        operation: "cycle",
+        dispatch_status: "dispatched",
+        verification_status: "verified",
+        elapsed_ms: 5000,
+        last_power_state: "On",
+        agent_recovery: "waiting",
+      }),
+      inspectRes({
+        operation_id: "bm_1",
+        target_ip: "10.0.0.9",
+        operation: "cycle",
+        dispatch_status: "dispatched",
+        verification_status: "verified",
+        elapsed_ms: 8000,
+        last_power_state: "On",
+        agent_recovery: "recovered",
+      }),
+    ];
+    let calls = 0;
+    const fetchMock = vi.fn(async () => responses[Math.min(calls++, responses.length - 1)]);
+    vi.stubGlobal("fetch", fetchMock);
+    const p = renderProgress();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // verified + waiting：恢复追踪未收敛，必须继续轮询（> 一个轮询周期）。
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(p.text()).toContain("电源状态已验证");
+    p.unmount();
+  });
+
+  it("stops polling once verified and recovery converged", async () => {
+    const fetchMock = vi.fn(async () =>
+      inspectRes({
+        operation_id: "bm_1",
+        target_ip: "10.0.0.9",
+        operation: "cycle",
+        dispatch_status: "dispatched",
+        verification_status: "verified",
+        elapsed_ms: 9000,
+        last_power_state: "On",
+        agent_recovery: "recovered",
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const p = renderProgress();
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    p.unmount();
+  });
 });
