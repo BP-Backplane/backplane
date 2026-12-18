@@ -54,9 +54,10 @@ type SQLMigrationSummary struct {
 }
 
 type sqlRepo struct {
-	db     *sql.DB
-	driver string // "postgres" | "mysql"
-	prefix string
+	db      *sql.DB
+	driver  string // "postgres" | "mysql"
+	prefix  string
+	dataDir string // Master 数据目录（R6-C：SQL 模式 alertStore 的磁盘 outbox 目录锚点）
 }
 
 // sqlExec is the subset of *sql.DB / *sql.Tx operations shared by SQL store
@@ -1522,6 +1523,13 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 			return repo.replaceAlertWebhooks(ctx, repo.db, hooks)
 		},
 	}
+	// R6-C：SQL 模式同样启用磁盘通知发件箱——newWebhookDispatcher 以
+	// filepath.Dir(historyPath) 为数据目录初始化 AlertNotificationOutbox
+	// （alerts_outbox.json 落盘），保证重启后待投递记录不丢；规则/事件/
+	// Webhook 本体仍由 persistXxxFn 落 SQL，historyPath 仅作 outbox 目录锚点。
+	if dd := strings.TrimSpace(repo.dataDir); dd != "" {
+		st.historyPath = filepath.Join(dd, "alerts_history.json")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1715,6 +1723,10 @@ func OpenConfiguredStores(dataDir string, dbCfg DatabaseSettingsConfig, retentio
 	if err != nil {
 		return nil, nil, nil, nil, "", err
 	}
+	// R6-C：SQL 模式 alertStore 的 historyPath 锚定到 dataDir（newSQLAlertStore
+	// 据此设置），使 newWebhookDispatcher 初始化磁盘通知发件箱
+	// （alerts_outbox.json），重启后待投递记录不丢（规则/事件/Webhook 本体仍落 SQL）。
+	repo.dataDir = strings.TrimSpace(dataDir)
 	sqlStore, err := NewSQLStore(repo, retention, logger)
 	if err != nil {
 		_ = repo.db.Close()
@@ -1757,9 +1769,25 @@ func (r *sqlRepo) pruneTargetRows(ctx context.Context, ex sqlExec) error {
 
 // MigrateServerDataToSQL creates target tables (if missing) and copies active state from local JSON
 // stores (or active Server stores) into the configured external PostgreSQL/MySQL database.
+//
+// R6-C（P1-03）：迁移经 beginMigration 注册进 Server 迁移生命周期——Server.Close
+// 已开始关闭时拒绝（ErrServerClosing）；Close 取消 ctx 时迁移在各导出阶段之间
+// 检查 ctx.Err() 整体失败，且全程使用启动时快照的 alertStore/auditStore 引用
+// （必需子系统缺失即报错），绝不静默跳过告警/审计导出。
 func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSettingsConfig) (*SQLMigrationSummary, error) {
 	if strings.ToLower(strings.TrimSpace(dbCfg.Driver)) == "local" {
 		return nil, fmt.Errorf("请选择 PostgreSQL 或 MySQL 作为迁移目标数据库")
+	}
+	mctx, cancel, refs, gen, err := s.beginMigration(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		cancel()
+		s.endMigration(gen)
+	}()
+	if err := requireMigrationStores(refs); err != nil {
+		return nil, err
 	}
 	repo, err := openSQLDB(dbCfg)
 	if err != nil {
@@ -1767,18 +1795,18 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 	}
 	defer func() { _ = repo.db.Close() }()
 
-	if err := repo.ensureSchema(ctx); err != nil {
+	if err := repo.ensureSchema(mctx); err != nil {
 		return nil, err
 	}
 	// Everything below runs through a single transaction: prune destination rows
 	// then copy all active state, committing only on full success and rolling
 	// back on any error so the destination database is left untouched on failure.
-	tx, err := repo.db.BeginTx(ctx, nil)
+	tx, err := repo.db.BeginTx(mctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := repo.pruneTargetRows(ctx, tx); err != nil {
+	if err := repo.pruneTargetRows(mctx, tx); err != nil {
 		return nil, err
 	}
 
@@ -1789,6 +1817,9 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 	nodes := s.store.ListNodes()
 	for i := range nodes {
 		n := nodes[i]
+		if err := checkMigrationCtx(mctx); err != nil {
+			return nil, fmt.Errorf("迁移节点 %s 前被中断: %w", n.ID, err)
+		}
 		fullRec, ok := s.store.GetNode(n.ID)
 		if !ok || fullRec == nil {
 			copyRec := n
@@ -1801,14 +1832,14 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 		}
 		topo, _ := s.store.GetTopologyReport(n.ID)
 		layout := s.store.GetNodeLayout(n.ID)
-		if err := repo.upsertNodeState(ctx, tx, fullRec, topo, layout); err != nil {
+		if err := repo.upsertNodeState(mctx, tx, fullRec, topo, layout); err != nil {
 			return nil, fmt.Errorf("迁移节点 %s 失败: %w", n.ID, err)
 		}
 		summary.Nodes++
 
 		klogs := s.store.GetNodeKernelLogs(n.ID)
 		if len(klogs) > 0 {
-			if err := repo.appendKernelLogs(ctx, tx, n.ID, klogs, 100000); err != nil {
+			if err := repo.appendKernelLogs(mctx, tx, n.ID, klogs, 100000); err != nil {
 				return nil, fmt.Errorf("迁移节点 %s 内核日志失败: %w", n.ID, err)
 			}
 			summary.KernelLogs += len(klogs)
@@ -1874,76 +1905,85 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 	}
 	sort.Slice(tokens, func(i, j int) bool { return tokens[i].Token < tokens[j].Token })
 	for _, tok := range tokens {
-		if err := repo.upsertToken(ctx, tx, tok); err != nil {
+		if err := checkMigrationCtx(mctx); err != nil {
+			return nil, fmt.Errorf("迁移 Token 前被中断: %w", err)
+		}
+		if err := repo.upsertToken(mctx, tx, tok); err != nil {
 			return nil, fmt.Errorf("迁移 Token 失败: %w", err)
 		}
 		summary.Tokens++
 	}
 	for _, ep := range aiEps {
-		if err := repo.upsertAIEndpoint(ctx, tx, ep); err != nil {
+		if err := repo.upsertAIEndpoint(mctx, tx, ep); err != nil {
 			return nil, fmt.Errorf("迁移 AI 端点失败: %w", err)
 		}
 		summary.AIEndpoints++
 	}
 	for _, m := range metricExports {
-		if err := repo.upsertMetricsSamples(ctx, tx, m.nodeID, m.tier, m.samples); err != nil {
+		if err := repo.upsertMetricsSamples(mctx, tx, m.nodeID, m.tier, m.samples); err != nil {
 			return nil, fmt.Errorf("迁移节点 %s %s 层指标失败: %w", m.nodeID, m.tier, err)
 		}
 		summary.MetricsSamples += len(m.samples)
 	}
 	for _, sn := range sensorExports {
-		if err := repo.upsertSensorSamples(ctx, tx, sn.nodeID, sn.tier, sn.snapshots); err != nil {
+		if err := repo.upsertSensorSamples(mctx, tx, sn.nodeID, sn.tier, sn.snapshots); err != nil {
 			return nil, fmt.Errorf("迁移节点 %s %s 层传感器失败: %w", sn.nodeID, sn.tier, err)
 		}
 		summary.SensorSamples += len(sn.snapshots)
 	}
 
-	if as := s.alertStore.Load(); as != nil {
-		rules := as.ListRules()
-		if len(rules) > 0 {
-			if err := repo.replaceAlertRules(ctx, tx, rules); err != nil {
-				return nil, fmt.Errorf("迁移告警规则失败: %w", err)
-			}
-			summary.AlertRules = len(rules)
+	// R6-C：告警/审计导出使用 beginMigration 快照的引用（Close 摘指针
+	// 后仍有效），各阶段间检查 ctx——取消即整体失败，绝不静默跳过。
+	as := refs.alertStore
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("导出告警数据前被中断: %w", err)
+	}
+	rules := as.ListRules()
+	if len(rules) > 0 {
+		if err := repo.replaceAlertRules(mctx, tx, rules); err != nil {
+			return nil, fmt.Errorf("迁移告警规则失败: %w", err)
 		}
-		events, _ := as.ListEvents("")
-		if len(events) > 0 {
-			if err := repo.replaceAlertEvents(ctx, tx, events); err != nil {
-				return nil, fmt.Errorf("迁移告警事件失败: %w", err)
-			}
-			summary.AlertEvents = len(events)
+		summary.AlertRules = len(rules)
+	}
+	events, _ := as.ListEvents("")
+	if len(events) > 0 {
+		if err := repo.replaceAlertEvents(mctx, tx, events); err != nil {
+			return nil, fmt.Errorf("迁移告警事件失败: %w", err)
 		}
-		hooks := as.ListWebhooksInternal()
-		if len(hooks) > 0 {
-			if err := repo.replaceAlertWebhooks(ctx, tx, hooks); err != nil {
-				return nil, fmt.Errorf("迁移 Webhook 失败: %w", err)
-			}
-			summary.AlertWebhooks = len(hooks)
+		summary.AlertEvents = len(events)
+	}
+	hooks := as.ListWebhooksInternal()
+	if len(hooks) > 0 {
+		if err := repo.replaceAlertWebhooks(mctx, tx, hooks); err != nil {
+			return nil, fmt.Errorf("迁移 Webhook 失败: %w", err)
 		}
+		summary.AlertWebhooks = len(hooks)
 	}
 
-	if aud := s.auditStore.Load(); aud != nil {
-		aud.mu.RLock()
-		audits := append([]AuditEvent(nil), aud.events...)
-		aud.mu.RUnlock()
-		if len(audits) > 0 {
-			if err := repo.replaceAuditEvents(ctx, tx, audits); err != nil {
-				return nil, fmt.Errorf("迁移审计日志失败: %w", err)
-			}
-			summary.AuditEvents = len(audits)
+	aud := refs.auditStore
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("导出审计数据前被中断: %w", err)
+	}
+	aud.mu.RLock()
+	audits := append([]AuditEvent(nil), aud.events...)
+	aud.mu.RUnlock()
+	if len(audits) > 0 {
+		if err := repo.replaceAuditEvents(mctx, tx, audits); err != nil {
+			return nil, fmt.Errorf("迁移审计日志失败: %w", err)
 		}
+		summary.AuditEvents = len(audits)
 	}
 
-	if s.wsTargets != nil {
-		s.wsTargets.mu.Lock()
-		allWS := make(map[string][]protocol.WebSvcTargetConfig, len(s.wsTargets.targets))
-		for k, v := range s.wsTargets.targets {
+	if ws := refs.wsTargets; ws != nil {
+		ws.mu.Lock()
+		allWS := make(map[string][]protocol.WebSvcTargetConfig, len(ws.targets))
+		for k, v := range ws.targets {
 			allWS[k] = cloneTargetList(v)
 			summary.WebserviceTarget += len(v)
 		}
-		s.wsTargets.mu.Unlock()
+		ws.mu.Unlock()
 		if len(allWS) > 0 {
-			if err := repo.replaceWebserviceTargets(ctx, tx, allWS); err != nil {
+			if err := repo.replaceWebserviceTargets(mctx, tx, allWS); err != nil {
 				return nil, fmt.Errorf("迁移 Web 服务配置失败: %w", err)
 			}
 		}
@@ -1954,9 +1994,25 @@ func (s *Server) MigrateToSQLDatabase(ctx context.Context, dbCfg DatabaseSetting
 
 // MigrateActiveStoresToLocal snapshots live SQL-backed stores back into local JSON files under dataDir
 // so switching from PostgreSQL/MySQL back to "local" preserves all cluster data automatically.
+//
+// R6-C（P1-03）：迁移经 beginMigration 注册进 Server 迁移生命周期——Server.Close
+// 已开始关闭时拒绝（ErrServerClosing）；Close 取消 ctx 时迁移在各导出阶段之间
+// 检查 ctx.Err() 整体失败，且全程使用启动时快照的 alertStore/auditStore 引用
+// （必需子系统缺失即报错），绝不静默跳过告警/审计导出。
 func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummary, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return &SQLMigrationSummary{Driver: "local"}, nil
+	}
+	mctx, cancel, refs, gen, err := s.beginMigration(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		cancel()
+		s.endMigration(gen)
+	}()
+	if err := requireMigrationStores(refs); err != nil {
+		return nil, err
 	}
 	summary := &SQLMigrationSummary{Driver: "local"}
 
@@ -2061,56 +2117,62 @@ func (s *Server) MigrateActiveStoresToLocal(dataDir string) (*SQLMigrationSummar
 		}
 	}
 
-	if as := s.alertStore.Load(); as != nil {
-		localAlerts, err := newAlertStore(dataDir)
-		if err != nil {
-			return nil, err
-		}
-		localAlerts.mu.Lock()
-		localAlerts.rules = as.ListRules()
-		localAlerts.events, _ = as.ListEvents("")
-		localAlerts.webhooks = as.ListWebhooksInternal()
-		summary.AlertRules = len(localAlerts.rules)
-		summary.AlertEvents = len(localAlerts.events)
-		summary.AlertWebhooks = len(localAlerts.webhooks)
-		err1 := localAlerts.persistRulesLocked()
-		err2 := localAlerts.persistEventsLocked()
-		err3 := localAlerts.persistWebhooksLocked()
-		localAlerts.mu.Unlock()
-		_ = localAlerts.Close()
-		if err1 != nil || err2 != nil || err3 != nil {
-			return nil, fmt.Errorf("导出本地告警文件失败: %v / %v / %v", err1, err2, err3)
-		}
+	// R6-C（P1-03）：告警/审计导出使用 beginMigration 快照的引用（Close 摘指针
+	// 后仍有效），各阶段间检查 ctx——取消即整体失败，绝不静默跳过。
+	as := refs.alertStore
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("导出告警数据前被中断: %w", err)
+	}
+	localAlerts, err := newAlertStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	localAlerts.mu.Lock()
+	localAlerts.rules = as.ListRules()
+	localAlerts.events, _ = as.ListEvents("")
+	localAlerts.webhooks = as.ListWebhooksInternal()
+	summary.AlertRules = len(localAlerts.rules)
+	summary.AlertEvents = len(localAlerts.events)
+	summary.AlertWebhooks = len(localAlerts.webhooks)
+	err1 := localAlerts.persistRulesLocked()
+	err2 := localAlerts.persistEventsLocked()
+	err3 := localAlerts.persistWebhooksLocked()
+	localAlerts.mu.Unlock()
+	_ = localAlerts.Close()
+	if err1 != nil || err2 != nil || err3 != nil {
+		return nil, fmt.Errorf("导出本地告警文件失败: %v / %v / %v", err1, err2, err3)
 	}
 
-	if aud := s.auditStore.Load(); aud != nil {
-		localAudit, err := newAuditStore(dataDir)
-		if err != nil {
-			return nil, err
-		}
-		aud.mu.RLock()
-		audits := append([]AuditEvent(nil), aud.events...)
-		aud.mu.RUnlock()
-		localAudit.mu.Lock()
-		localAudit.events = audits
-		summary.AuditEvents = len(audits)
-		pErr := localAudit.persistEventsLocked()
-		localAudit.mu.Unlock()
-		_ = localAudit.Close()
-		if pErr != nil {
-			return nil, fmt.Errorf("导出本地审计文件失败: %w", pErr)
-		}
+	aud := refs.auditStore
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("导出审计数据前被中断: %w", err)
+	}
+	localAudit, err := newAuditStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	aud.mu.RLock()
+	audits := append([]AuditEvent(nil), aud.events...)
+	aud.mu.RUnlock()
+	localAudit.mu.Lock()
+	localAudit.events = audits
+	summary.AuditEvents = len(audits)
+	pErr := localAudit.persistEventsLocked()
+	localAudit.mu.Unlock()
+	_ = localAudit.Close()
+	if pErr != nil {
+		return nil, fmt.Errorf("导出本地审计文件失败: %w", pErr)
 	}
 
-	if s.wsTargets != nil {
+	if ws := refs.wsTargets; ws != nil {
 		localWS := newWebservicesTargetStore(dataDir)
-		s.wsTargets.mu.Lock()
-		allWS := make(map[string][]protocol.WebSvcTargetConfig, len(s.wsTargets.targets))
-		for k, v := range s.wsTargets.targets {
+		ws.mu.Lock()
+		allWS := make(map[string][]protocol.WebSvcTargetConfig, len(ws.targets))
+		for k, v := range ws.targets {
 			allWS[k] = cloneTargetList(v)
 			summary.WebserviceTarget += len(v)
 		}
-		s.wsTargets.mu.Unlock()
+		ws.mu.Unlock()
 		localWS.mu.Lock()
 		localWS.targets = allWS
 		wErr := localWS.persistLocked()

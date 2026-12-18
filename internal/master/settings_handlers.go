@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,6 +73,16 @@ func dbTargetChanged(a, b DatabaseSettingsConfig) bool {
 		a.TablePrefix != b.TablePrefix
 }
 
+// migrationErrorStatus maps a migration failure to an HTTP status: server
+// closing / ctx cancellation / deadline map to 503 (the migration was aborted
+// by shutdown, not a bad target), everything else stays 502/500 as before.
+func migrationErrorStatus(err error) int {
+	if errors.Is(err, ErrServerClosing) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
+}
+
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SystemSettings
@@ -111,14 +122,19 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		if candidate.Database.Driver != "local" {
 			sum, mErr := s.MigrateToSQLDatabase(mctx, candidate.Database)
 			if mErr != nil {
-				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("连接或自动迁移数据至 %s 失败（配置未保存）: %v", candidate.Database.Driver, mErr))
+				// R6-C（P1-03）：迁移失败/被取消（含 Server.Close 取消）时配置
+				// 一律不落盘——MigrateToSQLDatabase 内部已保证绝不静默跳过
+				// 告警/审计导出；server 关闭中/取消/超时回 503，其余 502。
+				writeJSONError(w, migrationErrorStatus(mErr), fmt.Sprintf("连接或自动迁移数据至 %s 失败（配置未保存）: %v", candidate.Database.Driver, mErr))
 				return
 			}
 			migration = sum
 		} else if activeDriver != "local" {
 			sum, mErr := s.MigrateActiveStoresToLocal(s.cfg.DataDir)
 			if mErr != nil {
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("回迁本地 JSON 存储失败（配置未保存）: %v", mErr))
+				// R6-C（P1-03）：回迁失败/被取消时配置一律不落盘，杜绝
+				// 「迁移半途中断却保存 local 配置」。
+				writeJSONError(w, migrationErrorStatus(mErr), fmt.Sprintf("回迁本地 JSON 存储失败（配置未保存）: %v", mErr))
 				return
 			}
 			migration = sum
@@ -341,7 +357,9 @@ func (s *Server) handleMigrateDB(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	sum, err := s.MigrateToSQLDatabase(ctx, merged)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		// R6-C（P1-03）：迁移失败/被取消时不落盘任何配置（本 handler 本就不写
+		// settings，仅透传错误），server 关闭中/取消/超时统一 503。
+		writeJSONError(w, migrationErrorStatus(err), err.Error())
 		return
 	}
 	s.recordAuditBestEffort(r, AuditEvent{
