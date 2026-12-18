@@ -369,11 +369,21 @@ func TestAlertSilenceRecurActiveAt(t *testing.T) {
 	if alertSilenceRecurActiveAt(w, 1000+3600+1) {
 		t.Fatal("occurrence 间隙不应生效")
 	}
-	if !alertSilenceRecurActiveAt(w, 1000+week+100) {
-		t.Fatal("第二个 occurrence 应生效")
+	// 首个 occurrence 结束（1/1 01:16:40 UTC 周四）与下一格点（1/6 00:00 UTC
+	// 周二）之间不生效：格点周二 00:00 的 occurrence 尚未开始。
+	if alertSilenceRecurActiveAt(w, 1000+week+100) {
+		t.Fatal("首个 occurrence 结束后、下一格点前不应生效（不推进 StartsAtUnix）")
 	}
-	if alertSilenceRecurActiveAt(w, 1000+week+3600+1) {
-		t.Fatal("第二个 occurrence 结束后不应生效")
+	// 下一格点周二 00:00 UTC = 1/6 00:00 = 433000：occurrence [00:00, 01:00) 生效。
+	const nextTue = 433000
+	if !alertSilenceRecurActiveAt(w, nextTue) {
+		t.Fatal("下一格点 occurrence 应生效")
+	}
+	if !alertSilenceRecurActiveAt(w, nextTue+2400) {
+		t.Fatal("下一格点 occurrence 中段应生效")
+	}
+	if alertSilenceRecurActiveAt(w, nextTue+3600+1) {
+		t.Fatal("下一格点 occurrence 结束后不应生效")
 	}
 
 	// 生命周期状态：间隙展示为未开始（scheduled），生效中为 active。
