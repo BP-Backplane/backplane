@@ -123,7 +123,7 @@ type AIServiceRecord struct {
 	NodeID        string                `json:"node_id,omitempty"`
 	Hostname      string                `json:"hostname,omitempty"`
 	Name          string                `json:"name"`
-	Engine        string                `json:"engine"` // "vllm", "sglang", "ollama", "llama.cpp", "xinference", "comfyui", "triton", "router", "training", "custom"
+	Engine        string                `json:"engine"` // "vllm", "vllm-pjh", "sglang", "ollama", "llama.cpp", "xinference", "comfyui", "triton", "router", "training", "custom"
 	Role          string                `json:"role"`   // "inference", "prefill", "decode", "router", "training"
 	Source        string                `json:"source"` // "docker", "systemd", "process", "manual"
 	Status        string                `json:"status"` // "healthy", "running", "degraded", "stopped", "error"
@@ -135,7 +135,7 @@ type AIServiceRecord struct {
 	ListenAddr    string                `json:"listen_addr,omitempty"`
 	Port          int                   `json:"port,omitempty"`
 	Endpoint      string                `json:"endpoint,omitempty"`
-	APIType       string                `json:"api_type,omitempty"` // "openai", "ollama", "triton", "comfyui", "none"
+	APIType       string                `json:"api_type,omitempty"` // "openai", "vllm-pjh", "ollama", "triton", "comfyui", "none"
 	TensorPar     int                   `json:"tensor_parallel,omitempty"`
 	MaxModelLen   int                   `json:"max_model_len,omitempty"`
 	Models        []AIModelInfo         `json:"models,omitempty"`
@@ -158,7 +158,7 @@ type ManualAIEndpoint struct {
 	ID      string `json:"id"`
 	NodeID  string `json:"node_id"`
 	Name    string `json:"name"`
-	Engine  string `json:"engine"`            // "vllm", "ollama", "sglang", "llama.cpp", "openai", "comfyui", "triton", "custom"
+	Engine  string `json:"engine"`            // "vllm", "vllm-pjh", "ollama", "sglang", "llama.cpp", "openai", "comfyui", "triton", "custom"
 	URL     string `json:"url"`               // e.g. "http://127.0.0.1:8000"
 	APIKey  string `json:"api_key,omitempty"` // optional Bearer token (masked in read responses)
 	HasKey  bool   `json:"has_key,omitempty"`
