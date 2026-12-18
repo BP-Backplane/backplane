@@ -1621,12 +1621,22 @@ func TestWebhookRestartRehydrateRebuildsMissingResolved(t *testing.T) {
 	}
 }
 
-// TestWebhookRunTickConcurrentRemoveNodeState 验证 P1-02 并发安全（-race）：
-// runTick（reconcileOutboxLocked + reNotifyExpiredSilencedLocked 读写 ev.state，
-// markFiringReconcileLocked 经 ev.mu 临界区保护）与 RemoveNodeState（持 ev.mu
-// 删 ev.state）并发无数据竞争。静默过期补发路径在窗口过期后持续置位/消费
-// firing 补投递待办，最大化 ev.state 读写与删除的交错窗口。
-func TestWebhookRunTickConcurrentRemoveNodeState(t *testing.T) {
+// TestEvaluatorRunTickSilenceExpiryConcurrentRemoveNodeState 验证 P1-02 并发安全
+// （-race）：runTick（reconcileOutboxLocked + reNotifyExpiredSilencedLocked 读写
+// ev.state，markFiringReconcileLocked 经 ev.mu 临界区保护）与 RemoveNodeState
+// （持 ev.mu 删 ev.state）并发无数据竞争。
+//
+// 静默过期补发路径的确定性激活（R8-D）：旧实现时钟停在 base（窗口 base+60 才
+// 过期）且无 Webhook 目标——过期补发分支恒不执行，并发窗口形同空转。修复：
+//  1. 种入匹配 n1/cpu_high 的 Webhook 目标：t0 触发即静默（事件携带 silenced
+//     标记 + 发件箱 suppressed 投递记录）；
+//  2. 时钟推进到 base+61s（窗口已过期）且指标样本同步推进（仍在回看窗口内持续
+//     超阈）：runTick 精确走「窗口过期 → UnsilenceEventIfFiring 清标落盘 →
+//     Publish → DispatchAlert（suppressed→pending 迁移入队）→ markFiringReconcile
+//     置位」链路，持续读写 ev.state；
+//  3. 确定性屏障确认补发已发生（recorder 计到 unsilenced 的 alert_triggered 投递）
+//     后才启动并发 RemoveNodeState 风暴——交错窗口真实存在。
+func TestEvaluatorRunTickSilenceExpiryConcurrentRemoveNodeState(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ms := newMockStore()
 	ms.addNode(onlineNode("n1"))
@@ -1637,8 +1647,11 @@ func TestWebhookRunTickConcurrentRemoveNodeState(t *testing.T) {
 	if _, err := st.UpsertRule(rule); err != nil {
 		t.Fatal(err)
 	}
-	// 静默窗口在 base+60 过期：此后每轮 tick 走「过期补发 + Ensure 落盘失败
-	// → markFiringReconcileLocked 置位」路径，持续读写 ev.state。
+	// 匹配目标：Events 留空 = 全接收（firing 事件命中）。
+	if _, err := st.UpsertWebhook(WebhookTarget{ID: "wh_c", Name: "c", Kind: WebhookKindSlack, URL: "http://example.test/c", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// 静默窗口在 base+60 过期。
 	sil, err := newAlertSilenceStore("")
 	if err != nil {
 		t.Fatal(err)
@@ -1649,17 +1662,85 @@ func TestWebhookRunTickConcurrentRemoveNodeState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// 真实投递器 + 真实发件箱：t0 触发即静默落 suppressed 投递记录（不入队）；
+	// 窗口过期后 Ensure 迁移 suppressed→pending 并 ClaimByID 入队，worker 对
+	// example.test 的投递失败落 MarkFailed 退避——后续 tick 的 PumpAlertOutbox
+	// 持续认领重试，最大化 ev.state/outbox 读写交错窗口。
 	d := newTestDispatcher(t, st)
 	d.allowPrivateForTest = true
-	fail := errors.New("磁盘写失败")
-	d.outbox.persistFn = func([]OutboxDelivery) error { return fail }
 	rec := &recorder{}
-
+	// 屏障注入点：每轮 runTick 末尾（ev.mu 临界区释放后）触发。t0（静默触发
+	// 轮）也发信号——过期轮前消费掉 t0 信号，过期轮信号即「过期补发已完整执行
+	// ev.state 读写路径」的确定性确认。
+	expiryTickDone := make(chan struct{}, 1)
 	ev := newAlertEvaluator(ms, st, d, rec)
 	ev.silences = sil
+	ev.afterTickFn = func() {
+		select {
+		case expiryTickDone <- struct{}{}:
+		default:
+		}
+	}
 	ev.nowFn = func() time.Time { return base }
 	defer func() { _ = ev.Close() }()
 
+	// t0：触发即静默（recorder 计 1 次携带 silenced 标记的投递；disp 为真实
+	// 投递器不计数，dispatched 只来自 bc=rec）。
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("t0 静默触发异常: triggered=%d", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 || !events[0].Silenced {
+		t.Fatalf("t0 事件应携带静默标记: %+v", events)
+	}
+	if !d.outbox.HasEvent(events[0].ID) {
+		t.Fatal("t0 应落 suppressed 投递记录")
+	}
+	// 消费 t0 轮的屏障信号：下一个信号必来自过期轮。
+	select {
+	case <-expiryTickDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("t0 tick 未触发 afterTickFn 屏障")
+	}
+
+	// base+61s：窗口过期 + 样本推进（回看窗口内仍超阈，活跃事件维持 firing）。
+	expired := base.Add(61 * time.Second)
+	ev.nowFn = func() time.Time { return expired }
+	ms.mu.Lock()
+	ms.metrics["n1"] = []HostMetricSample{{TS: expired.Unix() - 1, CPUPct: 96}}
+	ms.mu.Unlock()
+
+	// 确定性屏障：跑一轮过期 tick——补发路径必然执行（清标 + Publish +
+	// DispatchAlert suppressed→pending 迁移）。recorder 计到第 2 次
+	// alert_triggered 且事件静默标记已清除 = 补发已发生（disp 为真实投递器，
+	// dispatched 只来自 bc=rec 的 Publish）。
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 2 {
+		t.Fatalf("过期补发应恰好一次: triggered=%d", rec.count("alert_triggered"))
+	}
+	events, _ = st.ListEvents(AlertStatusFiring)
+	if len(events) != 1 || events[0].Silenced {
+		t.Fatalf("过期补发后静默标记应清除: %+v", events)
+	}
+	rec.mu.Lock()
+	published := len(rec.published)
+	unsilenced := published == 2 && !rec.published[1].event.Silenced
+	rec.mu.Unlock()
+	if !unsilenced {
+		t.Fatalf("过期补发广播的 payload 应携带 unsilenced 状态: published=%d", published)
+	}
+	// 过期轮屏障信号：确认本轮 tick 已完整执行 ev.state 读写路径
+	// （reconcileOutboxLocked + reNotifyExpiredSilencedLocked + markFiring 置位）。
+	select {
+	case <-expiryTickDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("过期 tick 未进入 ev.state 读写路径")
+	}
+
+	// 并发风暴：runTick 循环（过期路径持续执行：PumpAlertOutbox 重试认领 +
+	// reconcile 待办读写 ev.state）与 RemoveNodeState（持 ev.mu 删 ev.state）
+	// 交错——屏障已确认补发进入过期路径，窗口真实存在。
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	wg.Add(1)
@@ -1679,8 +1760,7 @@ func TestWebhookRunTickConcurrentRemoveNodeState(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
-	// 竞态窗口结束后待办仍可被消费（最终一致）：解除落盘失败注入，
-	// 跑一轮 tick 验证 reconcile 链路在竞态后仍正常。
-	d.outbox.persistFn = nil
+	// 竞态窗口结束后待办仍可被消费（最终一致）：再跑一轮 tick 验证 reconcile
+	// 链路在竞态后仍正常（无 panic/死锁即通过——本测试核心是 -race 干净）。
 	evalOnce(ev)
 }

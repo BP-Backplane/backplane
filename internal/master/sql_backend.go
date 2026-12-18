@@ -2026,6 +2026,11 @@ func (s *Server) MigrateActiveStoresToLocal(ctx context.Context, dataDir string)
 	if err := requireMigrationStores(refs); err != nil {
 		return nil, err
 	}
+	// R8-D（P2-02）：准入后、任何文件系统变更/覆盖之前检查 ctx——Close/请求
+	// 取消后绝不开始写盘（本地目录的 state.json/内核日志等文件可能被覆盖）。
+	if err := checkMigrationCtx(mctx); err != nil {
+		return nil, fmt.Errorf("本地迁移开始前被中断: %w", err)
+	}
 	summary := &SQLMigrationSummary{Driver: "local"}
 
 	if sqlSt, ok := s.store.(*SQLStore); ok {
@@ -2126,11 +2131,6 @@ func (s *Server) MigrateActiveStoresToLocal(ctx context.Context, dataDir string)
 		}
 		if err := dst.Close(); err != nil {
 			return nil, fmt.Errorf("导出本地状态文件失败: %w", err)
-		}
-		// R7-C（P1-03）：主状态落盘完成、进入告警/审计导出前检查 ctx——
-		// Close/请求取消后绝不继续导出（取消即整体失败）。
-		if err := checkMigrationCtx(mctx); err != nil {
-			return nil, fmt.Errorf("导出告警数据前被中断: %w", err)
 		}
 	}
 
