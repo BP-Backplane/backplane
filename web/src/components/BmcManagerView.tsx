@@ -30,8 +30,10 @@ import {
   failedBatchItems,
   formatElapsedMs,
   isDangerousPowerOperation,
+  loadLastPowerOp,
   normalizeErrorKind,
   requestBmcPower,
+  saveLastPowerOp,
 } from "../utils/bmcProbe";
 import { usePolling } from "../utils/usePolling";
 import { BmcPowerOperationProgress } from "./BmcPowerOperationProgress";
@@ -161,6 +163,17 @@ export function BmcManagerView() {
     if (!inspected) return;
     setHostUser(inspected.auth_source === "custom" ? inspected.auth_username || "" : "");
     setHostPass("");
+  }, [inspected?.ip]);
+
+  // 切换到某 BMC 时恢复其保存的最近电源操作时间线（页面刷新 / Master 重启后仍可重开）。
+  useEffect(() => {
+    if (!inspected) return;
+    const ip = inspected.ip;
+    setPowerOp((prev) => {
+      if (prev && prev.ip === ip) return prev;
+      const saved = loadLastPowerOp(ip);
+      return saved ? { ip, operationId: saved } : null;
+    });
   }, [inspected?.ip]);
 
   const handleSaveDefaultCredentials = async () => {
@@ -426,6 +439,8 @@ export function BmcManagerView() {
       const resp = await requestBmcPower(ip, operation, true);
       if (resp.operation_id) {
         setPowerOp({ ip, operationId: resp.operation_id });
+        // 持久化 operation_id：页面刷新/Master 重启后可重新打开验证时间线。
+        saveLastPowerOp(ip, resp.operation_id);
       }
       toast.success(resp.output || `BMC ${ip} 电源指令 ${operation} 已派发，正在验证电源状态...`);
       await fetchBMCs();

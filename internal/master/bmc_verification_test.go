@@ -19,12 +19,14 @@ import (
 
 // bmcVerifyFakeExecutor is a configurable executor for bmc_verification tests.
 // probeState is returned for bmc_power_state probes; powerReset drives bmc_power.
+// probeSeq, when non-empty, feeds successive probe states in order (last value sticks).
 type bmcVerifyFakeExecutor struct {
 	mu         sync.Mutex
 	calls      []bmcPowerCall
 	probeState string         // power_state for bmc_power_state probes
 	probeErr   string         // transport-ish error for bmc_power_state probes
 	probeData  map[string]any // full bmc_power_state data override
+	probeSeq   []string       // successive probe state sequence
 }
 
 func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
@@ -35,11 +37,16 @@ func (f *bmcVerifyFakeExecutor) ExecuteCommand(ctx context.Context, nodeID strin
 		if f.probeErr != "" {
 			return nil, &errString{f.probeErr}
 		}
+		state := f.probeState
+		if len(f.probeSeq) > 0 {
+			state = f.probeSeq[0]
+			f.probeSeq = f.probeSeq[1:]
+		}
 		data := f.probeData
 		if data == nil {
 			data = map[string]any{"bmc_power_state": map[string]any{
 				"target_ip":        "10.0.0.9",
-				"power_state":      f.probeState,
+				"power_state":      state,
 				"observed_at_unix": time.Now().Unix(),
 				"verified":         true,
 			}}
@@ -72,6 +79,11 @@ func (e *errString) Error() string { return e.s }
 
 func newBmcVerifyServer(t *testing.T, exec master.CommandExecutor) *httptest.Server {
 	t.Helper()
+	return newBmcVerifyServerCfg(t, exec, master.Config{})
+}
+
+func newBmcVerifyServerCfg(t *testing.T, exec master.CommandExecutor, cfg master.Config) *httptest.Server {
+	t.Helper()
 	store, err := master.NewFileStore("")
 	if err != nil {
 		t.Fatalf("NewFileStore: %v", err)
@@ -84,7 +96,7 @@ func newBmcVerifyServer(t *testing.T, exec master.CommandExecutor) *httptest.Ser
 		t.Fatalf("SaveNode: %v", err)
 	}
 	hub := master.NewHub(store, log.New(io.Discard, "", 0))
-	srv := master.NewServerWithExecutor(master.Config{}, store, hub, exec, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(cfg, store, hub, exec, log.New(io.Discard, "", 0))
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts
@@ -230,5 +242,180 @@ func TestBMCPowerOperationGetNotFound(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", resp.StatusCode)
+	}
+}
+
+// TestBMCPowerProbeCarriesCredentials asserts the async bmc_power_state verification
+// probes authenticate with the credentials resolved at dispatch time (explicit or
+// stored), instead of probing anonymously.
+func TestBMCPowerProbeCarriesCredentials(t *testing.T) {
+	fake := &bmcVerifyFakeExecutor{probeState: "On"}
+	ts := newBmcVerifyServer(t, fake)
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","username":"admin","password":"s3cret","operation":"on"}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		var probeParams map[string]any
+		for _, c := range fake.calls {
+			if c.Action == "bmc_power_state" {
+				probeParams = c.Params
+				break
+			}
+		}
+		fake.mu.Unlock()
+		if probeParams != nil {
+			if probeParams["username"] != "admin" || probeParams["password"] != "s3cret" ||
+				probeParams["target_ip"] != "10.0.0.9" {
+				t.Fatalf("expected credentials on probe params, got %+v", probeParams)
+			}
+			gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+			if err != nil {
+				t.Fatalf("get op: %v", err)
+			}
+			got := decodeOp(t, gresp)
+			gresp.Body.Close()
+			if got.VerificationStatus != "verified" {
+				t.Fatalf("expected verified op with credentials, got %+v", got)
+			}
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatal("expected bmc_power_state probe with credentials")
+}
+
+// TestBMCPowerObservationTargetMismatchRejected: observations bound to a different
+// target IP must be rejected (operation stays verifying, no last observation recorded).
+func TestBMCPowerObservationTargetMismatchRejected(t *testing.T) {
+	fake := &bmcVerifyFakeExecutor{probeData: map[string]any{"bmc_power_state": map[string]any{
+		"target_ip":        "10.0.0.77",
+		"power_state":      "On",
+		"observed_at_unix": time.Now().Unix(),
+		"verified":         true,
+	}}}
+	ts := newBmcVerifyServer(t, fake)
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json", byStr(`{"target_ip":"10.0.0.9","operation":"on"}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	// Wait long enough for at least two probes, then assert still verifying with no observation.
+	time.Sleep(6 * time.Second)
+	gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+	if err != nil {
+		t.Fatalf("get op: %v", err)
+	}
+	got := decodeOp(t, gresp)
+	gresp.Body.Close()
+	if got.VerificationStatus != "verifying" {
+		t.Fatalf("expected verifying (mismatch rejected), got %+v", got)
+	}
+	if got.LastPowerState != "" {
+		t.Fatalf("expected no last observation recorded, got %+v", got)
+	}
+}
+
+// TestBMCPowerLegacyUnknownActionChinese covers the actual error string current/old
+// Agents return for unregistered actions ("未知的指令动作: bmc_power_state"):
+// verification must fall back to indeterminate promptly, not time out.
+func TestBMCPowerLegacyUnknownActionChinese(t *testing.T) {
+	fake := &bmcVerifyFakeExecutor{probeErr: "未知的指令动作: bmc_power_state"}
+	ts := newBmcVerifyServer(t, fake)
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json", byStr(`{"target_ip":"10.0.0.9","operation":"on"}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	deadline := time.Now().Add(10 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "indeterminate" {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatalf("expected indeterminate for legacy unknown action, got %+v", got)
+}
+
+// TestBMCPowerCycleOffThenOn covers cycle physical transition tracking: the verifier
+// observes Off (power down window) then On (power up), and only then reports verified.
+func TestBMCPowerCycleOffThenOn(t *testing.T) {
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
+	ts := newBmcVerifyServer(t, fake)
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	deadline := time.Now().Add(20 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "verified" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if got.VerificationStatus != "verified" {
+		t.Fatalf("expected verified after Off->On, got %+v", got)
+	}
+	if got.LastPowerState != "On" {
+		t.Fatalf("expected last observation On, got %+v", got)
+	}
+}
+
+// TestBMCPowerOperationSurvivesRestart: sanitized operation history is persisted;
+// after a Master restart the operation timeline is still queryable and in-flight
+// operations become indeterminate.
+func TestBMCPowerOperationSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	fake := &bmcVerifyFakeExecutor{probeState: "Off"} // on-op never verifies -> in-flight at restart
+	ts1 := newBmcVerifyServerCfg(t, fake, master.Config{DataDir: dir})
+	resp, err := http.Post(ts1.URL+"/api/v1/bmc/power", "application/json", byStr(`{"target_ip":"10.0.0.9","operation":"on"}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+	time.Sleep(1200 * time.Millisecond) // let at least one probe land
+
+	// Simulate Master restart: fresh server over the same DataDir.
+	ts2 := newBmcVerifyServerCfg(t, fake, master.Config{DataDir: dir})
+	gresp, err := http.Get(ts2.URL + "/api/v1/bmc/operations/" + opID)
+	if err != nil {
+		t.Fatalf("get op after restart: %v", err)
+	}
+	got := decodeOp(t, gresp)
+	gresp.Body.Close()
+	if got.OperationID != opID {
+		t.Fatalf("expected persisted op %s, got %+v", opID, got)
+	}
+	if got.VerificationStatus != "indeterminate" {
+		t.Fatalf("expected in-flight op indeterminate after restart, got %+v", got)
 	}
 }

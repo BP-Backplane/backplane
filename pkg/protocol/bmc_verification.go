@@ -50,10 +50,13 @@ type BmcOperationInspect struct {
 }
 
 // BmcPowerStateRequest 是 Agent 指令 bmc_power_state 的入参。
+// SystemID 用于多 System Redfish（刀箱）场景钉住 bmc_power 派发时选中的 System 资源；
+// 为空时 Agent 回退到第一个带 PowerState 的成员。
 type BmcPowerStateRequest struct {
 	TargetIP string `json:"target_ip"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
+	SystemID string `json:"system_id,omitempty"`
 }
 
 // BmcPowerStateResult 是 Agent 指令 bmc_power_state 的新鲜 PowerState 探测结果。

@@ -2,6 +2,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +69,66 @@ func TestHandleBMCPowerValidation(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %q", c.wantSub, resp.Error)
 			}
 		})
+	}
+}
+
+// TestHandleBMCPowerStateContract asserts the serialized Data["bmc_power_state"]
+// payload matches protocol.BmcPowerStateResult field-for-field (the contract
+// Master bmc_verification.go decodes): target_ip/power_state/system_id/
+// observed_at_unix/verified, with system_id pinning honoured.
+func TestHandleBMCPowerStateContract(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/redfish/v1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"RedfishVersion": "1.6.0",
+				"Systems":        map[string]any{"@odata.id": "/redfish/v1/Systems"},
+			})
+		case "/redfish/v1/Systems":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Members": []any{map[string]any{"@odata.id": "/redfish/v1/Systems/1"}},
+			})
+		case "/redfish/v1/Systems/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":         "1",
+				"PowerState": "On",
+				"Status":     map[string]any{"Health": "OK"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	resp := handleBMCPowerState(context.Background(), protocol.CommandRequest{
+		Action: "bmc_power_state",
+		Params: map[string]any{
+			"target_ip": ts.Listener.Addr().String(),
+			"username":  "admin",
+			"password":  "pw",
+			"system_id": "1",
+		},
+	}, &CommandContext{})
+	if !resp.OK {
+		t.Fatalf("expected OK, got %+v", resp)
+	}
+	raw, err := json.Marshal(resp.Data["bmc_power_state"])
+	if err != nil {
+		t.Fatalf("marshal data: %v", err)
+	}
+	var out protocol.BmcPowerStateResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal data: %v", err)
+	}
+	if out.TargetIP != ts.Listener.Addr().String() {
+		t.Fatalf("expected target_ip %q, got %q", ts.Listener.Addr().String(), out.TargetIP)
+	}
+	if out.PowerState != "On" || out.SystemID != "1" || out.Health != "OK" {
+		t.Fatalf("unexpected result: %+v", out)
+	}
+	if out.ObservedAtUnix <= 0 || !out.Verified {
+		t.Fatalf("expected fresh verified observation, got %+v", out)
 	}
 }
 
