@@ -644,6 +644,7 @@ export function AddEndpointModal({
                 ariaLabel="选择引擎类型"
                 options={[
                   { value: "vllm", label: "vLLM" },
+                  { value: "vllm-pjh", label: "vLLM-PJH (vllm-ascend-deploy)" },
                   { value: "sglang", label: "SGLang" },
                   { value: "ollama", label: "Ollama" },
                   { value: "llama.cpp", label: "llama.cpp" },
