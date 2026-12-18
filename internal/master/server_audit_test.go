@@ -47,6 +47,7 @@ func (b *auditLogBuf) Write(p []byte) (int, error) {
 
 // auditFakeExec 按 action 返回可编程的假执行器（net_probe 默认 OK，可注入传输错误）。
 type auditFakeExec struct {
+	mu           sync.Mutex
 	netProbeErr  error
 	netProbeResp *protocol.CommandResponse
 	// anyErr 非空时任意 action 的 ExecuteCommand 均返回该传输错误（补测 a 用）。
@@ -59,25 +60,61 @@ type auditFakeExec struct {
 	lastAction string
 }
 
+func (f *auditFakeExec) setOnline(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.online = v
+}
+
+func (f *auditFakeExec) setNetProbeResp(r *protocol.CommandResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.netProbeResp = r
+}
+
+func (f *auditFakeExec) setAnyErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.anyErr = err
+}
+
+func (f *auditFakeExec) setAgentFail(msg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.agentFail = msg
+}
+
 func (f *auditFakeExec) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	f.mu.Lock()
 	f.execCalls++
 	f.lastAction = req.Action
-	if f.anyErr != nil {
-		return nil, f.anyErr
+	anyErr := f.anyErr
+	netProbeErr := f.netProbeErr
+	netProbeResp := f.netProbeResp
+	agentFail := f.agentFail
+	f.mu.Unlock()
+	if anyErr != nil {
+		return nil, anyErr
 	}
-	if req.Action == protocol.ActionNetProbe && f.netProbeErr != nil {
-		return nil, f.netProbeErr
+	if req.Action == protocol.ActionNetProbe && netProbeErr != nil {
+		return nil, netProbeErr
 	}
-	if f.agentFail != "" && req.Action != protocol.ActionNetProbe {
-		return &protocol.CommandResponse{OK: false, Error: f.agentFail}, nil
+	if agentFail != "" && req.Action != protocol.ActionNetProbe {
+		return &protocol.CommandResponse{OK: false, Error: agentFail}, nil
 	}
-	if req.Action == protocol.ActionNetProbe && f.netProbeResp != nil {
-		return f.netProbeResp, nil
+	if req.Action == protocol.ActionNetProbe && netProbeResp != nil {
+		return netProbeResp, nil
 	}
 	return &protocol.CommandResponse{OK: true, Output: "ok " + req.Action}, nil
 }
-func (f *auditFakeExec) HasSession(nodeID string) bool { return f.online }
+func (f *auditFakeExec) HasSession(nodeID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.online
+}
 func (f *auditFakeExec) ActiveCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.online {
 		return 1
 	}
@@ -609,7 +646,7 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	// 3. bmc_power：电源操作成功 + 凭证更新（含明文密码）。
 	// 临时开启会话标记并把代理候选节点置 online（selectProxyForTarget 要求
 	// Status==online 且 HasSession 双条件，否则 503 无代理）。
-	fake.online = true
+	fake.setOnline(true)
 	if rec, ok := srv.store.GetNode("audit-proxy-node"); !ok {
 		t.Fatal("proxy candidate node missing")
 	} else {
@@ -625,7 +662,7 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	if err := json.Unmarshal(raw, &pwOut); err != nil || !pwOut.OK {
 		t.Fatalf("bmc power: %s", string(raw))
 	}
-	fake.online = false
+	fake.setOnline(false)
 	if rec, ok := srv.store.GetNode("audit-proxy-node"); ok {
 		rec.Status = graph.StatusOffline
 		if err := srv.store.SaveNode(rec); err != nil {
@@ -682,13 +719,13 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	}
 
 	// 6. net_probe：成功 + 传输失败（失败也须记审计）。
-	fake.netProbeResp = &protocol.CommandResponse{
+	fake.setNetProbeResp(&protocol.CommandResponse{
 		OK: false,
 		Data: map[string]any{
 			"host": netProbeHost, "mode": "tcp",
 			"error": "connection refused", "error_kind": string(protocol.NetErrorKindRefused),
 		},
-	}
+	})
 	_, raw = auditDo(t, ts, "POST", "/api/v1/nodes/"+nodeA+"/command", map[string]any{
 		"action": protocol.ActionNetProbe,
 		"params": map[string]any{"host": netProbeHost, "port": 443, "mode": "tcp"},
@@ -696,7 +733,7 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	if !strings.Contains(string(raw), `"ok":false`) {
 		t.Fatalf("net_probe probe-fail response: %s", string(raw))
 	}
-	fake.netProbeResp = nil
+	fake.setNetProbeResp(nil)
 	_, raw = auditDo(t, ts, "POST", "/api/v1/nodes/"+nodeA+"/command", map[string]any{
 		"action": protocol.ActionNetProbe,
 		"params": map[string]any{"host": netProbeHost, "port": 53, "mode": "tcp"},
@@ -787,7 +824,7 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 
 	// 补测 a（先行）：传输失败（ExecuteCommand 返回 error）在 502 提前 return 前已记
 	// failed 审计（error_kind=exec_error）；必须在拉取审计快照前触发。
-	fake.anyErr = fmt.Errorf("dial tcp 10.9.9.9: CONNECT-SECRET-TOKEN boom")
+	fake.setAnyErr(fmt.Errorf("dial tcp 10.9.9.9: CONNECT-SECRET-TOKEN boom"))
 	resp502, raw502 := auditDo(t, ts, "POST", "/api/v1/nodes/"+nodeA+"/command", map[string]any{
 		"action": protocol.ActionNetProbe,
 		"params": map[string]any{"host": netProbeHost, "port": 443, "mode": "tcp"},
@@ -795,7 +832,7 @@ func TestAuditIntegrationAllCategoriesAndRedaction(t *testing.T) {
 	if resp502.StatusCode != http.StatusBadGateway || !strings.Contains(string(raw502), `"ok":false`) {
 		t.Fatalf("net_probe transport failure response: %d %s", resp502.StatusCode, string(raw502))
 	}
-	fake.anyErr = nil
+	fake.setAnyErr(nil)
 
 	// ---- 拉取全部审计并做覆盖 + 红线断言 ----
 	full := auditListEvents(t, ts, "limit=500")
@@ -1046,7 +1083,7 @@ func TestAuditNodeCommandBranchCoverage(t *testing.T) {
 		}
 	}
 	// 补测 b：agent 侧失败（resp.OK=false）→ status=failed 端到端断言（service_control + bmc_power）。
-	fake.agentFail = "policy blocked: protected unit"
+	fake.setAgentFail("policy blocked: protected unit")
 	_, raw := auditDo(t, ts, "POST", "/api/v1/nodes/"+node+"/command", map[string]any{
 		"action": "service_control", "params": map[string]any{"unit": "nginx.service", "operation": "stop"},
 	}, nil)
@@ -1054,7 +1091,7 @@ func TestAuditNodeCommandBranchCoverage(t *testing.T) {
 		t.Fatalf("service_control agent-fail response: %s", string(raw))
 	}
 	// bmc_power 代理失败（resp.OK=false）：预置在线代理节点 + fake 持会话，经 handleBMCPowerPower 链路。
-	fake.online = true
+	fake.setOnline(true)
 	if rec, ok := srv.store.GetNode("audit-proxy-node"); ok {
 		rec.Status = graph.StatusOnline
 		if err := srv.store.SaveNode(rec); err != nil {
@@ -1070,7 +1107,7 @@ func TestAuditNodeCommandBranchCoverage(t *testing.T) {
 	if !strings.Contains(string(raw), "policy blocked") {
 		t.Fatalf("bmc_power agent-fail response: %s", string(raw))
 	}
-	fake.online = false
+	fake.setOnline(false)
 	if rec, ok := srv.store.GetNode("audit-proxy-node"); ok {
 		rec.Status = graph.StatusOffline
 		if err := srv.store.SaveNode(rec); err != nil {
@@ -1112,7 +1149,7 @@ func TestAuditNodeCommandBranchCoverage(t *testing.T) {
 	if !pwFailSeen {
 		t.Errorf("bmc_power agent-fail audit missing: %+v", pwFail.Events)
 	}
-	fake.agentFail = ""
+	fake.setAgentFail("")
 	// pkg_sources_save 的全文红线。
 	blob, _ := json.Marshal(list)
 	if strings.Contains(string(blob), "FULL-REPO-CONTENT") {
