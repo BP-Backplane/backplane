@@ -291,6 +291,134 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 	return m
 }
 
+// ParseVLLMPJHGatewayProm parses Prometheus /metrics exposed by pjh456/vllm-ascend-deploy's gateway.
+func ParseVLLMPJHGatewayProm(body string) PromRawMetrics {
+	var m PromRawMetrics
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		match := promLineRe.FindStringSubmatch(line)
+		if len(match) != 3 {
+			continue
+		}
+		name := match[1]
+		val, err := strconv.ParseFloat(match[2], 64)
+		if err != nil {
+			continue
+		}
+		switch name {
+		case "gateway_active_requests", "pd_proxy_inflight_requests":
+			if val > m.RequestsRunning {
+				m.RequestsRunning = val
+			}
+			m.MatchedAnyMetric = true
+		case "pd_proxy_ttft_seconds_sum":
+			m.TTFTSum += val
+			m.MatchedAnyMetric = true
+		case "pd_proxy_ttft_seconds_count":
+			m.TTFTCount += val
+			m.MatchedAnyMetric = true
+		case "pd_proxy_prefill_seconds_sum":
+			m.PrefillTimeSum += val
+			m.MatchedAnyMetric = true
+		case "pd_proxy_prefill_seconds_count":
+			m.PrefillTimeCount += val
+			m.MatchedAnyMetric = true
+		case "gateway_prompt_tokens_total":
+			m.PromptTokens += val
+			m.MatchedAnyMetric = true
+		case "gateway_completion_tokens_total":
+			m.GenTokens += val
+			m.MatchedAnyMetric = true
+		case "gateway_cached_tokens_total":
+			m.PrefixCacheHits += val
+			m.MatchedAnyMetric = true
+		}
+	}
+	return m
+}
+
+// MergeAIRawPromMetrics combines parsed Prometheus counters/gauges across multiple backend roles
+// (e.g. vllm-pjh prefill + decode backends).
+func MergeAIRawPromMetrics(dst *PromRawMetrics, src PromRawMetrics) {
+	if !src.MatchedAnyMetric {
+		return
+	}
+	dst.MatchedAnyMetric = true
+	dst.RequestsRunning += src.RequestsRunning
+	dst.RequestsWaiting += src.RequestsWaiting
+	dst.KVCacheSum += src.KVCacheSum
+	dst.KVCacheCount += src.KVCacheCount
+	dst.PromptTokens += src.PromptTokens
+	dst.GenTokens += src.GenTokens
+	dst.TTFTSum += src.TTFTSum
+	dst.TTFTCount += src.TTFTCount
+	dst.E2ESum += src.E2ESum
+	dst.E2ECount += src.E2ECount
+	dst.SpecAccepted += src.SpecAccepted
+	dst.SpecDrafted += src.SpecDrafted
+	dst.TPOTSum += src.TPOTSum
+	dst.TPOTCount += src.TPOTCount
+	dst.PrefixCacheQueries += src.PrefixCacheQueries
+	dst.PrefixCacheHits += src.PrefixCacheHits
+	dst.QueueTimeSum += src.QueueTimeSum
+	dst.QueueTimeCount += src.QueueTimeCount
+	dst.Preemptions += src.Preemptions
+	dst.PrefillTimeSum += src.PrefillTimeSum
+	dst.PrefillTimeCount += src.PrefillTimeCount
+	dst.KVOffloadTokens += src.KVOffloadTokens
+}
+
+// VLLMPJHMonitorStats represents the JSON payload returned by GET /monitor/stats.
+type VLLMPJHMonitorStats struct {
+	Mode     string          `json:"mode"`
+	Backends map[string]bool `json:"backends"`
+	Registry struct {
+		Active    int `json:"active"`
+		History   int `json:"history"`
+		Events    int `json:"events"`
+		Completed int `json:"completed"`
+	} `json:"registry"`
+}
+
+// VLLMPJHMonitorBackend represents a backend entry from GET /monitor/backends.
+type VLLMPJHMonitorBackend struct {
+	Role        string `json:"role"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Ready       bool   `json:"ready"`
+	MetricsPath string `json:"metrics_path"`
+}
+
+// ParseVLLMPJHMonitorStats parses GET /monitor/stats JSON responses.
+func ParseVLLMPJHMonitorStats(body []byte) (VLLMPJHMonitorStats, bool) {
+	var out VLLMPJHMonitorStats
+	if err := json.Unmarshal(body, &out); err != nil {
+		return VLLMPJHMonitorStats{}, false
+	}
+	if out.Mode == "" && len(out.Backends) == 0 {
+		return VLLMPJHMonitorStats{}, false
+	}
+	return out, true
+}
+
+// ParseVLLMPJHMonitorBackends parses GET /monitor/backends JSON responses.
+func ParseVLLMPJHMonitorBackends(body []byte) (string, []VLLMPJHMonitorBackend, bool) {
+	var doc struct {
+		Mode     string                  `json:"mode"`
+		Backends []VLLMPJHMonitorBackend `json:"backends"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return "", nil, false
+	}
+	if doc.Mode == "" && len(doc.Backends) == 0 {
+		return "", nil, false
+	}
+	return doc.Mode, doc.Backends, true
+}
+
 // ParseOpenAIModelsJSON parses OpenAI-compatible `GET /v1/models` responses (vLLM, SGLang, llama.cpp, Xinference, routers).
 func ParseOpenAIModelsJSON(body []byte) []protocol.AIModelInfo {
 	var doc struct {
@@ -464,6 +592,17 @@ func ClassifyAIProcess(cmdline, containerName string, listenPort int, vramMB uin
 	}
 
 	switch {
+	case strings.Contains(low, "shim.gateway.app") || strings.Contains(low, "router_entry.py") || strings.Contains(low, "vllm-ascend-deploy") || strings.Contains(cLow, "vllm-ascend-deploy"):
+		res.Matched = true
+		res.Engine = "vllm-pjh"
+		res.APIType = "vllm-pjh"
+		res.Role = "router"
+		if res.Port == 0 {
+			res.Port = 8000
+		}
+		res.Name = pickServiceDisplayName(containerName, "vLLM-PJH", res.ModelHint, res.Role)
+		return res
+
 	case strings.Contains(low, "vllm serve") || strings.Contains(low, "vllm.entrypoints") || strings.Contains(low, "/bin/vllm"):
 		res.Matched = true
 		res.Engine = "vllm"

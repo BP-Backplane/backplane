@@ -248,7 +248,7 @@ func CollectAIServicesSnapshot(ctx context.Context, manuals []protocol.ManualAIE
 				CanStop:         source == "docker" || source == "systemd" || pid > 1,
 				CanRestart:      source == "docker" || source == "systemd",
 				CanLogs:         source == "docker" || source == "systemd",
-				CanBenchmark:    cls.APIType == "openai" || cls.APIType == "ollama",
+				CanBenchmark:    cls.APIType == "openai" || cls.APIType == "ollama" || cls.APIType == "vllm-pjh",
 				CanManageModels: cls.APIType == "ollama",
 			},
 		}
