@@ -66,6 +66,8 @@ type Server struct {
 	applianceMu    sync.RWMutex
 	applianceCache map[string]map[string]any
 	bmcAuth        bmcPersistedState
+	// bmcVerifier 负责 BMC 电源操作的 operation tracking 与新鲜电源状态验证循环。
+	bmcVerifier *bmcVerificationManager
 	// bmcLoadFailed 为 true 表示 bmc_credentials.json 曾读取/解析失败（文件不存在除外），
 	// 此时所有 saveBMCStateLocked 一律失败，直到管理员显式保存凭据成功后清除。
 	bmcLoadFailed bool
@@ -164,6 +166,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	}
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
 	s.aiIPStats = newAIIPStatsStore(cfg.DataDir)
+	s.bmcVerifier = newBMCPowerVerificationManager(s)
 	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)
@@ -292,6 +295,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/appliances/probe", s.handleProbeAppliance)
 	s.mux.HandleFunc("POST /api/v1/bmc/probe-batch", s.handleBatchProbeBMC)
 	s.mux.HandleFunc("POST /api/v1/bmc/power", s.handleBMCPowerPower)
+	s.mux.HandleFunc("GET /api/v1/bmc/operations/{id}", s.handleGetBmcOperation)
 	s.mux.HandleFunc("GET /api/v1/bmc", s.handleListBMCs)
 	s.mux.HandleFunc("PUT /api/v1/bmc/credentials", s.handleUpdateBMCCredentials)
 	s.mux.HandleFunc("GET /api/v1/topology", s.handleTopology)
@@ -353,6 +357,10 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.alertClosed = true
+	// 取消 BMC 电源操作验证循环，干净关闭后台 goroutine。
+	if s.bmcVerifier != nil {
+		s.bmcVerifier.cancelAll()
+	}
 	ev := s.alertEval
 	s.alertEval = nil
 	q := s.webhookQ

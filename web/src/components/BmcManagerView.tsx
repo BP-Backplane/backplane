@@ -34,6 +34,7 @@ import {
   requestBmcPower,
 } from "../utils/bmcProbe";
 import { usePolling } from "../utils/usePolling";
+import { BmcPowerOperationProgress } from "./BmcPowerOperationProgress";
 
 interface SensorMetric {
   name: string;
@@ -112,6 +113,8 @@ export function BmcManagerView() {
   const [dangerEnabled, setDangerEnabled] = useState(false);
   /** 正在下发中的电源操作（IP+operation 锁，避免重复点击） */
   const [powerBusy, setPowerBusy] = useState<string | null>(null);
+  /** 最近一次成功派发的电源操作追踪（ip + operation_id），驱动验证实时追踪器 */
+  const [powerOp, setPowerOp] = useState<{ ip: string; operationId: string } | null>(null);
   /** 危险操作二次确认弹窗：需输入目标 BMC IP 文本一致后才可提交 */
   const [powerConfirm, setPowerConfirm] = useState<{ ip: string; operation: BmcPowerOperation } | null>(null);
   const [powerConfirmText, setPowerConfirmText] = useState("");
@@ -421,7 +424,10 @@ export function BmcManagerView() {
     setPowerBusy(busyKey);
     try {
       const resp = await requestBmcPower(ip, operation, true);
-      toast.success(resp.output || `BMC ${ip} 电源指令 ${operation} 已下发`);
+      if (resp.operation_id) {
+        setPowerOp({ ip, operationId: resp.operation_id });
+      }
+      toast.success(resp.output || `BMC ${ip} 电源指令 ${operation} 已派发，正在验证电源状态...`);
       await fetchBMCs();
     } catch (err) {
       toast.error(`BMC ${ip} 电源指令下发失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1127,6 +1133,11 @@ export function BmcManagerView() {
                       </button>
                     )}
                   </div>
+                  {powerOp && powerOp.ip === inspected.ip && powerOp.operationId && (
+                    <div className="mt-2.5">
+                      <BmcPowerOperationProgress operationId={powerOp.operationId} />
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
