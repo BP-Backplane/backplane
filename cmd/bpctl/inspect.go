@@ -14,10 +14,14 @@ import (
 //
 //	2 参数错误（缺 --group、非法 flag/check/fail-on、未知 flag）
 //	1 传输/契约失败（非 2xx、空流、缺 total/total 非法、畸形行、重复 node_id、
-//	  截断流，以及无 --allow-partial 时的节点执行失败/离线）
-//	4 --strict 下巡检不完整或存在离线/不可用节点
+//	  截断流，以及无 --allow-partial 时的节点执行失败/离线节点）
+//	4 --strict 下存在离线/不可用节点（仅当 --allow-partial 放行阶段 1 后）
 //	3 --fail-on 严重度策略命中
 //	0 全部干净
+//
+// 阶段 1 严格先于阶段 4：截断流恒为阶段 1（即使 --strict）；离线/执行失败节点
+// 在无 --allow-partial 时恒为阶段 1（即使 --strict）；只有 --allow-partial 且
+// --strict 同时设置时，离线节点才落入阶段 4。
 //
 // --json 聚合模式与人类可读表格在退出码判定前输出，保证策略命中/截断/执行失败时
 // stdout 仍保留机器可读 findings；--stream 模式每条结果到达即写 stdout。
@@ -168,7 +172,9 @@ func (c *cli) cmdInspect(pos []string) int {
 			if nr.Status == "offline" || nr.Severity == "offline" {
 				offline = true
 			}
-			if nr.Status != "success" {
+			// nodeFailed 只统计执行失败（非 success/offline 的状态）；离线节点单独走
+			// offline 标记，避免与 --strict 的退出码 4 抢占退出码 1。
+			if nr.Status != "success" && nr.Status != "offline" {
 				nodeFailed = true
 			}
 			doc.Results = append(doc.Results, nr)
@@ -206,12 +212,20 @@ func (c *cli) cmdInspect(pos []string) int {
 		_, _ = fmt.Fprintf(c.stderr, "error: 巡检流为空（缺少 {\"total\":N} 信封）\n")
 		return 1
 	}
+	// 退出码判定顺序与顶部契约严格一致（2→1→4→3→0，首个命中者生效）：
+	// 阶段 1 严格先于阶段 4：
+	//   - 截断流（len(doc.Results) != expectedTotal）恒为阶段 1（即使 --strict）；
+	//   - 无 --allow-partial 时的节点执行失败/离线节点恒为阶段 1（即使 --strict）；
+	// 阶段 4：仅当 --allow-partial 放行阶段 1 后，--strict 下存在离线/不可用节点 → 4；
+	// 阶段 3：--fail-on 严重度策略命中 → 3；
+	// 阶段 0：全部干净 → 0。
+	if !*allowPartial && (nodeFailed || offline) {
+		_, _ = fmt.Fprintf(c.stderr, "error: 存在执行失败/离线节点（--allow-partial 可容忍）\n")
+		return 1
+	}
 	if len(doc.Results) != expectedTotal {
 		msg := fmt.Sprintf("巡检不完整：期望 %d 个节点，实际收到 %d 个", expectedTotal, len(doc.Results))
 		_, _ = fmt.Fprintf(c.stderr, "error: %s\n", msg)
-		if *strict {
-			return 4
-		}
 		return 1
 	}
 	if *strict && offline {
@@ -225,10 +239,6 @@ func (c *cli) cmdInspect(pos []string) int {
 				return 3
 			}
 		}
-	}
-	if !*allowPartial && nodeFailed {
-		_, _ = fmt.Fprintf(c.stderr, "error: 存在执行失败/离线节点（--allow-partial 可容忍）\n")
-		return 1
 	}
 	return 0
 }

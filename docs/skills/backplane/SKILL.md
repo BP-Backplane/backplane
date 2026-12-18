@@ -38,7 +38,7 @@ bpctl --json inspect --group <group> [--check services,disks,kernel,raid,smart,n
 
 opt-in 健康类别（默认 `services,disks,kernel` 不变）：`raid`（拓扑 RAID 阵列）、`smart`（disk_smart SMART 实采，与 `disks` 同选时只执行一次）、`network`（拓扑 NIC 链路状态）、`firmware`（BIOS/BMC/GPU 驱动版本与基线漂移）、`pressure`（perf 诊断缓存 PSI，需先跑过 perf 诊断/Webservices 指标采集）。复用 Master 已有观测，每节点输出 `health[]` coverage：`healthy` / `degraded` / `unavailable`（观测源缺失或节点离线）/ `unsupported`（节点无该能力）。degraded/unavailable 产生 warning finding 并将节点 severity 抬至 warning。
 
-退出码优先级（首个命中者生效）：`2` CLI 参数无效（缺 --group、非法 flag/巡检项/fail-on、未知 flag、`--params-json` 尾随内容）→ `1` 传输/契约失败（非 2xx、空流、缺 total、畸形/重复行、截断，及无 `--allow-partial` 时的节点执行失败/离线）→ `4` `--strict` 下巡检不完整或存在离线/不可用节点 → `3` `--fail-on` 严重度策略命中 → `0` 全部干净。
+退出码优先级（首个命中者生效，阶段 1 严格先于阶段 4，零例外）：`2` CLI 参数无效（缺 --group、非法 flag/巡检项/fail-on、未知 flag、空 `--params-json`、`--params-json` 尾随内容）→ `1` 传输/契约失败（非 2xx、空流、缺 total、畸形/重复行、截断流，及无 `--allow-partial` 时的节点执行失败/离线节点；截断流即使 `--strict` 也恒为 1）→ `4` `--strict` 下存在离线/不可用节点（仅当 `--allow-partial` 放行阶段 1 后）→ `3` `--fail-on` 严重度策略命中 → `0` 全部干净。
 
 ## 告警
 
@@ -62,7 +62,7 @@ bpctl --json cmd run <node-id> net_probe --param host=1.1.1.1 --param port=443
 bpctl --json cmd run <node-id> bmc_power --param target_ip=10.0.0.50 --param operation=off --param confirm=true
 ```
 
-`--params-json` 接收一个 JSON 对象，值保持原始 JSON 类型（数字/布尔/数组不强制转字符串），与 `--param k=v` 合并（同名以 `--params-json` 为准）。畸形 JSON、非对象 JSON 或含尾随内容的 JSON 在发送前即退出码 2；未知 flag 与多余位置参数同样退出码 2。`cmd run` 响应即使 HTTP 200，若 `ok:false` 也退出码 1。
+`--params-json` 接收一个 JSON 对象，值保持原始 JSON 类型（数字/布尔/数组不强制转字符串），与 `--param k=v` 合并（同名以 `--params-json` 为准）。畸形 JSON、非对象 JSON、含尾随内容（含多余闭合符如 `{"a":1}}`）或空 `--params-json` 在发送前即退出码 2；未知 flag 与多余位置参数同样退出码 2。`cmd run` 响应即使 HTTP 200，若 `ok:false` 也退出码 1。
 
 常用节点动作：`services_snapshot`、`service_control`、`service_logs`、`apt_update`、`pkg_update`、`dmesg_logs`、`dmesg_errors`、`runtime_list`、`runtime_logs`、`runtime_control`、`ai_services_list`、`ai_service_control`、`ai_service_logs`、`webservices_discover`、`webservices_metrics`、`perf_deep_snapshot`、`net_firewall_status`、`config_update`、`self_refresh`、`probe_redfish`、`probe_snmp`、`chassis_identify`、`disk_smart`、`bmc_power`。
 
