@@ -178,12 +178,14 @@ func TestOutboxPumpDueAndMissingTarget(t *testing.T) {
 	}
 
 	// 目标已删除：每轮扫描 attempts+1（有界重试语义），耗尽后置 failed。
+	// 注意：首轮 pump(now) 已写入在途租约（outboxLeaseTTL 内不重复认领），
+	// 后续扫描需推进到租约过期（10 分钟）后才能重新认领。
 	if err := st.DeleteWebhook("wh_p"); err != nil {
 		t.Fatal(err)
 	}
 	got = nil
 	for i := 0; i < outboxMaxAttempts; i++ {
-		now = now.Add(time.Minute)
+		now = now.Add(outboxLeaseTTL + time.Second)
 		pump(now)
 	}
 	if len(got) != 0 {
@@ -305,5 +307,147 @@ func TestOutboxAggregateIntoAlertStore(t *testing.T) {
 	ob2.MarkDelivered(rD.ID)
 	if st2.deliveryStates[ev2.ID] != OutboxDeliveryDelivered {
 		t.Fatalf("suppressed+delivered 混合聚合异常: %q", st2.deliveryStates[ev2.ID])
+	}
+
+	// P2：suppressed 与「无记录」（rank 0/空串）必须区分——仅 suppressed 记录
+	// 时聚合为 suppressed（而非空串），且 ListEvents 携带该状态。
+	st3, _ := newAlertStore("")
+	ob3 := newTestOutbox(t, st3, now)
+	rule3, _ := st3.GetRule("ar_cpu_high")
+	ev3, _, err := st3.TriggerEvent(rule3, "n1", "h1", "t", "d", now.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev3Sil := ev3
+	ev3Sil.Silenced = true
+	if _, _, err := ob3.Ensure(ev3Sil, outboxTarget("wh_e")); err != nil {
+		t.Fatal(err)
+	}
+	if st3.deliveryStates[ev3.ID] != OutboxDeliverySuppressed {
+		t.Fatalf("仅 suppressed 记录聚合异常: %q（期望 suppressed，不得与无记录混淆）", st3.deliveryStates[ev3.ID])
+	}
+	events3, _ := st3.ListEvents("")
+	if len(events3) != 1 || events3[0].DeliveryState != OutboxDeliverySuppressed {
+		t.Fatalf("ListEvents suppressed delivery_state 异常: %+v", events3)
+	}
+	// 无记录事件：聚合为空串（清除）。
+	if got := st3.deliveryStates["ae_nonexistent"]; got != "" {
+		t.Fatalf("无记录事件聚合应为空串: %q", got)
+	}
+}
+
+// TestOutboxClaimDueLeaseExclusive 验证 P1-08 在途租约：ClaimDue 认领后同一
+// 记录在租约有效期内不被重复认领（并发 DispatchAlert/PumpDue 至多一个在途
+// 投递尝试）；MarkDelivered/MarkFailed 释放租约后可立即重新认领；租约过期
+// （进程崩溃兜底）后可重新认领。
+func TestOutboxClaimDueLeaseExclusive(t *testing.T) {
+	st, _ := newAlertStore("")
+	now := time.Unix(1700000000, 0)
+	ob := newTestOutbox(t, st, now)
+	ev := outboxEvent("ae_lease")
+	rec, _, err := ob.Ensure(ev, outboxTarget("wh_1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 首次认领：命中并写入租约。
+	claimed := ob.ClaimDue(now)
+	if len(claimed) != 1 || claimed[0].ID != rec.ID {
+		t.Fatalf("首次认领异常: %+v", claimed)
+	}
+	// 租约有效期内重复认领：不再命中（并发路径竞态败者）。
+	if got := ob.ClaimDue(now.Add(time.Minute)); len(got) != 0 {
+		t.Fatalf("租约有效期内不应重复认领: %+v", got)
+	}
+	// MarkFailed 释放租约：退避到期后可立即重新认领。
+	ob.MarkFailed(rec.ID, "boom")
+	got, _ := ob.findByIDLocked(rec.ID)
+	retryAt := time.Unix(got.NextAttemptAtUnix, 0)
+	if len(ob.ClaimDue(retryAt)) != 1 {
+		t.Fatal("MarkFailed 释放租约后应可立即重新认领")
+	}
+	// MarkDelivered 释放租约（终态记录不再被认领，仅验证无 panic/残留）。
+	ob.MarkDelivered(rec.ID)
+	if len(ob.ClaimDue(now.Add(time.Hour))) != 0 {
+		t.Fatal("delivered 终态不应再被认领")
+	}
+
+	// 租约过期（崩溃兜底）：新 pending 记录认领后，推进到租约过期可重新认领。
+	st2, _ := newAlertStore("")
+	ob2 := newTestOutbox(t, st2, now)
+	rec2, _, _ := ob2.Ensure(outboxEvent("ae_lease2"), outboxTarget("wh_2"))
+	if len(ob2.ClaimDue(now)) != 1 {
+		t.Fatal("首次认领应命中")
+	}
+	expire := now.Add(outboxLeaseTTL + time.Second)
+	if len(ob2.ClaimDue(expire)) != 1 {
+		t.Fatal("租约过期后应可重新认领（进程崩溃兜底）")
+	}
+	_ = rec2
+}
+
+// TestOutboxPumpDueTargetDisabledOrUnsubscribed 验证 P1-08 重试目标状态复查：
+// 目标停用（Enabled=false）或订阅不再匹配事件时，重试扫描直接置 failed 终态
+// 不再投递（不消耗重试次数）；目标恢复启用/重新订阅后新记录正常投递。
+func TestOutboxPumpDueTargetDisabledOrUnsubscribed(t *testing.T) {
+	st, _ := newAlertStore("")
+	if _, err := st.UpsertWebhook(outboxTarget("wh_d")); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1700000000, 0)
+	ob := newTestOutbox(t, st, now)
+	ev := outboxEvent("ae_dd")
+
+	// 场景 1：目标停用。
+	disabled := outboxTarget("wh_d")
+	disabled.Enabled = false
+	if _, err := st.UpsertWebhook(disabled); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, _ := ob.Ensure(ev, disabled)
+	var got []OutboxDelivery
+	pump := func(nowT time.Time) {
+		ob.PumpDue(nowT, func(r OutboxDelivery, target WebhookTarget) {
+			got = append(got, r)
+		})
+	}
+	pump(now)
+	if len(got) != 0 {
+		t.Fatalf("停用目标不应入队: %+v", got)
+	}
+	recD, _ := ob.findByIDLocked(rec.ID)
+	if recD.State != OutboxDeliveryFailed || recD.LastError == "" {
+		t.Fatalf("停用目标应置 failed 终态: %+v", recD)
+	}
+
+	// 场景 2：订阅不再匹配（Events 只订阅 resolved，事件是 firing）。
+	off := outboxTarget("wh_d")
+	off.Events = []string{"resolved"}
+	if _, err := st.UpsertWebhook(off); err != nil {
+		t.Fatal(err)
+	}
+	rec2, _, _ := ob.Ensure(ev, off)
+	got = nil
+	pump(now.Add(outboxLeaseTTL + time.Second))
+	if len(got) != 0 {
+		t.Fatalf("退订目标不应入队: %+v", got)
+	}
+	rec2D, _ := ob.findByIDLocked(rec2.ID)
+	if rec2D.State != OutboxDeliveryFailed {
+		t.Fatalf("退订目标应置 failed 终态: %+v", rec2D)
+	}
+
+	// 场景 3：重新启用 + 全量订阅，新事件正常投递。
+	on := outboxTarget("wh_d")
+	on.Enabled = true
+	if _, err := st.UpsertWebhook(on); err != nil {
+		t.Fatal(err)
+	}
+	ev3 := outboxEvent("ae_dd3")
+	rec3, _, _ := ob.Ensure(ev3, on)
+	got = nil
+	pump(now.Add(2 * outboxLeaseTTL))
+	if len(got) != 1 || got[0].ID != rec3.ID {
+		t.Fatalf("重新启用后应正常投递: %+v", got)
 	}
 }
