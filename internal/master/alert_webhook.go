@@ -676,6 +676,28 @@ func (d *WebhookDispatcher) PumpAlertOutbox(now time.Time) {
 	})
 }
 
+// HasEventPhase 报告该事件指定阶段（firing/resolved）是否存在投递记录（任意
+// 状态），委托内部通知发件箱查询（AlertEvaluator 补投递对账的凭据查询接口，
+// 生产接线 ev.disp = *WebhookDispatcher 必须满足）。d/outbox 为 nil（纯内存
+// 降级/未初始化）时返回 false——调用方据此保守保留补投递待办。
+func (d *WebhookDispatcher) HasEventPhase(eventID, phase string) bool {
+	if d == nil || d.outbox == nil {
+		return false
+	}
+	return d.outbox.HasEventPhase(eventID, phase)
+}
+
+// HasDelivery 报告指定投递 ID（outboxDeliveryID 约定：event|target|phase 派生
+// 的稳定 ID）的记录是否存在（任意状态），委托内部通知发件箱查询。重启后
+// rehydrate 按目标逐一核对 resolved 投递凭据（投递 ID 含阶段与目标）经本
+// 方法查询；d/outbox 为 nil 时返回 false（无凭据可核对，保守入待办）。
+func (d *WebhookDispatcher) HasDelivery(deliveryID string) bool {
+	if d == nil || d.outbox == nil {
+		return false
+	}
+	return d.outbox.HasDelivery(deliveryID)
+}
+
 // TestWebhook 同步投递一次探测（不查 Enabled/Events 过滤，直接投递给定目标）。
 // 返回实际 HTTP 状态码；4xx/5xx 时 statusCode 为真实值且 err 非 nil；
 // SSRF/scheme 拒绝时返回 err（statusCode 为 0）。ctx 超时透传给 HTTP 请求。
