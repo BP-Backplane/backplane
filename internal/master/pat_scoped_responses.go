@@ -88,6 +88,11 @@ func aiHistoryScopedParams(r *http.Request) (from, to, step int64, rangeStr stri
 	if step > rangeSec {
 		step = rangeSec
 	}
+	// P1-02：与 handleAIHistory 同口径的分辨率校验——步长不得细于
+	// range/2016（输出规模有界），在分配/查询 ai_history_store 之前生效。
+	if minStep := (rangeSec + aiHistoryMaxPoints - 1) / aiHistoryMaxPoints; step < minStep {
+		step = minStep
+	}
 	to = time.Now().Unix()
 	from = to - rangeSec
 	return from, to, step, rangeStr, true
@@ -305,8 +310,11 @@ func (s *Server) handleAIRegressionsScoped(w http.ResponseWriter, r *http.Reques
 
 // ---------------- AI 总览（GET /api/v1/ai/overview 作用域补充） ----------------
 
-// scopeAIOverviewResponse 对 AI 总览响应做受限令牌收窄：Services 按节点过滤；
-// Trends 为无节点归属的集群级聚合环，受限令牌输出空序列（拒绝泄露集群总量）。
+// scopeAIOverviewResponse 对 AI 总览响应做受限令牌收窄：Nodes/Services/ManualEndpoints
+// 按节点过滤；Trends 为无节点归属的集群级聚合环，受限令牌输出空序列（拒绝泄露集群总量）；
+// Summary 基于过滤后的 Nodes/Services 重算（绝不泄露作用域外集群总量）。
+// 重算口径与 AIMonitor.Overview 对齐，但 GPU 维度仅能基于保留的 Node 行求和
+// （Summary.GPU* 为作用域内节点 GPU 聚合；OnlineNodes/NodesWithAI 按保留节点数计）。
 func scopeAIOverviewResponse(s *Server, resp *AIOverviewResponse, scope tokenPolicyScope) {
 	if !scope.active() {
 		return
@@ -333,6 +341,201 @@ func scopeAIOverviewResponse(s *Server, resp *AIOverviewResponse, scope tokenPol
 	}
 	resp.Services = keptServices
 	resp.Trends = []protocol.AITrendPoint{}
+
+	// Summary 重算：服务维度按保留 Services 逐行累计（与 Overview 同口径）。
+	sum := AIOverviewSummary{}
+	seenModels := make(map[string]struct{})
+	kvSum := 0.0
+	kvCount := 0
+	for _, svc := range keptServices {
+		if svc.Role == "training" || svc.Engine == "training" {
+			sum.TrainingJobs++
+		} else {
+			sum.InferenceServices++
+		}
+		sum.TotalServices++
+		switch svc.Status {
+		case "healthy", "running":
+			sum.HealthyServices++
+		case "degraded", "error":
+			sum.DegradedServices++
+		}
+		for _, mod := range svc.Models {
+			if svc.Engine == "ollama" && !mod.Loaded {
+				continue
+			}
+			key := svc.NodeID + "|" + svc.ID + "|" + mod.ID
+			seenModels[key] = struct{}{}
+		}
+		if svc.Metrics != nil {
+			sum.GenToksPerSec += svc.Metrics.GenToksPerSec
+			sum.PromptToksPerSec += svc.Metrics.PromptToksPerSec
+			sum.RequestsRunning += svc.Metrics.RequestsRunning
+			sum.RequestsWaiting += svc.Metrics.RequestsWaiting
+			if svc.Metrics.HasPrometheusMetrics {
+				kvSum += svc.Metrics.KVCacheUsagePct
+				kvCount++
+			}
+		}
+	}
+	// GPU 维度：基于保留节点行的 GPU 聚合（Node 行已含 GPUCount/VRAM/利用率均值）。
+	var utilSum float64
+	for _, n := range keptNodes {
+		if n.Status == "online" {
+			sum.TotalGPUs += n.GPUCount
+			utilSum += n.GPUUtilAvgPct * float64(n.GPUCount)
+			sum.VRAMUsedMB += n.VRAMUsedMB
+			sum.VRAMTotalMB += n.VRAMTotalMB
+		}
+	}
+	sum.LoadedModels = len(seenModels)
+	if sum.TotalGPUs > 0 {
+		sum.GPUUtilAvgPct = round1(utilSum / float64(sum.TotalGPUs))
+	}
+	if sum.VRAMTotalMB > 0 {
+		sum.VRAMUtilPct = round1(float64(sum.VRAMUsedMB) * 100.0 / float64(sum.VRAMTotalMB))
+	}
+	sum.GenToksPerSec = round1(sum.GenToksPerSec)
+	sum.PromptToksPerSec = round1(sum.PromptToksPerSec)
+	if kvCount > 0 {
+		sum.KVCacheAvgPct = round1(kvSum / float64(kvCount))
+	}
+	for _, n := range keptNodes {
+		if n.Status == "online" {
+			sum.OnlineNodes++
+		}
+		if n.ServiceCount > 0 || n.TrainingCount > 0 {
+			sum.NodesWithAI++
+		}
+	}
+	resp.Summary = sum
+}
+
+// ---------------- AI 端点列表（GET /api/v1/ai/endpoints 作用域包装） ----------------
+
+// handleListManualAIEndpointsScoped 是 GET /api/v1/ai/endpoints 的作用域包装：
+// 受限令牌按 node_ids/分组过滤 manual endpoint（NodeID 越权条目直接剔除）；
+// 无限制令牌与 Cookie 会话行为不变。
+func (s *Server) handleListManualAIEndpointsScoped(w http.ResponseWriter, r *http.Request) {
+	scope := requestPATScope(r)
+	if !scope.active() {
+		s.handleListManualAIEndpoints(w, r)
+		return
+	}
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	eps := maskManualEndpoints(s.store.ListManualAIEndpoints(nodeID))
+	kept := make([]protocol.ManualAIEndpoint, 0, len(eps))
+	for _, ep := range eps {
+		if scopeNodeAllowed(s, ep.NodeID, scope) {
+			kept = append(kept, ep)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"endpoints": kept})
+}
+
+// ---------------- BMC 清单（GET /api/v1/bmc 作用域包装） ----------------
+
+// handleListBMCsScoped 是 GET /api/v1/bmc 的作用域包装：受限令牌仅保留
+// ManagedNodeID 落在作用域内的 BMC 条目（ARP 发现/缓存合并出的无归属条目
+// 无法过滤，一并剔除——宁缺勿泄露）。不改 server_bmc.go 本体。
+func (s *Server) handleListBMCsScoped(w http.ResponseWriter, r *http.Request) {
+	scope := requestPATScope(r)
+	if !scope.active() {
+		s.handleListBMCs(w, r)
+		return
+	}
+	cap := &captureResponseWriter{status: http.StatusOK}
+	s.handleListBMCs(cap, r)
+	if cap.status != http.StatusOK {
+		for k, vs := range cap.header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(cap.status)
+		_, _ = w.Write(cap.body.Bytes())
+		return
+	}
+	var resp struct {
+		BMCs        []BmcDeviceRecord `json:"bmcs"`
+		DefaultAuth map[string]any    `json:"default_auth"`
+	}
+	if err := json.Unmarshal(cap.body.Bytes(), &resp); err != nil {
+		_, _ = w.Write(cap.body.Bytes())
+		return
+	}
+	kept := make([]BmcDeviceRecord, 0, len(resp.BMCs))
+	for _, b := range resp.BMCs {
+		if b.ManagedNodeID != "" && scopeNodeAllowed(s, b.ManagedNodeID, scope) {
+			kept = append(kept, b)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bmcs": kept, "default_auth": resp.DefaultAuth})
+}
+
+// ---------------- Web 服务总览（GET /api/v1/webservices/overview 作用域包装） ----------------
+
+// handleWebServicesOverviewScoped 是 GET /api/v1/webservices/overview 的作用域包装：
+// 受限令牌按节点过滤 Nodes/Services 并重算 Summary；缓存复用路径同样生效
+// （缓存内是未过滤全量，逐请求收窄后输出，不污染缓存）。
+func (s *Server) handleWebServicesOverviewScoped(w http.ResponseWriter, r *http.Request) {
+	scope := requestPATScope(r)
+	if !scope.active() {
+		s.handleWebServicesOverview(w, r)
+		return
+	}
+	cap := &captureResponseWriter{status: http.StatusOK}
+	s.handleWebServicesOverview(cap, r)
+	if cap.status != http.StatusOK {
+		for k, vs := range cap.header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(cap.status)
+		_, _ = w.Write(cap.body.Bytes())
+		return
+	}
+	var resp WebOverviewResponse
+	if err := json.Unmarshal(cap.body.Bytes(), &resp); err != nil {
+		_, _ = w.Write(cap.body.Bytes())
+		return
+	}
+	keptNodes := make([]WebOverviewNode, 0, len(resp.Nodes))
+	for _, n := range resp.Nodes {
+		if scopeNodeAllowed(s, n.NodeID, scope) {
+			keptNodes = append(keptNodes, n)
+		}
+	}
+	keptServices := make([]WebOverviewService, 0, len(resp.Services))
+	for _, svc := range resp.Services {
+		if scopeNodeAllowed(s, svc.NodeID, scope) {
+			keptServices = append(keptServices, svc)
+		}
+	}
+	sum := WebOverviewSummary{}
+	for _, n := range keptNodes {
+		sum.TotalNodes++
+		if n.Status == "online" {
+			sum.OnlineNodes++
+		}
+		sum.ConfiguredTargets += len(s.wsTargets.listByNode(n.NodeID))
+	}
+	for _, svc := range keptServices {
+		sum.TotalServices++
+		switch svc.Status {
+		case "healthy":
+			sum.HealthyServices++
+			sum.TotalQPS += svc.RequestsPerSec
+		case "degraded", "error":
+			sum.UnhealthyServices++
+		}
+		sum.TotalActiveConns += svc.ActiveConns
+	}
+	resp.Nodes = keptNodes
+	resp.Services = keptServices
+	resp.Summary = sum
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---------------- 通用指令通道 bmc_power 收敛 ----------------

@@ -246,7 +246,9 @@ function ApiTokensCard() {
     const denied = deniedList.length > 0 ? deniedList.join("、") : "无";
     let scopeText: string;
     if (nodeList.length === 0 && groupList.length === 0) {
-      scopeText = "不限（全部节点）";
+      // 与后端 nodeInScope 冻结语义一致：双维度都空的受限令牌匹配 0 个节点
+      // （不是"不限"——受限令牌任一维度空集合即该维度全部拒绝）。
+      scopeText = "空（匹配 0 个节点：node_ids 与 groups 均未配置，全部节点不可见）";
     } else {
       const parts: string[] = [];
       if (nodeList.length > 0) parts.push(nodeList.join("、"));
@@ -257,7 +259,7 @@ function ApiTokensCard() {
     if (allNodes !== null) {
       const matched =
         nodeList.length === 0 && groupList.length === 0
-          ? allNodes.length
+          ? 0
           : allNodes.filter((n) => nodeList.includes(n.id) || groupList.includes(n.group)).length;
       countText = `，匹配 ${matched} 个节点`;
     }

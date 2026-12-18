@@ -757,6 +757,8 @@ type AlertSilenceView struct {
 }
 
 // handleListAlertSilences GET /api/v1/alerts/silences → {"silences": []AlertSilenceView}。
+// PAT 作用域：受限令牌仅保留 NodeIDs 命中或 Groups 命中的静默窗口
+// （window.NodeIDs/Groups 双维度都空 = 全集群静默，对受限令牌无法过滤，一并剔除）。
 func (s *Server) handleListAlertSilences(w http.ResponseWriter, r *http.Request) {
 	st, ok := s.requireAlertSilenceStore(w)
 	if !ok {
@@ -765,10 +767,38 @@ func (s *Server) handleListAlertSilences(w http.ResponseWriter, r *http.Request)
 	now := time.Now().Unix()
 	list := st.ListSilences()
 	views := make([]AlertSilenceView, 0, len(list))
-	for _, s := range list {
-		views = append(views, AlertSilenceView{AlertSilenceWindow: s, State: alertSilenceState(s, now)})
+	scope := requestPATScope(r)
+	for _, win := range list {
+		if scope.active() && !silenceInPATScope(s, win, scope) {
+			continue
+		}
+		views = append(views, AlertSilenceView{AlertSilenceWindow: win, State: alertSilenceState(win, now)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"silences": views})
+}
+
+// silenceInPATScope 判断静默窗口是否落在受限令牌作用域：NodeIDs 维度非空时
+// 须有节点 ID 命中（scopeNodeAllowed 同口径，含分组实时解析），Groups 维度
+// 非空时须有分组命中；双维度都空的窗口作用于全集群，受限令牌不可见。
+func silenceInPATScope(s *Server, win AlertSilenceWindow, scope tokenPolicyScope) bool {
+	if len(win.NodeIDs) == 0 && len(win.Groups) == 0 {
+		return false
+	}
+	if len(win.NodeIDs) > 0 {
+		for _, id := range win.NodeIDs {
+			if scopeNodeAllowed(s, id, scope) {
+				return true
+			}
+		}
+	}
+	if len(win.Groups) > 0 {
+		for _, g := range win.Groups {
+			if scope.allowGroup(g) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // handleCreateAlertSilence POST /api/v1/alerts/silences：归一化 + 校验由存储层完成，
