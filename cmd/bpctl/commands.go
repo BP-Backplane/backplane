@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 )
@@ -68,9 +69,10 @@ func (c *cli) cmdCmdSchema(pos []string) int {
 
 func (c *cli) cmdCmdRun(pos []string) int {
 	var (
-		params     []string
-		paramsJSON string
-		rest       []string
+		params       []string
+		paramsJSON   string
+		paramsJSONOK bool
+		rest         []string
 	)
 	for i := 0; i < len(pos); i++ {
 		switch {
@@ -82,8 +84,10 @@ func (c *cli) cmdCmdRun(pos []string) int {
 		case pos[i] == "--params-json" && i+1 < len(pos):
 			i++
 			paramsJSON = pos[i]
+			paramsJSONOK = true
 		case strings.HasPrefix(pos[i], "--params-json="):
 			paramsJSON = strings.TrimPrefix(pos[i], "--params-json=")
+			paramsJSONOK = true
 		case strings.HasPrefix(pos[i], "-") && pos[i] != "-":
 			_, _ = fmt.Fprintf(c.stderr, "error: 未知 flag %q\n", pos[i])
 			return 2
@@ -111,7 +115,12 @@ func (c *cli) cmdCmdRun(pos []string) int {
 		}
 		paramMap[k] = v
 	}
-	if paramsJSON != "" {
+	// 显式传入 --params-json 时必须携带非空 JSON 对象；空串按参数错误退出码 2。
+	if paramsJSONOK {
+		if strings.TrimSpace(paramsJSON) == "" {
+			_, _ = fmt.Fprintf(c.stderr, "error: --params-json 需要非空 JSON 对象\n")
+			return 2
+		}
 		decoded, err := decodeParamsJSON(paramsJSON)
 		if err != nil {
 			_, _ = fmt.Fprintf(c.stderr, "error: %v\n", err)
@@ -153,8 +162,14 @@ func decodeParamsJSON(s string) (map[string]any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, fmt.Errorf("--params-json 不是有效 JSON: %v", err)
 	}
-	if dec.More() {
-		return nil, fmt.Errorf("--params-json 含尾随内容（仅接受单个 JSON 对象）")
+	// 严格 EOF 校验：解码对象后必须再解一个 token 且恰好得到 io.EOF。
+	// dec.More() 会在尾随内容以 `}` / `]` 等非值起始符开头时提前返回 false，
+	// 导致 `{"a":1}}` 这类多余闭合符被静默接受。
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("--params-json 含尾随内容（仅接受单个 JSON 对象）")
+		}
+		return nil, fmt.Errorf("--params-json 含尾随内容: %v", err)
 	}
 	obj, ok := v.(map[string]any)
 	if !ok {
