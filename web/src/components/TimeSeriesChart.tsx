@@ -11,6 +11,7 @@ import {
   computeWindowSeriesStats,
   computeYStepTicks,
   formatBucketLabel,
+  niceCeil,
   resolveBucketSec,
   splitSegmentsAtGaps,
   type AggregatedPoint,
@@ -669,7 +670,9 @@ function TimeSeriesChartBase({
       maxV = yMaxFixed ?? 100;
     } else {
       minV = yMinFixed !== undefined ? yMinFixed : Math.max(0, Math.floor((minV - yStep * 0.8) / yStep) * yStep);
-      maxV = yMaxFixed !== undefined ? yMaxFixed : Math.ceil((maxV + yStep * 0.8) / yStep) * yStep;
+      // Y 轴上限量化到整洁档位（niceCeil）：数据在档位内小幅波动时坐标轴保持不变，
+      // 避免每次采样刷新都按比例重缩放导致折线整体上下抖动。
+      maxV = yMaxFixed !== undefined ? yMaxFixed : niceCeil(maxV);
       if (maxV <= minV) maxV = minV + Math.max(10, yStep * 2);
     }
 

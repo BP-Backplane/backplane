@@ -87,6 +87,13 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 			if genReset || promptReset {
 				snap.CounterResetDetected = true
 			}
+			// 抢占窗口增量：常量累计计数器 -> 0 新增抢占；计数器复位 -> 取新值，
+			// 不产生负增量或人为尖刺。
+			dPre, preReset := aiPromCounterDelta(raw.Preemptions, prev.raw.Preemptions)
+			snap.PreemptionsDelta = dPre
+			if preReset {
+				snap.CounterResetDetected = true
+			}
 			if dCnt := raw.TTFTCount - prev.raw.TTFTCount; dCnt > 0 {
 				if dSum := raw.TTFTSum - prev.raw.TTFTSum; dSum >= 0 {
 					snap.AvgTTFTMs = (dSum / dCnt) * 1000.0

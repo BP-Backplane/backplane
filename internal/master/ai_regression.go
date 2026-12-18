@@ -15,6 +15,13 @@ import (
 
 // ---------------- 回归检测 ----------------
 
+const (
+	// aiRegressionMinValidSamples / aiRegressionMinCoveragePct：当前与基线窗口
+	// 都要达到该有效样本数与覆盖率才允许输出回归/健康结论。
+	aiRegressionMinValidSamples = 5
+	aiRegressionMinCoveragePct  = 30
+)
+
 type aiRegressionFinding struct {
 	ServiceID        string  `json:"service_id"`
 	ServiceName      string  `json:"service_name,omitempty"`
@@ -136,12 +143,14 @@ func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
 		base := s.aiMonitor.history.aggregateWindow(t.key, baseFrom, baseTo)
 		curCov := coveragePct(cur)
 		baseCov := coveragePct(base)
-		// 当前窗口必须有一定覆盖与流量才下结论。
-		if cur.valid < 5 || curCov < 30 {
+		// 当前与基线窗口都必须有足够样本覆盖才下结论（回归或健康），否则只报 info。
+		curOK := cur.valid >= aiRegressionMinValidSamples && curCov >= aiRegressionMinCoveragePct
+		baseOK := base.valid >= aiRegressionMinValidSamples && baseCov >= aiRegressionMinCoveragePct
+		if !curOK || !baseOK {
 			findings = append(findings, aiRegressionFinding{
 				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "telemetry", Severity: "info",
 				Current: curCov, Baseline: baseCov,
-				Message:          "当前窗口样本覆盖不足，无法判定回归",
+				Message:          fmt.Sprintf("当前或基线窗口样本覆盖不足（当前 %.0f%% / 基线 %.0f%%），无法判定回归", curCov, baseCov),
 				CurrentCoverage:  curCov,
 				BaselineCoverage: baseCov,
 			})
@@ -279,7 +288,14 @@ func max1(v int) int {
 	return v
 }
 
-// aggregateWindow 汇总序列在 [from,to] 的采样：30m 内用原始采样，更早历史用分钟桶补齐。
+// aggregateWindow 汇总序列在 [from,to] 的采样：统一使用原始（30m 内）、分钟桶（24h 内）、
+// 15 分钟桶（30d）三层互不重叠的区间——某一层只统计落在更细层覆盖范围之外的桶/采样，
+// 保证 24h/7d 的当前窗口与前一等长基线窗口都有完整且不重复计数的数据。
+//
+// 区间划分（按桶/采样的窗口起点 T）：
+//   - fine：T >= fineLo（fineLo 为首条原始采样时间，无原始层时为 +Inf）；
+//   - minute：minuteLo <= T 且 T+60 <= fineLo（无分钟层时为空）；
+//   - coarse：coarseLo <= T 且 T+900 <= minuteLo（无分钟层时上界取 fineLo）。
 func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -287,59 +303,100 @@ func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg
 	if se == nil {
 		return aiWindowAgg{}
 	}
-	var agg aiWindowAgg
-	fineStart := int64(0)
+	fineLo := int64(math.MaxInt64)
 	if len(se.Fine) > 0 {
-		fineStart = se.Fine[0].T
+		fineLo = se.Fine[0].T
+	}
+	minuteLo := int64(math.MaxInt64)
+	if len(se.Minute) > 0 {
+		minuteLo = se.Minute[0].T
+	}
+	coarseLo := int64(math.MaxInt64)
+	if len(se.Coarse) > 0 {
+		coarseLo = se.Coarse[0].T
+	}
+	// 层间不重叠：minute 覆盖 [minuteLo, fineLo)，coarse 覆盖 [coarseLo, minuteLo)；
+	// 无分钟层时 coarse 直接补到原始层起点。
+	minuteFrom := max64(from, minuteLo)
+	minuteTo := min64(to, fineLo-aiHistMinBucketSec)
+	coarseFrom := max64(from, coarseLo)
+	coarseCap := minuteLo - aiHistCoarseBucketSec
+	if minuteLo == math.MaxInt64 {
+		coarseCap = fineLo - aiHistCoarseBucketSec
+	}
+	coarseTo := min64(to, coarseCap)
+
+	var agg aiWindowAgg
+	for _, b := range se.Coarse {
+		if b.T < coarseFrom || b.T > coarseTo {
+			continue
+		}
+		foldAIBucket(&agg, b)
+	}
+	for _, b := range se.Minute {
+		if b.T < minuteFrom || b.T > minuteTo {
+			continue
+		}
+		foldAIBucket(&agg, b)
 	}
 	for _, samp := range se.Fine {
-		if samp.T < from || samp.T > to {
+		if samp.T < from || samp.T > to || samp.T < fineLo {
 			continue
 		}
-		n, valid, gaps := 1, 0, 0
-		switch {
-		case samp.Gap:
-			gaps = 1
-		case samp.Valid:
-			valid = 1
-		}
-		agg.n += n
-		agg.valid += valid
-		agg.gaps += gaps
-		if samp.Gap {
-			continue
-		}
-		agg.genSum += samp.Gen
-		agg.promptSum += samp.Prompt
-		agg.ttftSum += samp.TTFT
-		agg.tpotSum += samp.TPOT
-		agg.e2eSum += samp.E2E
-		agg.qtimeSum += samp.QTime
-		agg.kvSum += samp.KV
-		agg.prefixSum += samp.Prefix
-		agg.preemptSum += samp.Preempt
-		agg.runSum += samp.Run
-		agg.waitSum += samp.Wait
-	}
-	// fine 层之外的历史用分钟桶补（窗口超出 30m 时），避免与 fine 重复计数。
-	for _, b := range se.Minute {
-		if b.T < from || b.T > to || b.T >= fineStart {
-			continue
-		}
-		agg.n += b.N
-		agg.valid += b.Valid
-		agg.gaps += b.Gaps
-		agg.genSum += b.SumGen
-		agg.promptSum += b.SumPrompt
-		agg.ttftSum += b.SumTTFT
-		agg.tpotSum += b.SumTPOT
-		agg.e2eSum += b.SumE2E
-		agg.qtimeSum += b.SumQTime
-		agg.kvSum += b.SumKV
-		agg.prefixSum += b.SumPrefix
-		agg.preemptSum += b.SumPre
-		agg.runSum += b.RunSum
-		agg.waitSum += b.WaitSum
+		foldAISample(&agg, samp)
 	}
 	return agg
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func foldAIBucket(agg *aiWindowAgg, b aiHistBucket) {
+	agg.n += b.N
+	agg.valid += b.Valid
+	agg.gaps += b.Gaps
+	agg.genSum += b.SumGen
+	agg.promptSum += b.SumPrompt
+	agg.ttftSum += b.SumTTFT
+	agg.tpotSum += b.SumTPOT
+	agg.e2eSum += b.SumE2E
+	agg.qtimeSum += b.SumQTime
+	agg.kvSum += b.SumKV
+	agg.prefixSum += b.SumPrefix
+	agg.preemptSum += b.SumPre
+	agg.runSum += b.RunSum
+	agg.waitSum += b.WaitSum
+}
+
+func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
+	agg.n++
+	if samp.Gap {
+		agg.gaps++
+		return
+	}
+	if samp.Valid {
+		agg.valid++
+	}
+	agg.genSum += samp.Gen
+	agg.promptSum += samp.Prompt
+	agg.ttftSum += samp.TTFT
+	agg.tpotSum += samp.TPOT
+	agg.e2eSum += samp.E2E
+	agg.qtimeSum += samp.QTime
+	agg.kvSum += samp.KV
+	agg.prefixSum += samp.Prefix
+	agg.preemptSum += samp.Preempt
+	agg.runSum += samp.Run
+	agg.waitSum += samp.Wait
 }

@@ -435,9 +435,14 @@ func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 						kvCount++
 					}
 					deepSumTTFT += svc.Metrics.AvgTTFTMs
-					deepCntTTFT += boolCount(svc.Metrics.AvgTTFTMs > 0)
+					// 加权均值按计入该均值的请求数加权（无计数时回退 1，避免整服务权重失真）。
+					if svc.Metrics.AvgTTFTMs > 0 {
+						deepCntTTFT += math.Max(1, float64(svc.Metrics.TTFTSampleCount))
+					}
 					deepSumTPOT += svc.Metrics.AvgTPOTMs
-					deepCntTPOT += boolCount(svc.Metrics.AvgTPOTMs > 0)
+					if svc.Metrics.AvgTPOTMs > 0 {
+						deepCntTPOT += math.Max(1, float64(svc.Metrics.TPOTSampleCount))
+					}
 					deepSumQueue += svc.Metrics.AvgQueueTimeMs
 					deepCntQueue += boolCount(svc.Metrics.AvgQueueTimeMs > 0)
 					deepSumPrefixHit += svc.Metrics.PrefixCacheHitRatePct
@@ -535,11 +540,11 @@ func (m *AIMonitor) computeNodeTrendPointLocked(n NodeRecord, nowUnix int64) *pr
 			}
 			deepSumTTFT += svc.Metrics.AvgTTFTMs
 			if svc.Metrics.AvgTTFTMs > 0 {
-				deepCntTTFT++
+				deepCntTTFT += math.Max(1, float64(svc.Metrics.TTFTSampleCount))
 			}
 			deepSumTPOT += svc.Metrics.AvgTPOTMs
 			if svc.Metrics.AvgTPOTMs > 0 {
-				deepCntTPOT++
+				deepCntTPOT += math.Max(1, float64(svc.Metrics.TPOTSampleCount))
 			}
 			deepSumQueue += svc.Metrics.AvgQueueTimeMs
 			if svc.Metrics.AvgQueueTimeMs > 0 {

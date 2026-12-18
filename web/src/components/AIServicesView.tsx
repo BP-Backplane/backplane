@@ -39,6 +39,7 @@ import {
 import { AIServiceCard } from "./ai/AIServiceCard";
 import { AIComparePanel } from "./ai/AIComparePanel";
 import { AI_COMPARE_MAX, serviceCompareKey } from "../utils/aiCompare";
+import { aiServiceKey } from "../utils/aiRegression";
 import { AIHistoryPanel } from "./ai/AIHistoryPanel";
 import { AIRegressionPanel } from "./ai/AIRegressionPanel";
 import { AIPStatsPanel, AIManualEndpointsPanel } from "./ai/AISidePanels";
@@ -555,7 +556,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                       onDeleteManual={(manualId, name) => void deleteManualEndpoint(manualId, name)}
                       onSelectNode={(id) => onSelectNode?.(id, "ai")}
                       onShowHistory={(svc) => {
-                        setHistoryServiceId(svc.id);
+                        setHistoryServiceId(aiServiceKey(svc.node_id, svc.id));
                         setAIPanelTab("charts");
                       }}
                     />
@@ -576,7 +577,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
           <AIRegressionPanel
             nodeId={nodeId}
             serviceId={historyServiceId || undefined}
-            onSelectService={(id) => setHistoryServiceId(id)}
+            onSelectService={(f) => setHistoryServiceId(aiServiceKey(f.node_id, f.service_id))}
           />
           <AIHistoryPanel
             latencyTrendPoints={latencyTrendPoints}

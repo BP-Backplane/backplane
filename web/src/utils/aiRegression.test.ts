@@ -7,9 +7,11 @@ import {
   aiRegressionMetricLabel,
   aiRegressionSeverity,
   aiRegressionsInsufficient,
+  aiServiceKey,
   buildAiHistoryQuery,
   buildAiRegressionsQuery,
   sortAiRegressionFindings,
+  splitAiServiceKey,
   summarizeAiRegressionFindings,
 } from "./aiRegression";
 import type { AIHistoryPoint, AIRegressionFinding } from "../types/backplane";
@@ -87,7 +89,8 @@ describe("aiRegression findings", () => {
 
   it("detects insufficient data", () => {
     expect(aiRegressionsInsufficient(null)).toBe(false);
-    expect(aiRegressionsInsufficient({ window: "1h", baseline: "previous", generated_unix: 0, findings: [] })).toBe(true);
+    // 空 findings 且未标记 insufficient_data = 健康，不是数据不足。
+    expect(aiRegressionsInsufficient({ window: "1h", baseline: "previous", generated_unix: 0, findings: [] })).toBe(false);
     expect(
       aiRegressionsInsufficient({
         window: "1h",
@@ -102,9 +105,10 @@ describe("aiRegression findings", () => {
         window: "1h",
         baseline: "previous",
         generated_unix: 0,
+        insufficient_data: true,
         findings: [finding({})],
       })
-    ).toBe(false);
+    ).toBe(true);
   });
 });
 
@@ -128,7 +132,42 @@ describe("aiHistoryPointsToSeries", () => {
     expect(series[0].values.ttft).toBe(50);
     expect(series[0].values.ttft_max).toBe(80);
     expect(series[0].values.gen_toks).toBe(12.5);
-    expect(series[1].values.gen_toks).toBe(0);
+    // gap 桶：全部数值 undefined（图表断点），绝不落 0。
+    expect(series[1].values.gen_toks).toBeUndefined();
+    expect(series[1].values.ttft).toBeUndefined();
+    expect(series[1].values.running).toBeUndefined();
     expect(series[1].values.coverage).toBe(0);
+  });
+
+  it("keeps genuine zero throughput but leaves missing latency unknown", () => {
+    // 有效桶但引擎空闲：gen_toks 缺省 -> 真 0；延迟字段缺省 -> undefined（未知）。
+    const points: AIHistoryPoint[] = [
+      { timestamp_unix: 1000, sample_count: 2, valid_samples: 2, coverage_pct: 100 },
+    ];
+    const series = aiHistoryPointsToSeries(points);
+    expect(series[0].values.gen_toks).toBe(0);
+    expect(series[0].values.prompt_toks).toBe(0);
+    expect(series[0].values.running).toBe(0);
+    expect(series[0].values.ttft).toBeUndefined();
+    expect(series[0].values.tpot).toBeUndefined();
+    expect(series[0].values.e2e).toBeUndefined();
+  });
+
+  it("treats sample_count=0 without gap flag as missing too", () => {
+    const series = aiHistoryPointsToSeries([
+      { timestamp_unix: 1, sample_count: 0, valid_samples: 0, coverage_pct: 0, gen_toks_per_sec: 0 },
+    ]);
+    expect(series[0].values.gen_toks).toBeUndefined();
+  });
+});
+
+describe("aiServiceKey", () => {
+  it("scopes service selection by (node_id, service_id)", () => {
+    expect(aiServiceKey("n1", "docker:vllm")).toBe("n1|docker:vllm");
+    expect(aiServiceKey(undefined, "docker:vllm")).toBe("docker:vllm");
+    expect(splitAiServiceKey("n1|docker:vllm")).toEqual({ nodeId: "n1", serviceId: "docker:vllm" });
+    expect(splitAiServiceKey("docker:vllm")).toEqual({ nodeId: "", serviceId: "docker:vllm" });
+    // 不同节点同名服务不得合并
+    expect(aiServiceKey("n1", "vllm")).not.toBe(aiServiceKey("n2", "vllm"));
   });
 });
