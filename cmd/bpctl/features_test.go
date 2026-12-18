@@ -183,25 +183,31 @@ func TestInspectFailOnAndStrict(t *testing.T) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		_, _ = fmt.Fprint(w, ndjson)
 	})
-	// --fail-on warning should trigger exit 3 (n1 warning).
+	// 无 --allow-partial 时离线节点恒为阶段 1（即使 --fail-on 命中 n1 warning）：
+	// 阶段 1 严格先于阶段 3/4。
 	code, _, _ := runBpctl(t, url, `inspect --group edge --fail-on warning`)
-	if code != 3 {
-		t.Errorf("fail-on warning exit=%d want 3", code)
-	}
-	// --fail-on critical alone no longer exits 0: offline node n2 is an execution
-	// failure under the new default (exit 1); --allow-partial tolerates it.
-	code, _, _ = runBpctl(t, url, `inspect --group edge --fail-on critical`)
 	if code != 1 {
-		t.Errorf("fail-on critical exit=%d want 1", code)
+		t.Errorf("fail-on warning exit=%d want 1", code)
 	}
+	// --allow-partial 放行阶段 1 后，--fail-on warning 命中 n1 → 退出 3。
+	code, _, _ = runBpctl(t, url, `inspect --group edge --fail-on warning --allow-partial`)
+	if code != 3 {
+		t.Errorf("fail-on warning allow-partial exit=%d want 3", code)
+	}
+	// --fail-on critical + --allow-partial：无节点命中 critical 阈值 → 0。
 	code, _, _ = runBpctl(t, url, `inspect --group edge --fail-on critical --allow-partial`)
 	if code != 0 {
 		t.Errorf("fail-on critical allow-partial exit=%d want 0", code)
 	}
-	// --strict with offline node → exit 4.
-	code, _, _ = runBpctl(t, url, `inspect --group edge --strict`)
+	// --strict + --allow-partial + 离线节点 → 阶段 4。
+	code, _, _ = runBpctl(t, url, `inspect --group edge --strict --allow-partial`)
 	if code != 4 {
-		t.Errorf("strict exit=%d want 4", code)
+		t.Errorf("strict allow-partial exit=%d want 4", code)
+	}
+	// 无 --allow-partial 时 --strict + 离线节点恒为阶段 1。
+	code, _, _ = runBpctl(t, url, `inspect --group edge --strict`)
+	if code != 1 {
+		t.Errorf("strict exit=%d want 1", code)
 	}
 	// invalid fail-on → exit 2.
 	code, _, _ = runBpctl(t, url, `inspect --group edge --fail-on bogus`)
@@ -222,9 +228,10 @@ func TestInspectTruncatedStream(t *testing.T) {
 	if code != 1 {
 		t.Errorf("truncated exit=%d want 1", code)
 	}
+	// 截断流恒为阶段 1（即使 --strict，零例外）。
 	code, _, _ = runBpctl(t, url, `inspect --group edge --strict`)
-	if code != 4 {
-		t.Errorf("truncated strict exit=%d want 4", code)
+	if code != 1 {
+		t.Errorf("truncated strict exit=%d want 1", code)
 	}
 }
 
