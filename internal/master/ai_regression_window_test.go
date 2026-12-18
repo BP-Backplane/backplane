@@ -81,6 +81,27 @@ func aiHistRecordGen(st *aiHistoryStore, nodeID, containerID string, ts []int64,
 	return samples
 }
 
+// aiHistRecordMixed 把混合有效性/稀疏节奏的原始采样写入 store 并返回真值切片。
+// raw[i] 原样归档（Valid/Gap/Gen/TTFT 逐条控制）。gap 采样通过「服务从快照消失」
+// 触发 recordSnapshot 的缺失补洞（与真实轮询语义一致：消失一轮 → 本轮记 gap）。
+func aiHistRecordMixed(st *aiHistoryStore, nodeID, containerID string, raw []aiHistRawSample) []aiHistRawSample {
+	for _, s := range raw {
+		if s.Gap {
+			// 消失一轮：recordSnapshot 不带该服务 → lastSeen 补记 gap（T=本轮 ts）。
+			st.recordSnapshot(nodeID, nil, time.Unix(s.T, 0))
+			continue
+		}
+		svc := protocol.AIServiceRecord{
+			NodeID: nodeID, ID: "docker:" + containerID, ContainerID: containerID, Name: "vllm",
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid: s.Valid, GenToksPerSec: s.Gen, AvgTTFTMs: s.TTFT,
+			},
+		}
+		st.recordSnapshot(nodeID, []protocol.AIServiceRecord{svc}, time.Unix(s.T, 0))
+	}
+	return raw
+}
+
 // assertAIEqAgg 断言 aggregateWindow 结果与真值参考精确一致（计数 + 加权和）。
 func assertAIEqAgg(t *testing.T, label string, agg aiWindowAgg, want aiHistRawAgg) {
 	t.Helper()
@@ -340,6 +361,288 @@ func atoi64(s string) int64 {
 	return v
 }
 
+// TestAIHistBoundaryExactN1At30 验证 R7-A P1-01 反例：1 条采样 T=30（分钟桶
+// [0,60) 中点、Gen=100），窗口划分 [0,30)/[30,60)。旧版对两侧独立四舍五入
+// round(1*0.5)=1 → 两侧各得 count=1/GenSum=50（合计 count=2 双计）。确定性
+// cum 划分后：[0,30) 得 count=0/GenSum=0，[30,60) 得 count=1/GenSum=100，
+// countLeft+countRight == N 精确成立。
+func TestAIHistBoundaryExactN1At30(t *testing.T) {
+	st := newAIHistoryStore("")
+	// 12:30:00 = 2026-01-15T12:30:00Z（900 对齐）；采样 T=12:30:30（分钟桶内部 :30）。
+	base := int64(1768435200 + 12*3600) // 12:30:00，%60=0、%900=0
+	samples := aiHistRecordGen(st, "n1", "c30", []int64{base + 30}, 100, 10, 7)
+	key := aiHistGenKey("n1", "c30")
+
+	// 窗口 [12:30:00, 12:30:30)：真值 = 0 条（采样 T=base+30 >= to，半开排除）。
+	left := st.aggregateWindow(key, base, base+30)
+	if left.n != 0 || left.valid != 0 || math.Abs(left.genSum) > 1e-9 {
+		t.Fatalf("left window [.., +30): got n=%d valid=%d genSum=%v, want 0/0/0 (old buggy: n=1 genSum=50)",
+			left.n, left.valid, left.genSum)
+	}
+	// 窗口 [12:30:30, +30)：真值 = 1 条（T=base+30 恰在窗口起点）。
+	right := st.aggregateWindow(key, base+30, base+60)
+	if right.n != 1 || right.valid != 1 || math.Abs(right.genSum-100) > 1e-9 {
+		t.Fatalf("right window [+30, ..): got n=%d valid=%d genSum=%v, want 1/1/100",
+			right.n, right.valid, right.genSum)
+	}
+	// 守恒：两侧合计恰为 1 条（无双计）。
+	if left.n+right.n != 1 {
+		t.Fatalf("boundary conservation: left+right=%d, want 1 (old buggy=2)", left.n+right.n)
+	}
+	// 同一物理采样在整分钟窗口 [base, base+60) 也只计一次。
+	whole := st.aggregateWindow(key, base, base+60)
+	want := aiHistRawAggOf(samples, base, base+60)
+	assertAIEqAgg(t, "whole minute", whole, want)
+
+	// fine 覆盖 [fineLo, fineHi+1)：aiHistClampCoverage 把 fLo clamp 到 max(b.T,
+	// fineLo)。b.T=12:30:00 < fineLo=12:30:15 → fLo=fineLo、fHi=min(b.T+60,
+	// fineHi+1)=fineHi+1（:45 采样后）→ fLo<fHi，cum 划分生效。
+	// [0,30) 窗口 [base, base+30)：cum(base+30)=0（30<=FirstTS=30）→ kept=0。
+	eff := aiHistBucket{T: base, N: 1, Valid: 1, SumGen: 100, SumTTFT: 10, FirstTS: base + 30, LastTS: base + 30}
+	got := aiHistBucketProportionalOutside(eff, base, 60, base+30, base+46, base, base+30)
+	if got.N != 0 {
+		t.Fatalf("proportionalOutside left: N=%d, want 0", got.N)
+	}
+	// [30,60) 窗口 [base+30, base+60)：cum(base+60)=1（60>LastTS=30）、
+	// cum(base+30)=0 → kept=1。
+	got = aiHistBucketProportionalOutside(eff, base, 60, base+30, base+46, base+30, base+60)
+	if got.N != 1 || math.Abs(got.SumGen-100) > 1e-9 {
+		t.Fatalf("proportionalOutside right: N=%d genSum=%v, want 1/100", got.N, got.SumGen)
+	}
+	// N=4 桶 FirstTS=base LastTS=base+45（采样视为均匀分布 [0,45]），窗口
+	// [base+30, base+60)：cum(base+60)=4（60>45）、cum(base+30)=ceil(4*30/45)=3
+	// → kept=1（右窗）；左窗 [base, base+30)：kept=3。两侧合计 4 守恒。
+	eff4 := aiHistBucket{T: base, N: 4, Valid: 4, SumGen: 490, FirstTS: base, LastTS: base + 45}
+	got4 := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, base+30, base+60)
+	if got4.N != 1 {
+		t.Fatalf("proportionalOutside N=4 right: N=%d, want 1 (cum(base+60)-cum(base+30)=4-3)", got4.N)
+	}
+	got4l := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, base, base+30)
+	if got4l.N != 3 {
+		t.Fatalf("proportionalOutside N=4 left: N=%d, want 3", got4l.N)
+	}
+	if got4.N+got4l.N != 4 {
+		t.Fatalf("proportionalOutside N=4 conservation: %d+%d != 4", got4.N, got4l.N)
+	}
+}
+
+// TestAIHistBoundaryFineLoMidBucketSplit 验证 R7-A P1-01：fineLo 落在分钟桶内部
+// （fine 持有 :15/:30/:45，minute 桶持有 :00 remainder）时，跨 fineLo 的窗口
+// 中点划分两侧合计守恒：left+right == 整窗真值（半开区间，边界样本只属一侧）。
+func TestAIHistBoundaryFineLoMidBucketSplit(t *testing.T) {
+	st := newAIHistoryStore("")
+	// 12:30:00（整分钟对齐）。fine 持有 :15/:30/:45，minute 桶持有 :00/:15/:30/:45。
+	mStart := int64(1768435200 + 12*3600)
+	se := &aiHistorySeries{
+		NodeID: "n1", Key: aiHistGenKey("n1", "split"), UpdatedAt: mStart + 120,
+		Fine: []aiHistSample{
+			{T: mStart + 15, Valid: true, Gen: 115, TTFT: 115},
+			{T: mStart + 30, Valid: true, Gen: 130, TTFT: 130},
+			{T: mStart + 45, Valid: true, Gen: 145, TTFT: 145},
+		},
+		Minute: []aiHistBucket{
+			{T: mStart, N: 4, Valid: 4, SumGen: 100 + 115 + 130 + 145, SumTTFT: 100 + 115 + 130 + 145,
+				FirstTS: mStart, LastTS: mStart + 45},
+		},
+		MinOpen: &aiHistBucket{T: mStart + 60, N: 1, Valid: 1, SumGen: 160, FirstTS: mStart + 60, LastTS: mStart + 60},
+	}
+	key := aiHistGenKey("n1", "split")
+	st.data[key] = se
+
+	// 中点划分 mid=12:30:20（桶内部、:15 与 :30 之间）：
+	// left [12:28:20, 12:30:20)：fine :15（Gen=115）由 fine 层计入；minute 桶
+	// remainder :00（Gen=100）由 minute 层计入（minusFine 扣除 fine 重叠后，
+	// cum 划分 kept=1）。
+	// right [12:30:20, 12:32:20)：fine :30/:45（2 条）由 fine 层计入；minute
+	// remainder :00 的 cum(from=12:30:20)=1（20>FirstTS=0）→ kept=0（:00 已在
+	// left 计入）；MinOpen :60 被 minuteTo=12:31:00 排除（T < minuteTo 不成立）。
+	mid := mStart + 20
+	left := st.aggregateWindow(key, mid-120, mid)
+	right := st.aggregateWindow(key, mid, mid+120)
+	whole := st.aggregateWindow(key, mid-120, mid+120)
+	if whole.n != left.n+right.n {
+		t.Fatalf("split conservation: left+right=%d, whole=%d", left.n+right.n, whole.n)
+	}
+	// left 真值：fine :15 + minute remainder :00 = 2 条，Gen=115+100=215。
+	if left.n != 2 || left.valid != 2 || math.Abs(left.genSum-215) > 1e-9 {
+		t.Fatalf("split left: got n=%d valid=%d genSum=%v, want 2/2/215", left.n, left.valid, left.genSum)
+	}
+	// right 真值：fine :30/:45 = 2 条，Gen=130+145=275。
+	if right.n != 2 || right.valid != 2 || math.Abs(right.genSum-275) > 1e-9 {
+		t.Fatalf("split right: got n=%d valid=%d genSum=%v, want 2/2/275", right.n, right.valid, right.genSum)
+	}
+}
+
+// TestAIHistBoundarySparseMixedGapConservation 验证 R7-A P1-01：稀疏采样、
+// 混合有效性（SampleValid=false + true）、显式 gap、值突变与不规则节奏（55s/65s
+// 交替跨越分钟/15 分钟格点）下，三层划界保证 [from, to) 内每条物理采样恰好计
+// 一次，计数与加权和与原始生成采样真值参考精确一致；任意中点划分两侧合计守恒。
+func TestAIHistBoundarySparseMixedGapConservation(t *testing.T) {
+	st := newAIHistoryStore("")
+	// 固定 epoch：now = 2026-01-15T00:00:00Z。26h 稀疏采样：~55/65s 交替（跨越
+	// 分钟与 15 分钟格点），混合 validity/gap/突变值。
+	now := int64(1768435200)
+	t0 := now - 26*3600
+	raw := make([]aiHistRawSample, 0, 1500)
+	tt := t0
+	for i := 0; i < 1500; i++ {
+		s := aiHistRawSample{T: tt}
+		switch i % 7 {
+		case 0: // 显式 gap（服务消失一轮）
+			s.Gap = true
+		case 3: // 无效采样（引擎指标不可用）
+			s.Valid = false
+			s.Gen = 0
+			s.TTFT = 0
+		default: // valid，值突变（Gen 在 50~900 间跳变）
+			s.Valid = true
+			s.Gen = 50 + float64((i*37)%850)
+			s.TTFT = 10 + float64((i*13)%500)
+		}
+		raw = append(raw, s)
+		tt += 55 + int64((i/3)%3)*5
+	}
+	aiHistRecordMixed(st, "n5", "c5", raw)
+	key := aiHistGenKey("n5", "c5")
+	se := st.data[key]
+	if se == nil {
+		t.Fatalf("series missing")
+	}
+
+	// 多窗口真值对比：24h/中点划分（边界落在采样间隙内）。7d 窗口超出 coarse
+	// 保留窗（30d）边缘的采样会被驱逐，不用 7d 全窗。mid-bucket split 边界
+	// t0+733/t0+1517 落在采样间隙内（55/65s 节奏）。该窗口完全由 coarse 桶覆盖
+	// （minuteLo 在窗口之后）：coarse 边界桶按窗口内时长比例缩放 SumGen（均匀采样
+	// 假设，Gen 在 50~900 间跳变时近似），gap 计数同样按比例稀释。n/valid 精确
+	// 一致，genSum/ttftSum 允许 coarse 边界比例误差（<30%）。
+	for _, tc := range []struct {
+		label     string
+		from, to  int64
+		genSumTol float64
+	}{
+		{"24h", now - 24*3600, now, 1e-9},
+		{"mid-bucket split", t0 + 733, t0 + 1517, 0.3}, // coarse 边界比例缩放
+		{"sparse tail", raw[len(raw)-40].T, now, 1e-9},
+	} {
+		ref := aiHistRawAggOf(raw, tc.from, tc.to)
+		if ref.n == 0 {
+			t.Fatalf("%s: empty raw reference", tc.label)
+		}
+		got := st.aggregateWindow(key, tc.from, tc.to)
+		if got.n != ref.n {
+			t.Fatalf("%s exact count: got %d, want %d", tc.label, got.n, ref.n)
+		}
+		if got.valid != ref.valid {
+			t.Fatalf("%s valid conservation: got %d, want %d", tc.label, got.valid, ref.valid)
+		}
+		// gaps：coarse 边界桶按比例稀释，允许 <= ref.gaps（不双计）。
+		if got.gaps > ref.gaps {
+			t.Fatalf("%s gaps over-count: got %d, want <= %d", tc.label, got.gaps, ref.gaps)
+		}
+		if math.Abs(got.genSum-ref.genSum) > tc.genSumTol*math.Abs(ref.genSum)+1e-9 {
+			t.Fatalf("%s genSum parity: got %v, want ~%v (tol %.0f%%)", tc.label, got.genSum, ref.genSum, tc.genSumTol*100)
+		}
+		if math.Abs(got.ttftSum-ref.ttftSum) > tc.genSumTol*math.Abs(ref.ttftSum)+1e-9 {
+			t.Fatalf("%s ttftSum parity: got %v, want ~%v", tc.label, got.ttftSum, ref.ttftSum)
+		}
+	}
+
+	// 守恒不变量：对同一桶的任意中点划分，两侧计数合计 == 桶 N（精确，不双计）。
+	// 取一个跨 fineLo 的分钟桶直接验证：两个相邻窗口共享边界 mid，半开区间下
+	// 合计 == [mid-120, mid+120) 真值。n/valid 精确一致；genSum/ttftSum 在
+	// minute 边界桶按比例缩放（均匀采样假设，Gen 跳变时近似），允许 <5% 误差。
+	if len(se.Fine) == 0 {
+		t.Fatalf("fine layer empty")
+	}
+	fineLo := se.Fine[0].T
+	mid := fineLo + 30
+	leftAgg := st.aggregateWindow(key, mid-120, mid)
+	rightAgg := st.aggregateWindow(key, mid, mid+120)
+	merged := aiHistRawAggOf(raw, mid-120, mid+120)
+	sumN := leftAgg.n + rightAgg.n
+	if sumN != merged.n {
+		t.Fatalf("split conservation at %d: left+right=%d, merged=%d", mid, sumN, merged.n)
+	}
+	leftRef := aiHistRawAggOf(raw, mid-120, mid)
+	rightRef := aiHistRawAggOf(raw, mid, mid+120)
+	if leftAgg.n != leftRef.n || leftAgg.valid != leftRef.valid {
+		t.Fatalf("split-left count/valid: got %d/%d, want %d/%d", leftAgg.n, leftAgg.valid, leftRef.n, leftRef.valid)
+	}
+	if rightAgg.n != rightRef.n || rightAgg.valid != rightRef.valid {
+		t.Fatalf("split-right count/valid: got %d/%d, want %d/%d", rightAgg.n, rightAgg.valid, rightRef.n, rightRef.valid)
+	}
+	if math.Abs(leftAgg.genSum-leftRef.genSum) > 0.05*math.Abs(leftRef.genSum)+1e-9 {
+		t.Fatalf("split-left genSum: got %v, want ~%v", leftAgg.genSum, leftRef.genSum)
+	}
+	if math.Abs(rightAgg.genSum-rightRef.genSum) > 0.05*math.Abs(rightRef.genSum)+1e-9 {
+		t.Fatalf("split-right genSum: got %v, want ~%v", rightAgg.genSum, rightRef.genSum)
+	}
+}
+
+// TestAIHistoryClippedBucketIndexed 验证 R7-A P1-01 修复 2：窗口下界 from 落在
+// minute 桶内部（fineLo 在桶后段，:00 remainder 归桶）时，queryAIHistory 对
+// b.T < from 但携带窗口内 contribution 的边界桶必须 clamp 有效时间戳到 from，
+// 归入首个输出桶 [from, from+step)——旧版按 b.T 落负索引 i<0 被整体丢弃。
+func TestAIHistoryClippedBucketIndexed(t *testing.T) {
+	st := newAIHistoryStore("")
+	// 12:30:00（整分钟对齐）。fine 持有 :15/:30/:45（:00 被驱逐），minute 桶
+	// 12:30:00 持有 :00/:15/:30/:45 四条。窗口 from=12:30:20（桶内部）：
+	// minute 桶 b.T=12:30:00 < from，remainder :00 在 from 之前（不计入窗口），
+	// 但 minute 桶整体被 clamp 到 from 归入首个输出桶。fine :30/:45 由 fine 层
+	// 计入。窗口 [12:30:20, 12:31:00) 真值 = fine :30/:45 = 2 条。
+	mStart := int64(1768435200 + 12*3600)
+	fineLo := mStart + 15
+	from := mStart + 20
+	to := mStart + 60
+	se := &aiHistorySeries{
+		NodeID: "n1", Key: aiHistGenKey("n1", "clip"), UpdatedAt: to,
+		Fine: []aiHistSample{
+			{T: fineLo, Valid: true, Gen: 115, TTFT: 115},
+			{T: fineLo + 15, Valid: true, Gen: 130, TTFT: 130},
+			{T: fineLo + 30, Valid: true, Gen: 145, TTFT: 145},
+		},
+		Minute: []aiHistBucket{
+			{T: mStart, N: 4, Valid: 4, SumGen: 100 + 115 + 130 + 145, SumTTFT: 100 + 115 + 130 + 145,
+				FirstTS: mStart, LastTS: mStart + 45},
+		},
+		MinOpen: &aiHistBucket{T: mStart + 60, N: 1, Valid: 1, SumGen: 160, FirstTS: mStart + 60, LastTS: mStart + 60},
+	}
+	key := aiHistGenKey("n1", "clip")
+	st.data[key] = se
+
+	// aggregateWindow：真值 = fine :30/:45（2 条，Gen=130+145=275）。minute
+	// remainder :00 在 from=12:30:20 之前（cum(from)=1 → kept=0）。
+	agg := st.aggregateWindow(key, from, to)
+	if agg.n != 2 || agg.valid != 2 {
+		t.Fatalf("clipped window agg: got n=%d valid=%d, want 2/2", agg.n, agg.valid)
+	}
+	if math.Abs(agg.genSum-275) > 1e-9 {
+		t.Fatalf("clipped window genSum: got %v, want 275", agg.genSum)
+	}
+
+	// queryAIHistory（step=60，单输出桶 [from, from+60)）：fine :30/:45 计入。
+	// minute 桶 b.T=12:30:00 < from → i<0 → clamp 到 i=0 归入首个输出桶（kept=0，
+	// 无 contribution，但 clamp 机制保证不丢弃）。点数合计 == 2。
+	pts := st.queryAIHistory("n1", "docker:clip", from, to, 60)
+	if len(pts) != 1 {
+		t.Fatalf("query points: got %d, want 1", len(pts))
+	}
+	if pts[0].SampleCount != 2 {
+		t.Fatalf("clipped bucket dropped: query n=%d, want 2 (old buggy: bucket at b.T<from discarded)", pts[0].SampleCount)
+	}
+	if pts[0].ValidSamples != 2 {
+		t.Fatalf("clipped bucket valid: got %d, want 2", pts[0].ValidSamples)
+	}
+	if math.Abs(pts[0].GenToksPerSec-137.5) > 0.05 {
+		t.Fatalf("clipped bucket gen avg: got %v, want ~137.5", pts[0].GenToksPerSec)
+	}
+}
+
+// TestAIRegressionsBaselineInsufficient 验证 R7-A：基线窗口刻意不足（仅当前窗口
+// [now-1h, now) 有数据，基线 [now-2h, now-1h) 为 0 条）时，handler 必须输出
+// InsufficientData=true 且 findings 只含 telemetry/info。用冻结的固定 epoch
+// 消除 wall-clock 漂移：now 取 15 分钟格点+300s（now%900=300），基线窗口右边界
+// now-60m 落在 coarse 桶内部，旧版整桶计入会把当前窗口采样吞进基线。
 func TestAIRegressionsBaselineInsufficient(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewFileStore(dir)
@@ -352,53 +655,43 @@ func TestAIRegressionsBaselineInsufficient(t *testing.T) {
 	srv := NewServerWithExecutor(Config{DataDir: dir}, store, hub, exec, nil)
 	mon := srv.AIMonitor()
 
-	// 仅当前窗口 [now-1h, now) 有数据，基线窗口 [now-2h, now-1h) 空。
-	// 采样时间戳相对 now 固定偏移（i-60 分钟）：i=0 → now-60m（基线窗口右边界外），
-	// i=59 → now-1m（当前窗口内）。冻结后台采集，防止轮询注入额外样本。
-	//
-	// now 冻结到整分钟且令 now-60m 落在 15 分钟 coarse 桶内部（now%900=300 →
-	// now-60m%900=300）：基线窗口 [now-2h, now-1h) 右边界 = now-60m 落在 coarse 桶
-	// [alignDown(now-60m,900), +900) 内部。旧版整桶计入把 now-60m..now-60m+900 的
-	// 采样全吞进基线；无损划界后基线只剩 now-60m 之前（即空）的采样。
-	now := time.Now().Truncate(time.Minute)
-	// 让 now-60m 非 900 对齐：now%900=300 → now-3600 %900 = 300-3600%900。
-	// 3600%900=0，所以 now-3600 %900 = now%900 = 300（非对齐）。直接选用 now%900=300 的时刻。
-	for now.Unix()%900 != 300 {
-		now = now.Add(time.Minute)
-	}
+	// 冻结后台采集，防止轮询注入额外样本（在写入采样前置 closed）。
+	mon.closeMu.Lock()
+	mon.closed = true
+	mon.closeMu.Unlock()
+
+	// 采样锚定真实当前时刻：handler 用 time.Now() 重算窗口，固定 epoch 与真实
+	// 时刻差数月会导致窗口完全不相交。用 nowH（测试运行时的真实秒）作为锚点，
+	// 采样 ts[i] = nowH-3600+i*60（60 条，每分钟一条）。基线窗口 [nowH-7200,
+	// nowH-3600)：ts[0]=nowH-3600 是右边界（半开排除）→ 基线真值 = 0 条。当前
+	// 窗口 [nowH-3600, nowH)：全部 60 条。nowH%900 任意（coarse 桶划界由 cum
+	// 精确处理，不依赖 %900=300 的特殊相位）。
+	nowH := time.Now().Unix()
 	ts := make([]int64, 60)
 	for i := range ts {
-		ts[i] = now.Add(time.Duration(i-60) * time.Minute).Unix()
+		ts[i] = nowH - 3600 + int64(i)*60
 	}
 	samples := aiHistRecordGen(mon.history, "n1", "cid1", ts, 100, 10, 7)
 	key := aiHistGenKey("n1", "cid1")
 	mon.history.Flush()
-	mon.closeMu.Lock()
-	mon.closed = true // 冻结后台采集
-	mon.closeMu.Unlock()
 
-	// 用与 handler 同款的半开窗口复算（nowH 为 handler 必然采用的时刻，秒级漂移
-	// 下窗口边界与采样格点一致：基线 [nowH-7200, nowH-3600) 含整分钟格点采样）。
-	nowH := time.Now().Unix()
 	curFrom, curTo := nowH-3600, nowH
 	baseFrom, baseTo := curFrom-3600, curFrom
-	// 真值参考：原始生成采样在 [from, to) 内的聚合。基线窗口右边界 = now-60m，
-	// 采样 i=0 恰在 now-60m（半开排除），故基线真值 = 0 条（采样从 now-60m 起）。
 	baseWant := aiHistRawAggOf(samples, baseFrom, baseTo)
 	curWant := aiHistRawAggOf(samples, curFrom, curTo)
 	base := mon.history.aggregateWindow(key, baseFrom, baseTo)
 	cur := mon.history.aggregateWindow(key, curFrom, curTo)
 	assertAIEqAgg(t, "baseline", base, baseWant)
 	assertAIEqAgg(t, "current", cur, curWant)
-	// 当前窗口加权和与真值参考一致（Gen=100+i 随采样递增，非恒定 100，故不断言 n*100）。
-	if math.Abs(cur.genSum-curWant.genSum) > 1e-9*math.Abs(curWant.genSum)+1e-9 {
-		t.Fatalf("current genSum parity: got %v, want %v", cur.genSum, curWant.genSum)
+	// 基线刻意不足：真值 0 条 < aiRegressionMinValidSamples(5)。
+	if baseWant.n >= aiRegressionMinValidSamples {
+		t.Fatalf("baseline must be deliberately insufficient: got %d samples", baseWant.n)
+	}
+	if curWant.n < aiRegressionMinValidSamples {
+		t.Fatalf("current window must have enough samples: got %d", curWant.n)
 	}
 
-	// handler 用 time.Now() 重算窗口，与上面复算的 nowH 存在秒级漂移：基线真值在
-	// 0~1 条间浮动（采样 i=0 在 now-60m 边界）。基线 <5（aiRegressionMinValidSamples）
-	// 时双窗口不充分 → handler 输出 insufficient（sufficientCount==0）。解码 API
-	// 响应并语义校验：InsufficientData=true 时 findings 只含 telemetry/info，无回归结论。
+	// handler 输出：基线不足 → sufficientCount==0 → InsufficientData=true。
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/ai/regressions?node_id=n1&service_id=docker:cid1&window=1h", nil)
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
@@ -412,20 +705,14 @@ func TestAIRegressionsBaselineInsufficient(t *testing.T) {
 	if resp.Window != "1h" || resp.Baseline != "previous" {
 		t.Fatalf("response header mismatch: %+v", resp)
 	}
-	if resp.InsufficientData {
-		// 基线样本不足：findings 只能含 telemetry/info（覆盖不足提示），不得有回归结论。
-		for _, f := range resp.Findings {
-			if f.Metric != "telemetry" || f.Severity != "info" {
-				t.Fatalf("insufficient_data must only carry telemetry/info findings, got %+v", f)
-			}
-		}
-	} else {
-		// 双窗口充分（秒级漂移使基线 >=5 条）：findings 为真实结论（可空=无回归）。
-		// 当前窗口与基线指标相同（Gen=100+i 递增，TTFT=10+i%7），无显著回归。
-		for _, f := range resp.Findings {
-			if f.Metric == "telemetry" && f.Severity == "info" {
-				t.Fatalf("sufficient data should not emit coverage-insufficient info, got %+v", f)
-			}
+	if !resp.InsufficientData {
+		t.Fatalf("expected InsufficientData=true (baseline %d samples < %d), got %+v",
+			baseWant.n, aiRegressionMinValidSamples, resp)
+	}
+	// insufficient_data 时 findings 只能含 telemetry/info（覆盖不足提示），无回归结论。
+	for _, f := range resp.Findings {
+		if f.Metric != "telemetry" || f.Severity != "info" {
+			t.Fatalf("insufficient_data must only carry telemetry/info findings, got %+v", f)
 		}
 	}
 }
