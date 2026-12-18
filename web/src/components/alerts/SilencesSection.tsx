@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import clsx from "clsx";
-import { CalendarClock, Loader2, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { CalendarClock, Loader2, Plus, RefreshCw, Repeat, Search, Trash2 } from "lucide-react";
 import type {
   AlertEvent,
   AlertSilencePreviewNode,
@@ -11,14 +11,17 @@ import type {
 import { ALERT_TYPES, alertTypeLabel, formatUnixTime, relativeTimeLabel } from "../../utils/alerts";
 
 // ===========================================================================
-// 维护窗口 / 静默（F-03）：创建（含预览）、列表（生效中/未开始/已结束）与
-// 提前结束（删除）。
+// 维护窗口 / 静默（F-03 / WP-03）：创建（含预览、每周重复排程）、列表
+// （生效中/未开始/已结束）与提前结束（删除）。
 //
 // 后端 HTTP 契约（snake_case，与 internal/master/server_alerts.go 对齐）：
 //   GET    /api/v1/alerts/silences
 //   POST   /api/v1/alerts/silences
 //   POST   /api/v1/alerts/silences/preview
 //   DELETE /api/v1/alerts/silences/{id}
+//
+// 周期排程（recur="weekly"）：starts_at_unix 为首次 occurrence（按所选时区与
+// 星期/时刻计算），窗口时长 = ends_at_unix - starts_at_unix，后端按周展开。
 // ===========================================================================
 
 /** 创建/预览表单归一化后的提交体（unix 秒）。 */
@@ -30,6 +33,12 @@ export interface SilenceDraft {
   rule_types: AlertType[];
   starts_at_unix: number;
   ends_at_unix: number;
+  /** 每周重复排程（recurOn 时携带）； recur 恒为 "weekly"。 */
+  recur?: string;
+  recur_weekday?: string;
+  recur_hour?: number;
+  recur_minute?: number;
+  recur_timezone?: string;
 }
 
 /** 预览响应（POST /api/v1/alerts/silences/preview）。 */
@@ -44,6 +53,18 @@ const STATE_META: Record<AlertSilenceState, { label: string; tone: string }> = {
   scheduled: { label: "未开始", tone: "border-sky-500/35 bg-sky-500/10 text-sky-300" },
   expired: { label: "已结束", tone: "border-zinc-700 bg-zinc-800/60 text-zinc-400" },
 };
+
+/** JS getUTCDay（0=周日）→ 后端 recur_weekday 字符串。 */
+export const WEEKDAY_VALUES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+export const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+/** 时区候选：常用 IANA 时区 + 浏览器本地时区。 */
+export function timezoneOptions(): string[] {
+  const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const list = ["Asia/Shanghai", "UTC", "Asia/Tokyo", "Asia/Singapore", "Europe/London", "America/New_York"];
+  if (local && !list.includes(local)) list.unshift(local);
+  return Array.from(new Set(list));
+}
 
 /** unix 秒 -> datetime-local 输入值（本地时区）。 */
 export function unixToLocalInput(unix: number): string {
@@ -70,6 +91,87 @@ export function parseScopeList(raw: string): string[] {
     out.push(s);
   }
   return out;
+}
+
+/** tz 时区在 unix 时刻的 UTC 偏移（秒，本地 = UTC + offset）。 */
+export function zonedOffsetSeconds(tz: string, unix: number): number {
+  const parts: Record<string, string> = {};
+  for (const p of new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(unix * 1000))) {
+    parts[p.type] = p.value;
+  }
+  const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
+  return Math.round((asUtc - unix * 1000) / 1000);
+}
+
+/** 把 tz 时区的墙钟时间（y-m-d hh:mi）换算为 unix 秒；偏移迭代 3 次收敛（覆盖 DST）。 */
+export function wallToUnix(tz: string, y: number, m: number, d: number, hh: number, mi: number): number {
+  const wallUtc = Date.UTC(y, m - 1, d, hh, mi, 0);
+  let t = Math.floor(wallUtc / 1000);
+  for (let i = 0; i < 3; i++) {
+    t = Math.floor((wallUtc - zonedOffsetSeconds(tz, t) * 1000) / 1000);
+  }
+  return t;
+}
+
+/**
+ * 计算 anchorUnix 之后（含相等）最近的「tz 时区 weekday 星期 hh:mi」时刻。
+ * weekday 为 JS getUTCDay 语义（0=周日..6=周六）。
+ */
+export function nextZonedWeekdayOccurrence(
+  tz: string,
+  anchorUnix: number,
+  weekday: number,
+  hour: number,
+  minute: number
+): number {
+  const ap: Record<string, string> = {};
+  for (const p of new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(anchorUnix * 1000))) {
+    ap[p.type] = p.value;
+  }
+  const y = +ap.year;
+  const m = +ap.month;
+  const d = +ap.day;
+  for (let dayOff = 0; dayOff <= 7; dayOff++) {
+    const wd = new Date(Date.UTC(y, m - 1, d + dayOff)).getUTCDay();
+    if (wd !== weekday) continue;
+    const t = wallToUnix(tz, y, m, d + dayOff, hour, minute);
+    if (t >= anchorUnix) return t;
+  }
+  return wallToUnix(tz, y, m, d + 7, hour, minute);
+}
+
+/** "HH:MM" 解析；无效返回 null。 */
+export function parseTimeString(raw: string): { hour: number; minute: number } | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute };
+}
+
+/** 周期窗口的摘要文本（列表行展示）。 */
+export function recurSummary(s: AlertSilenceView): string {
+  if (s.recur !== "weekly") return "";
+  const wd = (WEEKDAY_VALUES as readonly string[]).indexOf(s.recur_weekday ?? "");
+  const wdLabel = wd >= 0 ? WEEKDAY_LABELS[wd] : s.recur_weekday ?? "?";
+  const hh = String(s.recur_hour ?? 0).padStart(2, "0");
+  const mi = String(s.recur_minute ?? 0).padStart(2, "0");
+  return `每周重复：${wdLabel} ${hh}:${mi}（${s.recur_timezone || "UTC"}）`;
 }
 
 function scopeSummary(s: AlertSilenceView): string {
@@ -110,29 +212,56 @@ export function SilencesSection({
   // 默认窗口：现在开始 → 2 小时后。
   const [startInput, setStartInput] = useState(() => unixToLocalInput(Math.floor(Date.now() / 1000)));
   const [endInput, setEndInput] = useState(() => unixToLocalInput(Math.floor(Date.now() / 1000) + 7200));
+  // WP-03：每周重复排程（默认关闭；开启后隐藏起止时间选择，改由星期/时刻/时区/时长计算首次 occurrence）。
+  const [recurOn, setRecurOn] = useState(false);
+  const [recurWeekday, setRecurWeekday] = useState(1); // JS getUTCDay：1=周一
+  const [recurTime, setRecurTime] = useState("02:00");
+  const [recurTz, setRecurTz] = useState(() => timezoneOptions()[0]);
+  const [recurDurationH, setRecurDurationH] = useState(2);
   const [preview, setPreview] = useState<SilencePreviewResult | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const draft = useMemo<SilenceDraft>(
-    () => ({
+  const tzOptions = useMemo(() => timezoneOptions(), []);
+
+  const draft = useMemo<SilenceDraft>(() => {
+    const base: SilenceDraft = {
       name: name.trim(),
       reason: reason.trim(),
       node_ids: parseScopeList(nodeIdsRaw),
       groups: parseScopeList(groupsRaw),
       rule_types: ruleTypes,
-      starts_at_unix: localInputToUnix(startInput),
-      ends_at_unix: localInputToUnix(endInput),
-    }),
-    [name, reason, nodeIdsRaw, groupsRaw, ruleTypes, startInput, endInput]
-  );
+      starts_at_unix: 0,
+      ends_at_unix: 0,
+    };
+    if (recurOn) {
+      const parsed = parseTimeString(recurTime);
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const starts = parsed
+        ? nextZonedWeekdayOccurrence(recurTz, nowUnix, recurWeekday, parsed.hour, parsed.minute)
+        : 0;
+      const durationSec = Math.max(0, Math.round(recurDurationH * 3600));
+      return {
+        ...base,
+        starts_at_unix: starts,
+        ends_at_unix: starts > 0 ? starts + durationSec : 0,
+        recur: "weekly",
+        recur_weekday: WEEKDAY_VALUES[recurWeekday],
+        recur_hour: parsed?.hour ?? 0,
+        recur_minute: parsed?.minute ?? 0,
+        recur_timezone: recurTz,
+      };
+    }
+    return { ...base, starts_at_unix: localInputToUnix(startInput), ends_at_unix: localInputToUnix(endInput) };
+  }, [name, reason, nodeIdsRaw, groupsRaw, ruleTypes, startInput, endInput, recurOn, recurWeekday, recurTime, recurTz, recurDurationH]);
 
   const draftValid =
     draft.name !== "" &&
     draft.reason !== "" &&
     (draft.node_ids.length > 0 || draft.groups.length > 0 || draft.rule_types.length > 0) &&
     draft.starts_at_unix > 0 &&
-    draft.ends_at_unix > draft.starts_at_unix;
+    draft.ends_at_unix > draft.starts_at_unix &&
+    (!recurOn || (parseTimeString(recurTime) !== null && recurDurationH > 0));
 
   const toggleRuleType = (t: AlertType) => {
     setRuleTypes((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
@@ -229,25 +358,95 @@ export function SilencesSection({
                 className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
               />
             </label>
-            <label className="block text-xs text-zinc-400">
-              开始时间
-              <input
-                type="datetime-local"
-                value={startInput}
-                onChange={(e) => setStartInput(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-              />
-            </label>
-            <label className="block text-xs text-zinc-400">
-              结束时间
-              <input
-                type="datetime-local"
-                value={endInput}
-                onChange={(e) => setEndInput(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-              />
-            </label>
           </div>
+
+          <div className="mt-3">
+            <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                checked={recurOn}
+                onChange={(e) => setRecurOn(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950"
+              />
+              <Repeat className="h-3.5 w-3.5 text-blue-300" />
+              <span>每周重复维护窗口</span>
+            </label>
+            {recurOn && (
+              <div className="mt-2 grid gap-3 sm:grid-cols-4">
+                <label className="block text-xs text-zinc-400">
+                  星期
+                  <select
+                    value={recurWeekday}
+                    onChange={(e) => setRecurWeekday(Number(e.target.value))}
+                    className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                  >
+                    {WEEKDAY_LABELS.map((label, i) => (
+                      <option key={label} value={i}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block text-xs text-zinc-400">
+                  时刻（所选时区）
+                  <input
+                    type="time"
+                    value={recurTime}
+                    onChange={(e) => setRecurTime(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                  />
+                </label>
+                <label className="block text-xs text-zinc-400">
+                  时区
+                  <select
+                    value={recurTz}
+                    onChange={(e) => setRecurTz(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                  >
+                    {tzOptions.map((tz) => (
+                      <option key={tz} value={tz}>
+                        {tz}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block text-xs text-zinc-400">
+                  每次时长（小时）
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={recurDurationH}
+                    onChange={(e) => setRecurDurationH(Number(e.target.value))}
+                    className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {!recurOn && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs text-zinc-400">
+                开始时间
+                <input
+                  type="datetime-local"
+                  value={startInput}
+                  onChange={(e) => setStartInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                />
+              </label>
+              <label className="block text-xs text-zinc-400">
+                结束时间
+                <input
+                  type="datetime-local"
+                  value={endInput}
+                  onChange={(e) => setEndInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                />
+              </label>
+            </div>
+          )}
 
           <div className="mt-3">
             <div className="mb-1 text-xs text-zinc-400">规则类型（留空 = 全部启用规则）</div>
@@ -369,6 +568,12 @@ export function SilencesSection({
                       {formatUnixTime(s.starts_at_unix)} ~ {formatUnixTime(s.ends_at_unix)}
                       {s.created_by ? `（创建人：${s.created_by}）` : ""}
                     </div>
+                    {recurSummary(s) && (
+                      <div className="mt-0.5 inline-flex items-center gap-1 text-xs text-blue-300/80">
+                        <Repeat className="h-3 w-3" />
+                        <span>{recurSummary(s)}</span>
+                      </div>
+                    )}
                   </div>
                   {canManage && (
                     <button

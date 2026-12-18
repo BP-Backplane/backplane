@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import { BellOff, Check, Loader2, Moon, RefreshCw, Search } from "lucide-react";
-import type { AlertEvent } from "../../types/backplane";
+import type { AlertDeliveryState, AlertEvent } from "../../types/backplane";
 import {
   SEVERITY_FILTERS,
   STATUS_FILTERS,
@@ -29,8 +29,39 @@ export const SILENCED_FILTERS: Array<{ id: SilencedFilterId; label: string }> = 
   { id: "unsilenced", label: "未静默" },
 ];
 
+/**
+ * 事件级通知投递状态徽标（发件箱 delivery_state 派生）：
+ * pending 待发送 / suppressed 已静默 / delivered 已投递 / failed 投递失败。
+ */
+export const DELIVERY_STATE_META: Record<AlertDeliveryState, { label: string; tone: string }> = {
+  pending: { label: "待发送", tone: "border-sky-500/40 bg-sky-500/10 text-sky-300" },
+  suppressed: { label: "已静默", tone: "border-violet-500/40 bg-violet-500/15 text-violet-300" },
+  delivered: { label: "已投递", tone: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
+  failed: { label: "投递失败", tone: "border-rose-500/40 bg-rose-500/10 text-rose-300" },
+};
+
 /** 事件行快捷静默：node30=静默此节点 30 分钟，rule60=静默此规则 1 小时。 */
 export type QuickSilenceKind = "node30" | "rule60";
+
+/**
+ * 事件通知投递状态徽标（EventsSection 行与 IncidentDrawer 头部共用）。
+ * delivery_state 缺省（无投递记录）不渲染；suppressed 且事件已带 silenced 标记时
+ * 由既有「已静默」徽标承载，避免重复展示。
+ */
+export function DeliveryBadge({ event, className }: { event: AlertEvent; className?: string }) {
+  if (!event.delivery_state) return null;
+  if (event.delivery_state === "suppressed" && event.silenced) return null;
+  const meta = DELIVERY_STATE_META[event.delivery_state];
+  if (!meta) return null;
+  return (
+    <span
+      className={clsx("shrink-0 rounded border px-1.5 py-0.5 text-xs", meta.tone, className)}
+      title={`通知投递状态：${meta.label}`}
+    >
+      {meta.label}
+    </span>
+  );
+}
 
 export function EventsSection({
   totalEventCount,
@@ -242,6 +273,7 @@ function AlertEventRow({
           <span>已静默</span>
         </span>
       )}
+      <DeliveryBadge event={event} className="mt-0.5" />
       <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-400">
         {alertTypeLabel(event.rule_type)}
       </span>
