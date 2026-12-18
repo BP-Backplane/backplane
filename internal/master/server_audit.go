@@ -46,8 +46,8 @@ func (s *Server) readAuditStore() *AuditStore {
 	return st
 }
 
-// handleListAuditEvents GET /api/v1/audit：六维过滤查询（category/node_id/status/q/limit/offset）。
-// auditStore 降级（nil）时回 503；非法 limit/offset/category/status 回 400 中文提示。
+// handleListAuditEvents GET /api/v1/audit：多维过滤查询（category/node_id/status/actor/credential_id/since_ts/until_ts/q/limit/offset）。
+// auditStore 降级（nil）时回 503；非法 limit/offset/category/status/since_ts/until_ts 回 400 中文提示。
 // events 空时序列化为 []（AuditStore.Query 已保证非 nil，此处不自行构造 events）。
 func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 	st := s.readAuditStore()
@@ -73,6 +73,25 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 	filter.NodeID = strings.TrimSpace(q.Get("node_id"))
 	filter.Status = status
 	filter.Q = q.Get("q")
+	filter.Actor = strings.TrimSpace(q.Get("actor"))
+	filter.CredentialID = strings.TrimSpace(q.Get("credential_id"))
+
+	if raw := strings.TrimSpace(q.Get("since_ts")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("非法的 since_ts %q（必须为非负整数）", raw))
+			return
+		}
+		filter.SinceTS = n
+	}
+	if raw := strings.TrimSpace(q.Get("until_ts")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("非法的 until_ts %q（必须为非负整数）", raw))
+			return
+		}
+		filter.UntilTS = n
+	}
 
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -175,6 +194,14 @@ func (s *Server) auditRecord(r *http.Request, category AuditCategory, action, no
 		Detail:        SanitizeAuditDetail(detail),
 		ClientIP:      extractClientIP(r),
 		Actor:         requestConsoleUser(r).Username,
+	}
+	// 凭据归因（F-02）：PAT 请求记 pat + 令牌非秘密 id；其余（Cookie 会话/匿名）记 cookie。
+	// 红线：绝不写入原始令牌、哈希或 Authorization 头。
+	if cred, ok := r.Context().Value(patCredentialKey{}).(*apiToken); ok && cred != nil {
+		ev.AuthMethod = "pat"
+		ev.CredentialID = cred.ID
+	} else {
+		ev.AuthMethod = "cookie"
 	}
 	if nodeID != "" {
 		if rec, ok := s.store.GetNode(nodeID); ok {

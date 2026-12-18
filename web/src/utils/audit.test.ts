@@ -7,6 +7,8 @@ import {
   auditRelativeTimeLabel,
   auditStatusTone,
   auditStatusLabel,
+  authMethodLabel,
+  authMethodTone,
   buildAuditParams,
   buildAuditQuery,
   categoryLabel,
@@ -174,6 +176,49 @@ describe("buildAuditParams / buildAuditQuery", () => {
   it("query string 不含前导 ?", () => {
     expect(buildAuditQuery({ category: "tokens" })).not.toMatch(/^\?/);
     expect(buildAuditQuery({ category: "tokens" }).startsWith("category=tokens&")).toBe(true);
+  });
+
+  it("F-02 归因参数：actor/credential_id trim 后非空才下发，since_ts/until_ts 取整且 >0 才下发", () => {
+    const params = buildAuditParams({
+      actor: "  admin  ",
+      credential_id: " tok-9 ",
+      since_ts: 1733000000.9,
+      until_ts: 1733003600,
+    });
+    expect(params).toEqual({
+      actor: "admin",
+      credential_id: "tok-9",
+      since_ts: "1733000000",
+      until_ts: "1733003600",
+      limit: "100",
+      offset: "0",
+    });
+    // 空串/0/负数/NaN 跳过
+    expect(
+      buildAuditParams({ actor: "  ", credential_id: "", since_ts: 0, until_ts: -5 })
+    ).toEqual({ limit: "100", offset: "0" });
+    expect(buildAuditParams({ since_ts: Number.NaN }).since_ts).toBeUndefined();
+    // query string 拼接顺序与编码
+    const qs = buildAuditQuery({ actor: "a b", credential_id: "x&y", since_ts: 10, until_ts: 20 });
+    expect(qs).toContain("actor=a+b");
+    expect(qs).toContain("credential_id=x%26y");
+    expect(qs).toContain("since_ts=10");
+    expect(qs).toContain("until_ts=20");
+  });
+});
+
+describe("凭据归因标签（F-02）", () => {
+  it("authMethodLabel：pat/cookie/缺省/未知值", () => {
+    expect(authMethodLabel("pat")).toBe("PAT 令牌");
+    expect(authMethodLabel("cookie")).toBe("控制台会话");
+    expect(authMethodLabel(undefined)).toBe("会话");
+    expect(authMethodLabel("weird")).toBe("weird");
+  });
+
+  it("authMethodTone：pat 紫色徽标，cookie/未知中性色", () => {
+    expect(authMethodTone("pat")).toContain("violet");
+    expect(authMethodTone("cookie")).toContain("zinc");
+    expect(authMethodTone(undefined)).toContain("zinc");
   });
 });
 

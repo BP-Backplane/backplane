@@ -67,35 +67,40 @@ type apiToken struct {
 	CreatedAt int64
 	ExpiresAt int64
 	LastUsed  int64
+	// Policy 为 nil 表示无限制（沿用角色 RBAC 全部能力，兼容旧令牌）；
+	// 非 nil（含空结构体）表示显式受限策略。
+	Policy *TokenPolicy
 }
 
 // apiTokenView 是对外输出的令牌列表条目（不含哈希/明文）。
 type apiTokenView struct {
-	ID        string      `json:"id"`
-	Name      string      `json:"name"`
-	Prefix    string      `json:"prefix"`
-	Role      consoleRole `json:"role"`
-	CreatedBy string      `json:"created_by"`
-	CreatedAt int64       `json:"created_at_unix"`
-	ExpiresAt int64       `json:"expires_at_unix"`
-	LastUsed  int64       `json:"last_used_unix"`
+	ID        string       `json:"id"`
+	Name      string       `json:"name"`
+	Prefix    string       `json:"prefix"`
+	Role      consoleRole  `json:"role"`
+	CreatedBy string       `json:"created_by"`
+	CreatedAt int64        `json:"created_at_unix"`
+	ExpiresAt int64        `json:"expires_at_unix"`
+	LastUsed  int64        `json:"last_used_unix"`
+	Policy    *TokenPolicy `json:"policy,omitempty"`
 }
 
 func (t *apiToken) view() apiTokenView {
-	return apiTokenView{ID: t.ID, Name: t.Name, Prefix: t.Prefix, Role: t.Role, CreatedBy: t.CreatedBy, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt, LastUsed: t.LastUsed}
+	return apiTokenView{ID: t.ID, Name: t.Name, Prefix: t.Prefix, Role: t.Role, CreatedBy: t.CreatedBy, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt, LastUsed: t.LastUsed, Policy: t.Policy}
 }
 
 // apiTokenRecord 是 api_tokens.json 的落盘格式。
 type apiTokenRecord struct {
-	ID        string      `json:"id"`
-	Name      string      `json:"name"`
-	Prefix    string      `json:"prefix"`
-	Hash      string      `json:"hash"`
-	Role      consoleRole `json:"role"`
-	CreatedBy string      `json:"created_by"`
-	CreatedAt int64       `json:"created_at_unix"`
-	ExpiresAt int64       `json:"expires_at_unix"`
-	LastUsed  int64       `json:"last_used_unix"`
+	ID        string       `json:"id"`
+	Name      string       `json:"name"`
+	Prefix    string       `json:"prefix"`
+	Hash      string       `json:"hash"`
+	Role      consoleRole  `json:"role"`
+	CreatedBy string       `json:"created_by"`
+	CreatedAt int64        `json:"created_at_unix"`
+	ExpiresAt int64        `json:"expires_at_unix"`
+	LastUsed  int64        `json:"last_used_unix"`
+	Policy    *TokenPolicy `json:"policy,omitempty"`
 }
 
 type loginWindow struct {
@@ -428,8 +433,11 @@ func (a *ConsoleAuth) loadAPITokenStore() error {
 		if err != nil || len(hash) != 32 || rec.ID == "" || !validConsoleRole(rec.Role) || seen[rec.ID] {
 			return errors.New("API 令牌文件包含无效记录")
 		}
+		if err := rec.Policy.validate(); err != nil {
+			return fmt.Errorf("API 令牌文件策略无效: %w", err)
+		}
 		seen[rec.ID] = true
-		token := &apiToken{ID: rec.ID, Name: rec.Name, Prefix: rec.Prefix, Role: rec.Role, CreatedBy: rec.CreatedBy, CreatedAt: rec.CreatedAt, ExpiresAt: rec.ExpiresAt, LastUsed: rec.LastUsed}
+		token := &apiToken{ID: rec.ID, Name: rec.Name, Prefix: rec.Prefix, Role: rec.Role, CreatedBy: rec.CreatedBy, CreatedAt: rec.CreatedAt, ExpiresAt: rec.ExpiresAt, LastUsed: rec.LastUsed, Policy: rec.Policy}
 		copy(token.Hash[:], hash)
 		a.tokens[token.Hash] = token
 	}
@@ -449,9 +457,14 @@ func (a *ConsoleAuth) persistAPITokens() error {
 }
 
 // createAPIToken 签发新的个人访问令牌；明文令牌只在返回值中出现一次。
-func (a *ConsoleAuth) createAPIToken(owner, name string, role consoleRole, ttlDays int) (*apiToken, string, error) {
+// policy 为 nil 表示无限制（兼容旧行为）；非 nil 时写入显式受限策略。
+func (a *ConsoleAuth) createAPIToken(owner, name string, role consoleRole, ttlDays int, policy *TokenPolicy) (*apiToken, string, error) {
 	if !validConsoleRole(role) || strings.TrimSpace(name) == "" || len(name) > 64 || ttlDays < 0 || ttlDays > 3650 {
 		return nil, "", errors.New("令牌名称、角色或有效期无效")
+	}
+	normalized := policy.normalize()
+	if err := normalized.validate(); err != nil {
+		return nil, "", err
 	}
 	secret, err := randomHex(32)
 	if err != nil {
@@ -463,7 +476,7 @@ func (a *ConsoleAuth) createAPIToken(owner, name string, role consoleRole, ttlDa
 	}
 	raw := apiTokenPrefix + secret
 	now := time.Now().Unix()
-	token := &apiToken{ID: id, Hash: sha256.Sum256([]byte(raw)), Name: strings.TrimSpace(name), Prefix: raw[:12], Role: role, CreatedBy: owner, CreatedAt: now}
+	token := &apiToken{ID: id, Hash: sha256.Sum256([]byte(raw)), Name: strings.TrimSpace(name), Prefix: raw[:12], Role: role, CreatedBy: owner, CreatedAt: now, Policy: normalized}
 	if ttlDays > 0 {
 		token.ExpiresAt = now + int64(ttlDays)*24*3600
 	}
@@ -517,24 +530,22 @@ func (a *ConsoleAuth) revokeAPIToken(id string) error {
 
 // authenticateToken 校验明文令牌：前缀 + 哈希查找 + 过期检查，
 // 命中后安全更新 last_used_unix（仅内存，不阻塞磁盘 IO）。
-func (a *ConsoleAuth) authenticateToken(raw string) *consoleUser {
+// 返回命中的令牌记录（含策略与创建者），未命中/过期返回 nil。
+func (a *ConsoleAuth) authenticateToken(raw string) *apiToken {
 	if !strings.HasPrefix(raw, apiTokenPrefix) || len(raw) != len(apiTokenPrefix)+64 {
 		return nil
 	}
 	hash := sha256.Sum256([]byte(raw))
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	token := a.tokens[hash]
-	if token != nil {
-		now := time.Now().Unix()
-		if token.ExpiresAt != 0 && token.ExpiresAt < now {
-			a.mu.Unlock()
-			return nil
-		}
-		token.LastUsed = now
-	}
-	a.mu.Unlock()
 	if token == nil {
 		return nil
 	}
-	return &consoleUser{Username: token.CreatedBy, Role: token.Role}
+	now := time.Now().Unix()
+	if token.ExpiresAt != 0 && token.ExpiresAt < now {
+		return nil
+	}
+	token.LastUsed = now
+	return token
 }

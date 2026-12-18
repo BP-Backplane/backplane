@@ -60,6 +60,8 @@ func (s *Server) handleGroupInspection(w http.ResponseWriter, r *http.Request) {
 			nodes = append(nodes, node)
 		}
 	}
+	// PAT 作用域：受限令牌只巡检 node_ids/分组命中的节点（分组成员实时解析）。
+	nodes = requestPATScope(r).filterNodes(nodes)
 	if len(nodes) == 0 {
 		writeJSONError(w, http.StatusNotFound, "分组中没有节点")
 		return

@@ -534,7 +534,7 @@ func TestDiagnoseMemTrendExcludesUncollectedSamplesFromMean(t *testing.T) {
 func TestDiagnoseMemTrendSkippedWhenWindowUncollected(t *testing.T) {
 	// 后段窗口全为未采集（零值）样本：跳过内存趋势，绝不捏造。
 	samples := []HostMetricSample{
-		mkMetricSample(8 << 30, 30), mkMetricSample(8<<30, 31), mkMetricSample(8<<30, 32),
+		mkMetricSample(8<<30, 30), mkMetricSample(8<<30, 31), mkMetricSample(8<<30, 32),
 		mkMetricSample(0, 0), mkMetricSample(0, 0), mkMetricSample(0, 0),
 	}
 	fs, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", RecentHeartbeats: samples})
@@ -544,7 +544,7 @@ func TestDiagnoseMemTrendSkippedWhenWindowUncollected(t *testing.T) {
 	// 前段窗口全为未采集样本：同样跳过，不制造从假 0 起步的上升趋势。
 	samples2 := []HostMetricSample{
 		mkMetricSample(0, 0), mkMetricSample(0, 0), mkMetricSample(0, 0),
-		mkMetricSample(8 << 30, 88), mkMetricSample(8<<30, 90), mkMetricSample(8<<30, 92),
+		mkMetricSample(8<<30, 88), mkMetricSample(8<<30, 90), mkMetricSample(8<<30, 92),
 	}
 	fs2, _ := DiagnosePerformance(DiagnoseInput{NodeID: "n1", RecentHeartbeats: samples2})
 	if findingByID(fs2, "trend_mem_rising") != nil {
