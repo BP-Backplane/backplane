@@ -347,22 +347,26 @@ func (s *Server) AlertEvaluator() *AlertEvaluator {
 	return s.alertEval
 }
 
-// Close 优雅关闭告警与审计子系统：先停评估循环（生产者，内部含 AlertStore 落盘 Close），
-// 再关闭本 Server 独占的 webhook 投递队列（取消在途投递、排空积压、退出 worker），
-// 最后把 alertStore 置 nil 使并发中的告警 handler 走 500 降级路径而非触碰已关闭的 store；
-// 同一路径内对称关闭 auditStore（置 nil 与 handleListAuditEvents 的加锁读对称，
-// 落盘 Close 在锁外执行，只关一次）。幂等安全：重复调用直接返回。
+// Close 优雅关闭告警与审计子系统：先在 alertCloseMu 之外取消 BMC 电源操作验证循环并
+// join 全部验证 goroutine（进行中的验证 goroutine 落终态审计时会经 readAuditStore
+// 拿 alertCloseMu——锁内取消/join 会构成死锁），再停评估循环（生产者，内部含
+// AlertStore 落盘 Close），然后关闭本 Server 独占的 webhook 投递队列（取消在途投递、
+// 排空积压、退出 worker），最后把 alertStore 置 nil 使并发中的告警 handler 走 500
+// 降级路径而非触碰已关闭的 store；同一路径内对称关闭 auditStore（置 nil 与
+// handleListAuditEvents 的加锁读对称，落盘 Close 在锁外执行，只关一次）。
+// 幂等安全：重复调用直接返回。
 func (s *Server) Close() error {
+	// cancelAll 内部 wg.Wait() 等待的验证 goroutine 会调用 readAuditStore（拿
+	// alertCloseMu），所以 cancelAll 必须在拿 alertCloseMu 之前完成，杜绝死锁。
+	if s.bmcVerifier != nil {
+		s.bmcVerifier.cancelAll()
+	}
 	s.alertCloseMu.Lock()
 	if s.alertClosed {
 		s.alertCloseMu.Unlock()
 		return nil
 	}
 	s.alertClosed = true
-	// 取消 BMC 电源操作验证循环，干净关闭后台 goroutine。
-	if s.bmcVerifier != nil {
-		s.bmcVerifier.cancelAll()
-	}
 	ev := s.alertEval
 	s.alertEval = nil
 	q := s.webhookQ

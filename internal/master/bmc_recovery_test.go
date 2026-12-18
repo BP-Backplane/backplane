@@ -105,9 +105,10 @@ func (e bmcRecoveryEnv) rebootHost(t *testing.T, uptimeSec uint64) {
 }
 
 // TestBMCCycleRecoveryVerifiedUptimeReset: bound host shows a validated uptime reset
-// (baseline 500000s -> 120s after dispatch) => cycle verified, agent_recovery=recovered.
+// (baseline 500000s -> 120s after dispatch) => cycle verified (Off->On 物理迁移),
+// agent_recovery=recovered。物理迁移与恢复证据分轴：reboot 证据只驱动恢复轴。
 func TestBMCCycleRecoveryVerifiedUptimeReset(t *testing.T) {
-	fake := &bmcVerifyFakeExecutor{probeState: "On"}
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
 	env := newBmcRecoveryEnv(t, fake, "10.0.0.9")
 	opID := env.dispatchCycle(t)
 
@@ -119,33 +120,40 @@ func TestBMCCycleRecoveryVerifiedUptimeReset(t *testing.T) {
 	var got protocol.BmcOperationInspect
 	for time.Now().Before(deadline) {
 		got = env.inspect(t, opID)
-		if got.VerificationStatus == "verified" {
+		if got.VerificationStatus == "verified" && got.AgentRecovery == "recovered" {
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 	if got.VerificationStatus != "verified" {
-		t.Fatalf("expected verified via reboot evidence, got %+v", got)
+		t.Fatalf("expected verified via Off->On transition, got %+v", got)
 	}
 	if got.AgentRecovery != "recovered" {
-		t.Fatalf("expected agent_recovery=recovered, got %+v", got)
+		t.Fatalf("expected agent_recovery=recovered via uptime reset, got %+v", got)
 	}
 }
 
-// TestBMCCycleRecoveryUnboundHost: BMC 未绑定任何受控主机时恢复状态为 unavailable，
-// 且 cycle 绝不会仅凭电源 On 观测判 verified（未观测到 Off->On 迁移）。
+// TestBMCCycleRecoveryUnboundHost: BMC 未绑定任何受控主机时，物理迁移验证
+// （Off->On）后恢复追踪立即收敛为 unavailable（无可追踪的受控主机）。
 func TestBMCCycleRecoveryUnboundHost(t *testing.T) {
-	fake := &bmcVerifyFakeExecutor{probeState: "On"}
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
 	env := newBmcRecoveryEnv(t, fake, "")
 	opID := env.dispatchCycle(t)
 
-	time.Sleep(6 * time.Second) // 至少覆盖一轮探测
-	got := env.inspect(t, opID)
+	deadline := time.Now().Add(20 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		got = env.inspect(t, opID)
+		if got.VerificationStatus == "verified" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if got.VerificationStatus != "verified" {
+		t.Fatalf("expected verified after Off->On, got %+v", got)
+	}
 	if got.AgentRecovery != "unavailable" {
 		t.Fatalf("expected agent_recovery=unavailable for unbound BMC, got %+v", got)
-	}
-	if got.VerificationStatus == "verified" {
-		t.Fatalf("unbound cycle must not verify on plain On observation, got %+v", got)
 	}
 }
 
@@ -177,6 +185,6 @@ func TestBMCCycleRecoveryRecentlyBootedWithoutReset(t *testing.T) {
 		t.Fatalf("expected agent_recovery=waiting for bound host without evidence, got %+v", got)
 	}
 	if got.VerificationStatus == "verified" {
-		t.Fatalf("cycle must not verify without transition/reset evidence, got %+v", got)
+		t.Fatalf("cycle must not verify without observed Off->On transition, got %+v", got)
 	}
 }

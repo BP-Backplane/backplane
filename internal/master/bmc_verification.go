@@ -68,7 +68,8 @@ type bmcVerificationManager struct {
 
 	// wg 跟踪全部验证 goroutine，Server.Close 时 join，保证关闭路径无孤儿 goroutine。
 	wg sync.WaitGroup
-	// loadTried 标记持久化历史是否已加载（懒加载，首次 acquire/get 时执行）。
+	// loadTried 标记持久化历史是否已加载（NewServer 启动时加载一次；单测零值构造的
+	// Server 没有 bmcVerifier，ensureLoadedLocked 的懒加载兜底保留）。
 	loadTried bool
 
 	rootCtx    context.Context
@@ -85,7 +86,8 @@ type bmcOperation struct {
 	viaNode   string
 
 	// username/password 是派发时解析出的 BMC 凭据，仅在内存中随操作生命周期存活
-	// （bmc_power_state 验证探测复用），绝不落盘、绝不进审计 detail。
+	// （bmc_power_state 验证探测复用），绝不落盘、绝不进审计 detail。操作到达终态
+	// 且不再需要后续探测时立即清空（scrubCredentialsLocked）。
 	username string
 	password string
 
@@ -121,14 +123,30 @@ type bmcOperation struct {
 	probeCount int
 }
 
-// terminal 报告验证状态是否已终态。
+// terminal 报告验证状态是否已终态。cycle 操作在恢复追踪未收敛（needsRecoveryTracking）
+// 时不算终态——目标锁必须保持持有，直到 agent_recovery 收敛（recovered/unavailable）
+// 或超时/取消。
 func (op *bmcOperation) terminal() bool {
 	switch op.verificationStatus {
 	case protocol.BmcOperationStatusVerified, protocol.BmcOperationStatusTimedOut,
 		protocol.BmcOperationStatusIndeterminate, protocol.BmcOperationStatusWaitingAgent:
-		return true
+		return !op.needsRecoveryTracking()
 	}
 	return false
+}
+
+// needsRecoveryTracking 报告该操作是否仍需受控主机恢复追踪（cycle 操作在 Agent
+// 未确认恢复前保持 true，即使物理电源迁移已验证）。
+func (op *bmcOperation) needsRecoveryTracking() bool {
+	return op.operation == topology.BmcPowerOperationCycle &&
+		op.agentRecovery != "recovered" && op.agentRecovery != "unavailable"
+}
+
+// scrubCredentialsLocked 在调用方持有 m.mu 时清空操作携带的 BMC 凭据，用于操作
+// 到达不需要后续探测的终态后立即脱敏（P2：内存中的凭据不留存）。
+func (op *bmcOperation) scrubCredentialsLocked() {
+	op.username = ""
+	op.password = ""
 }
 
 func bmcOperationNewID() string {
@@ -141,13 +159,19 @@ func bmcOperationNewID() string {
 
 func newBMCPowerVerificationManager(srv *Server) *bmcVerificationManager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &bmcVerificationManager{
+	m := &bmcVerificationManager{
 		srv:        srv,
 		ops:        make(map[string]*bmcOperation),
 		locks:      make(map[string]string),
 		rootCtx:    ctx,
 		rootCancel: cancel,
 	}
+	// 启动即加载持久化历史：保证"重启后没有任何新 BMC 请求就关闭"的路径也
+	// 先把已有历史载入内存，cancelAll 的落盘绝不把 bmc_operations.json 覆盖成 []。
+	m.mu.Lock()
+	m.loadBMCOpsHistoryLocked()
+	m.mu.Unlock()
+	return m
 }
 
 // ensureLoadedLocked 懒加载持久化历史（调用方须持有 m.mu）。
@@ -193,7 +217,8 @@ func (m *bmcVerificationManager) acquire(targetIP, operation, username, password
 }
 
 // markDispatched 在代理派发成功后记录派发成功，进入 verifying 阶段并开始验证循环。
-// systemID 是 bmc_power 实际派发的 Redfish System 资源 Id，验证探测钉住该 System。
+// systemID 是 bmc_power 实际派发的 Redfish System 资源 Id，验证探测钉住该 System；
+// 派发时解析的凭据快照供探测 goroutine 无锁使用（op 上的字段终态即被清空）。
 func (m *bmcVerificationManager) markDispatched(op *bmcOperation, viaID, resetType, systemID string) {
 	m.mu.Lock()
 	op.dispatchStatus = protocol.BmcDispatchStatusDispatched
@@ -208,12 +233,17 @@ func (m *bmcVerificationManager) markDispatched(op *bmcOperation, viaID, resetTy
 			op.preUptimeSec = rec.LastHeartbeat.UptimeSec
 		}
 	}
+	username, password := op.username, op.password
+	// cycle 操作进入时即开启恢复追踪（waiting：已绑定但重启证据未成立）。
+	if op.operation == topology.BmcPowerOperationCycle && op.agentRecovery == "" {
+		op.agentRecovery = "waiting"
+	}
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.runVerification(op)
+		m.runVerification(op, username, password)
 	}()
 }
 
@@ -228,6 +258,7 @@ func (m *bmcVerificationManager) markDispatchFailed(op *bmcOperation, err error)
 	if op.operation == topology.BmcPowerOperationCycle {
 		op.agentRecovery = m.recoveryStatusLocked(op)
 	}
+	op.scrubCredentialsLocked()
 	snapshot := *op
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
@@ -272,9 +303,11 @@ func (m *bmcVerificationManager) cancelAll() {
 	m.mu.Lock()
 	for _, op := range m.ops {
 		if op.terminal() {
+			op.scrubCredentialsLocked()
 			continue
 		}
 		op.verificationStatus = protocol.BmcOperationStatusTimedOut
+		op.scrubCredentialsLocked()
 	}
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
@@ -282,14 +315,15 @@ func (m *bmcVerificationManager) cancelAll() {
 }
 
 // probeFreshPowerState 经代理节点执行 bmc_power_state，携带派发时解析的凭据与
-// 钉住的 Redfish System，返回一次新鲜 PowerState 观测。
-func (m *bmcVerificationManager) probeFreshPowerState(op *bmcOperation) (protocol.BmcPowerStateResult, error) {
+// 钉住的 Redfish System，返回一次新鲜 PowerState 观测。凭据以参数传入（派发时的
+// 快照），不读 op 上的可变字段——op.username/password 终态即被清空。
+func (m *bmcVerificationManager) probeFreshPowerState(op *bmcOperation, username, password string) (protocol.BmcPowerStateResult, error) {
 	cmdCtx, cancel := context.WithTimeout(m.rootCtx, bmcTimeout)
 	defer cancel()
 	params := map[string]any{
 		"target_ip": op.targetIP,
-		"username":  op.username,
-		"password":  op.password,
+		"username":  username,
+		"password":  password,
 	}
 	if op.systemID != "" {
 		params["system_id"] = op.systemID
@@ -321,7 +355,9 @@ func (m *bmcVerificationManager) probeFreshPowerState(op *bmcOperation) (protoco
 
 // acceptObservation 校验新鲜观测与派发目标/钉住 System/时间窗的绑定关系，
 // 通过则更新操作快照中的最近观测。未知（无 PowerState）、目标不符、System 不符、
-// 早于派发时刻的陈旧观测一律拒绝。
+// 早于派发时刻的陈旧观测一律拒绝。严格绑定（P1-05）：派发钉住了 systemID 时，
+// 观测必须自带一致的 System 身份；观测缺失时间戳（ObservedAtUnix=0）说明不是
+// 本次验证期间的新鲜读取，一律拒绝。
 func (m *bmcVerificationManager) acceptObservation(op *bmcOperation, state *protocol.BmcPowerStateResult) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -331,11 +367,13 @@ func (m *bmcVerificationManager) acceptObservation(op *bmcOperation, state *prot
 	if got := strings.TrimSpace(state.TargetIP); got != "" && got != op.targetIP {
 		return false
 	}
-	if op.systemID != "" && strings.TrimSpace(state.SystemID) != "" &&
-		strings.TrimSpace(state.SystemID) != op.systemID {
-		return false
+	if op.systemID != "" {
+		gotSys := strings.TrimSpace(state.SystemID)
+		if gotSys == "" || gotSys != op.systemID {
+			return false
+		}
 	}
-	if state.ObservedAtUnix > 0 && state.ObservedAtUnix < op.startedAt.Unix()-2 {
+	if state.ObservedAtUnix <= 0 || state.ObservedAtUnix < op.startedAt.Unix()-2 {
 		return false
 	}
 	op.lastPowerState = state.PowerState
@@ -344,13 +382,17 @@ func (m *bmcVerificationManager) acceptObservation(op *bmcOperation, state *prot
 }
 
 // runVerification 轮询新鲜 PowerState 直到终态。破坏性指令绝不重发。
-func (m *bmcVerificationManager) runVerification(op *bmcOperation) {
+// cycle 操作在物理迁移验证（verified）后不退出：继续轮询受控主机恢复证据，
+// 直到 agentRecovery 成立（recovered）、绑定丢失（unavailable）或超时取消，
+// 期间验证状态保持 verified、agent_recovery 保持 waiting（前端据此继续轮询）。
+// username/password 是派发时解析的凭据快照（op 上的字段终态即被清空）。
+func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, password string) {
+	verified := false
 	for {
 		m.mu.Lock()
 		status := op.verificationStatus
 		m.mu.Unlock()
-		if status == protocol.BmcOperationStatusVerified ||
-			status == protocol.BmcOperationStatusTimedOut ||
+		if status == protocol.BmcOperationStatusTimedOut ||
 			status == protocol.BmcOperationStatusIndeterminate ||
 			status == protocol.BmcOperationStatusWaitingAgent {
 			return
@@ -360,7 +402,7 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation) {
 		op.probeCount++
 		m.mu.Unlock()
 
-		state, err := m.probeFreshPowerState(op)
+		state, err := m.probeFreshPowerState(op, username, password)
 		switch {
 		case err != nil:
 			// Agent 不识别 bmc_power_state（旧 Agent）：verification_unavailable -> indeterminate。
@@ -370,10 +412,10 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation) {
 			}
 			// 其余错误（超时/离线/认证抖动）继续轮询直到窗口结束。
 		case m.acceptObservation(op, &state):
-			if m.evaluateVerification(op, &state) {
+			if !verified && m.evaluateVerification(op, &state) {
 				m.finalizeVerification(op, protocol.BmcOperationStatusVerified,
 					fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", state.PowerState))
-				return
+				verified = true
 			}
 		}
 
@@ -381,8 +423,16 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation) {
 		if op.operation == topology.BmcPowerOperationCycle {
 			op.agentRecovery = m.recoveryStatusLocked(op)
 		}
-		if op.verificationStatus == protocol.BmcOperationStatusVerifying && time.Now().After(op.deadline) {
+		if verified && !op.needsRecoveryTracking() {
+			// 物理迁移已验证且无需（或已收敛）恢复追踪：落收敛审计、
+			// 释放目标锁、脱敏凭据、持久化后退出。
+			m.finalizeRecovery(op, "")
+			return
+		}
+		if time.Now().After(op.deadline) {
 			op.verificationStatus = protocol.BmcOperationStatusTimedOut
+			op.scrubCredentialsLocked()
+			m.saveBMCOpsRecordsLocked()
 			m.mu.Unlock()
 			m.finalizeVerification(op, protocol.BmcOperationStatusTimedOut, "验证超时（timed_out）")
 			return
@@ -397,8 +447,10 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation) {
 	}
 }
 
-// finalizeVerification 记录验证终态、刷新恢复快照、持久化历史并落审计
+// finalizeVerification 记录验证终态、刷新恢复快照、按需脱敏凭据、持久化历史并落审计
 // （dispatch/verify 分两条，用 operation_id 关联，归因沿用原始请求）。
+// cycle 操作物理迁移 verified 后恢复追踪仍成立时不落审计（恢复收敛时由
+// runVerification 经 finalizeRecovery 落"受控主机已恢复"审计），避免重复条目。
 func (m *bmcVerificationManager) finalizeVerification(op *bmcOperation, status, summary string) {
 	m.mu.Lock()
 	op.verificationStatus = status
@@ -408,15 +460,56 @@ func (m *bmcVerificationManager) finalizeVerification(op *bmcOperation, status, 
 	if op.operation == topology.BmcPowerOperationCycle {
 		op.agentRecovery = m.recoveryStatusLocked(op)
 	}
+	if !op.needsRecoveryTracking() {
+		op.scrubCredentialsLocked()
+	}
 	snapshot := *op
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
 
+	if status == protocol.BmcOperationStatusVerified && snapshot.needsRecoveryTracking() {
+		return
+	}
 	m.srv.auditBMCPowerOperation(m.attributedRequest(&snapshot), &snapshot,
 		auditStatusForVerification(status), summary,
 		map[string]string{
 			"operation_id":        snapshot.id,
 			"verification_status": status,
+			"reset_type":          snapshot.resetType,
+			"via_node":            snapshot.viaNode,
+			"probe_count":         fmt.Sprintf("%d", snapshot.probeCount),
+			"agent_recovery":      snapshot.agentRecovery,
+		})
+}
+
+// finalizeRecovery 在物理迁移验证后落收敛审计并释放目标锁（调用方已持有 m.mu，
+// 且 verified==true、恢复追踪已收敛）。cycle 操作的审计摘要区分恢复收敛
+// （recovered/unavailable）与无需追踪（on/off、派发时未绑定主机）。
+func (m *bmcVerificationManager) finalizeRecovery(op *bmcOperation, summary string) {
+	op.scrubCredentialsLocked()
+	if prevID, held := m.locks[op.targetIP]; held && prevID == op.id {
+		delete(m.locks, op.targetIP)
+	}
+	snapshot := *op
+	m.saveBMCOpsRecordsLocked()
+	m.mu.Unlock()
+
+	if summary == "" {
+		if op.operation == topology.BmcPowerOperationCycle {
+			if snapshot.agentRecovery == "recovered" {
+				summary = "cycle 受控主机已恢复（uptime 基线回落确认重启）"
+			} else {
+				summary = "cycle 受控主机恢复追踪结束（绑定主机未确认恢复）"
+			}
+		} else {
+			summary = fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", snapshot.lastPowerState)
+		}
+	}
+	m.srv.auditBMCPowerOperation(m.attributedRequest(&snapshot), &snapshot,
+		auditStatusForVerification(op.verificationStatus), summary,
+		map[string]string{
+			"operation_id":        snapshot.id,
+			"verification_status": op.verificationStatus,
 			"reset_type":          snapshot.resetType,
 			"via_node":            snapshot.viaNode,
 			"probe_count":         fmt.Sprintf("%d", snapshot.probeCount),
@@ -432,8 +525,9 @@ func auditStatusForVerification(status string) AuditStatus {
 }
 
 // evaluateVerification 按任务规则判定新鲜观测是否满足电源状态验证。
-// cycle 追踪物理 Off->On 迁移（或派发前状态变化），受控主机重启证据只作为
-// 未观测到 Off 窗口时的补充，不再单独把 cycle 判 verified。
+// cycle 追踪物理 Off->On 迁移：只有验证期间新鲜观测到的 Off 才算证据——
+// 派发前缓存状态（prePowerState）与已存在的重启证据（preUptimeSec 基线回落）
+// 绝不作为物理迁移证据（P1-05）。受控主机重启证据只驱动 agent_recovery 轴。
 func (m *bmcVerificationManager) evaluateVerification(op *bmcOperation, state *protocol.BmcPowerStateResult) bool {
 	switch op.operation {
 	case topology.BmcPowerOperationOn:
@@ -448,12 +542,7 @@ func (m *bmcVerificationManager) evaluateVerification(op *bmcOperation, state *p
 		if state.PowerState != topology.RedfishPowerStateOn {
 			return false
 		}
-		if op.sawOff || op.prePowerState == topology.RedfishPowerStateOff {
-			return true
-		}
-		// 未观测到 Off（重启过快错过窗口或派发前状态未知）：用验证过的受控主机
-		// 重启证据（uptime 相对基线回落）作为 cycle 物理迁移证据。
-		return m.hostRebootEvidence(op)
+		return op.sawOff
 	}
 	return false
 }
@@ -511,6 +600,9 @@ func (m *bmcVerificationManager) hostRebootEvidence(op *bmcOperation) bool {
 
 // recoveryStatusLocked 返回 cycle 操作的受控主机恢复状态（调用方须持有 m.mu）：
 // recovered（已确认重启证据）/ waiting（已绑定但证据未成立）/ unavailable（未绑定）。
+// unavailable 仅在操作已 verified 后出现：物理迁移验证前绑定缺失不代表恢复追踪
+// 无法成立（BMC 绑定可能随节点注册在验证窗口内才建立），验证前一律 waiting，
+// 由 deadline 兜底收敛，绝不提前终止恢复追踪。
 func (m *bmcVerificationManager) recoveryStatusLocked(op *bmcOperation) string {
 	if op.operation != topology.BmcPowerOperationCycle {
 		return ""
@@ -518,7 +610,8 @@ func (m *bmcVerificationManager) recoveryStatusLocked(op *bmcOperation) string {
 	if m.hostRebootEvidence(op) {
 		return "recovered"
 	}
-	if m.srv.boundNodeForBmc(op.targetIP) == "" {
+	if op.verificationStatus == protocol.BmcOperationStatusVerified &&
+		m.srv.boundNodeForBmc(op.targetIP) == "" {
 		return "unavailable"
 	}
 	return "waiting"
