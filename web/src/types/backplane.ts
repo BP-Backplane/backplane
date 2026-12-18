@@ -1261,6 +1261,38 @@ export interface AlertEvent {
   triggered_at_unix: number;
   resolved_at_unix?: number;
   acked_at_unix?: number;
+  /** 维护窗口静默标记：事件照常持久化/计数，仅通知被抑制（WS toast 与 Webhook/邮件投递）。 */
+  silenced?: boolean;
+  silence_id?: string;
+  silence_name?: string;
+}
+
+// 维护窗口（静默）：与 internal/master/alert_silence.go 1:1 对齐。
+export interface AlertSilenceWindow {
+  id: string;
+  name: string;
+  reason: string;
+  node_ids?: string[];
+  groups?: string[];
+  rule_types?: AlertType[];
+  starts_at_unix: number;
+  ends_at_unix: number;
+  created_by?: string;
+  created_at_unix?: number;
+}
+
+// 列表视图：附带 now 时刻的生命周期状态。
+export type AlertSilenceState = "scheduled" | "active" | "expired";
+
+export interface AlertSilenceView extends AlertSilenceWindow {
+  state: AlertSilenceState;
+}
+
+// 静默预览：命中节点条目。
+export interface AlertSilencePreviewNode {
+  node_id: string;
+  hostname: string;
+  group: string;
 }
 
 export type WebhookKind = "generic" | "feishu" | "dingtalk" | "slack" | "wecom" | "email";
