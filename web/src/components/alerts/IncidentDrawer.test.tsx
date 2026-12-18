@@ -189,6 +189,8 @@ describe("EventsSection interaction", () => {
           filteredEvents: [ev()],
           filter: { status: "all", severity: "all", keyword: "" },
           setFilter: vi.fn(),
+          silencedFilter: "all" as const,
+          setSilencedFilter: vi.fn(),
           counts: { all: 1, firing: 1, acked: 0, resolved: 0 },
           loading: false,
           errorMsg: null,

@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { BellOff, Check, Loader2, RefreshCw, Search } from "lucide-react";
+import { BellOff, Check, Loader2, Moon, RefreshCw, Search } from "lucide-react";
 import type { AlertEvent } from "../../types/backplane";
 import {
   SEVERITY_FILTERS,
@@ -20,11 +20,25 @@ import {
 // 行为与 Props 签名 100% 不变）
 // ===========================================================================
 
+/** 静默过滤维度：all=全部，silenced=仅已静默，unsilenced=仅未静默。 */
+export type SilencedFilterId = "all" | "silenced" | "unsilenced";
+
+export const SILENCED_FILTERS: Array<{ id: SilencedFilterId; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "silenced", label: "已静默" },
+  { id: "unsilenced", label: "未静默" },
+];
+
+/** 事件行快捷静默：node30=静默此节点 30 分钟，rule60=静默此规则 1 小时。 */
+export type QuickSilenceKind = "node30" | "rule60";
+
 export function EventsSection({
   totalEventCount,
   filteredEvents,
   filter,
   setFilter,
+  silencedFilter,
+  setSilencedFilter,
   counts,
   loading,
   errorMsg,
@@ -34,11 +48,14 @@ export function EventsSection({
   onAckAll,
   firingTotal,
   onOpenEvent,
+  onQuickSilence,
 }: {
   totalEventCount: number;
   filteredEvents: AlertEvent[];
   filter: AlertFilterState;
   setFilter: React.Dispatch<React.SetStateAction<AlertFilterState>>;
+  silencedFilter: SilencedFilterId;
+  setSilencedFilter: React.Dispatch<React.SetStateAction<SilencedFilterId>>;
   counts: ReturnType<typeof countByStatus>;
   loading: boolean;
   errorMsg: string | null;
@@ -49,6 +66,8 @@ export function EventsSection({
   firingTotal: number;
   /** 点击事件标题打开详情抽屉（IncidentDrawer） */
   onOpenEvent?: (e: AlertEvent) => void;
+  /** 快捷静默（viewer 不传） */
+  onQuickSilence?: (kind: QuickSilenceKind, e: AlertEvent) => void;
 }) {
   return (
     <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-4">
@@ -85,6 +104,23 @@ export function EventsSection({
               )}
             >
               {f.label}
+            </button>
+          ))}
+          <div className="mx-1 h-4 w-px bg-zinc-800" />
+          {SILENCED_FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setSilencedFilter(f.id)}
+              className={clsx(
+                "bp-btn inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition-colors",
+                silencedFilter === f.id
+                  ? "border-blue-500/50 bg-blue-500/15 text-blue-200"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              {f.id === "silenced" && <Moon className="h-3 w-3" />}
+              <span>{f.label}</span>
             </button>
           ))}
         </div>
@@ -148,6 +184,7 @@ export function EventsSection({
               ackPending={ackPendingIds.has(ev.id)}
               onAck={onAck ? () => onAck(ev) : undefined}
               onOpen={onOpenEvent ? () => onOpenEvent(ev) : undefined}
+              onQuickSilence={onQuickSilence ? (kind) => onQuickSilence(kind, ev) : undefined}
             />
           ))}
         </div>
@@ -161,11 +198,13 @@ function AlertEventRow({
   ackPending,
   onAck,
   onOpen,
+  onQuickSilence,
 }: {
   event: AlertEvent;
   ackPending: boolean;
   onAck?: () => void;
   onOpen?: () => void;
+  onQuickSilence?: (kind: QuickSilenceKind) => void;
 }) {
   return (
     <div
@@ -194,6 +233,15 @@ function AlertEventRow({
       >
         {statusLabel(event.status)}
       </span>
+      {event.silenced && (
+        <span
+          className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-xs text-violet-300"
+          title={event.silence_name ? `维护窗口静默：${event.silence_name}` : "维护窗口静默"}
+        >
+          <Moon className="h-3 w-3" />
+          <span>已静默</span>
+        </span>
+      )}
       <span className="mt-0.5 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-xs text-zinc-400">
         {alertTypeLabel(event.rule_type)}
       </span>
@@ -229,6 +277,29 @@ function AlertEventRow({
           {event.acked_at_unix ? <span>确认于 {formatUnixTime(event.acked_at_unix)}</span> : null}
         </div>
       </div>
+
+      {onQuickSilence && event.status !== "resolved" && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onQuickSilence("node30")}
+            title={`静默此节点（${event.hostname || event.node_id}）30 分钟`}
+            className="bp-btn inline-flex items-center gap-1 rounded-lg border border-violet-500/40 bg-violet-500/10 px-2 py-1 text-[13px] text-violet-300 hover:bg-violet-500/20"
+          >
+            <Moon className="h-3 w-3" />
+            <span>静默此节点 30 分钟</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onQuickSilence("rule60")}
+            title={`静默此规则（${alertTypeLabel(event.rule_type)}）1 小时`}
+            className="bp-btn inline-flex items-center gap-1 rounded-lg border border-violet-500/40 bg-violet-500/10 px-2 py-1 text-[13px] text-violet-300 hover:bg-violet-500/20"
+          >
+            <Moon className="h-3 w-3" />
+            <span>静默此规则 1 小时</span>
+          </button>
+        </div>
+      )}
 
       {onAck && event.status === "firing" && (
         <button
