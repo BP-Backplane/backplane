@@ -365,7 +365,7 @@ func TestEvaluatorSilenceExpiryPersistFailureNoDispatch(t *testing.T) {
 // TestEvaluatorSilenceRecurringWindowReNotify 验证每周重复窗口：occurrence 内
 // 维持静默；occurrence 结束且下一次 occurrence 未到时补发一次。
 func TestEvaluatorSilenceRecurringWindowReNotify(t *testing.T) {
-	base := time.Unix(1700000000, 0) // 2023-11-14 22:13:20 UTC，周二
+	base := time.Date(2023, 11, 14, 0, 0, 0, 0, time.UTC) // 周二 00:00 UTC，对齐每周维护格点
 	hour := 0
 	ev, ms, rec, st, sil := newSilenceEvaluator(t, base)
 	defer func() { _ = ev.Close() }()
