@@ -93,14 +93,16 @@ func TestTokenPolicyAllows(t *testing.T) {
 	if !p.allowsGroup("lab") || p.allowsGroup("prod") {
 		t.Fatal("group set mismatch")
 	}
-	// nodeInScope：node_ids 命中或分组命中。
-	if !p.nodeInScope(NodeRecord{ID: "node-1"}) || !p.nodeInScope(NodeRecord{ID: "node-2", Meta: NodeMeta{Group: "lab"}}) {
-		t.Fatal("nodeInScope mismatch")
+	// nodeInScope 语义（已内联进 filterNodes/scopeNodeAllowed）：node_ids 命中
+	// 或分组命中。
+	if !p.allowsNodeID("node-1") || !p.allowsGroup("lab") {
+		t.Fatal("node scope primitives mismatch")
 	}
-	if p.nodeInScope(NodeRecord{ID: "node-2", Meta: NodeMeta{Group: "prod"}}) {
-		t.Fatal("node outside scope should be false")
+	if p.allowsNodeID("node-2") || p.allowsGroup("prod") {
+		t.Fatal("out-of-scope node/group should be false")
 	}
-	// filterNodes / filterNodeIDs。
+	// filterNodes：node_ids 命中或分组命中；node_ids 与 groups 双维度都空 =
+	// 匹配 0 个节点。
 	nodes := []NodeRecord{
 		{ID: "node-1"},
 		{ID: "node-2", Meta: NodeMeta{Group: "lab"}},
@@ -110,12 +112,50 @@ func TestTokenPolicyAllows(t *testing.T) {
 	if len(filtered) != 2 || filtered[0].ID != "node-1" || filtered[1].ID != "node-2" {
 		t.Fatalf("filterNodes: %+v", filtered)
 	}
-	if got := p.filterNodeIDs([]string{"node-1", "node-3"}); !slices.Equal(got, []string{"node-1"}) {
-		t.Fatalf("filterNodeIDs: %+v", got)
+	emptyFiltered := (&TokenPolicy{}).filterNodes(nodes)
+	if len(emptyFiltered) != 0 {
+		t.Fatalf("empty policy should match zero nodes, got %+v", emptyFiltered)
 	}
 	// nil 策略 filter 原样返回。
 	if got := nilPolicy.filterNodes(nodes); len(got) != 3 {
 		t.Fatalf("nil filterNodes: %+v", got)
+	}
+}
+
+// TestTokenPolicyRoutePermission 直接验证 patRoutePermission 的映射与第二返回值
+// （mapped bool）：显式映射的路由返回其权限（含空串豁免与 patRouteDenied），
+// 未登记路由返回 ("", false)——受限令牌对未映射路由默认拒绝的契约锚点。
+func TestTokenPolicyRoutePermission(t *testing.T) {
+	cases := map[string]struct {
+		perm   string
+		mapped bool
+	}{
+		"GET /api/v1/nodes":                       {PermNodesRead, true},
+		"GET /api/v1/nodes/{id}":                  {PermNodesRead, true},
+		"GET /api/v1/topology":                    {PermTopologyRead, true},
+		"GET /api/v1/nodes/{id}/metrics/history":  {PermMetricsRead, true},
+		"GET /api/v1/webservices/overview":        {PermMetricsRead, true},
+		"GET /api/v1/ai/overview":                 {PermAIRead, true},
+		"GET /api/v1/ai/regressions":              {PermAIRead, true},
+		"/api/v1/ai/proxy/{service_id}/{path...}": {PermAIRead, true},
+		"GET /api/v1/alerts/history":              {PermAlertsRead, true},
+		"POST /api/v1/alerts/history/{id}/ack":    {PermAlertsAck, true},
+		"POST /api/v1/inspections":                {PermInspectionsRun, true},
+		// 空串 = 显式豁免 PAT 权限（mapped=true，值为空）。
+		"GET /api/v1/auth/session":        {"", true},
+		"POST /api/v1/auth/logout":        {"", true},
+		"POST /api/v1/nodes/{id}/command": {"", true},
+		// patRouteDenied = 受限令牌一律 403。
+		"POST /api/v1/auth/password": {patRouteDenied, true},
+		"GET /api/v1/audit":          {patRouteDenied, true},
+		// 未登记路由：("", false)，默认拒绝由第二返回值承载。
+		"GET /api/v1/definitely/not/registered": {"", false},
+	}
+	for pattern, want := range cases {
+		gotPerm, gotMapped := patRoutePermission(pattern)
+		if gotPerm != want.perm || gotMapped != want.mapped {
+			t.Fatalf("patRoutePermission(%q) = (%q, %v), want (%q, %v)", pattern, gotPerm, gotMapped, want.perm, want.mapped)
+		}
 	}
 }
 

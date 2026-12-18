@@ -243,6 +243,7 @@ type aiEndpointCandidate struct {
 // 该节点的候选）为全部候选端点，确定性排序：manual endpoint 优先（ID 唯一），
 // 其后按节点 ID 排序的快照服务。发现类服务 ID（pid/docker/systemd）跨节点可碰撞，
 // 多候选即歧义，调用方须以 node_id 消歧或拒绝。空返回 = 服务不存在。
+// 唯一解析入口：handleAIProxy 的单次端点身份解析（P0-02）依赖此函数。
 func (s *Server) resolveAIServiceEndpointCandidates(serviceID, nodeHint string) []aiEndpointCandidate {
 	serviceID = strings.TrimSpace(serviceID)
 	if serviceID == "" {
@@ -293,17 +294,6 @@ func (s *Server) resolveAIServiceEndpointCandidates(serviceID, nodeHint string) 
 	return out
 }
 
-// resolveAIServiceEndpoint 旧签名兼容包装（token_policy.go 的 patAIProxyServiceDenied
-// 依赖）：取确定性排序的第一个候选（manual 优先、其后按节点 ID）。
-func (s *Server) resolveAIServiceEndpoint(serviceID string) (baseURL string, apiKey string, nodeID string, ok bool) {
-	cands := s.resolveAIServiceEndpointCandidates(serviceID, "")
-	if len(cands) == 0 {
-		return "", "", "", false
-	}
-	c := cands[0]
-	return c.BaseURL, c.APIKey, c.NodeID, true
-}
-
 // handleAIProxy 任意方法 /api/v1/ai/proxy/{service_id}/{path...}：L7 转发到目标 AI 服务
 // 并记录调用方 IP。SSE/流式响应逐块透传（FlushInterval -1）。
 // 受系统设置 ai.proxy_enabled 控制（默认开启），关闭时返回 403 且不记录任何计数。
@@ -328,12 +318,21 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "未找到指定的 AI 服务或其端点地址")
 		return
 	}
+	// P2-04（R8-B）：受限令牌的歧义报错只列作用域内候选节点——作用域外节点
+	// ID 不得借 400 错误消息泄露；全部候选越权时给通用歧义文案（不点名节点）。
+	scope := requestPATScope(r)
 	if len(cands) > 1 && nodeHint == "" {
-		nodes := make([]string, 0, len(cands))
+		var allowed []string
 		for _, c := range cands {
-			nodes = append(nodes, c.NodeID)
+			if !scope.active() || scopeNodeAllowed(s, c.NodeID, scope) {
+				allowed = append(allowed, c.NodeID)
+			}
 		}
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("service_id %q 在多个节点上重复（%s），请携带 node_id 查询参数指定节点", serviceID, strings.Join(nodes, ", ")))
+		if len(allowed) == 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("service_id %q 在多个节点上重复，请携带 node_id 查询参数指定节点", serviceID))
+		} else {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("service_id %q 在多个节点上重复（%s），请携带 node_id 查询参数指定节点", serviceID, strings.Join(allowed, ", ")))
+		}
 		return
 	}
 	ep := cands[0]
@@ -352,7 +351,7 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 
 	// P0-02：对解析出的精确归属节点做受限令牌授权；快照服务 NodeID 为空时
 	// 无法过滤，一律拒绝。
-	if scope := requestPATScope(r); scope.active() && (ep.NodeID == "" || !scopeNodeAllowed(s, ep.NodeID, scope)) {
+	if scope.active() && (ep.NodeID == "" || !scopeNodeAllowed(s, ep.NodeID, scope)) {
 		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该 AI 服务所属节点")
 		return
 	}
