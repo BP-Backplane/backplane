@@ -808,8 +808,10 @@ func silenceInPATScope(s *Server, win AlertSilenceWindow, scope tokenPolicyScope
 }
 
 // trimSilenceWindowForScope 返回剔除作用域外目标后的窗口副本：NodeIDs 维度仅保留
-// scopeNodeAllowed 命中的节点，Groups 维度仅保留 allowGroup 命中的分组（P1-01：
+// scopeNodeAllowed 命中的节点，Groups 维度仅保留令牌显式分组命中的分组（P1-01：
 // 混合作用域窗口对受限令牌只展示其相关部分）。空维度为通配，不动。
+// P1-02：分组裁剪显式要求 scope.groups 非空——allowsGroup 的「空分组=不限」
+// 语义会让仅节点令牌（groups 空）看到无关分组名。
 func trimSilenceWindowForScope(s *Server, win AlertSilenceWindow, scope tokenPolicyScope) AlertSilenceWindow {
 	if len(win.NodeIDs) > 0 {
 		keptNodes := make([]string, 0, len(win.NodeIDs))
@@ -821,13 +823,18 @@ func trimSilenceWindowForScope(s *Server, win AlertSilenceWindow, scope tokenPol
 		win.NodeIDs = keptNodes
 	}
 	if len(win.Groups) > 0 {
-		keptGroups := make([]string, 0, len(win.Groups))
-		for _, g := range win.Groups {
-			if scope.allowGroup(g) {
-				keptGroups = append(keptGroups, g)
+		if len(scope.policy.Groups) > 0 {
+			keptGroups := make([]string, 0, len(win.Groups))
+			for _, g := range win.Groups {
+				if scope.allowGroup(g) {
+					keptGroups = append(keptGroups, g)
+				}
 			}
+			win.Groups = keptGroups
+		} else {
+			// 仅节点令牌无分组语义：窗口分组维度整体剔除。
+			win.Groups = nil
 		}
-		win.Groups = keptGroups
 	}
 	return win
 }
