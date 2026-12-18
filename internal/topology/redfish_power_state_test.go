@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -104,13 +105,13 @@ func TestProbeRedfishPowerStateSystemPin(t *testing.T) {
 	if res.SystemID != "2" || res.PowerState != RedfishPowerStateOff {
 		t.Fatalf("expected pinned system 2 Off, got %+v", res)
 	}
-	// Unknown systemID falls back to the first member reporting a PowerState.
-	res, err = ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw", "99")
-	if err != nil {
-		t.Fatalf("ProbeRedfishPowerState fallback: %v", err)
+	// Unknown systemID must NOT silently fall back to another System (P1-05 strict binding).
+	_, err = ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw", "99")
+	if err == nil {
+		t.Fatal("expected error for unknown pinned system, got nil")
 	}
-	if res.SystemID != "1" {
-		t.Fatalf("expected fallback system 1, got %+v", res)
+	if !strings.Contains(err.Error(), "99") {
+		t.Fatalf("expected error mentioning system 99, got %v", err)
 	}
 }
 

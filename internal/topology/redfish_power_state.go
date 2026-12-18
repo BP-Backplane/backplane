@@ -38,9 +38,11 @@ func NormalizeRedfishPowerState(s string) string {
 
 // ProbeRedfishPowerState fetches a fresh read-only PowerState (+ Status health) from a
 // /redfish/v1/Systems member, without collecting full chassis/thermal/inventory data.
-// When systemID is non-empty the member whose Id matches is preferred (multi-system blade
-// servers: the observation must stay bound to the System the power action was dispatched
-// to); if no member matches, it falls back to the first member reporting a PowerState.
+// When systemID is non-empty the observation is strictly bound to the member whose Id
+// matches (multi-system blade servers: the power action was dispatched to that exact
+// System); no member matching systemID is an error — it must never silently fall back
+// to another System. When systemID is empty, the first member reporting a PowerState
+// is returned.
 // Reuses the shared redfishClient session/Basic auth chain so probing errors keep
 // ClassifyBMCProbeError-compatible semantics.
 func ProbeRedfishPowerState(ctx context.Context, targetIP, username, password, systemID string) (*RedfishPowerState, error) {
@@ -97,12 +99,15 @@ func ProbeRedfishPowerState(ctx context.Context, targetIP, username, password, s
 			if systemID != "" && strings.TrimSpace(id) == systemID {
 				return res, nil
 			}
-			if fallback == nil {
+			if systemID == "" && fallback == nil {
 				fallback = res
 			}
 		}
 		if fallback != nil {
 			return fallback, nil
+		}
+		if systemID != "" {
+			return nil, fmt.Errorf("Redfish Systems 集合中未找到 Id 为 %q 的 System", systemID) //nolint:staticcheck // ST1005
 		}
 	}
 	return nil, fmt.Errorf("Redfish Systems 未返回任何带 PowerState 的成员 (HTTP %d)", sc) //nolint:staticcheck // ST1005
