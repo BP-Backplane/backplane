@@ -90,6 +90,43 @@ func TestAIHistoryRecordQueryAndPersist(t *testing.T) {
 	}
 }
 
+// TestAIHistoryQueryTierConsistency 验证 queryAIHistory 三层拼合与 aggregateWindow
+// 同一约定：开放桶与已收口桶同等对待且不重复计数，半开边界 [from, to) 不双计。
+func TestAIHistoryQueryTierConsistency(t *testing.T) {
+	st := newAIHistoryStore("")
+	// 固定 epoch：now = 2026-01-15T00:00:00Z（整分钟对齐）。
+	now := int64(1768435200)
+	svc := protocol.AIServiceRecord{
+		NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm",
+		Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GenToksPerSec: 100, AvgTTFTMs: 10},
+	}
+	// 26h、每 15s 一条：minute 层覆盖 24h，fine 层覆盖最后 ~50min，coarse 层覆盖更早。
+	for i := 0; i < 6240; i++ {
+		st.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, time.Unix(now-int64(6239-i)*15, 0))
+	}
+	// step=60（minute 桶）：queryAIHistory 与 aggregateWindow 对同一窗口的样本计数必须一致。
+	q := st.queryAIHistory("n1", "docker:cid1", now-24*3600, now, 60)
+	var qN int
+	for _, p := range q {
+		qN += p.SampleCount
+	}
+	agg := st.aggregateWindow("n1|docker:cid1", now-24*3600, now)
+	if qN != agg.n {
+		t.Fatalf("queryAIHistory(step=60) sample count %d != aggregateWindow %d (tier inconsistency)", qN, agg.n)
+	}
+	// 半开边界：T == now 的样本不属于 [now-24h, now)。追加一条 T == now 的采样，
+	// 窗口计数不得变化。
+	st.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, time.Unix(now, 0))
+	q2 := st.queryAIHistory("n1", "docker:cid1", now-24*3600, now, 60)
+	var q2N int
+	for _, p := range q2 {
+		q2N += p.SampleCount
+	}
+	if q2N != qN {
+		t.Fatalf("half-open boundary leaked: T==now sample counted in [now-24h, now): %d vs %d", q2N, qN)
+	}
+}
+
 func TestAIHistoryIdentityStableAndPIDReuse(t *testing.T) {
 	a := protocol.AIServiceRecord{NodeID: "n", PID: 100, Cmdline: "vllm serve modelA"}
 	b := protocol.AIServiceRecord{NodeID: "n", PID: 100, Cmdline: "vllm serve modelB"}
@@ -247,5 +284,122 @@ func TestAIPollSingleNodeStaleSnapshotNoRefire(t *testing.T) {
 	}
 	if gaps != 1 {
 		t.Fatalf("expected 1 gap sample after failed poll, got %d", gaps)
+	}
+}
+
+// setupWeightedMonitor 构造带指定快照的 monitor，供趋势加权均值测试直接调用
+// recordTrendsLocked / computeNodeTrendPointLocked。
+func setupWeightedMonitor(t *testing.T, node NodeRecord, snap protocol.AIServicesSnapshot) *AIMonitor {
+	t.Helper()
+	store, err := NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	_ = store.SaveNode(&node)
+	exec := &histFakeExec{svc: protocol.AIServiceRecord{NodeID: node.ID, ID: "docker:x", ContainerID: "cx"}}
+	mon := NewAIMonitor(store, exec, nil)
+	mon.history = newAIHistoryStore("")
+	mon.mu.Lock()
+	mon.snapshots[node.ID] = &nodeAISnapshot{Snapshot: snap, LastGoodAt: time.Now().Unix()}
+	mon.mu.Unlock()
+	return mon
+}
+
+func TestAIWeightedTTFTSingleService10Requests(t *testing.T) {
+	// 1 个服务，AvgTTFTMs=100（本身是均值），10 个请求计入该均值：
+	// 结果必须是 100ms，绝不是 100/10=10ms。
+	node := NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}}
+	snap := protocol.AIServicesSnapshot{
+		Services: []protocol.AIServiceRecord{{
+			NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm",
+			Status: "healthy",
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: 10,
+				AvgTPOTMs: 8, TPOTSampleCount: 20,
+			},
+		}},
+	}
+	mon := setupWeightedMonitor(t, node, snap)
+	mon.recordTrendsLocked([]NodeRecord{node})
+	if len(mon.clusterTrends) != 1 {
+		t.Fatalf("expected 1 cluster trend point, got %d", len(mon.clusterTrends))
+	}
+	pt := mon.clusterTrends[0]
+	if pt.AvgTTFTMs != 100 {
+		t.Fatalf("weighted TTFT mismatch: got %v, want 100 (avg*weight/weight, not avg/sampleCount)", pt.AvgTTFTMs)
+	}
+	if pt.AvgTPOTMs != 8 {
+		t.Fatalf("weighted TPOT mismatch: got %v, want 8", pt.AvgTPOTMs)
+	}
+}
+
+func TestAIWeightedTTFTTwoServices(t *testing.T) {
+	// 2 个服务：(100ms, weight=10) 与 (200ms, weight=30) → (100*10+200*30)/40 = 175ms。
+	node := NodeRecord{ID: "n2", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h2"}}
+	snap := protocol.AIServicesSnapshot{
+		Services: []protocol.AIServiceRecord{
+			{
+				NodeID: "n2", ID: "docker:a", ContainerID: "ca", Name: "svc-a", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: 10},
+			},
+			{
+				NodeID: "n2", ID: "docker:b", ContainerID: "cb", Name: "svc-b", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200, TTFTSampleCount: 30},
+			},
+		},
+	}
+	mon := setupWeightedMonitor(t, node, snap)
+	mon.recordTrendsLocked([]NodeRecord{node})
+	pt := mon.clusterTrends[0]
+	if pt.AvgTTFTMs != 175 {
+		t.Fatalf("weighted TTFT mismatch: got %v, want 175 ((100*10+200*30)/40)", pt.AvgTTFTMs)
+	}
+}
+
+func TestAIWeightedTTFTNodeTrend(t *testing.T) {
+	// 节点级趋势同样按 avg*weight 累计：(100, w=10) + (200, w=30) → 175ms。
+	node := NodeRecord{ID: "n3", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h3"}}
+	snap := protocol.AIServicesSnapshot{
+		Services: []protocol.AIServiceRecord{
+			{
+				NodeID: "n3", ID: "docker:a", ContainerID: "ca", Name: "svc-a", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100, TTFTSampleCount: 10},
+			},
+			{
+				NodeID: "n3", ID: "docker:b", ContainerID: "cb", Name: "svc-b", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200, TTFTSampleCount: 30},
+			},
+		},
+	}
+	mon := setupWeightedMonitor(t, node, snap)
+	pt := mon.computeNodeTrendPointLocked(node, time.Now().Unix())
+	if pt == nil {
+		t.Fatal("expected node trend point")
+	}
+	if pt.AvgTTFTMs != 175 {
+		t.Fatalf("node weighted TTFT mismatch: got %v, want 175", pt.AvgTTFTMs)
+	}
+}
+
+func TestAIWeightedTTFTNoSampleCountFallsBackToEqualWeight(t *testing.T) {
+	// 旧 Agent 未上报 sample count：每服务等权回退 1 → (100+200)/2 = 150ms。
+	node := NodeRecord{ID: "n4", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h4"}}
+	snap := protocol.AIServicesSnapshot{
+		Services: []protocol.AIServiceRecord{
+			{
+				NodeID: "n4", ID: "docker:a", ContainerID: "ca", Name: "svc-a", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 100},
+			},
+			{
+				NodeID: "n4", ID: "docker:b", ContainerID: "cb", Name: "svc-b", Status: "healthy",
+				Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, AvgTTFTMs: 200},
+			},
+		},
+	}
+	mon := setupWeightedMonitor(t, node, snap)
+	mon.recordTrendsLocked([]NodeRecord{node})
+	pt := mon.clusterTrends[0]
+	if pt.AvgTTFTMs != 150 {
+		t.Fatalf("equal-weight fallback mismatch: got %v, want 150", pt.AvgTTFTMs)
 	}
 }

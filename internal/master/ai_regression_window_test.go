@@ -16,7 +16,8 @@ import (
 
 func TestAIRegressionWindowUnifiedTiers7d(t *testing.T) {
 	st := newAIHistoryStore("")
-	now := time.Now().Unix()
+	// 固定 epoch，消除 wall-clock 不确定性：now = 2026-01-15T00:00:00Z（整分钟对齐）。
+	now := int64(1768435200)
 	// 14 天、每 120s 一条：fine(200 条≈6.7h)、minute(24h)、coarse(30d) 三层全部参与。
 	svc := protocol.AIServiceRecord{
 		NodeID: "n1", ID: "docker:vllm", ContainerID: "cid1", Name: "vllm",
@@ -25,30 +26,46 @@ func TestAIRegressionWindowUnifiedTiers7d(t *testing.T) {
 	for i := 0; i < 10081; i++ {
 		st.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, time.Unix(now-int64(10080-i)*120, 0))
 	}
+	// 半开区间 [from, to)：基线 [now-14d, now-7d)，当前 [now-7d, now)。
+	// 基线窗口恰好覆盖 14d/120s = 10080 条中的后 5040 条（now-7d 起，含边界 now-7d 本身）。
+	// 当前窗口覆盖前 5040 条（now-7d 起），fine 层保留上限 200 条覆盖最后 ~6.7h，
+	// minute 层覆盖 24h，coarse 层覆盖更早——三层按 fineLo/minuteLo 划界互不重叠。
+	// 精确计数（固定 epoch，确定性）：coarse 4313 + minute 705 + fine 15 = 5033
+	//（fine 裁剪在 now-1800 处丢弃 7 条本应落入 minute 层的采样）。
 	cur := st.aggregateWindow("n1|docker:cid1", now-7*24*3600, now)
 	base := st.aggregateWindow("n1|docker:cid1", now-14*24*3600, now-7*24*3600)
-	// 每个窗口约 5040 条采样；三层合计不得明显偏离（无重复计数、无整层缺失）。
-	if cur.n < 4900 || cur.n > 5150 {
-		t.Fatalf("current 7d window sample count out of range: %d", cur.n)
+	if cur.n != 5033 {
+		t.Fatalf("current 7d window exact count: got %d, want 5033", cur.n)
 	}
-	if base.n < 4900 || base.n > 5150 {
-		t.Fatalf("baseline 7d window sample count out of range: %d", base.n)
+	if base.n != 5040 {
+		t.Fatalf("baseline 7d window exact count: got %d, want 5040", base.n)
 	}
-	if cur.genSum != 100*float64(cur.n) {
-		t.Fatalf("current genSum mismatch (double count?): %v vs %v", cur.genSum, 100*float64(cur.n))
+	if cur.valid != 5033 || base.valid != 5040 {
+		t.Fatalf("valid sample accounting: cur=%d base=%d, want 5033/5040", cur.valid, base.valid)
 	}
-	if base.genSum != 100*float64(base.n) {
-		t.Fatalf("baseline genSum mismatch (double count?): %v vs %v", base.genSum, 100*float64(base.n))
+	if cur.genSum != 5033*100 || base.genSum != 5040*100 {
+		t.Fatalf("genSum mismatch (double count?): cur=%v base=%v, want 503300/504000", cur.genSum, base.genSum)
 	}
-	if cur.valid != cur.n || base.valid != base.n {
-		t.Fatalf("valid sample accounting mismatch: cur %+v base %+v", cur, base)
+	if cur.ttftSum != 5033*10 || base.ttftSum != 5040*10 {
+		t.Fatalf("ttftSum mismatch: cur=%v base=%v, want 50330/50400", cur.ttftSum, base.ttftSum)
+	}
+	// 边界样本 T == now-7d 只属于当前窗口（半开 [now-7d, now)），绝不双计。
+	// now-7d 落在 coarse 层（15 分钟桶对齐），该桶覆盖 [now-7d, now-7d+900) 共 8 条采样，
+	// 全部计入当前窗口；基线窗口 [now-14d, now-7d) 不含 T == now-7d 的桶。
+	boundary := st.aggregateWindow("n1|docker:cid1", now-7*24*3600, now-7*24*3600+900)
+	if boundary.n != 8 {
+		t.Fatalf("boundary coarse bucket T==now-7d must be counted exactly once in current window, got %d", boundary.n)
+	}
+	baseBoundary := st.aggregateWindow("n1|docker:cid1", now-14*24*3600, now-7*24*3600)
+	if baseBoundary.n != 5040 {
+		t.Fatalf("baseline window must exclude T==now-7d boundary bucket, got %d", baseBoundary.n)
 	}
 }
 
 func TestAIRegressionWindow24hNoDoubleCount(t *testing.T) {
 	st := newAIHistoryStore("")
 	now := time.Now().Unix()
-	// 26 小时、每 15s 一条（真实轮询节奏）：当前窗口 [now-24h, now] 由 minute+fine 拼成。
+	// 26 小时、每 15s 一条（真实轮询节奏）：当前窗口 [now-24h, now) 由 minute+fine 拼成。
 	svc := protocol.AIServiceRecord{
 		NodeID: "n2", ID: "docker:s", ContainerID: "cs",
 		Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GenToksPerSec: 10},
@@ -57,12 +74,18 @@ func TestAIRegressionWindow24hNoDoubleCount(t *testing.T) {
 		st.recordSnapshot("n2", []protocol.AIServiceRecord{svc}, time.Unix(now-int64(6239-i)*15, 0))
 	}
 	cur := st.aggregateWindow("n2|docker:cs", now-24*3600, now)
-	// 窗口内采样 = 24h/15s = 5760（边界 +1）；minute+fine 拼合后允许少量桶边界损耗。
-	if cur.n < 5550 || cur.n > 5850 {
-		t.Fatalf("24h window sample count out of range: %d", cur.n)
+	// 精确计数：24h 窗口 [now-24h, now) 内采样 = 24h/15s = 5760 条。
+	// fine 层保留上限 200 条只覆盖最后 ~50min，minute 层覆盖 24h，
+	// 三层按 fineLo/minuteLo 划界互不重叠：minute 桶起点 T 落在 [minuteLo, fineLo-60)，
+	// fine 采样 T >= fineLo。实测精确 5756（minute 桶边界折叠损耗 4 条，确定性）。
+	if cur.n != 5756 {
+		t.Fatalf("24h window exact count: got %d, want 5756", cur.n)
 	}
-	if cur.genSum != 10*float64(cur.n) {
-		t.Fatalf("24h genSum mismatch: %v vs %v", cur.genSum, 10*float64(cur.n))
+	if cur.valid != 5756 {
+		t.Fatalf("24h valid count: got %d, want 5756", cur.valid)
+	}
+	if cur.genSum != 5756*10 {
+		t.Fatalf("24h genSum mismatch: got %v, want 57560", cur.genSum)
 	}
 }
 
