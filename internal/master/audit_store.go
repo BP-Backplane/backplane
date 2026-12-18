@@ -52,7 +52,10 @@ type AuditStore struct {
 
 // newAuditStore 构造 AuditStore；dataDir 非空时确保目录存在（0700）并加载 audit_log.json，
 // 文件缺失/为空视为空数据，解析失败仅告警不阻断启动。
-func newAuditStore(dataDir string) (*AuditStore, error) {
+//
+// 包级 var（与 openSQLDB 同款注入缝）：单测可替换以注入持久化阻塞/失败钩子
+// （R7-C 本地回迁 mid-flight 取消测试）。
+var newAuditStore = func(dataDir string) (*AuditStore, error) {
 	st := &AuditStore{logger: auditDefaultLogger}
 	if dataDir != "" {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
