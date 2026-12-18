@@ -16,6 +16,7 @@
 <p><strong><a href="README.md">English</a> ｜ 简体中文</strong></p>
 
 <a href="#快速开始">快速开始</a> ｜
+<a href="#api--cli-与-ai-agent-集成">API &amp; CLI</a> ｜
 <a href="#路线图">路线图</a> ｜
 <a href="#仓库结构与测试">仓库结构</a>
 
@@ -69,9 +70,11 @@ make build
 # 或交叉编译 Linux 生产产物
 make build-linux
 # 生成：
-#   bin/backplaned-linux-amd64 <- 这是 Master 程序
-#   bin/bp-agent-linux-amd64 <- 这是探针程序
-#   bin/bp-agent-linux-arm64 <- 这也是探针程序
+#   bin/backplaned-linux-amd64 <- Master 主控程序
+#   bin/bp-agent-linux-amd64   <- 探针程序
+#   bin/bp-agent-linux-arm64   <- 探针程序（ARM64）
+#   bin/bpctl-linux-amd64      <- 控制面 CLI 工具
+#   bin/bpctl-linux-arm64      <- 控制面 CLI 工具（ARM64）
 ```
 
 在 Windows 下或无 `make` 环境下的手动构建：
@@ -195,9 +198,52 @@ scrape_configs:
       credentials_file: /etc/prometheus/backplane.token
 ```
 
+### API / CLI 与 AI Agent 集成
+
+Backplane 提供个人访问令牌、机器可读 API 规范与零第三方依赖的控制面 CLI，方便自动化脚本与 AI 编码代理直接查询和运维集群。
+
+#### 个人访问令牌（PAT）
+
+在控制台 **系统设置 → 用户与权限**（或通过 `POST /api/v1/auth/tokens`）创建个人访问令牌（`bp_pat_` 前缀），支持指定角色范围（`readonly` / `operator` / `admin`）与过期时间，明文密钥仅在创建时展示一次。调用 API 时通过请求头携带：
+
+```http
+Authorization: Bearer bp_pat_<token>
+```
+
+#### 内置 API 文档端点
+
+| 端点 | 认证要求 | 说明 |
+| --- | --- | --- |
+| `GET /docs` | 免认证 | 自包含交互式 API 文档页面（零外部 CDN 依赖） |
+| `GET /llms.txt` | 免认证 | 面向 LLM / AI Agent 的精简概览与接口接入说明 |
+| `GET /api/v1/openapi.json` | 会话 / PAT | OpenAPI 3.1.0 规范（覆盖集群、节点、巡检、告警、AI、BMC、审计等接口） |
+| `GET /api/v1/commands/schema` | 会话 / PAT | Agent 远程命令动作目录与参数 Schema |
+
+#### `bpctl` CLI 与 Agent Skill
+
+通过 `make build-bpctl` 编译 `bin/bpctl`（或直接使用 `go run ./cmd/bpctl`）。支持环境变量或 `--url` / `--token` 参数，开启 `--json` 时向 stdout 输出紧凑 JSON（错误输出至 stderr 并以退出码 `1` 退出）：
+
+```bash
+export BPCTL_URL=http://127.0.0.1:8080
+export BPCTL_TOKEN=bp_pat_<token>
+
+bpctl --json health
+bpctl --json summary
+bpctl --json nodes list
+bpctl --json inspect --group gpu-cluster --check services,disk,kernel
+bpctl --json alerts list --status firing
+bpctl --json cmd schema
+bpctl --json cmd run <node-id> dmesg_logs
+bpctl --json files ls <node-id> /etc/nginx
+```
+
+面向 AI 编码代理的完整操作指南见 [`docs/skills/backplane/SKILL.md`](docs/skills/backplane/SKILL.md)。
+
 ## 路线图
 
 ### 已完成里程碑
+- [x] **AI 友好 API 文档、PAT 与 `bpctl` CLI**：新增个人访问令牌（`bp_pat_` Bearer 认证）及管理界面、OpenAPI 3.1（`/api/v1/openapi.json`）、`/api/v1/commands/schema`、`/llms.txt`、自包含 `/docs`、零依赖 `bpctl` 命令行工具以及 [`docs/skills/backplane/SKILL.md`](docs/skills/backplane/SKILL.md)。
+- [x] **可观测性与故障诊断增强**：支持时间桶均值/峰值双曲线、图表暂停/同组联动缩放/上一周期对比、S.M.A.R.T. 硬盘本地基线与渐进式劣化对比、告警事件 ±15 分钟时间轴抽屉、多维分组巡检与 CSV 导出，以及 2–6 节点 AI 推理服务横向对比。
 - [x] **补充硬件告警规则与通知渠道**：支持 S.M.A.R.T. 坏道、硬盘过温、MCE / PCIe AER 专项规则，以及企业微信与邮件通知。
 - [x] **分组批量运维**：在集群总览按组执行服务、磁盘和内核日志巡检，逐台查看结果。
 - [x] **多用户认证与 RBAC**：提供三种控制台角色及账号管理，操作审计记录操作者账号。
@@ -221,7 +267,8 @@ scrape_configs:
 backplane/
 ├── cmd/
 │   ├── backplaned/                # Master 控制平面入口（内嵌 web/dist）
-│   └── bp-agent/                  # 跨平台节点探针 Agent 入口（含 Windows SCM 支持）
+│   ├── bp-agent/                  # 跨平台节点探针 Agent 入口（含 Windows SCM 支持）
+│   └── bpctl/                     # 零依赖 AI 友好控制面 CLI 工具
 ├── internal/
 │   ├── agent/                     # 注册、反向隧道、心跳、自更新、跨平台终端与文件管理
 │   ├── hostinfo/                  # 跨平台主机摘要、挂载分区与 IPMI/BMC 探测
@@ -233,7 +280,7 @@ backplane/
 │   ├── graph/                     # 统一拓扑图数据结构（Node / Edge）
 │   └── protocol/                  # Master 与 Agent 通信协议、设置广播与 WebSocket/Yamux 封装
 ├── web/                           # React 19 + Three.js + CodeMirror 6 + Vite + Tailwind v4 前端工程
-├── docs/                          # 品牌视觉素材（SVG Banner 等）
+├── docs/                          # 品牌视觉素材（SVG Banner）与 AI Agent 技能文档（skills/）
 ├── .gitea/workflows/              # 自动化测试与 Linux/Windows/macOS 六端构建发布流水线
 └── Makefile                       # 构建、交叉编译、代码检查与测试入口
 ```
