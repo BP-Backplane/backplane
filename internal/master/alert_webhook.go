@@ -601,9 +601,12 @@ func webhookMatchesEvent(t WebhookTarget, ev AlertEvent) bool {
 // 事件携带 silenced 标记（维护窗口）时只落 suppressed 记录不入队。
 // 投递失败经发件箱有界重试（指数退避），重试耗尽置 failed。store 为 nil 时静默跳过。
 //
-// 防并发重复投递（P1-08）：入队前经 ClaimDue 认领——同一记录 ID 在退避扫描
-// （PumpDue）与初始触发路径（DispatchAlert）之间至多只有一个在途投递尝试；
-// 认领失败（租约未过期）说明已有在途尝试，跳过本次入队。
+// 防并发重复投递（P1-08/P1-06）：入队前经 ClaimByID 只认领本投递 ID——同一
+// 记录 ID 在退避扫描（PumpDue）与初始触发路径（DispatchAlert）之间至多只有
+// 一个在途投递尝试；认领失败（租约未过期/记录非 pending）说明已有在途尝试，
+// 跳过本次入队。关键：不连带扫描其他到期记录——若用 ClaimDue 全表认领，
+// 并发 PumpAlertOutbox 先认领的无关记录会被本调用租走 10 分钟却无人入队
+// （本路径只入队自己的记录），无关重试被凭空搁置。
 func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 	if d == nil || d.store == nil {
 		return
@@ -618,19 +621,20 @@ func (d *WebhookDispatcher) DispatchAlert(ev AlertEvent) {
 			continue
 		}
 		if d.outbox != nil {
-			rec, isNew, err := d.outbox.Ensure(ev, t)
+			rec, _, err := d.outbox.Ensure(ev, t)
 			if err != nil {
 				fmt.Printf("alert outbox: 投递记录写入失败 event=%s target=%s: %v\n", ev.ID, t.ID, err)
 				continue
 			}
-			if !isNew || rec.State != OutboxDeliveryPending {
+			if rec.State != OutboxDeliveryPending {
 				continue // suppressed 记录不入队；已存在的 pending 由退避扫描驱动
 			}
-			// 认领入队（P1-08）：新建 pending 记录 NextAttemptAtUnix=now，
-			// ClaimDue(now) 必然命中且写入在途租约；并发的初始 DispatchAlert /
-			// PumpAlertOutbox 扫描对同一记录至多一个在途投递尝试。
-			if len(d.outbox.ClaimDue(time.Unix(rec.NextAttemptAtUnix, 0))) == 0 {
-				continue // 已有在途投递尝试（竞态败者），跳过
+			// 认领入队（P1-08/P1-06）：按投递 ID 原子认领自己的记录——新建
+			// pending 记录 NextAttemptAtUnix=now 必然命中；已存在的 pending
+			// （崩溃恢复补建/并发重复触发）仅在无在途租约且退避已到时认领，
+			// 避免连带租走其他到期记录（ClaimDue 全表语义）。
+			if _, claimed := d.outbox.ClaimByID(rec.ID, time.Now()); !claimed {
+				continue // 已有在途投递尝试（竞态败者）或未到重试时间
 			}
 			if q.enqueue(&alertWebhookTask{disp: d, target: t, ev: ev, deliveryID: rec.ID}) {
 				continue

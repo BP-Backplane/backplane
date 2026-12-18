@@ -422,7 +422,7 @@ func TestEvaluatorSilenceRecurringWindowReNotify(t *testing.T) {
 // TestEvaluatorSilenceCrashRecoveryRebuildsOutboxRecord 验证 P1-07 崩溃自愈：
 // 事件已持久化但发件箱无投递记录（崩溃窗口）时，评估器走 store 去重路径
 // （created=false）补建发件箱投递记录并驱动投递；已存在的 pending 记录经
-// ClaimDue 认领去重，不产生重复投递。
+// ClaimByID 按投递 ID 认领去重，不产生重复投递。
 func TestEvaluatorSilenceCrashRecoveryRebuildsOutboxRecord(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ms := newMockStore()
@@ -461,6 +461,9 @@ func TestEvaluatorSilenceCrashRecoveryRebuildsOutboxRecord(t *testing.T) {
 	if !st2.activeEvent {
 		t.Fatal("去重命中时也应标记活跃，便于后续恢复")
 	}
+	if st2.needsOutboxReconcile {
+		t.Fatal("去重路径已补投，不应残留补投递待办")
+	}
 	// 再驱动一次：发件箱已有 pending 记录（isNew=false，recorder 无发件箱语义
 	// 时每次 DispatchAlert 都计 1），验证去重语义靠 Ensure 的 isNew=false：
 	// 直接断言 outbox 层（recorder 只记录调用次数）。
@@ -469,5 +472,58 @@ func TestEvaluatorSilenceCrashRecoveryRebuildsOutboxRecord(t *testing.T) {
 	ev.mu.Unlock()
 	if rec.dispatchedCount() != 2 {
 		t.Fatalf("第二次驱动应再计 1 次 DispatchAlert（outbox 层去重）: dispatched=%d", rec.dispatchedCount())
+	}
+}
+
+// TestEvaluatorRestartRunTickRecoversMissedOutboxNotification 是 P1-05 的
+// 端到端崩溃恢复回归：模拟「事件已落盘、发件箱记录未建」的真实崩溃窗口后
+// 全新构造 newAlertEvaluator（走真实 rehydrateFromStoreLocked）并直接 runTick
+// ——不走 fireRuleLocked 捷径——证明持续超阈的活跃事件经活跃刷新路径
+// （永不进 fireRuleLocked）也能在重启后的普通 tick 里补建投递记录并恰好
+// 投递一次；再跑一轮不重复补投。
+func TestEvaluatorRestartRunTickRecoversMissedOutboxNotification(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ms := newMockStore()
+	ms.addNode(onlineNode("n1"))
+	ms.metrics["n1"] = []HostMetricSample{{TS: base.Unix() - 5, CPUPct: 95}}
+	rec := &recorder{}
+	st, _ := newAlertStore("")
+	rule := onlyRule(st, AlertTypeCPUHigh)
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	// 崩溃前：事件已持久化（firing），发件箱无任何记录（DispatchAlert 未执行）。
+	if _, created, err := st.TriggerEvent(rule, "n1", "host-n1", rule.Name, "CPU 使用率 95.0% ≥ 阈值 90.0%", base.Unix()-30); err != nil || !created {
+		t.Fatalf("前置创建失败: created=%v err=%v", created, err)
+	}
+
+	// 重启：全新评估器（真实 rehydrate 路径），指标仍超阈（走活跃刷新分支，
+	// 永不再进 fireRuleLocked——旧实现崩溃恢复不可达的根因）。
+	ev := newAlertEvaluator(ms, st, rec, rec)
+	ev.nowFn = func() time.Time { return base }
+	defer func() { _ = ev.Close() }()
+	evalOnce(ev)
+
+	if rec.count("alert_triggered") != 0 {
+		t.Fatalf("重启补投不应重复广播（纯展示通道不补发）: triggered=%d", rec.count("alert_triggered"))
+	}
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("重启后普通 runTick 应补投一次丢失的通知: dispatched=%d", rec.dispatchedCount())
+	}
+	rec.mu.Lock()
+	dispatched := rec.dispatched[0]
+	rec.mu.Unlock()
+	if dispatched.ID == "" || dispatched.NodeID != "n1" || dispatched.Status != AlertStatusFiring {
+		t.Fatalf("补投事件异常: %+v", dispatched)
+	}
+	if _, firing := st.ListEvents(AlertStatusFiring); firing != 1 {
+		t.Fatalf("期望 1 条 firing 事件, got %d", firing)
+	}
+
+	// 再跑一轮：待办已消费且事件仍超阈（活跃刷新），不重复补投。
+	evalOnce(ev)
+	if rec.dispatchedCount() != 1 {
+		t.Fatalf("补投递应恰好一次: dispatched=%d", rec.dispatchedCount())
 	}
 }
