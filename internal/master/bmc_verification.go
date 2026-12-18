@@ -484,6 +484,16 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 			// 必须在同一 m.mu 临界区内，否则验证 goroutine 与 cancelAll/GET
 			// 构成数据竞争。finalizeVerificationLocked 在同一临界区内落终态。
 			m.mu.Lock()
+			// P2-01：探测返回后、落任何状态前先复查关闭/终态闸门——cancelAll
+			// 已把操作置 timed_out 并释放锁时，迟到的 verified 观测绝不许
+			// 覆盖关闭态（verified + waiting 落盘），只脱敏退出。
+			if m.closed || op.terminal() {
+				op.scrubCredentialsLocked()
+				m.releaseLockForOpLocked(op)
+				m.saveBMCOpsRecordsLocked()
+				m.mu.Unlock()
+				return
+			}
 			if !verified && m.acceptObservation(op, &state) && m.evaluateVerification(op, &state) {
 				m.finalizeVerificationLocked(op, protocol.BmcOperationStatusVerified,
 					fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", state.PowerState))
@@ -499,6 +509,15 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 		if verified && !op.needsRecoveryTracking() {
 			// 物理迁移已验证且无需（或已收敛）恢复追踪：落收敛审计、
 			// 释放目标锁、脱敏凭据、持久化后退出。
+			// P2-01：仅 m.closed 是关闭态——cancelAll 置 timed_out 时迟到
+			// verified 不得经 finalizeRecovery 覆盖关闭态落盘；op.terminal()
+			// 不是关闭信号（verified 未收敛时本就为 false，deadline 路径
+			// 置 timed_out 后也属正常收敛，不得拦截）。
+			if m.closed {
+				op.scrubCredentialsLocked()
+				m.mu.Unlock()
+				return
+			}
 			m.finalizeRecovery(op, "")
 			return
 		}
@@ -521,8 +540,14 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 		case <-m.rootCtx.Done():
 			// P1-03: worker 退出（取消/超时）无条件脱敏凭据——验证状态可能仍是
 			// verifying（cancelAll 已置 timed_out），但凭据不再有任何探测用途。
+			// P2-01：取消后复查关闭/终态闸门——已终态（cancelAll 置 timed_out）
+			// 则补一次落盘兜底，防止 cancelAll 落盘与 worker 状态写入之间的
+			// 时序缺口把旧快照覆盖回 bmc_operations.json。
 			m.mu.Lock()
 			op.scrubCredentialsLocked()
+			if m.closed || op.terminal() {
+				m.saveBMCOpsRecordsLocked()
+			}
 			m.mu.Unlock()
 			return
 		}
