@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -15,6 +16,10 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
+
+// ErrVerifierClosed 表示验证管理器已关闭（Server.Close -> cancelAll）：
+// acquire 不再接受新操作，HTTP 层据此回 503（P1-04）。
+var ErrVerifierClosed = errors.New("BMC verification manager closed")
 
 const (
 	// bmcProbeAction 是触发新鲜电源状态缓存查询的 Agent 指令 action。
@@ -136,11 +141,18 @@ type bmcOperation struct {
 // terminal 报告验证状态是否已终态。cycle 操作在恢复追踪未收敛（needsRecoveryTracking）
 // 时不算终态——目标锁必须保持持有，直到 agent_recovery 收敛（recovered/unavailable）
 // 或超时/取消。
+// P1-03：agent_recovery 无存活 worker 可收敛（indeterminate/timed_out/waiting_agent）
+// 时一律视为终态——否则 cycle 操作在这些状态下因 agentRecovery=waiting 被误判为
+// 非终态，bmc_operation_store.go 的有界保留永不淘汰它（m.locks 目标锁被孤儿化）。
 func (op *bmcOperation) terminal() bool {
 	switch op.verificationStatus {
-	case protocol.BmcOperationStatusVerified, protocol.BmcOperationStatusTimedOut,
-		protocol.BmcOperationStatusIndeterminate, protocol.BmcOperationStatusWaitingAgent:
+	case protocol.BmcOperationStatusVerified:
 		return !op.needsRecoveryTracking()
+	case protocol.BmcOperationStatusTimedOut, protocol.BmcOperationStatusIndeterminate,
+		protocol.BmcOperationStatusWaitingAgent:
+		// 验证已终结但 agent_recovery 可能仍为 waiting：没有 worker 会继续推进
+		// 恢复追踪，必须立即终态化，让锁释放与有界保留正常工作。
+		return true
 	}
 	return false
 }
@@ -194,13 +206,18 @@ func (m *bmcVerificationManager) ensureLoadedLocked() {
 // acquire 为目标 IP 申请操作锁。验证进行中返回 conflict=true 与冲突的 operation_id；
 // 上一个操作已终态则自动清理锁并放行新操作。凭据（已解析的 stored/explicit）随操作
 // 在内存中携带，供验证探测 bmc_power_state 认证使用。
-func (m *bmcVerificationManager) acquire(targetIP, operation, username, password string, att bmcAttribution) (*bmcOperation, string, bool) {
+// P1-04：Server 关闭中（cancelAll 已置 closed）时拒绝受理新操作（返回
+// ErrVerifierClosed），HTTP 层据此回 503——绝不派发任何物理 BMC 指令。
+func (m *bmcVerificationManager) acquire(targetIP, operation, username, password string, att bmcAttribution) (*bmcOperation, string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil, "", false, ErrVerifierClosed
+	}
 	m.ensureLoadedLocked()
 	if prevID, held := m.locks[targetIP]; held {
 		if prev, ok := m.ops[prevID]; ok && !prev.terminal() {
-			return nil, prevID, true
+			return nil, prevID, true, nil
 		}
 		delete(m.locks, targetIP)
 	}
@@ -223,7 +240,7 @@ func (m *bmcVerificationManager) acquire(targetIP, operation, username, password
 	m.ops[op.id] = op
 	m.locks[targetIP] = op.id
 	m.saveBMCOpsRecordsLocked()
-	return op, "", false
+	return op, "", false, nil
 }
 
 // markDispatched 在代理派发成功后记录派发成功，进入 verifying 阶段并开始验证循环。
@@ -280,9 +297,9 @@ func (m *bmcVerificationManager) markDispatchFailed(op *bmcOperation, err error)
 	op.scrubCredentialsLocked()
 	// P1-03：indeterminate 是终态，目标锁必须立即释放，否则目标被永久锁死 409。
 	m.releaseLockForOpLocked(op)
-	snapshot := *op
-	m.recordVerificationAuditLocked(&snapshot, protocol.BmcOperationStatusIndeterminate,
-		fmt.Sprintf("BMC 电源指令派发失败: %v", err))
+	// P2: auditRecorded 直接作用于权威 op，在调用审计回调前置位，防止后续路径重复落审计。
+	m.recordVerificationAuditLocked(op, protocol.BmcOperationStatusIndeterminate,
+		fmt.Sprintf("BMC 电源指令派发失败：%v", err))
 	m.saveBMCOpsRecordsLocked()
 	m.mu.Unlock()
 }
@@ -443,7 +460,18 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 				m.finalizeVerification(op, protocol.BmcOperationStatusIndeterminate, "Agent 不支持 bmc_power_state（verification_unavailable）")
 				return
 			}
-			// 其余错误（超时/离线/认证抖动）继续轮询直到窗口结束。
+			// P1-03: 探测错误（超时/离线/认证抖动）本应继续轮询直到窗口结束，
+			// 但 rootCtx 已取消（Server 关闭）时 worker 必须立即退出——否则
+			// bmcTimeout（20s）内每轮探测都失败，cancelAll 的 wg.Wait 被拖住，
+			// 凭据也滞留内存。退出前无条件脱敏。
+			select {
+			case <-m.rootCtx.Done():
+				m.mu.Lock()
+				op.scrubCredentialsLocked()
+				m.mu.Unlock()
+				return
+			default:
+			}
 		default:
 			// 观测接受 + 迁移评估原子完成（P1-02）：sawOff 的写入与后续读取
 			// 必须在同一 m.mu 临界区内，否则验证 goroutine 与 cancelAll/GET
@@ -473,8 +501,8 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 			op.scrubCredentialsLocked()
 			// P1-03：worker 退出前必须释放目标锁（终态后锁不再持有）。
 			m.releaseLockForOpLocked(op)
-			snapshot := *op
-			m.recordVerificationAuditLocked(&snapshot, protocol.BmcOperationStatusTimedOut, "验证超时（timed_out）")
+			// P2: auditRecorded 直接作用于权威 op，在调用审计回调前置位，防止后续路径重复落审计。
+			m.recordVerificationAuditLocked(op, protocol.BmcOperationStatusTimedOut, "验证超时（timed_out）")
 			m.saveBMCOpsRecordsLocked()
 			m.mu.Unlock()
 			return
@@ -484,6 +512,11 @@ func (m *bmcVerificationManager) runVerification(op *bmcOperation, username, pas
 		select {
 		case <-time.After(bmcInterval):
 		case <-m.rootCtx.Done():
+			// P1-03: worker 退出（取消/超时）无条件脱敏凭据——验证状态可能仍是
+			// verifying（cancelAll 已置 timed_out），但凭据不再有任何探测用途。
+			m.mu.Lock()
+			op.scrubCredentialsLocked()
+			m.mu.Unlock()
 			return
 		}
 	}
@@ -525,8 +558,8 @@ func (m *bmcVerificationManager) finalizeVerificationLocked(op *bmcOperation, st
 	// 终态且无需恢复追踪：释放目标锁（P1-03——每个 worker 退出路径必须到达
 	// 锁释放终态，否则目标被永久锁死 409）。
 	m.releaseLockForOpLocked(op)
-	snapshot := *op
-	m.recordVerificationAuditLocked(&snapshot, status, summary)
+	// P2: auditRecorded 直接作用于权威 op，在调用审计回调前置位，防止后续路径重复落审计。
+	m.recordVerificationAuditLocked(op, status, summary)
 	m.saveBMCOpsRecordsLocked()
 }
 
@@ -574,9 +607,12 @@ func (m *bmcVerificationManager) finalizeRecovery(op *bmcOperation, summary stri
 			summary = fmt.Sprintf("新鲜 Redfish PowerState=%s 已验证", op.lastPowerState)
 		}
 	}
-	snapshot := *op
-	m.recordVerificationAuditLocked(&snapshot, snapshot.verificationStatus, summary)
+	// P2: auditRecorded 闸门直接作用于权威 op（m.ops 内），在调用审计回调前置位，
+	// 防止 immediate 验证与 recovery 终态化各自落一条重复的 bmc_power_verify。
+	m.recordVerificationAuditLocked(op, op.verificationStatus, summary)
 	m.saveBMCOpsRecordsLocked()
+	// finalizeRecovery 的调用方（runVerification）持有 m.mu 且随后直接 return，
+	// 锁必须在此释放（与 finalizeVerificationLocked 的调用方自行解锁不同）。
 	m.mu.Unlock()
 }
 
@@ -666,9 +702,17 @@ func (m *bmcVerificationManager) hostRebootEvidence(op *bmcOperation) bool {
 // unavailable 仅在操作已 verified 后出现：物理迁移验证前绑定缺失不代表恢复追踪
 // 无法成立（BMC 绑定可能随节点注册在验证窗口内才建立），验证前一律 waiting，
 // 由 deadline 兜底收敛，绝不提前终止恢复追踪。
+// P1-03：验证状态已到 indeterminate/timed_out/waiting_agent（worker 已退出，无人
+// 再推进恢复追踪）时一律收敛为 unavailable——否则 agentRecovery=waiting 会让
+// terminal() 误判非终态，目标锁与有界保留全部失效。
 func (m *bmcVerificationManager) recoveryStatusLocked(op *bmcOperation) string {
 	if op.operation != topology.BmcPowerOperationCycle {
 		return ""
+	}
+	switch op.verificationStatus {
+	case protocol.BmcOperationStatusIndeterminate, protocol.BmcOperationStatusTimedOut,
+		protocol.BmcOperationStatusWaitingAgent:
+		return "unavailable"
 	}
 	if m.hostRebootEvidence(op) {
 		return "recovered"
@@ -688,6 +732,22 @@ func (s *Server) boundNodeForBmc(bmcIP string) string {
 		}
 	}
 	return ""
+}
+
+// BmcOperationCredentialForTest 返回指定 BMC 操作的内存凭据快照（username/password），
+// 供 master_test 外部测试包断言 worker 退出后的凭据脱敏语义（P1-03）。操作不存在时
+// 返回空串。
+func (s *Server) BmcOperationCredentialForTest(opID string) (string, string) {
+	if s == nil || s.bmcVerifier == nil {
+		return "", ""
+	}
+	s.bmcVerifier.mu.Lock()
+	defer s.bmcVerifier.mu.Unlock()
+	op, ok := s.bmcVerifier.ops[opID]
+	if !ok {
+		return "", ""
+	}
+	return op.username, op.password
 }
 
 // isUnknownBmcProbeAction 判定 Agent 返回"未知指令"类错误（旧 Agent 回退判定）。

@@ -333,3 +333,77 @@ func TestBMCPowerProxyErrors(t *testing.T) {
 		}
 	})
 }
+
+// TestBMCPowerAcquireRejectedAfterClose: P1-04——Server 关闭（cancelAll 置 closed）
+// 后 acquire 必须拒绝受理新操作（ErrVerifierClosed），且绝不派发任何物理 BMC 指令。
+// 直接走管理器 API（BmcAcquireForTest 与 HTTP handler 完全相同的受理路径）：
+// 关闭前 acquire 成功并派发，关闭后再 acquire 必须被拒。
+func TestBMCPowerAcquireRejectedAfterClose(t *testing.T) {
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	fake := &bmcPowerFakeExecutor{}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{}, store, hub, fake, log.New(io.Discard, "", 0))
+
+	// 关闭前 acquire 成功（无冲突、无错误）。
+	opID, _, conflict, acquireErr := srv.BmcAcquireForTest("10.0.0.9", "on", "admin", "s3cret")
+	if acquireErr != nil {
+		t.Fatalf("unexpected acquire error before close: %v", acquireErr)
+	}
+	if conflict {
+		t.Fatal("unexpected conflict before close")
+	}
+	if opID == "" {
+		t.Fatal("expected non-empty operation id before close")
+	}
+	// 标记派发，启动验证 worker（probeState On => 立即 verified）。
+	srv.BmcMarkDispatchedForTest(opID, "n1", "On", "")
+
+	// 等待验证 worker 收敛（verified）——用 mgr 内部 API 避免 HTTP 轮询死锁。
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := srv.BmcOperationStatusForTest(opID); st == "verified" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if st := srv.BmcOperationStatusForTest(opID); st != "verified" {
+		t.Fatalf("expected verified before close, got %q", st)
+	}
+
+	// 关闭 Server：cancelAll 置 closed 并等待全部验证 goroutine 退出。
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 关闭后 acquire 必须被拒（ErrVerifierClosed），绝不派发任何物理 BMC 指令。
+	_, _, conflict, acquireErr = srv.BmcAcquireForTest("10.0.0.9", "on", "admin", "s3cret")
+	if acquireErr == nil {
+		t.Fatal("expected ErrVerifierClosed from acquire after close")
+	}
+	if conflict {
+		t.Fatal("unexpected conflict from acquire after close")
+	}
+	// 确认没有新的 bmc_power 派发（acquire 本身不派发，这里断言 executor 只被
+	// 验证探测调用过，没有额外的 bmc_power）。
+	fake.mu.Lock()
+	powerCalls := 0
+	for _, c := range fake.calls {
+		if c.Action == "bmc_power" {
+			powerCalls++
+		}
+	}
+	fake.mu.Unlock()
+	if powerCalls != 0 {
+		t.Fatalf("expected 0 bmc_power dispatches (acquire-only test), got %d", powerCalls)
+	}
+}
