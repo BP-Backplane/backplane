@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"git.itouc.cn/Backplane/backplane/internal/topology"
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -68,6 +69,13 @@ func (s *Server) handleBMCPowerPower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 每目标 IP 操作锁：上一个电源操作仍在验证中时拒绝冲突指令（409）。
+	op, conflictOpID, conflict := s.bmcVerifier.acquire(targetIP, operation)
+	if conflict {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("该 BMC 已有电源操作 %s 正在验证中，请等待其结束", conflictOpID))
+		return
+	}
+
 	cmdCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	resp, err := s.executor.ExecuteCommand(cmdCtx, viaID, protocol.CommandRequest{
@@ -84,41 +92,125 @@ func (s *Server) handleBMCPowerPower(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		// 审计（bmc_power 分类）：失败也记；红线——绝不记录密码/username 凭据细节。
+		s.bmcVerifier.markDispatchFailed(op, err)
 		s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusFailed,
 			"BMC 电源指令下发失败", map[string]string{
-				"action":     "bmc_power",
-				"operation":  operation,
-				"target_ip":  targetIP,
-				"error_kind": "exec_error",
+				"action":              "bmc_power",
+				"operation":           operation,
+				"target_ip":           targetIP,
+				"operation_id":        op.id,
+				"error_kind":          "exec_error",
+				"verification_status": protocol.BmcOperationStatusIndeterminate,
 			})
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("经节点 %s 下发电源指令失败: %v", viaID, err))
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":                  false,
+			"error":               fmt.Sprintf("经节点 %s 下发电源指令失败: %v", viaID, err),
+			"operation_id":        op.id,
+			"dispatch_status":     protocol.BmcDispatchStatusFailed,
+			"verification_status": protocol.BmcOperationStatusIndeterminate,
+		})
 		return
 	}
 	if !resp.OK {
+		agentErr := fmt.Errorf("%s", resp.Error)
+		s.bmcVerifier.markDispatchFailed(op, agentErr)
 		s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusFailed,
 			"BMC 电源指令执行失败", map[string]string{
-				"action":     "bmc_power",
-				"operation":  operation,
-				"target_ip":  targetIP,
-				"error_kind": "agent_error",
+				"action":              "bmc_power",
+				"operation":           operation,
+				"target_ip":           targetIP,
+				"operation_id":        op.id,
+				"error_kind":          "agent_error",
+				"verification_status": protocol.BmcOperationStatusIndeterminate,
 			})
-		writeJSONError(w, http.StatusBadGateway, bmcPowerDefaultErr(resp.Error))
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":                  false,
+			"error":               bmcPowerDefaultErr(resp.Error),
+			"operation_id":        op.id,
+			"dispatch_status":     protocol.BmcDispatchStatusFailed,
+			"verification_status": protocol.BmcOperationStatusIndeterminate,
+		})
 		return
 	}
-	// 审计埋点：仅记 action/operation/target_ip，绝不记任何凭据。
+	// 审计埋点：仅记 action/operation/target_ip/operation_id，绝不记任何凭据。
+	s.bmcVerifier.markDispatched(op, viaID, bmcResetTypeFromData(resp.Data))
 	s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusSuccess,
 		fmt.Sprintf("BMC 电源操作: %s", operation), map[string]string{
-			"action":    "bmc_power",
-			"operation": operation,
-			"target_ip": targetIP,
-			"via_node":  viaID,
+			"action":          "bmc_power",
+			"operation":       operation,
+			"target_ip":       targetIP,
+			"operation_id":    op.id,
+			"via_node":        viaID,
+			"dispatch_status": protocol.BmcDispatchStatusDispatched,
 		})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"via_node": viaID,
-		"output":   resp.Output,
-		"data":     resp.Data,
+		"ok":                  true,
+		"via_node":            viaID,
+		"output":              resp.Output,
+		"data":                resp.Data,
+		"operation_id":        op.id,
+		"dispatch_status":     protocol.BmcDispatchStatusDispatched,
+		"verification_status": protocol.BmcOperationStatusVerifying,
 	})
+}
+
+// bmcResetTypeFromData 从 bmc_power 指令响应的 Data 中提取实际下发的 ResetType。
+func bmcResetTypeFromData(data map[string]any) string {
+	if data == nil {
+		return ""
+	}
+	if pw, ok := data["bmc_power"].(map[string]any); ok {
+		if rt, ok := pw["reset_type"].(string); ok {
+			return rt
+		}
+	}
+	return ""
+}
+
+// handleGetBmcOperation 返回指定 operation_id 的电源操作验证进度（GET /api/v1/bmc/operations/{id}）。
+func (s *Server) handleGetBmcOperation(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "operation_id 不能为空")
+		return
+	}
+	op, ok := s.bmcVerifier.get(id)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "电源操作不存在或已清理")
+		return
+	}
+
+	out := protocol.BmcOperationInspect{
+		OperationID:        op.id,
+		TargetIP:           op.targetIP,
+		Operation:          op.operation,
+		ResetType:          op.resetType,
+		DispatchStatus:     op.dispatchStatus,
+		DispatchError:      op.dispatchError,
+		VerificationStatus: op.verificationStatus,
+		ViaNode:            op.viaNode,
+		ElapsedMs:          time.Since(op.startedAt).Milliseconds(),
+	}
+	if !op.verifiedAt.IsZero() {
+		out.VerifiedAtUnix = op.verifiedAt.Unix()
+	}
+	// 受控主机恢复验证状态（仅对 cycle 有意义）。
+	if op.operation == topology.BmcPowerOperationCycle {
+		switch {
+		case op.verificationStatus == protocol.BmcOperationStatusVerified:
+			out.AgentRecovery = "recovered"
+		case op.verificationStatus == protocol.BmcOperationStatusIndeterminate ||
+			op.verificationStatus == protocol.BmcOperationStatusTimedOut:
+			out.AgentRecovery = "unavailable"
+		default:
+			out.AgentRecovery = "waiting"
+		}
+	}
+	// 最近一次新鲜 PowerState 观测（applianceCache）。
+	if st := s.cachedBmcPowerState(op.targetIP); st != "" {
+		out.LastPowerState = st
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // bmcPowerDefaultErr returns fallback when the agent error message is blank.
@@ -843,4 +935,19 @@ func (st bmcPersistedState) cloneBMCPersistedState() bmcPersistedState {
 		}
 	}
 	return cp
+}
+
+// auditBMCPowerOperation 记录一条 bmc_power 分类的审计事件，用 operation_id 关联派发/验证记录。
+// 红线：绝不记录任何 BMC 凭据（密码/username）。
+func (s *Server) auditBMCPowerOperation(r *http.Request, op *bmcOperation, status AuditStatus, summary string, detail map[string]string) {
+	full := map[string]string{
+		"action":       "bmc_power",
+		"operation":    op.operation,
+		"target_ip":    op.targetIP,
+		"operation_id": op.id,
+	}
+	for k, v := range detail {
+		full[k] = v
+	}
+	s.auditRecord(r, AuditCategoryBMCPower, "bmc_power_verify", "", op.targetIP, status, summary, full)
 }

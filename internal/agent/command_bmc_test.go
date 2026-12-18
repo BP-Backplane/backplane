@@ -18,6 +18,12 @@ func TestBMCPowerRegistration(t *testing.T) {
 	if got := commandTimeoutFor("bmc_power"); got != 30*time.Second {
 		t.Fatalf("expected 30s timeout for bmc_power, got %v", got)
 	}
+	if _, ok := lookupCommand("bmc_power_state"); !ok {
+		t.Fatal("action bmc_power_state not registered")
+	}
+	if got := commandTimeoutFor("bmc_power_state"); got != 25*time.Second {
+		t.Fatalf("expected 25s timeout for bmc_power_state, got %v", got)
+	}
 }
 
 // TestHandleBMCPowerValidation covers parameter parsing and error semantics:
@@ -51,6 +57,43 @@ func TestHandleBMCPowerValidation(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			resp := handleBMCPower(context.Background(), protocol.CommandRequest{
 				Action: "bmc_power",
+				Params: c.params,
+			}, &CommandContext{})
+			if resp.OK {
+				t.Fatalf("expected failure for %s, got %+v", c.name, resp)
+			}
+			if !strings.Contains(resp.Error, c.wantSub) {
+				t.Fatalf("expected error containing %q, got %q", c.wantSub, resp.Error)
+			}
+		})
+	}
+}
+
+// TestHandleBMCPowerStateValidation covers bmc_power_state param parsing: missing
+// target_ip surfaces as OK=false with the raw message (no network for these paths).
+func TestHandleBMCPowerStateValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		params  map[string]any
+		wantSub string
+	}{
+		{
+			name:    "empty target ip",
+			params:  map[string]any{"target_ip": ""},
+			wantSub: "target_ip",
+		},
+		{
+			name: "nested bmc_power_state_request payload",
+			params: map[string]any{"bmc_power_state_request": map[string]any{
+				"target_ip": "",
+			}},
+			wantSub: "target_ip",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := handleBMCPowerState(context.Background(), protocol.CommandRequest{
+				Action: "bmc_power_state",
 				Params: c.params,
 			}, &CommandContext{})
 			if resp.OK {
