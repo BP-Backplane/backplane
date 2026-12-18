@@ -6,6 +6,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -442,4 +444,164 @@ func TestBMCPowerCycleImmediateVerifySingleAudit(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 	}
 	t.Fatalf("expected exactly 1 verify audit, got %d", countVerifyAudits(t, srv, opID))
+}
+
+// TestBMCCycleShutdownReleasesTargetLocks: R6-D——cancelAll 把进行中操作置
+// timed_out（终态）时必须同步清理 m.locks 条目：关闭后 m.ops 保留历史，
+// 残留锁会指向已终态操作成为孤儿锁。关闭后同 BMC 重新 acquire 必须
+// 无冲突放行（锁已清理），且旧操作已持久化为 timed_out + agent_recovery
+// 收敛为 unavailable（recoveryStatusLocked 对 timed_out 的口径）。
+func TestBMCCycleShutdownReleasesTargetLocks(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	fake := &bmcVerifyFakeExecutor{probeState: "Off"} // cycle 永不验证（无 Off->On 迁移）-> 关闭时 in-flight
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+
+	// 派发 cycle（acquire 持锁 10.0.0.9）并标记派发启动验证 worker。
+	opID, _, conflict, acquireErr := srv.BmcAcquireForTest("10.0.0.9", "cycle", "admin", "s3cret")
+	if acquireErr != nil {
+		t.Fatalf("acquire: %v", acquireErr)
+	}
+	if conflict {
+		t.Fatalf("unexpected conflict before close")
+	}
+	srv.BmcMarkDispatchedForTest(opID, "n1", "ForceRestart", "")
+	time.Sleep(600 * time.Millisecond) // 至少一轮探测，worker 存活
+
+	// 关闭：cancelAll 置 timed_out + 清理 m.locks，wg.Wait 后返回。
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ts.Close()
+
+	// 落盘记录：in-flight 操作置 timed_out，agent_recovery 收敛为 unavailable。
+	raw, err := os.ReadFile(filepath.Join(dir, "bmc_operations.json"))
+	if err != nil {
+		t.Fatalf("read bmc_operations.json: %v", err)
+	}
+	var f struct {
+		Records []bmcPersistedRecord `json:"records"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("decode persisted history %q: %v", string(raw), err)
+	}
+	var rec *bmcPersistedRecord
+	for i := range f.Records {
+		if f.Records[i].ID == opID {
+			rec = &f.Records[i]
+			break
+		}
+	}
+	if rec == nil {
+		t.Fatalf("persisted record missing for %s: %s", opID, string(raw))
+	}
+	if rec.VerificationStatus != "timed_out" {
+		t.Fatalf("expected timed_out after shutdown, got %+v", rec)
+	}
+	if rec.AgentRecovery != "unavailable" {
+		t.Fatalf("expected agent_recovery=unavailable after shutdown, got %+v", rec)
+	}
+
+	// m.locks 已清理：同 DataDir 重启后同 BMC acquire 无冲突放行（孤儿锁必须消失；
+	// 关闭后的 srv 本身 closed=true 拒绝 acquire，故用重启路径验证锁状态）。
+	hub2 := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub2, fake, log.New(io.Discard, "", 0))
+	defer srv2.Close()
+	_, conflictID, conflict, acquireErr := srv2.BmcAcquireForTest("10.0.0.9", "off", "admin", "s3cret")
+	if acquireErr != nil {
+		t.Fatalf("re-acquire after restart: %v", acquireErr)
+	}
+	if conflict {
+		t.Fatalf("expected lock released after shutdown (no conflict), got conflict with %s", conflictID)
+	}
+}
+
+// TestBMCCycleRestartIndeterminateNormalizesRecovery: R6-D——重启恢复的 cycle
+// 操作置 indeterminate 时，agent_recovery 残留 waiting 必须归一化为
+// unavailable（无存活 worker 推进恢复追踪），绝不报告 indeterminate + waiting。
+func TestBMCCycleRestartIndeterminateNormalizesRecovery(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "host1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now(),
+		LastHeartbeat: protocol.HeartbeatPayload{
+			TimestampUnix: time.Now().Add(-60 * time.Second).Unix(),
+			UptimeSec:     500000,
+		},
+		Host: protocol.HostSummary{Hostname: "host1", BMC: protocol.BMCInfo{IP: "10.0.0.9"}},
+	}); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	// probeState On：cycle 物理迁移永不验证（无 Off->On），worker 持续 verifying。
+	fake := &bmcVerifyFakeExecutor{probeState: "On"}
+	// 崩溃前快照：直接构造落盘文件（模拟进程硬崩溃，无 cancelAll 落盘）。
+	if err := os.WriteFile(filepath.Join(dir, "bmc_operations.json"), []byte(`{"records":[{
+		"id": "bm_crash1",
+		"target_ip": "10.0.0.9",
+		"operation": "cycle",
+		"dispatch_status": "dispatched",
+		"verification_status": "verifying",
+		"started_at_unix": 1700000000,
+		"agent_recovery": "waiting",
+		"actor": "admin",
+		"auth_method": "cookie"
+	}]}`), 0o600); err != nil {
+		t.Fatalf("write crash snapshot: %v", err)
+	}
+
+	hub2 := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub2, fake, log.New(io.Discard, "", 0))
+	defer srv2.Close()
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	got := envInspectOp(t, ts2, "bm_crash1")
+	if got.VerificationStatus != "indeterminate" {
+		t.Fatalf("expected indeterminate after restart, got %+v", got)
+	}
+	if got.AgentRecovery != "unavailable" {
+		t.Fatalf("expected agent_recovery=unavailable (normalized), got waiting=%+v", got)
+	}
+}
+
+// bmcPersistedRecord 是 bmc_operations.json 单条落盘记录的测试侧镜像（仅取断言字段）。
+type bmcPersistedRecord struct {
+	ID                 string `json:"id"`
+	VerificationStatus string `json:"verification_status"`
+	AgentRecovery      string `json:"agent_recovery,omitempty"`
+}
+
+// envInspectOp 查询指定 operation_id 的验证快照（GET /api/v1/bmc/operations/{id}）。
+func envInspectOp(t *testing.T, ts *httptest.Server, opID string) protocol.BmcOperationInspect {
+	t.Helper()
+	resp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+	if err != nil {
+		t.Fatalf("get op: %v", err)
+	}
+	defer resp.Body.Close()
+	return decodeOp(t, resp)
 }

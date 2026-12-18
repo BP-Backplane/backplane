@@ -118,6 +118,15 @@ func bmcOperationFromRecord(rec bmcOperationRecord) *bmcOperation {
 	if op.verificationStatus == "" {
 		op.verificationStatus = "indeterminate"
 	}
+	// 归一化恢复状态：已终态（indeterminate/timed_out/waiting_agent）的操作
+	// 没有 worker 再推进恢复追踪，落盘的 waiting 一律收敛为 unavailable，
+	// 与 recoveryStatusLocked 的运行时口径一致——绝不保留"终态 + waiting"。
+	if op.verificationStatus == "indeterminate" || op.verificationStatus == "timed_out" ||
+		op.verificationStatus == "waiting_agent" {
+		if op.agentRecovery == "waiting" || op.agentRecovery == "" {
+			op.agentRecovery = "unavailable"
+		}
+	}
 	return op
 }
 
@@ -208,6 +217,11 @@ func (m *bmcVerificationManager) loadBMCOpsHistoryLocked() {
 		if !op.terminal() {
 			op.verificationStatus = "indeterminate"
 			op.dispatchError = appendDispatchError(op.dispatchError, "Master 重启，进行中的操作置为 indeterminate")
+			// 归一化恢复状态：置 indeterminate 后没有 worker 再推进恢复追踪，
+			// waiting 一律收敛为 unavailable，绝不保留 indeterminate + waiting。
+			if op.agentRecovery == "waiting" || op.agentRecovery == "" {
+				op.agentRecovery = "unavailable"
+			}
 		}
 		m.ops[op.id] = op
 		if prevID, held := m.locks[op.targetIP]; held {
