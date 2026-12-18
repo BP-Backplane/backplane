@@ -8,7 +8,6 @@ package master
 //     任一维度为空集合即该维度全部拒绝；策略只能在角色 RBAC 能力内做收窄，绝不能扩权。
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -368,20 +367,19 @@ func patNodeIDFromPath(path string) string {
 	return rest
 }
 
-// patCommandDenial 对指令通道请求做受限令牌的收敛判定：
+// patCommandDenial 对指令通道请求做受限令牌的收敛判定（R4-A P0-01）：
+// 调用方（withConsoleAuth 与 handleNodeCommand）必须先严格解析出单个 JSON
+// 对象命令（尾部数据/畸形 JSON 已由调用方以 400 拒绝），本函数只针对解析
+// 结果判定，不再自行宽松重解析原始 body——杜绝 "中间件解析失败=放行、
+// handler 解码首个对象成功" 的旁路。
 // action=bmc_power 对受限令牌（policy != nil）一律拒绝——该动作等价
 // POST /api/v1/bmc/power（专用端点对受限令牌 patRouteDenied），包括持有
 // admin 角色的受限令牌（电源操作不在 7 项权限目录内，不存在显式允许路径）；
 // 无限制旧令牌（policy == nil）不受影响，沿用 server.go 的收敛链路
 // （confirm 门禁 + bmcVerifier + 审计）。其余动作放行（角色 RBAC 已在
-// withConsoleAuth 把关）。body 无法解析为 CommandRequest 时不在此处拦截
-// （handler 自身的解析报错语义保持不变）。
-func patCommandDenial(cred *apiToken, body []byte) (bool, string) {
+// withConsoleAuth / handleNodeCommand 把关）。
+func patCommandDenial(cred *apiToken, cmd protocol.CommandRequest) (bool, string) {
 	if cred == nil || cred.Policy == nil {
-		return false, ""
-	}
-	var cmd protocol.CommandRequest
-	if json.Unmarshal(body, &cmd) != nil {
 		return false, ""
 	}
 	if strings.TrimSpace(cmd.Action) == "bmc_power" {
@@ -401,6 +399,21 @@ func patAIProxyServiceDenied(s *Server, serviceID string, scope tokenPolicyScope
 	_, _, nodeID, ok := s.resolveAIServiceEndpoint(serviceID)
 	if !ok || !scopeNodeAllowed(s, nodeID, scope) {
 		return true, "令牌权限策略不包含该 AI 服务所属节点"
+	}
+	return false, ""
+}
+
+// patAIBenchmarkEndpointDenied 判定 ai_service_benchmark 经 manual_id 引用的
+// 存储端点是否落在受限令牌作用域（R4-A P0-03）。无限制令牌恒放行；受限令牌：
+// 端点必须节点绑定（ownerNodeID 非空）且归属节点在 node_ids/分组命中；
+// 非节点绑定端点无法归属，一律拒绝（宁缺勿泄露，与 patAIProxyServiceDenied
+// 的快照服务语义对齐）。
+func patAIBenchmarkEndpointDenied(s *Server, ownerNodeID string, scope tokenPolicyScope) (bool, string) {
+	if !scope.active() {
+		return false, ""
+	}
+	if strings.TrimSpace(ownerNodeID) == "" || !scopeNodeAllowed(s, ownerNodeID, scope) {
+		return true, "令牌权限策略不包含该 AI 服务端点所属节点"
 	}
 	return false, ""
 }

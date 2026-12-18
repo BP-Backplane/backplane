@@ -313,12 +313,12 @@ func webSvcAttachUnits(ctx context.Context, discoveries []protocol.WebSvcDiscove
 		if !linked {
 			discoveries = append(discoveries, protocol.WebSvcDiscovery{
 				ID:        "unit:" + kind + ":" + strings.TrimSuffix(unit, ".service"),
-				Kind:     kind,
-				Name:     strings.TrimSuffix(unit, ".service"),
-				UnitName: unit,
-				PIDs:     []int{},
+				Kind:      kind,
+				Name:      strings.TrimSuffix(unit, ".service"),
+				UnitName:  unit,
+				PIDs:      []int{},
 				Endpoints: webSvcDefaultEndpoints(kind),
-				Status:   "running",
+				Status:    "running",
 			})
 		}
 	}
@@ -379,9 +379,9 @@ func webSvcUnitNamePatterns(kind string) []string {
 // webSvcProcessBaseResult is the zero-intrusion process footprint collected
 // from /proc; Available=false on non-Linux or when no process matched.
 type webSvcProcessBaseResult struct {
-	Available    bool
-	WorkerCount  int
-	RSSBytes     uint64
+	Available   bool
+	WorkerCount int
+	RSSBytes    uint64
 	Threads     int
 	OpenFds     int // -1 when unavailable
 	ActiveConns int // -1 when unavailable
