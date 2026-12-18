@@ -110,6 +110,11 @@ type AlertEvaluator struct {
 	hardwareExecutor func() CommandExecutor
 	hardware         map[string]hardwareAlertSample // guarded by mu
 
+	// afterTickFn 在每轮 runTick 末尾（ev.mu 临界区释放后）调用：单测确定性屏障
+	// 注入点——确认本轮 tick 已完整执行 ev.state 读写路径（reconcile/reNotify）
+	// 后再启动并发 RemoveNodeState 风暴。生产路径为 nil（零开销）。
+	afterTickFn func()
+
 	startOnce sync.Once
 	stopOnce  sync.Once
 	done      chan struct{}
@@ -378,6 +383,9 @@ func (ev *AlertEvaluator) runTick() {
 	// 事件不再补发（失败路径由下次 tick 重试补发）。
 	ev.reNotifyExpiredSilencedLocked(now)
 	ev.mu.Unlock()
+	if ev.afterTickFn != nil {
+		ev.afterTickFn()
+	}
 }
 
 // evalNode 对单节点执行全部启用规则的状态机推进（持 ev.mu）。
