@@ -223,6 +223,10 @@ func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []AlertEvent{}
 	}
+	// PAT 作用域：受限令牌只看到 node_ids/分组命中节点的事件，firing_count 基于过滤结果。
+	if scope := requestPATScope(r); scope.active() {
+		events, firingCount = filterAlertEventsByScope(s, events, scope)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events, "firing_count": firingCount})
 }
 
@@ -238,6 +242,13 @@ func (s *Server) handleAckAlertEvent(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		writeJSONError(w, http.StatusBadRequest, "缺少事件 ID")
 		return
+	}
+	// PAT 作用域预检：越权节点的事件直接 403（不产生 ack 副作用）。
+	if scope := requestPATScope(r); scope.active() {
+		if ev, ok := alertEventByID(st, id); ok && !scopeNodeAllowed(s, ev.NodeID, scope) {
+			writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该告警节点")
+			return
+		}
 	}
 	event, err := st.AckAndGetEvent(id)
 	if err != nil {

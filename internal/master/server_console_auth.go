@@ -75,12 +75,15 @@ func consoleRequiredRole(pattern string) consoleRole {
 		"GET /api/v1/nodes/{id}/topology", "GET /api/v1/nodes/{id}/metrics/history", "GET /api/v1/nodes/{id}/kernel-logs",
 		"GET /api/v1/nodes/{id}/ai", "GET /api/v1/ai/overview", "GET /api/v1/topology", "GET /api/v1/bmc",
 		"GET /api/v1/alerts/rules", "GET /api/v1/alerts/history", "GET /api/v1/webservices/overview",
+		"GET /api/v1/alerts/silences",
+		"GET /api/v1/ai/endpoints", "GET /api/v1/ai/ip-stats", "GET /api/v1/ai/history", "GET /api/v1/ai/regressions",
 		"GET /api/v1/nodes/{id}/webservices-targets", "GET /api/v1/nodes/{id}/webservices-metrics", "GET /api/v1/nodes/{id}/perf-analysis",
 		"GET /api/v1/nodes/{id}/blueprint", "GET /api/v1/blueprints/catalog", "GET /api/v1/blueprints/item/{path...}",
 		"POST /api/v1/nodes/{id}/command":
 		return roleViewer
 	case "POST /api/v1/inspections", "PUT /api/v1/nodes/{id}/meta", "PUT /api/v1/nodes/{id}/topology/layout",
-		"POST /api/v1/alerts/history/{id}/ack":
+		"POST /api/v1/alerts/history/{id}/ack",
+		"POST /api/v1/alerts/silences", "POST /api/v1/alerts/silences/preview", "DELETE /api/v1/alerts/silences/{id}":
 		return roleOperator
 	default:
 		return roleAdmin
@@ -104,6 +107,32 @@ func consoleCommandRole(command protocol.CommandRequest) consoleRole {
 	default:
 		return roleAdmin
 	}
+}
+
+// patRequestDenial 集中化请求的有效授权判定：角色 RBAC ∩ PAT 策略。
+// 返回 (拒绝, 原因)。cred 为 nil（Cookie 会话）或策略为 nil（无限制旧令牌）
+// 时不做 PAT 层限制（仅角色 RBAC，保持既有语义）；显式受限策略下：
+//   - 路由未在 patRoutePermissions 显式映射 → 默认拒绝；
+//   - 映射了非空权限且策略权限集合不含该权限 → 拒绝；
+//   - 映射为空串（身份/指令豁免路由）→ 放行（角色 RBAC 已把关）。
+func patRequestDenial(pattern string, role consoleRole, cred *apiToken) (bool, string) {
+	if !roleAllows(role, consoleRequiredRole(pattern)) {
+		return true, "当前角色无权执行此操作"
+	}
+	if cred == nil || cred.Policy == nil {
+		return false, ""
+	}
+	perm, mapped := patRoutePermission(pattern)
+	if !mapped {
+		return true, "令牌权限策略未覆盖该接口"
+	}
+	if perm == patRouteDenied {
+		return true, "令牌权限策略未开放该接口"
+	}
+	if perm != "" && !cred.Policy.allowsPermission(perm) {
+		return true, "令牌权限策略不包含所需权限"
+	}
+	return false, ""
 }
 
 func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
@@ -143,19 +172,14 @@ func (s *Server) withConsoleAuth(w http.ResponseWriter, r *http.Request) {
 		}
 		user = &session.consoleUser
 	}
-	if !roleAllows(user.Role, consoleRequiredRole(pattern)) {
-		writeJSONError(w, http.StatusForbidden, "当前角色无权执行此操作")
+	// 有效授权集中判定：角色 RBAC ∩ PAT 策略（受限令牌对未映射路由默认拒绝）。
+	if denied, reason := patRequestDenial(pattern, user.Role, cred); denied {
+		writeJSONError(w, http.StatusForbidden, reason)
 		return
 	}
-	// PAT 策略强制（F-02）：policy 只能在角色 RBAC 能力内收窄；
-	// nil 策略（旧令牌/Cookie 会话）不产生任何额外限制。
 	scope := tokenPolicyScope{}
 	if cred != nil {
 		scope.policy = cred.Policy
-	}
-	if perm := patRequiredPermission(pattern); perm != "" && !scope.allowPermission(perm) {
-		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含所需权限")
-		return
 	}
 	if patNodeScopedPatterns[pattern] {
 		if id := patNodeIDFromPath(r.URL.Path); id != "" && !scopeNodeAllowed(s, id, scope) {
