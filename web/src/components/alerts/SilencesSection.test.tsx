@@ -6,8 +6,13 @@ import type { AlertSilenceView } from "../../types/backplane";
 import {
   SilencesSection,
   localInputToUnix,
+  nextZonedWeekdayOccurrence,
   parseScopeList,
+  parseTimeString,
+  recurSummary,
   unixToLocalInput,
+  wallToUnix,
+  zonedOffsetSeconds,
   type SilenceDraft,
   type SilencePreviewResult,
 } from "./SilencesSection";
@@ -92,6 +97,40 @@ describe("SilencesSection helpers", () => {
     expect(localInputToUnix(unixToLocalInput(unix))).toBe(unix);
     expect(localInputToUnix("")).toBe(0);
     expect(localInputToUnix("not-a-date")).toBe(0);
+  });
+
+  it("zonedOffsetSeconds / wallToUnix 时区换算（Asia/Shanghai = UTC+8）", () => {
+    expect(zonedOffsetSeconds("Asia/Shanghai", 1700000000)).toBe(8 * 3600);
+    expect(zonedOffsetSeconds("UTC", 1700000000)).toBe(0);
+    // 2023-11-14 02:00 Asia/Shanghai = 2023-11-13 18:00 UTC。
+    expect(wallToUnix("Asia/Shanghai", 2023, 11, 14, 2, 0)).toBe(1699898400);
+    expect(wallToUnix("UTC", 2023, 11, 14, 0, 0)).toBe(1699920000);
+  });
+
+  it("nextZonedWeekdayOccurrence 确定性：锚点后最近的目标星期时刻", () => {
+    // 1700000000 = 2023-11-14T22:13:20Z（周二）。下一个周二 00:00 UTC = 11-21。
+    expect(nextZonedWeekdayOccurrence("UTC", 1700000000, 2, 0, 0)).toBe(1700524800);
+    // 锚点恰为周二 00:00，当天 02:00 即为结果（含相等语义：锚点已是目标时刻时返回锚点）。
+    expect(nextZonedWeekdayOccurrence("UTC", 1699920000, 2, 2, 0)).toBe(1699927200);
+    expect(nextZonedWeekdayOccurrence("UTC", 1699927200, 2, 2, 0)).toBe(1699927200);
+    // 周日（weekday 0）：2023-11-19 00:00 UTC。
+    expect(nextZonedWeekdayOccurrence("UTC", 1700000000, 0, 0, 0)).toBe(1700352000);
+    // 时区敏感：Asia/Shanghai 周二 02:00 = UTC 周一 18:00。
+    expect(nextZonedWeekdayOccurrence("Asia/Shanghai", 1700000000, 2, 2, 0)).toBe(1700503200);
+  });
+
+  it("parseTimeString HH:MM 解析与越界拒绝", () => {
+    expect(parseTimeString("02:30")).toEqual({ hour: 2, minute: 30 });
+    expect(parseTimeString(" 9:5 ")).toBe(null);
+    expect(parseTimeString("24:00")).toBe(null);
+    expect(parseTimeString("12:60")).toBe(null);
+  });
+
+  it("recurSummary 周期摘要文本", () => {
+    expect(recurSummary(silence({ recur: "weekly", recur_weekday: "mon", recur_hour: 2, recur_minute: 0, recur_timezone: "Asia/Shanghai" }))).toBe(
+      "每周重复：周一 02:00（Asia/Shanghai）"
+    );
+    expect(recurSummary(silence())).toBe("");
   });
 });
 
@@ -233,6 +272,55 @@ describe("SilencesSection", () => {
   it("loading 且无数据显示加载占位", () => {
     const { container, unmount } = render({ loading: true, silences: [] });
     expect(container.textContent).toContain("正在加载维护窗口");
+    unmount();
+  });
+
+  it("开启每周重复后提交 draft 携带周期字段（时长换算窗口）", async () => {
+    const { container, onCreate, unmount } = render();
+    const nameInput = container.querySelector('input[placeholder*="r730"]') as HTMLInputElement;
+    const reasonInput = container.querySelector('input[placeholder*="机房割接"]') as HTMLInputElement;
+    const nodeInput = container.querySelector('input[placeholder="n1, n2"]') as HTMLInputElement;
+    const recurCheckbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(recurCheckbox).toBeTruthy();
+    act(() => {
+      const setValue = (el: HTMLInputElement, value: string) => {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+        setter.call(el, value);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      setValue(nameInput, "周期维护");
+      setValue(reasonInput, "每周补丁");
+      setValue(nodeInput, "n1");
+      recurCheckbox.click(); // 开启每周重复。
+    });
+    // 周期表单出现：星期/时刻/时区/时长。
+    expect(container.textContent).toContain("每周重复维护窗口");
+    const timeInput = container.querySelector('input[type="time"]') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+      setter.call(timeInput, "03:15");
+      timeInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      buttonByText(container, "创建静默窗口").click();
+    });
+    await flush();
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const draft = onCreate.mock.calls[0][0] as SilenceDraft;
+    expect(draft.recur).toBe("weekly");
+    expect(draft.recur_weekday).toBe("mon"); // 默认周一。
+    expect(draft.recur_hour).toBe(3);
+    expect(draft.recur_minute).toBe(15);
+    expect(draft.recur_timezone).toBeTruthy();
+    expect(draft.ends_at_unix - draft.starts_at_unix).toBe(2 * 3600); // 默认时长 2 小时。
+    unmount();
+  });
+
+  it("周期窗口在列表行展示重复摘要", () => {
+    const { container, unmount } = render({
+      silences: [silence({ recur: "weekly", recur_weekday: "fri", recur_hour: 1, recur_minute: 5, recur_timezone: "UTC" })],
+    });
+    expect(container.textContent).toContain("每周重复：周五 01:05（UTC）");
     unmount();
   });
 });

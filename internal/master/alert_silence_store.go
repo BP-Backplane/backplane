@@ -191,12 +191,13 @@ func (st *AlertSilenceStore) DeleteSilence(id string) error {
 }
 
 // ActiveFor 返回在 now 时刻处于生效状态且命中助手（节点/分组/规则类型 AND 匹配）的全部静默记录副本。
+// 周期窗口（recur="weekly"）按 occurrence 展开判定：任一 occurrence 覆盖 now 即生效。
 func (st *AlertSilenceStore) ActiveFor(nodeID, group, ruleType string, now int64) []AlertSilenceWindow {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 	var out []AlertSilenceWindow
 	for _, s := range st.silences {
-		if alertSilenceState(s, now) == AlertSilenceStateActive && alertSilenceMatches(s, nodeID, group, ruleType) {
+		if alertSilenceActiveAt(s, now) && alertSilenceMatches(s, nodeID, group, ruleType) {
 			out = append(out, s)
 		}
 	}

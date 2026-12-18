@@ -85,6 +85,10 @@ type AlertEvent struct {
 	Silenced    bool   `json:"silenced,omitempty"`
 	SilenceID   string `json:"silence_id,omitempty"`
 	SilenceName string `json:"silence_name,omitempty"`
+	// DeliveryState 为该事件通知投递的聚合状态（由通知发件箱 alert_notification_outbox
+	// 派生并写回，仅内存态、不随事件历史持久化）：pending（待发送）/ suppressed（已静默）/
+	// delivered（已投递）/ failed（投递失败）；空串表示该事件暂无投递记录。
+	DeliveryState string `json:"delivery_state,omitempty"`
 }
 
 // WebhookTarget stores the internal persisted webhook configuration including secrets.

@@ -948,3 +948,69 @@ func TestAlertSilencesHTTPCRUDPreviewAndAudit(t *testing.T) {
 		t.Fatalf("审计缺少静默创建/删除记录: actions=%v", actions)
 	}
 }
+
+// ---------------- WP-03：投递聚合状态与周期维护窗口 HTTP 契约 ----------------
+
+func TestAlertHistoryDeliveryState(t *testing.T) {
+	srv, store := alertTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ev := alertSeedEvent(t, store, "ar_cpu_high", "n1", time.Now().Unix())
+	store.SetEventDeliveryState(ev.ID, OutboxDeliveryDelivered)
+
+	resp, raw := alertDoJSON(t, ts, http.MethodGet, "/api/v1/alerts/history", nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	var all struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(all.Events) != 1 {
+		t.Fatalf("expected 1 event, got %d raw=%s", len(all.Events), string(raw))
+	}
+	if got := all.Events[0]["delivery_state"]; got != OutboxDeliveryDelivered {
+		t.Fatalf("delivery_state = %v, want %q raw=%s", got, OutboxDeliveryDelivered, string(raw))
+	}
+}
+
+func TestAlertSilenceRecurHTTP(t *testing.T) {
+	srv, _ := alertTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	now := time.Now().Unix()
+	body := map[string]any{
+		"name": "每周维护", "reason": "每周补丁窗口", "node_ids": []string{"n1"},
+		"starts_at_unix": now, "ends_at_unix": now + 3600,
+		"recur": "weekly", "recur_weekday": "mon", "recur_hour": 2, "recur_timezone": "Asia/Shanghai",
+	}
+	resp, raw := alertDoJSON(t, ts, http.MethodPost, "/api/v1/alerts/silences", body)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	var created struct {
+		Silence map[string]any `json:"silence"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	if created.Silence["recur"] != "weekly" || created.Silence["recur_weekday"] != "mon" {
+		t.Fatalf("创建响应未回显周期字段: %s", string(raw))
+	}
+
+	// 列表携带周期字段。
+	resp, raw = alertDoJSON(t, ts, http.MethodGet, "/api/v1/alerts/silences", nil)
+	alertRequireStatus(t, resp, raw, http.StatusOK)
+	if !strings.Contains(string(raw), `"recur": "weekly"`) && !strings.Contains(string(raw), `"recur":"weekly"`) {
+		t.Fatalf("列表未携带 recur 字段: %s", string(raw))
+	}
+
+	// 非法时区 → 400。
+	bad := map[string]any{
+		"name": "坏窗口", "reason": "r", "node_ids": []string{"n1"},
+		"starts_at_unix": now, "ends_at_unix": now + 3600,
+		"recur": "weekly", "recur_weekday": "mon", "recur_hour": 2, "recur_timezone": "Mars/Olympus",
+	}
+	resp, raw = alertDoJSON(t, ts, http.MethodPost, "/api/v1/alerts/silences", bad)
+	alertRequireStatus(t, resp, raw, http.StatusBadRequest)
+}

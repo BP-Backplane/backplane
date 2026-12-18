@@ -1362,7 +1362,11 @@ export interface AlertEvent {
   silenced?: boolean;
   silence_id?: string;
   silence_name?: string;
+  /** 通知投递聚合状态（发件箱派生）：pending 待发送 / suppressed 已静默 / delivered 已投递 / failed 投递失败；缺省 = 无投递记录。 */
+  delivery_state?: AlertDeliveryState;
 }
+
+export type AlertDeliveryState = "pending" | "suppressed" | "delivered" | "failed";
 
 // 维护窗口（静默）：与 internal/master/alert_silence.go 1:1 对齐。
 export interface AlertSilenceWindow {
@@ -1376,6 +1380,12 @@ export interface AlertSilenceWindow {
   ends_at_unix: number;
   created_by?: string;
   created_at_unix?: number;
+  /** 周期排程（可选）："weekly" = 每周重复；starts_at_unix 为首次 occurrence。 */
+  recur?: string;
+  recur_weekday?: string;
+  recur_hour?: number;
+  recur_minute?: number;
+  recur_timezone?: string;
 }
 
 // 列表视图：附带 now 时刻的生命周期状态。
