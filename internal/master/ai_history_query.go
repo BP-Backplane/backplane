@@ -89,8 +89,12 @@ func (s *Server) handleAIHistory(w http.ResponseWriter, r *http.Request) {
 			stepSec = 3600
 		}
 	}
-	// 分辨率校验：步长不得细于范围/最大点数（输出规模有界），也不得粗于整个范围。
-	if minStep := (rangeSec + aiHistoryMaxPoints - 1) / aiHistoryMaxPoints; stepSec < minStep {
+	// 分辨率校验：步长不得细于范围/(最大点数-1)（输出规模有界），也不得粗于整个范围。
+	// queryAIHistory 输出 floor(range/step)+1 个点（含两端），step ≥ ceil(range/2015)
+	// 时点数 ≤ 2016；旧式 ceil(range/2016) 在 maxPoints 整除 range 时（如 7d：
+	// 604800/2016=300）会产生 2017 个点。与 aiHistoryScopedParams / queryAIHistory
+	// 防御上限同口径。
+	if minStep := (rangeSec + aiHistoryMaxPoints - 2) / (aiHistoryMaxPoints - 1); stepSec < minStep {
 		stepSec = minStep
 	}
 	if stepSec > rangeSec {

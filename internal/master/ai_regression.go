@@ -294,15 +294,17 @@ func max1(v int) int {
 }
 
 // aggregateWindow 汇总序列在 [from,to) 的采样：与 queryAIHistory 共用同一个
-// collectTieredSamples 无损分层算法（fine 原始采样优先 → minute 桶补 fine 覆盖不到
-// 的时段 → coarse 桶补 minute 也覆盖不到的更早时段；同一物理采样只计一次），
-// 保证 24h/7d 的当前窗口与前一等长基线窗口都有完整、不丢失且不重复计数的数据。
+// collectTieredSamples 无损分层算法（fine 原始采样优先 → minute 桶补 fine 覆盖
+// 不到的桶 → coarse 桶补更细层覆盖不到的桶；同一物理采样只计一次），保证
+// 24h/7d 的当前窗口与前一等长基线窗口都有完整、不丢失且不重复计数的数据。
 // 区间一律半开 [start, end)：边界样本只属于一个窗口。
 //
-// 层间划分（按桶/采样的窗口起点 T）：
+// 层间划分（R5-E P1-06，桶起点 T 对齐桶格点划界）：
 //   - fine：[from, to) 内全部原始采样（最精确，优先）；
-//   - minute：minuteLo <= T < fineLo（fineLo 为首条原始采样时间，无原始层时为 +Inf）；
-//   - coarse：coarseLo <= T < minuteLo（无分钟层时上界取 fineLo）。
+//   - minute：minuteLo <= T < max(from, ceil(fineLo/60)*60)（fineLo 为首条原始
+//     采样时间；无原始层时上界取 from，即 minute 桶全计）；
+//   - coarse：coarseLo <= T < min(ceil(minuteLo/900)*900, ceil(fineLo/900)*900)
+//     （无 minute 层时上界取 fine 对齐值；均无时 +Inf）。
 func (s *aiHistoryStore) aggregateWindow(key string, from, to int64) aiWindowAgg {
 	s.mu.Lock()
 	defer s.mu.Unlock()

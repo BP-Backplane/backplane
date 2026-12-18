@@ -198,6 +198,12 @@ func TestAIRegressionsHandlerTTFTDropAndInsufficient(t *testing.T) {
 	// 基线窗口 [now-2h, now-1h)，当前窗口 [now-1h, now)，每 60s 一条。
 	// 把 now 冻结到整分钟（handler 用 time.Now().Unix()，秒级漂移会让边界采样
 	// 跨窗口），窗口边界与采样严格对齐：基线 60 条、当前 60 条，无重叠。
+	// fine（200 条 / 60s ≈ 200min）覆盖全部 120 条采样：cur 窗口 [nowH-1h, nowH)
+	// 由 cur 采样（200ms）主导，base 窗口 [nowH-2h, nowH-1h) 由 base 采样（100ms）
+	// 主导。minute/coarse 层的对齐界（minuteFineBound=alignUp(fineLo,60)、
+	// coarseBound=alignUp(minuteLo,900)）均不落入任一窗口（fineLo=now-2h 使
+	// minuteFineBound=now-2h ≤ baseFrom，minute 折叠为空），无边界稀释，
+	// TTFT 恶化 100% 稳定触发 critical。
 	now := time.Now().Truncate(time.Minute)
 	base := now.Add(-2 * time.Hour)
 	svcBase := protocol.AIServiceRecord{

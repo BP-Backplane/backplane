@@ -462,8 +462,9 @@ func TestPATScopeAIScopedHTTP(t *testing.T) {
 	// 指定作用域内节点 200 且仅含该节点数据。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?node_id=node-a", "", nil, scoped)
 	patRequireStatus(t, resp, raw, http.StatusOK)
-	// P1-02/P2-01：step=1 在 30d 范围被抬到 ceil(30d/2015)（queryAIHistory 输出
-	// floor(range/step)+1 个点，点数有界 ≤2016）——响应 step_sec 必须为该值。
+	// P1-02/P2-01（R5-E P2 统一口径）：step=1 在 30d 范围被抬到 ceil(30d/2015)
+	//（queryAIHistory 输出 floor(range/step)+1 个点，点数有界 ≤2016）——响应
+	// step_sec 必须为该值。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?range=30d&step=1", "", nil, scoped)
 	patRequireStatus(t, resp, raw, http.StatusOK)
 	var bounded aiHistoryAPIResponse
