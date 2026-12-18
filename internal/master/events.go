@@ -118,8 +118,14 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if scope.active() && !wsEventInScope(s, msg, scope) {
-				continue
+			if scope.active() {
+				// P1-02：作用域判定在净化前的原始帧上进行（appliance 事件的
+				// 放行依据是 payload.owner_node_id，顶层 node_id 是可越权的
+				// 代理节点）；判定通过后下发净化节点引用后的帧。
+				if !wsEventInScope(s, msg, scope) {
+					continue
+				}
+				msg = sanitizeWSFrameForScope(s, msg, scope)
 			}
 			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
@@ -161,4 +167,40 @@ func wsEventInScope(s *Server, msg []byte, scope tokenPolicyScope) bool {
 		return scopeNodeAllowed(s, owner, scope)
 	}
 	return scopeNodeAllowed(s, evt.NodeID, scope)
+}
+
+// sanitizeWSFrameForScope 在受限令牌下发前净化一帧已序列化的事件中的节点引用
+// （P1-02）：顶层 node_id 与 payload 全部节点引用键（node_id / owner_node_id）
+// 落在作用域外时置空——订阅者仍能看到事件类型与授权侧遥测（如 appliance
+// data），但不再携带越权节点 ID；作用域内引用原样保留。解析失败的帧原样返回
+// （wsEventInScope 会按越权丢弃）。
+// P1-02：作用域判定必须在净化之前的原始帧上进行——appliance 事件的放行依据
+// 是 payload.owner_node_id（授权归属节点），顶层 node_id 是执行探测的代理节点
+// （可越权、净化时置空），若用净化后的帧判定会把「代理节点越权、归属节点
+// 作用域内」的可放行帧误杀。
+func sanitizeWSFrameForScope(s *Server, msg []byte, scope tokenPolicyScope) []byte {
+	var evt Event
+	if err := json.Unmarshal(msg, &evt); err != nil {
+		return msg
+	}
+	if evt.NodeID != "" && !scopeNodeAllowed(s, evt.NodeID, scope) {
+		evt.NodeID = ""
+	}
+	if payload, ok := evt.Payload.(map[string]any); ok {
+		changed := false
+		for _, key := range []string{"node_id", "owner_node_id"} {
+			if v, ok := payload[key].(string); ok && v != "" && !scopeNodeAllowed(s, v, scope) {
+				payload[key] = ""
+				changed = true
+			}
+		}
+		if changed {
+			evt.Payload = payload
+		}
+	}
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		return msg
+	}
+	return raw
 }

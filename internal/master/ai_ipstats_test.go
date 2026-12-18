@@ -598,6 +598,147 @@ func TestAIProxyCollidingServiceIDsNodeQualified(t *testing.T) {
 	}
 }
 
+// TestAIIPStatsLegacyBareKeyHiddenFromScopedPAT 验证 P1-01：旧式裸键（无节点
+// 归属的历史统计）在受限令牌下一律排除——裸键可能混有其他节点的历史客户端 IP
+// 计数，无法独立确立归属即不展示：
+//   - 碰撞服务 ID（node-a/node-b 双候选）：受限令牌仅见自己节点的限定键计数；
+//   - 单候选服务：受限令牌同样排除裸键；无限制令牌仍纳入；
+//   - 缺省 service_id 聚合视图：裸键 fail-closed 丢弃。
+func TestAIIPStatsLegacyBareKeyHiddenFromScopedPAT(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatalf("NewConsoleAuth: %v", err)
+	}
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "gpu-a"}, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "gpu-b"}, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := store.SaveNode(&n); err != nil {
+			t.Fatalf("SaveNode: %v", err)
+		}
+	}
+
+	mkUpstream := func(marker string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"node":"` + marker + `"}`))
+		}))
+	}
+	upA, upB := mkUpstream("A"), mkUpstream("B")
+	defer upA.Close()
+	defer upB.Close()
+
+	svcRec := func(id, endpoint string) protocol.AIServiceRecord {
+		return protocol.AIServiceRecord{
+			ID: id, Name: id, Engine: "vllm", Role: "inference",
+			Source: "docker", Status: "healthy", Port: 8000, Endpoint: endpoint, APIType: "openai",
+		}
+	}
+	exec := &proxyIPStatsExecutor{
+		handlers: map[string]func(req protocol.CommandRequest) (*protocol.CommandResponse, error){
+			"node-a": func(req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+				return &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+					CollectedAtUnix: time.Now().Unix(), Services: []protocol.AIServiceRecord{
+						svcRec("docker:vllm-main", upA.URL), svcRec("docker:vllm-solo", upA.URL),
+					},
+				}}}, nil
+			},
+			"node-b": func(req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+				return &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+					CollectedAtUnix: time.Now().Unix(), Services: []protocol.AIServiceRecord{svcRec("docker:vllm-main", upB.URL)},
+				}}}, nil
+			},
+		},
+	}
+	hub := NewHub(store, nil)
+	srv := NewServerWithExecutor(Config{DataDir: dir, ConsoleAuth: auth}, store, hub, exec, nil)
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.AIMonitor().PollAll(context.Background())
+
+	// 遗留混合归属统计：裸键记录来自他节点的历史流量（旧形态无法区分归属），
+	// 另有节点限定键供作用域内对照。
+	now := time.Now()
+	srv.aiIPStats.mu.Lock()
+	srv.aiIPStats.data["docker:vllm-main"] = map[string]*aiIPStatEntry{
+		"10.9.9.9": {Requests: 42, LastSeen: now.Unix()},
+		"10.8.8.8": {Requests: 7, LastSeen: now.Unix()},
+	}
+	srv.aiIPStats.data["node-a|docker:vllm-main"] = map[string]*aiIPStatEntry{
+		"10.0.0.1": {Requests: 5, LastSeen: now.Unix()},
+	}
+	srv.aiIPStats.data["node-b|docker:vllm-main"] = map[string]*aiIPStatEntry{
+		"10.0.0.2": {Requests: 3, LastSeen: now.Unix()},
+	}
+	// 单候选服务的裸键历史（该服务当前只在 node-a 快照中存在）。
+	srv.aiIPStats.data["docker:vllm-solo"] = map[string]*aiIPStatEntry{
+		"10.7.7.7": {Requests: 11, LastSeen: now.Unix()},
+	}
+	srv.aiIPStats.mu.Unlock()
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"legacy-bare","role":"admin","ttl_days":7,"policy":{"permissions":["ai.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	// 1. 碰撞服务 ID 明细（无 node_id）：受限令牌仅见 node-a 限定键的 10.0.0.1，
+	//    裸键（10.9.9.9 / 10.8.8.8）与 node-b 限定键全部排除。
+	resp, raw := patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-main", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var stats protocol.AIIPStatsResponse
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode ip-stats: %v", err)
+	}
+	if stats.TotalIPs != 1 || len(stats.Stats) != 1 || stats.Stats[0].IP != "10.0.0.1" || stats.Stats[0].Requests != 5 {
+		t.Fatalf("scoped detail must exclude legacy bare keys, got %+v", stats)
+	}
+
+	// 2. 受限令牌聚合视图：裸键 fail-closed；node-b 属 prod 分组而令牌无分组
+	//    授权（node_ids=[node-a]），其限定键同样排除——仅见 node-a 的 5 次。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode merged: %v", err)
+	}
+	if stats.TotalReqs != 5 {
+		t.Fatalf("scoped aggregate must exclude bare keys and out-of-scope node-b (expect 5), got %+v", stats)
+	}
+
+	// 3. 单候选服务明细：受限令牌排除裸键（10.7.7.7）→ 空集（非 403：候选
+	//    归属 node-a 在作用域内）；无限制令牌纳入裸键。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-solo", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode solo scoped: %v", err)
+	}
+	if stats.TotalIPs != 0 {
+		t.Fatalf("scoped solo detail must exclude legacy bare key, got %+v", stats)
+	}
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-solo", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode solo admin: %v", err)
+	}
+	if stats.TotalIPs != 1 || stats.Stats[0].IP != "10.7.7.7" {
+		t.Fatalf("unrestricted solo detail must include bare key, got %+v", stats)
+	}
+
+	// 4. 无限制明细（碰撞服务，双候选）：裸键按单候选规则排除（多候选无法
+	//    归属），仅见两节点限定键共 2 个 IP。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/ip-stats?service_id=docker:vllm-main", "", admin)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("decode admin detail: %v", err)
+	}
+	if stats.TotalIPs != 2 {
+		t.Fatalf("unrestricted multi-candidate detail must exclude bare key, got %+v", stats)
+	}
+}
+
 func TestAIMonitorTrendDeepInferenceFields(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewFileStore(dir)
