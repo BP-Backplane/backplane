@@ -70,7 +70,9 @@ func (s *Server) handleBMCPowerPower(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 每目标 IP 操作锁：上一个电源操作仍在验证中时拒绝冲突指令（409）。
-	op, conflictOpID, conflict := s.bmcVerifier.acquire(targetIP, operation)
+	// 凭据与审计归因随操作在内存中携带：验证探测 bmc_power_state 复用同一凭据，
+	// 异步验证完成的审计沿用原始请求的 actor/auth_method/credential_id/client_ip。
+	op, conflictOpID, conflict := s.bmcVerifier.acquire(targetIP, operation, username, password, attributionFromRequest(r))
 	if conflict {
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("该 BMC 已有电源操作 %s 正在验证中，请等待其结束", conflictOpID))
 		return
@@ -133,7 +135,7 @@ func (s *Server) handleBMCPowerPower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 审计埋点：仅记 action/operation/target_ip/operation_id，绝不记任何凭据。
-	s.bmcVerifier.markDispatched(op, viaID, bmcResetTypeFromData(resp.Data))
+	s.bmcVerifier.markDispatched(op, viaID, bmcResetTypeFromData(resp.Data), bmcSystemIDFromData(resp.Data))
 	s.auditRecord(r, AuditCategoryBMCPower, "bmc_power", "", targetIP, AuditStatusSuccess,
 		fmt.Sprintf("BMC 电源操作: %s", operation), map[string]string{
 			"action":          "bmc_power",
@@ -167,6 +169,20 @@ func bmcResetTypeFromData(data map[string]any) string {
 	return ""
 }
 
+// bmcSystemIDFromData 从 bmc_power 指令响应的 Data 中提取派发的 Redfish System Id，
+// 验证探测 bmc_power_state 钉住同一 System（多 System 刀箱场景防止观测串到别的节点）。
+func bmcSystemIDFromData(data map[string]any) string {
+	if data == nil {
+		return ""
+	}
+	if pw, ok := data["bmc_power"].(map[string]any); ok {
+		if sid, ok := pw["system_id"].(string); ok {
+			return sid
+		}
+	}
+	return ""
+}
+
 // handleGetBmcOperation 返回指定 operation_id 的电源操作验证进度（GET /api/v1/bmc/operations/{id}）。
 func (s *Server) handleGetBmcOperation(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -194,21 +210,21 @@ func (s *Server) handleGetBmcOperation(w http.ResponseWriter, r *http.Request) {
 	if !op.verifiedAt.IsZero() {
 		out.VerifiedAtUnix = op.verifiedAt.Unix()
 	}
-	// 受控主机恢复验证状态（仅对 cycle 有意义）。
+	// 受控主机恢复验证状态（仅对 cycle 有意义）：与电源验证分开追踪。
 	if op.operation == topology.BmcPowerOperationCycle {
-		switch {
-		case op.verificationStatus == protocol.BmcOperationStatusVerified:
+		switch op.agentRecovery {
+		case "recovered":
 			out.AgentRecovery = "recovered"
-		case op.verificationStatus == protocol.BmcOperationStatusIndeterminate ||
-			op.verificationStatus == protocol.BmcOperationStatusTimedOut:
+		case "unavailable":
 			out.AgentRecovery = "unavailable"
 		default:
 			out.AgentRecovery = "waiting"
 		}
 	}
-	// 最近一次新鲜 PowerState 观测（applianceCache）。
-	if st := s.cachedBmcPowerState(op.targetIP); st != "" {
-		out.LastPowerState = st
+	// 最近一次通过绑定校验的新鲜 PowerState 观测（bmc_power_state 探测快照）。
+	if op.lastPowerState != "" {
+		out.LastPowerState = op.lastPowerState
+		out.LastObservedAtUnix = op.lastObservedAt
 	}
 	writeJSON(w, http.StatusOK, out)
 }

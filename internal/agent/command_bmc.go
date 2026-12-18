@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/internal/topology"
@@ -44,8 +45,10 @@ func handleBMCPower(ctx context.Context, req protocol.CommandRequest, _ *Command
 	}
 }
 
-// handleBMCPowerState 解析 protocol.BmcPowerStateRequest（target_ip/username/password）并调用
-// topology.ProbeRedfishPowerState 做一次轻量级新鲜 PowerState 探测（只读，不采集整机资产）。
+// handleBMCPowerState 解析 protocol.BmcPowerStateRequest（target_ip/username/password/system_id）
+// 并调用 topology.ProbeRedfishPowerState 做一次轻量级新鲜 PowerState 探测（只读，不采集整机资产）。
+// 返回 Data["bmc_power_state"] 直接序列化为 protocol.BmcPowerStateResult，与 Master 侧
+// bmc_verification.go 的解码契约（observed_at_unix/verified/system_id）逐字段对齐。
 func handleBMCPowerState(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
 	var stateReq protocol.BmcPowerStateRequest
 	raw, ok := req.Params["bmc_power_state_request"]
@@ -59,13 +62,20 @@ func handleBMCPowerState(ctx context.Context, req protocol.CommandRequest, _ *Co
 		return protocol.CommandResponse{OK: false, Error: "bmc_power_state 缺少 target_ip"}
 	}
 
-	res, err := topology.ProbeRedfishPowerState(ctx, stateReq.TargetIP, stateReq.Username, stateReq.Password)
+	res, err := topology.ProbeRedfishPowerState(ctx, stateReq.TargetIP, stateReq.Username, stateReq.Password, stateReq.SystemID)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
 	return protocol.CommandResponse{
-		OK:   true,
-		Data: map[string]any{"bmc_power_state": res},
+		OK: true,
+		Data: map[string]any{"bmc_power_state": protocol.BmcPowerStateResult{
+			TargetIP:       strings.TrimSpace(res.TargetIP),
+			PowerState:     res.PowerState,
+			Health:         res.Health,
+			SystemID:       res.SystemID,
+			ObservedAtUnix: res.CollectedAt,
+			Verified:       true,
+		}},
 	}
 }
 

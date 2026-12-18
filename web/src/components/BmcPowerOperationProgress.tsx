@@ -16,10 +16,23 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   "waiting_agent",
 ]);
 
+const POLL_INTERVAL_MS = 2000;
+
+/** 把 unix 秒格式化为本地时间 HH:MM:SS（0 返回空串）。 */
+export function formatObservedAt(unixSeconds: number): string {
+  if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
+  const d = new Date(unixSeconds * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /**
  * BMC 电源操作验证实时追踪器：轮询 GET /api/v1/bmc/operations/{id} 直到终态。
  * 展示请求的操作、ResetType、代理节点、最近新鲜电源观测、耗时、受控主机恢复状态与最终状态。
  * 仅派发成功（verifying）时显示「已派发，正在验证电源状态...」，绝不显示「已验证」。
+ *
+ * 轮询为串行链式：上一次请求完成（或失败）后才调度下一次，绝不并发/乱序；
+ * 到达终态或操作已不存在（404 → null）时停止轮询。
  */
 export function BmcPowerOperationProgress({ operationId }: { operationId: string }) {
   const [inspect, setInspect] = useState<BmcOperationInspect | null>(null);
@@ -27,30 +40,36 @@ export function BmcPowerOperationProgress({ operationId }: { operationId: string
   useEffect(() => {
     let disposed = false;
     let timer: number | null = null;
+    let inFlight = false;
     const load = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const op = await fetchBmcOperation(operationId);
         if (disposed) return;
         setInspect(op);
-        if (op && TERMINAL_STATUSES.has(op.verification_status) && timer !== null) {
-          window.clearInterval(timer);
-          timer = null;
-        }
+        if (op === null) return; // 操作已清理/不存在：停止轮询
+        if (TERMINAL_STATUSES.has(op.verification_status)) return; // 终态：停止轮询
       } catch {
         // 网络抖动忽略，下一轮重试
+      } finally {
+        inFlight = false;
+      }
+      if (!disposed) {
+        timer = window.setTimeout(() => void load(), POLL_INTERVAL_MS);
       }
     };
     void load();
-    timer = window.setInterval(() => void load(), 2000);
     return () => {
       disposed = true;
-      if (timer !== null) window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [operationId]);
 
   if (!inspect) return null;
   const status = normalizeVerificationStatus(inspect.verification_status);
   const meta = BMC_VERIFICATION_STATUS_META[status];
+  const observedAt = formatObservedAt(inspect.last_observed_at_unix ?? 0);
 
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs" data-testid="bmc-power-progress">
@@ -76,7 +95,8 @@ export function BmcPowerOperationProgress({ operationId }: { operationId: string
         <div>
           最近电源观测：
           <span className="font-mono text-zinc-200">
-            {inspect.last_power_state ? `${inspect.last_power_state}` : "-"}
+            {inspect.last_power_state ? inspect.last_power_state : "-"}
+            {observedAt ? `（${observedAt}）` : ""}
           </span>
         </div>
         <div>

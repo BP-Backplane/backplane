@@ -52,7 +52,7 @@ func TestProbeRedfishPowerState(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	res, err := ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw")
+	res, err := ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw", "")
 	if err != nil {
 		t.Fatalf("ProbeRedfishPowerState: %v", err)
 	}
@@ -64,12 +64,62 @@ func TestProbeRedfishPowerState(t *testing.T) {
 	}
 }
 
+// TestProbeRedfishPowerStateSystemPin covers multi-system blade servers: when
+// systemID is given, the observation must bind to that System member, not the
+// first reachable one.
+func TestProbeRedfishPowerStateSystemPin(t *testing.T) {
+	ts := serveRedfish(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/redfish/v1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"RedfishVersion": "1.6.0",
+				"Systems":        map[string]any{"@odata.id": "/redfish/v1/Systems"},
+			})
+		case "/redfish/v1/Systems":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Members": []any{
+					map[string]any{"@odata.id": "/redfish/v1/Systems/1"},
+					map[string]any{"@odata.id": "/redfish/v1/Systems/2"},
+				},
+			})
+		case "/redfish/v1/Systems/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":         "1",
+				"PowerState": "On",
+			})
+		case "/redfish/v1/Systems/2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":         "2",
+				"PowerState": "Off",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	res, err := ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw", "2")
+	if err != nil {
+		t.Fatalf("ProbeRedfishPowerState: %v", err)
+	}
+	if res.SystemID != "2" || res.PowerState != RedfishPowerStateOff {
+		t.Fatalf("expected pinned system 2 Off, got %+v", res)
+	}
+	// Unknown systemID falls back to the first member reporting a PowerState.
+	res, err = ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw", "99")
+	if err != nil {
+		t.Fatalf("ProbeRedfishPowerState fallback: %v", err)
+	}
+	if res.SystemID != "1" {
+		t.Fatalf("expected fallback system 1, got %+v", res)
+	}
+}
+
 // TestProbeRedfishPowerStateAuth covers 401 surfacing as an auth error.
 func TestProbeRedfishPowerStateAuth(t *testing.T) {
 	ts := serveRedfish(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 	})
-	_, err := ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw")
+	_, err := ProbeRedfishPowerState(context.Background(), ts.Listener.Addr().String(), "admin", "pw", "")
 	if err == nil {
 		t.Fatal("expected auth error, got nil")
 	}
