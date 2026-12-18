@@ -188,3 +188,144 @@ func TestBMCCycleRecoveryRecentlyBootedWithoutReset(t *testing.T) {
 		t.Fatalf("cycle must not verify without observed Off->On transition, got %+v", got)
 	}
 }
+
+// TestBMCCycleTimeoutPreservesVerified: cycle 物理迁移 verified 后恢复追踪
+// 一直未收敛（绑定主机无重启证据），deadline 到期置 timed_out 时必须
+// 保留已成立的 verified 证据（verifiedAt），且目标锁必须释放（后续指令
+// 不再 409）。
+func TestBMCCycleTimeoutPreservesVerified(t *testing.T) {
+	dir := t.TempDir()
+	store, err := master.NewFileStore("")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:     "n1",
+		Status: graph.StatusOnline,
+		Host:   protocol.HostSummary{Hostname: "h1", PrimaryIPs: []string{"10.0.0.5"}},
+	}); err != nil {
+		t.Fatalf("SaveNode n1: %v", err)
+	}
+	if err := store.SaveNode(&master.NodeRecord{
+		ID:       "host1",
+		Status:   graph.StatusOnline,
+		LastSeen: time.Now(),
+		LastHeartbeat: protocol.HeartbeatPayload{
+			TimestampUnix: time.Now().Add(-60 * time.Second).Unix(),
+			UptimeSec:     500000,
+		},
+		Host: protocol.HostSummary{Hostname: "host1", BMC: protocol.BMCInfo{IP: "10.0.0.9"}},
+	}); err != nil {
+		t.Fatalf("SaveNode host1: %v", err)
+	}
+	fake := &bmcVerifyFakeExecutor{probeSeq: []string{"Off", "On"}}
+	hub := master.NewHub(store, log.New(io.Discard, "", 0))
+	srv := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub, fake, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post cycle: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	// 等待物理迁移 verified（Off->On）。恢复追踪保持 waiting（主机无重启证据）。
+	deadline := time.Now().Add(20 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "verified" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if got.VerificationStatus != "verified" {
+		t.Fatalf("expected verified after Off->On, got %+v", got)
+	}
+	if got.AgentRecovery != "waiting" {
+		t.Fatalf("expected agent_recovery=waiting, got %+v", got)
+	}
+
+	// 等 deadline（120s 窗口）到期：timed_out 必须保留 verifiedAt（已验证证据），
+	// 且 agent_recovery 收敛（绑定主机无证据 -> waiting 保持，但操作必须终态）。
+	deadline = time.Now().Add(140 * time.Second)
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "timed_out" {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if got.VerificationStatus != "timed_out" {
+		t.Fatalf("expected timed_out after deadline, got %+v", got)
+	}
+	if got.VerifiedAtUnix == 0 {
+		t.Fatalf("timed_out must preserve verifiedAt (physical verification evidence), got %+v", got)
+	}
+
+	// 终态后目标锁必须释放：同 BMC 的冲突指令不再 409。
+	resp2, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"off","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post2: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode == http.StatusConflict {
+		t.Fatalf("lock must be released after terminal state, got 409")
+	}
+}
+
+// TestBMCPowerUnknownProbeReleasesLock: cycle 探测遇"Agent 不支持"错误置
+// indeterminate 后，目标锁必须释放（后续指令不再 409）——indeterminate 是
+// 终态，不得让 agentRecovery=waiting 无 worker 地把目标永久锁死。
+func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
+	fake := &bmcVerifyFakeExecutor{probeErr: "未知的指令动作: bmc_power_state"}
+	ts := newBmcVerifyServer(t, fake)
+	resp, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"cycle","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post cycle: %v", err)
+	}
+	opID := decodeOp(t, resp).OperationID
+	resp.Body.Close()
+
+	deadline := time.Now().Add(15 * time.Second)
+	var got protocol.BmcOperationInspect
+	for time.Now().Before(deadline) {
+		gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
+		if err != nil {
+			t.Fatalf("get op: %v", err)
+		}
+		got = decodeOp(t, gresp)
+		gresp.Body.Close()
+		if got.VerificationStatus == "indeterminate" {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if got.VerificationStatus != "indeterminate" {
+		t.Fatalf("expected indeterminate for unsupported probe, got %+v", got)
+	}
+	resp2, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json",
+		byStr(`{"target_ip":"10.0.0.9","operation":"off","confirm":true}`))
+	if err != nil {
+		t.Fatalf("post2: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode == http.StatusConflict {
+		t.Fatalf("lock must be released after indeterminate, got 409")
+	}
+}
