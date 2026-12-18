@@ -728,12 +728,16 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 	bEnd := bT + dur
 	var kept int
 	if eff.FirstTS != 0 && eff.LastTS != 0 && eff.FirstTS <= eff.LastTS {
-		// cum 精确划分：eff（未覆盖 remainder）中 T < x 的计数。remainder 的实际
-		// 时间跨度未知（subtract 保留 b 的 FirstTS/LastTS，可能宽于 remainder），
-		// 用保守跨度 [FirstTS, LastTS] 线性内插：x <= FirstTS 为 0、x > LastTS 为
-		// N。单样本桶（FirstTS==LastTS）阶跃在 FirstTS：x <= FirstTS 为 0、
-		// x > FirstTS 为 N（cum 语义为 T < x 的计数）。内插用 ceil 保证单调不减
-		// 且 x 越过 FirstTS 后至少计 1（round/floor 会把小偏移抹零：1*20/45=0）。
+		// cum 精确划分：eff（未覆盖 remainder）中 T < x 的计数。整桶保留（无
+		// subtract 扣减）时 FirstTS/LastTS 与样本集精确一致：N 条采样均匀占据
+		// 闭区间 [FirstTS, LastTS] 的 N-1 个等距间隔，cum(x) = 起点 <= x-1 的
+		// 采样数 = ceil((N-1)*(x-FirstTS)/(LastTS-FirstTS))（x 半开右界）：
+		// x <= FirstTS 为 0、x > LastTS 为 N、x == LastTS 为 N-1（半开区间
+		// [a, LastTS) 必须排除位于 LastTS 的末条采样）。均匀采样 0/15/30/45
+		// （N=4）：x=0→0、x=15→1、x=30→2、x=45→3、x=46→4。单样本桶
+		// （FirstTS==LastTS）阶跃在 FirstTS：x <= FirstTS 为 0、x > FirstTS
+		// 为 N。ceil 保证单调不减且 x 越过 FirstTS 后至少计 1（round/floor
+		// 会把小偏移抹零：1*20/45=0）。
 		cum := func(x int64) int64 {
 			if eff.LastTS == eff.FirstTS {
 				if x <= eff.FirstTS {
@@ -748,7 +752,7 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 				return int64(eff.N)
 			}
 			span := eff.LastTS - eff.FirstTS
-			return int64((int64(eff.N)*(x-eff.FirstTS) + span - 1) / span)
+			return int64((int64(eff.N-1)*(x-eff.FirstTS) + span - 1) / span)
 		}
 		// 窗口内计数 = [from, to) 内未覆盖采样数 = cum(to) - cum(from)。
 		in := cum(to) - cum(from)
@@ -760,27 +764,72 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 		}
 		kept = int(in)
 	} else {
-		// 旧数据（无 FirstTS/LastTS）：均匀比例划分（近似）。
-		var uncDur, inUncDur int64
-		addFrag := func(lo, hi int64) {
-			if hi <= lo {
-				return
+		// 无 FirstTS/LastTS（旧数据或 subtract 清 0 后的 remainder）：按未覆盖
+		// 时长比例划分（近似）。bT < from 的裁剪边界桶（R8-A P1-01）：未覆盖段
+		// [bT, fLo) 的首条采样 T == bT < from 落在窗口外，[fHi, bEnd) 段在窗口
+		// 内。用确定性 cum'（首条钉在 bT）代替时长比例：cum'(x) = x <= bT 为 0、
+		// x > bT+dur 为 eff.N、bT < x <= bT+dur 为 ceil((N-1)*(x-bT)/dur)。
+		// N==1 时 ceil((N-1)*...) 恒为 0，首条在 from 之后（from < bEnd）计 1、
+		// 否则 0（cum' 语义 T < x：首条 T == bT < from 落在窗口外，但 subtract
+		// 清 0 后无法区分首条与后续样本，用 from < bEnd 判定首条在窗口内）。
+		if bT < from {
+			if from < bEnd && eff.N > 0 {
+				// 首条采样 T == bT < from 落在窗口外；[fHi, bEnd) 段在窗口内。
+				// eff.N==1 时首条即全部：首条在窗口内（from < bEnd）kept=1，
+				// 否则（from >= bEnd，桶整体在窗口外）kept=0。eff.N>1 时 cum'
+				// 内插（to 超出 bEnd 时 cum'(to)=eff.N）。
+				if eff.N == 1 {
+					// 首条采样 T == bT < from：to <= bEnd（窗口右界在桶内，
+					// 裁剪边界桶 from 在桶中部、to 未超出桶）时首条在窗口内
+					// → kept=1；to > bEnd（窗口右界超出桶，mid-bucket split）
+					// 时首条落在窗口外 → kept=0。
+					if to <= bEnd {
+						kept = 1
+					} else {
+						kept = 0
+					}
+				} else {
+					cum2 := func(x int64) int64 {
+						if x <= bT {
+							return 0
+						}
+						if x > bEnd {
+							return int64(eff.N)
+						}
+						return int64((int64(eff.N-1)*(x-bT) + dur - 1) / dur)
+					}
+					in := cum2(to) - cum2(from)
+					if in < 0 {
+						in = 0
+					}
+					if in > int64(eff.N) {
+						in = int64(eff.N)
+					}
+					kept = int(in)
+				}
 			}
-			uncDur += hi - lo
-			oLo, oHi := max64(lo, from), min64(hi, to)
-			if oLo < oHi {
-				inUncDur += oHi - oLo
+		} else {
+			var uncDur, inUncDur int64
+			addFrag := func(lo, hi int64) {
+				if hi <= lo {
+					return
+				}
+				uncDur += hi - lo
+				oLo, oHi := max64(lo, from), min64(hi, to)
+				if oLo < oHi {
+					inUncDur += oHi - oLo
+				}
 			}
-		}
-		addFrag(bT, fLo)
-		addFrag(fHi, bEnd)
-		if uncDur <= 0 || inUncDur <= 0 {
-			return eff
-		}
-		frac := float64(inUncDur) / float64(uncDur)
-		kept = max0i(int(float64(eff.N)*frac + 0.5))
-		if kept > eff.N {
-			kept = eff.N
+			addFrag(bT, fLo)
+			addFrag(fHi, bEnd)
+			if uncDur <= 0 || inUncDur <= 0 {
+				return eff
+			}
+			frac := float64(inUncDur) / float64(uncDur)
+			kept = max0i(int(float64(eff.N)*frac + 0.5))
+			if kept > eff.N {
+				kept = eff.N
+			}
 		}
 	}
 	out := aiHistBucketScale(eff, kept)
@@ -798,14 +847,38 @@ func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
 	frac := float64(kept) / float64(eff.N)
 	out.T = eff.T
 	out.N = kept
-	out.Valid = max0i(int(float64(eff.Valid)*frac + 0.5))
-	if out.Valid > eff.Valid {
-		out.Valid = eff.Valid
+	// Valid/Gaps 按 kept/eff.N 比例用同一 cum 确定性划分（round(k*V/N) 语义），
+	// 不再对两侧独立四舍五入（旧版各取 round(V*frac)，2 样本桶可两侧各得
+	// 1 valid + 1 gap → 合计超出 b.Valid/b.Gaps）。round 无偏，AGG 层面
+	// left+right 的 valid 合计精确守恒；keptValid+keptGaps <= kept 由 clamp 保证。
+	// cumCnt(k, m, n) = round(k*m/n)：把 k/kept 比例的 m 个取整到 n 分母。
+	cumCnt := func(k, m, n int) int {
+		if m <= 0 || n <= 0 {
+			return 0
+		}
+		return int((int64(k)*int64(m) + int64(n)/2) / int64(n))
 	}
-	out.Gaps = max0i(int(float64(eff.Gaps)*frac + 0.5))
-	if out.Gaps > eff.Gaps {
-		out.Gaps = eff.Gaps
+	keptValid := cumCnt(kept, eff.Valid, eff.N)
+	if keptValid > kept {
+		keptValid = kept
 	}
+	// Gaps 用同一 round 划分语义但基于非 valid 计数（Gaps + invalid，即 eff.N -
+	// eff.Valid，subtract clamp 后 eff.Gaps 可能低估）：keptNonValid =
+	// round(kept*(N-Valid)/N)；keptGaps = keptNonValid - (eff.Valid - keptValid)
+	// （eff 中非 valid = Gaps + invalid；keptGaps 即窗口内的 gap 数）。
+	keptNonValid := cumCnt(kept, eff.N-eff.Valid, eff.N)
+	keptGaps := keptNonValid - (eff.Valid - keptValid)
+	if keptGaps < 0 {
+		keptGaps = 0
+	}
+	if keptGaps > eff.Gaps {
+		keptGaps = eff.Gaps
+	}
+	if keptGaps > kept-keptValid {
+		keptGaps = kept - keptValid
+	}
+	out.Valid = keptValid
+	out.Gaps = keptGaps
 	out.MaxTTFT = eff.MaxTTFT
 	out.MaxGen = eff.MaxGen
 	out.SumGen = max0f(eff.SumGen * frac)
@@ -899,12 +972,20 @@ func aiHistBucketMinusFiner(se *aiHistorySeries, b aiHistBucket, minuteLo, minut
 }
 
 // aiHistBucketSubtract 把 sub 从 b 扣除：各计数与加权和 clamp >=0（防负）。
-// MaxTTFT/MaxGen 保留 b 原值（无法精确还原非重叠采样的最大值）。
+// MaxTTFT/MaxGen 保留 b 原值（无法精确还原非重叠采样的最大值）。FirstTS/LastTS
+// 仅在 N 实际变化（有样本被扣除、remainder 时间跨度不再与 b 一致）时清 0：
+// N 未变（无重叠可扣）时保留原时间戳，aiHistBucketProportionalOutside 的 cum
+// 划分继续精确生效；N 变化时清 0 干净回退均匀比例划分，避免钉在已驱逐的
+// 极值时间戳上。
 func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
 	eff := b
 	eff.N = max0i(b.N - sub.N)
 	eff.Valid = max0i(b.Valid - sub.Valid)
 	eff.Gaps = max0i(b.Gaps - sub.Gaps)
+	if eff.N != b.N {
+		eff.FirstTS = 0
+		eff.LastTS = 0
+	}
 	eff.SumGen = max0f(b.SumGen - sub.SumGen)
 	eff.SumPrompt = max0f(b.SumPrompt - sub.SumPrompt)
 	eff.SumTTFT = max0f(b.SumTTFT - sub.SumTTFT)

@@ -409,20 +409,35 @@ func TestAIHistBoundaryExactN1At30(t *testing.T) {
 	if got.N != 1 || math.Abs(got.SumGen-100) > 1e-9 {
 		t.Fatalf("proportionalOutside right: N=%d genSum=%v, want 1/100", got.N, got.SumGen)
 	}
-	// N=4 桶 FirstTS=base LastTS=base+45（采样视为均匀分布 [0,45]），窗口
-	// [base+30, base+60)：cum(base+60)=4（60>45）、cum(base+30)=ceil(4*30/45)=3
-	// → kept=1（右窗）；左窗 [base, base+30)：kept=3。两侧合计 4 守恒。
+	// N=4 桶 FirstTS=base LastTS=base+45（4 条采样占据闭区间 [0,45]，cum(x) =
+	// ceil((N-1)*(x-FirstTS)/(LastTS-FirstTS))，x 为半开右界）：
+	// x=base+15 → ceil(3*15/45)=1、x=base+30 → ceil(3*30/45)=2、
+	// x=base+45 → ceil(3*45/45)=3（半开区间 [a, LastTS) 排除末条采样）、
+	// x=base+46 → 4（46>LastTS）。窗口 [base+15, base+30)：kept = 2-1 = 1；
+	// [base+30, base+45)：kept = 3-2 = 1；[base+45, base+60)：kept = 4-3 = 1；
+	// [base, base+15)：kept = 1-0 = 1。相邻窗口两侧合计精确守恒。
 	eff4 := aiHistBucket{T: base, N: 4, Valid: 4, SumGen: 490, FirstTS: base, LastTS: base + 45}
-	got4 := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, base+30, base+60)
-	if got4.N != 1 {
-		t.Fatalf("proportionalOutside N=4 right: N=%d, want 1 (cum(base+60)-cum(base+30)=4-3)", got4.N)
+	for _, tc := range []struct {
+		from, to int64
+		wantN    int
+	}{
+		{base, base + 15, 1},
+		{base + 15, base + 30, 1},
+		{base + 30, base + 45, 1},
+		{base + 45, base + 60, 1},
+		{base, base + 60, 4},
+	} {
+		got := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, tc.from, tc.to)
+		if got.N != tc.wantN {
+			t.Fatalf("proportionalOutside N=4 window [+%d, +%d): N=%d, want %d",
+				tc.from-base, tc.to-base, got.N, tc.wantN)
+		}
 	}
-	got4l := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, base, base+30)
-	if got4l.N != 3 {
-		t.Fatalf("proportionalOutside N=4 left: N=%d, want 3", got4l.N)
-	}
-	if got4.N+got4l.N != 4 {
-		t.Fatalf("proportionalOutside N=4 conservation: %d+%d != 4", got4.N, got4l.N)
+	// 相邻窗口守恒：[base, base+45) + [base+45, base+60) == N（末条采样归后窗）。
+	got4l := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, base, base+45)
+	got4r := aiHistBucketProportionalOutside(eff4, base, 60, base+30, base+46, base+45, base+60)
+	if got4l.N+got4r.N != 4 {
+		t.Fatalf("proportionalOutside N=4 conservation: %d+%d != 4", got4l.N, got4r.N)
 	}
 }
 
@@ -579,62 +594,64 @@ func TestAIHistBoundarySparseMixedGapConservation(t *testing.T) {
 	}
 }
 
-// TestAIHistoryClippedBucketIndexed 验证 R7-A P1-01 修复 2：窗口下界 from 落在
-// minute 桶内部（fineLo 在桶后段，:00 remainder 归桶）时，queryAIHistory 对
-// b.T < from 但携带窗口内 contribution 的边界桶必须 clamp 有效时间戳到 from，
-// 归入首个输出桶 [from, from+step)——旧版按 b.T 落负索引 i<0 被整体丢弃。
+// TestAIHistoryClippedBucketIndexed 验证 R8-A P1-01 修复 2：窗口下界 from 落在
+// minute 桶内部、fine 覆盖桶内后段（fineLo > from）时，跨 from 的 minute 桶
+// remainder 必须携带正贡献并 clamp 到首个输出桶 [from, from+step)——旧版按
+// b.T 落负索引 i<0 被整体丢弃（kept=0 时无 contribution，无法验证 clamp 生效）。
 func TestAIHistoryClippedBucketIndexed(t *testing.T) {
 	st := newAIHistoryStore("")
-	// 12:30:00（整分钟对齐）。fine 持有 :15/:30/:45（:00 被驱逐），minute 桶
-	// 12:30:00 持有 :00/:15/:30/:45 四条。窗口 from=12:30:20（桶内部）：
-	// minute 桶 b.T=12:30:00 < from，remainder :00 在 from 之前（不计入窗口），
-	// 但 minute 桶整体被 clamp 到 from 归入首个输出桶。fine :30/:45 由 fine 层
-	// 计入。窗口 [12:30:20, 12:31:00) 真值 = fine :30/:45 = 2 条。
+	// 12:30:00（整分钟对齐）。fine 持有 :10/:20/:30（fineLo=+10 > from=+15），
+	// minute 桶 12:30:00 持有 :00/:10/:20/:30 四条。窗口 from=12:30:15（桶内部）：
+	// minusFine 扣掉 fine 重叠 [:10, :31) 后 remainder=:00 一条（N 4→1 变化，
+	// FirstTS/LastTS 清 0，bT < from 分支：eff.N==1 且 to <= bEnd → kept=1、
+	// SumGen=100 保留桶原值，正贡献 clamp 到 i=0）；:10 由 fine 层计入。
+	// 窗口 [12:30:15, 12:31:00) 真值 = remainder :00（Gen=100）+ fine :20/:30
+	// （Gen=120+130）= 3 条、Gen=350。
 	mStart := int64(1768435200 + 12*3600)
-	fineLo := mStart + 15
-	from := mStart + 20
+	fineLo := mStart + 10
+	from := mStart + 15
 	to := mStart + 60
 	se := &aiHistorySeries{
 		NodeID: "n1", Key: aiHistGenKey("n1", "clip"), UpdatedAt: to,
 		Fine: []aiHistSample{
-			{T: fineLo, Valid: true, Gen: 115, TTFT: 115},
-			{T: fineLo + 15, Valid: true, Gen: 130, TTFT: 130},
-			{T: fineLo + 30, Valid: true, Gen: 145, TTFT: 145},
+			{T: fineLo, Valid: true, Gen: 110, TTFT: 110},
+			{T: fineLo + 10, Valid: true, Gen: 120, TTFT: 120},
+			{T: fineLo + 20, Valid: true, Gen: 130, TTFT: 130},
 		},
 		Minute: []aiHistBucket{
-			{T: mStart, N: 4, Valid: 4, SumGen: 100 + 115 + 130 + 145, SumTTFT: 100 + 115 + 130 + 145,
-				FirstTS: mStart, LastTS: mStart + 45},
+			{T: mStart, N: 4, Valid: 4, SumGen: 100 + 110 + 120 + 130, SumTTFT: 100 + 110 + 120 + 130,
+				FirstTS: mStart, LastTS: mStart + 30},
 		},
 		MinOpen: &aiHistBucket{T: mStart + 60, N: 1, Valid: 1, SumGen: 160, FirstTS: mStart + 60, LastTS: mStart + 60},
 	}
 	key := aiHistGenKey("n1", "clip")
 	st.data[key] = se
 
-	// aggregateWindow：真值 = fine :30/:45（2 条，Gen=130+145=275）。minute
-	// remainder :00 在 from=12:30:20 之前（cum(from)=1 → kept=0）。
+	// aggregateWindow：真值 = 3 条、Gen=350（remainder :00 SumGen=100 +
+	// fine :20/:30 Gen=250）。
 	agg := st.aggregateWindow(key, from, to)
-	if agg.n != 2 || agg.valid != 2 {
-		t.Fatalf("clipped window agg: got n=%d valid=%d, want 2/2", agg.n, agg.valid)
+	if agg.n != 3 || agg.valid != 3 {
+		t.Fatalf("clipped window agg: got n=%d valid=%d, want 3/3", agg.n, agg.valid)
 	}
-	if math.Abs(agg.genSum-275) > 1e-9 {
-		t.Fatalf("clipped window genSum: got %v, want 275", agg.genSum)
+	if math.Abs(agg.genSum-350) > 1e-9 {
+		t.Fatalf("clipped window genSum: got %v, want 350", agg.genSum)
 	}
 
-	// queryAIHistory（step=60，单输出桶 [from, from+60)）：fine :30/:45 计入。
-	// minute 桶 b.T=12:30:00 < from → i<0 → clamp 到 i=0 归入首个输出桶（kept=0，
-	// 无 contribution，但 clamp 机制保证不丢弃）。点数合计 == 2。
+	// queryAIHistory（step=60，单输出桶 [from, from+60)）：remainder :00 的
+	// clamp 贡献（1 条、SumGen=100）+ fine :20/:30（2 条、Gen=250）= 3 条、
+	// GenToksPerSec = (100+250)/3 = 116.7。旧版 b.T < from → i<0 → 整桶丢弃。
 	pts := st.queryAIHistory("n1", "docker:clip", from, to, 60)
 	if len(pts) != 1 {
 		t.Fatalf("query points: got %d, want 1", len(pts))
 	}
-	if pts[0].SampleCount != 2 {
-		t.Fatalf("clipped bucket dropped: query n=%d, want 2 (old buggy: bucket at b.T<from discarded)", pts[0].SampleCount)
+	if pts[0].SampleCount != 3 {
+		t.Fatalf("clipped bucket dropped: query n=%d, want 3 (old buggy: bucket at b.T<from discarded)", pts[0].SampleCount)
 	}
-	if pts[0].ValidSamples != 2 {
-		t.Fatalf("clipped bucket valid: got %d, want 2", pts[0].ValidSamples)
+	if pts[0].ValidSamples != 3 {
+		t.Fatalf("clipped bucket valid: got %d, want 3", pts[0].ValidSamples)
 	}
-	if math.Abs(pts[0].GenToksPerSec-137.5) > 0.05 {
-		t.Fatalf("clipped bucket gen avg: got %v, want ~137.5", pts[0].GenToksPerSec)
+	if math.Abs(pts[0].GenToksPerSec-116.7) > 0.05 {
+		t.Fatalf("clipped bucket gen avg: got %v, want ~116.7", pts[0].GenToksPerSec)
 	}
 }
 
