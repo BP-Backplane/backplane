@@ -1,0 +1,264 @@
+package master
+
+// F-02 · PAT（个人访问令牌）策略：权限目录、令牌策略与请求级作用域。
+//
+// 策略语义（冻结）：
+//   - policy == nil：无限制，沿用角色 RBAC 的全部能力（兼容 F-02 之前的旧令牌）；
+//   - policy != nil（含空结构体）：显式受限，权限/分组/节点三个维度同时收窄，
+//     任一维度为空集合即该维度全部拒绝；策略只能在角色 RBAC 能力内做收窄，绝不能扩权。
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+// PAT 权限目录（初始 7 项，冻结：新增须走契约评审）。
+const (
+	PermNodesRead      = "nodes.read"
+	PermTopologyRead   = "topology.read"
+	PermMetricsRead    = "metrics.read"
+	PermAIRead         = "ai.read"
+	PermAlertsRead     = "alerts.read"
+	PermAlertsAck      = "alerts.ack"
+	PermInspectionsRun = "inspections.run"
+)
+
+var tokenPermissionCatalog = []string{
+	PermNodesRead, PermTopologyRead, PermMetricsRead, PermAIRead,
+	PermAlertsRead, PermAlertsAck, PermInspectionsRun,
+}
+
+const (
+	tokenPolicyMaxGroups   = 64
+	tokenPolicyMaxNodeIDs  = 256
+	tokenPolicyMaxEntryLen = 128
+)
+
+// TokenPolicy 是 PAT 的可选策略（nil 表示无限制）。
+type TokenPolicy struct {
+	Permissions []string `json:"permissions"`
+	Groups      []string `json:"groups"`
+	NodeIDs     []string `json:"node_ids"`
+}
+
+// normalize 返回逐项 trim + 去重（保持原顺序）的副本；nil 接收者返回 nil。
+func (p *TokenPolicy) normalize() *TokenPolicy {
+	if p == nil {
+		return nil
+	}
+	dedupe := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		seen := make(map[string]bool, len(in))
+		for _, v := range in {
+			v = strings.TrimSpace(v)
+			if v == "" || seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+		}
+		return out
+	}
+	return &TokenPolicy{Permissions: dedupe(p.Permissions), Groups: dedupe(p.Groups), NodeIDs: dedupe(p.NodeIDs)}
+}
+
+// validate 校验策略：权限必须落在目录内且不重复；groups/node_ids 限制数量与单项长度。
+func (p *TokenPolicy) validate() error {
+	if p == nil {
+		return nil
+	}
+	if len(p.Permissions) > len(tokenPermissionCatalog) {
+		return errors.New("令牌权限数量超过上限")
+	}
+	seen := make(map[string]bool, len(p.Permissions))
+	for _, perm := range p.Permissions {
+		perm = strings.TrimSpace(perm)
+		if !slices.Contains(tokenPermissionCatalog, perm) {
+			return fmt.Errorf("未知权限 %q", perm)
+		}
+		if seen[perm] {
+			return fmt.Errorf("重复权限 %q", perm)
+		}
+		seen[perm] = true
+	}
+	checkList := func(name string, list []string, max int) error {
+		if len(list) > max {
+			return fmt.Errorf("令牌 %s 数量超过上限（%d）", name, max)
+		}
+		for _, v := range list {
+			if len(strings.TrimSpace(v)) > tokenPolicyMaxEntryLen {
+				return fmt.Errorf("令牌 %s 单项过长", name)
+			}
+		}
+		return nil
+	}
+	if err := checkList("groups", p.Groups, tokenPolicyMaxGroups); err != nil {
+		return err
+	}
+	return checkList("node_ids", p.NodeIDs, tokenPolicyMaxNodeIDs)
+}
+
+// allowsPermission：nil 策略全放行；空集合全拒绝。
+func (p *TokenPolicy) allowsPermission(perm string) bool {
+	if p == nil {
+		return true
+	}
+	return slices.Contains(p.Permissions, perm)
+}
+
+// allowsNodeID：nil 策略全放行；否则须命中 node_ids。
+func (p *TokenPolicy) allowsNodeID(id string) bool {
+	if p == nil {
+		return true
+	}
+	return slices.Contains(p.NodeIDs, id)
+}
+
+// allowsGroup：nil 策略全放行；groups 为空集合表示不限分组（由 node_ids 兜底收窄）；
+// 非空时须命中 groups。
+func (p *TokenPolicy) allowsGroup(group string) bool {
+	if p == nil {
+		return true
+	}
+	if len(p.Groups) == 0 {
+		return true
+	}
+	return slices.Contains(p.Groups, strings.TrimSpace(group))
+}
+
+// nodeInScope 判断节点是否落在策略作用域内（node_ids 命中或分组命中；
+// 分组成员在请求时实时解析，天然支持分组成员动态变化）。
+func (p *TokenPolicy) nodeInScope(n NodeRecord) bool {
+	if p == nil {
+		return true
+	}
+	if p.allowsNodeID(n.ID) {
+		return true
+	}
+	return len(p.Groups) > 0 && p.allowsGroup(n.Meta.Group)
+}
+
+// filterNodes 返回落在策略作用域内的节点子集（nil 策略原样返回）。
+func (p *TokenPolicy) filterNodes(nodes []NodeRecord) []NodeRecord {
+	if p == nil {
+		return nodes
+	}
+	out := make([]NodeRecord, 0, len(nodes))
+	for _, n := range nodes {
+		if p.nodeInScope(n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// filterNodeIDs 返回落在策略作用域内的节点 ID 子集（nil 策略原样返回）。
+func (p *TokenPolicy) filterNodeIDs(ids []string) []string {
+	if p == nil {
+		return ids
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if p.allowsNodeID(id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// tokenPolicyScope 是请求级 PAT 策略作用域（由 withConsoleAuth 注入请求上下文）。
+type tokenPolicyScope struct {
+	policy *TokenPolicy
+}
+
+func requestPATScope(r *http.Request) tokenPolicyScope {
+	sc, _ := r.Context().Value(patScopeKey{}).(tokenPolicyScope)
+	return sc
+}
+
+func (sc tokenPolicyScope) active() bool                     { return sc.policy != nil }
+func (sc tokenPolicyScope) allowPermission(perm string) bool { return sc.policy.allowsPermission(perm) }
+func (sc tokenPolicyScope) allowNodeID(id string) bool       { return sc.policy.allowsNodeID(id) }
+func (sc tokenPolicyScope) allowGroup(group string) bool     { return sc.policy.allowsGroup(group) }
+func (sc tokenPolicyScope) nodeInScope(n NodeRecord) bool    { return sc.policy.nodeInScope(n) }
+func (sc tokenPolicyScope) filterNodes(nodes []NodeRecord) []NodeRecord {
+	return sc.policy.filterNodes(nodes)
+}
+func (sc tokenPolicyScope) filterNodeIDs(ids []string) []string { return sc.policy.filterNodeIDs(ids) }
+
+// scopeNodeAllowed 判断节点 id 是否落在策略作用域：node_ids 命中，
+// 或节点实时分组命中（分组成员动态变化天然生效）。节点不存在时仅按
+// node_ids 判定（不存在节点的 404 由 handler 自行处理）。
+func scopeNodeAllowed(s *Server, id string, scope tokenPolicyScope) bool {
+	if !scope.active() {
+		return true
+	}
+	if scope.policy.allowsNodeID(id) {
+		return true
+	}
+	if len(scope.policy.Groups) == 0 {
+		return false
+	}
+	if rec, ok := s.store.GetNode(id); ok {
+		return scope.policy.allowsGroup(rec.Meta.Group)
+	}
+	return false
+}
+
+// patRequiredPermission 把路由 pattern 映射到其所需的 PAT 权限
+// （空串表示该路由无需 PAT 权限，仅靠角色 RBAC 把关）。
+func patRequiredPermission(pattern string) string {
+	switch pattern {
+	case "GET /api/v1/nodes", "GET /api/v1/nodes/{id}", "GET /api/v1/versions/inventory", "GET /api/v1/cluster/summary":
+		return PermNodesRead
+	case "GET /api/v1/topology", "GET /api/v1/nodes/{id}/topology":
+		return PermTopologyRead
+	case "GET /api/v1/nodes/{id}/metrics/history", "GET /api/v1/nodes/{id}/kernel-logs":
+		return PermMetricsRead
+	case "GET /api/v1/ai/overview", "GET /api/v1/nodes/{id}/ai":
+		return PermAIRead
+	case "GET /api/v1/alerts/rules", "GET /api/v1/alerts/history":
+		return PermAlertsRead
+	case "POST /api/v1/alerts/history/{id}/ack":
+		return PermAlertsAck
+	case "POST /api/v1/inspections":
+		return PermInspectionsRun
+	default:
+		return ""
+	}
+}
+
+// patNodeScopedPatterns 收集含 {id} 指向受管节点、需要强制节点作用域的路由 pattern。
+var patNodeScopedPatterns = map[string]bool{
+	"GET /api/v1/nodes/{id}":                     true,
+	"GET /api/v1/nodes/{id}/topology":            true,
+	"GET /api/v1/nodes/{id}/metrics/history":     true,
+	"GET /api/v1/nodes/{id}/kernel-logs":         true,
+	"GET /api/v1/nodes/{id}/ai":                  true,
+	"GET /api/v1/nodes/{id}/webservices-targets": true,
+	"GET /api/v1/nodes/{id}/webservices-metrics": true,
+	"GET /api/v1/nodes/{id}/perf-analysis":       true,
+	"GET /api/v1/nodes/{id}/blueprint":           true,
+	"POST /api/v1/nodes/{id}/command":            true,
+}
+
+// patNodeIDFromPath 从 URL 路径中抽取节点作用域 pattern 的 {id} 段
+// （取 "/nodes/" 之后到下一个 "/" 之前的片段；无则返回空串）。
+func patNodeIDFromPath(path string) string {
+	const marker = "/nodes/"
+	idx := strings.Index(path, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := path[idx+len(marker):]
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		rest = rest[:slash]
+	}
+	if q := strings.Index(rest, "?"); q >= 0 {
+		rest = rest[:q]
+	}
+	return rest
+}

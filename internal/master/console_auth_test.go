@@ -18,7 +18,7 @@ func TestAPITokenLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, secret, err := auth.createAPIToken("admin", "bpctl-key", roleOperator, 30)
+	token, secret, err := auth.createAPIToken("admin", "bpctl-key", roleOperator, 30, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestAPITokenLifecycle(t *testing.T) {
 	if token.Prefix != secret[:12] {
 		t.Fatalf("prefix: %q", token.Prefix)
 	}
-	if got := auth.authenticateToken(secret); got == nil || got.Username != "admin" || got.Role != roleOperator {
+	if got := auth.authenticateToken(secret); got == nil || got.CreatedBy != "admin" || got.Role != roleOperator {
 		t.Fatalf("operator auth: %+v", got)
 	}
 	if got := auth.authenticateToken("bp_pat_deadbeef"); got != nil {
@@ -229,7 +229,7 @@ func TestAPITokenBearerHTTP(t *testing.T) {
 	admin := w.Result().Cookies()[0]
 
 	type tokenReply struct {
-		Token  struct {
+		Token struct {
 			ID string `json:"id"`
 		} `json:"token"`
 		Secret string `json:"secret"`
@@ -285,5 +285,152 @@ func TestAPITokenBearerHTTP(t *testing.T) {
 	}
 	if w := do("GET", "/api/v1/nodes", "", "", operator.Secret); w.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked token should be unauthorized: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPITokenPolicyScopedHTTP 验证 PAT 策略在 HTTP 层的强制：
+// 受限令牌只看到 node_ids/分组命中的节点，越权节点 403，空策略全拒绝。
+func TestAPITokenPolicyScopedHTTP(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Meta: NodeMeta{Group: "prod"}},
+		{ID: "node-c", Status: graph.StatusOnline},
+	} {
+		if err := store.SaveNode(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth, _, err := NewConsoleAuth(dir, "initial-admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(Config{DataDir: dir, ConsoleAuth: auth}, store, NewHub(store, nil), nil)
+	t.Cleanup(func() { _ = server.Close() })
+
+	do := func(method, path, body, origin, bearer string, cookie ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://localhost"+path, strings.NewReader(body))
+		req.Header.Set("Origin", origin)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if len(cookie) > 0 && cookie[0] != nil {
+			req.AddCookie(cookie[0])
+		}
+		w := httptest.NewRecorder()
+		server.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	w := do("POST", "/api/v1/auth/login", `{"username":"admin","password":"initial-admin-password"}`, "http://localhost", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", w.Code, w.Body.String())
+	}
+	admin := w.Result().Cookies()[0]
+
+	type tokenReply struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+		Secret string `json:"secret"`
+	}
+	create := func(body string) string {
+		t.Helper()
+		w := do("POST", "/api/v1/auth/tokens", body, "http://localhost", "", admin)
+		if w.Code != http.StatusOK {
+			t.Fatalf("create token: %d %s", w.Code, w.Body.String())
+		}
+		var out tokenReply
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Secret
+	}
+
+	// 受限令牌：nodes.read + topology.read，lab 分组 + node-a。
+	scoped := create(`{"name":"scoped","role":"viewer","ttl_days":7,"policy":{"permissions":["nodes.read","topology.read"],"groups":["lab"],"node_ids":["node-a"]}}`)
+
+	// GET /api/v1/nodes 只返回 node-a（node_ids 命中）。node-b 属 prod 分组、node-c 无分组，均不可见。
+	w = do("GET", "/api/v1/nodes", "", "", scoped)
+	if w.Code != http.StatusOK {
+		t.Fatalf("scoped nodes: %d %s", w.Code, w.Body.String())
+	}
+	var list struct {
+		Nodes []NodeRecord `json:"nodes"`
+		Count int          `json:"count"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Count != 1 || len(list.Nodes) != 1 || list.Nodes[0].ID != "node-a" {
+		t.Fatalf("scoped nodes list: %+v", list)
+	}
+
+	// 越权节点 403。
+	if w := do("GET", "/api/v1/nodes/node-b", "", "", scoped); w.Code != http.StatusForbidden {
+		t.Fatalf("out-of-scope node should be 403, got %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/v1/nodes/node-c", "", "", scoped); w.Code != http.StatusForbidden {
+		t.Fatalf("out-of-scope node-c should be 403, got %d %s", w.Code, w.Body.String())
+	}
+	// 作用域内节点 200。
+	if w := do("GET", "/api/v1/nodes/node-a", "", "", scoped); w.Code != http.StatusOK {
+		t.Fatalf("in-scope node-a: %d %s", w.Code, w.Body.String())
+	}
+	// ai/overview 需要 ai.read，缺 → 403。
+	if w := do("GET", "/api/v1/ai/overview", "", "", scoped); w.Code != http.StatusForbidden {
+		t.Fatalf("ai/overview without ai.read should be 403, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 空策略：全拒绝（GET /api/v1/nodes 因缺 nodes.read 直接 403）。
+	empty := create(`{"name":"empty","role":"admin","ttl_days":7,"policy":{"permissions":[],"groups":[],"node_ids":[]}}`)
+	if w := do("GET", "/api/v1/nodes", "", "", empty); w.Code != http.StatusForbidden {
+		t.Fatalf("empty policy nodes should be 403, got %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/v1/nodes/node-a", "", "", empty); w.Code != http.StatusForbidden {
+		t.Fatalf("empty policy node should be 403, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 无 nodes.read 权限的令牌：GET /api/v1/nodes 403。
+	noRead := create(`{"name":"noread","role":"admin","ttl_days":7,"policy":{"permissions":["topology.read"],"groups":[],"node_ids":[]}}`)
+	if w := do("GET", "/api/v1/nodes", "", "", noRead); w.Code != http.StatusForbidden {
+		t.Fatalf("no nodes.read should be 403, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 仅分组限定（无 node_ids）：只见 lab 分组的 node-a。
+	groupOnly := create(`{"name":"grouponly","role":"viewer","ttl_days":7,"policy":{"permissions":["nodes.read"],"groups":["lab"],"node_ids":[]}}`)
+	w = do("GET", "/api/v1/nodes", "", "", groupOnly)
+	if w.Code != http.StatusOK {
+		t.Fatalf("group-only nodes: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Count != 1 || len(list.Nodes) != 1 || list.Nodes[0].ID != "node-a" {
+		t.Fatalf("group-only nodes list: %+v", list)
+	}
+	// 仅分组限定：单节点端点同样按分组命中放行（node-a 属 lab，node-b 属 prod）。
+	if w := do("GET", "/api/v1/nodes/node-a", "", "", groupOnly); w.Code != http.StatusOK {
+		t.Fatalf("group-only node-a should be 200, got %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/v1/nodes/node-b", "", "", groupOnly); w.Code != http.StatusForbidden {
+		t.Fatalf("group-only node-b should be 403, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 旧令牌（无 policy）不受影响：可见全部节点。
+	legacy := create(`{"name":"legacy","role":"viewer","ttl_days":7}`)
+	w = do("GET", "/api/v1/nodes", "", "", legacy)
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy nodes: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Count != 3 {
+		t.Fatalf("legacy policy should see all nodes: %+v", list)
 	}
 }

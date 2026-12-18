@@ -45,17 +45,25 @@ type AuditEvent struct {
 	Detail        map[string]string `json:"detail,omitempty"`
 	ClientIP      string            `json:"client_ip,omitempty"`
 	Actor         string            `json:"actor,omitempty"`
+	// AuthMethod 标识凭据类型（cookie / pat）；CredentialID 为 PAT 的非秘密 id
+	//（cookie 会话留空）。绝不存原始令牌、哈希或 Authorization 头。
+	AuthMethod   string `json:"auth_method,omitempty"`
+	CredentialID string `json:"credential_id,omitempty"`
 }
 
 // AuditQueryFilter 审计查询过滤条件（非 wire 类型，仅 Store.Query 入参）。
 // 各字段为空串表示不过滤该维度；q 对 Summary/Target/Action/Detail 键值做大小写不敏感子串匹配。
 type AuditQueryFilter struct {
-	Category string // 精确匹配 AuditCategory
-	NodeID   string // 精确匹配 NodeID
-	Status   string // 精确匹配 AuditStatus
-	Q        string // 模糊搜索（大小写不敏感子串）
-	Limit    int    // 默认 100，clamp 1..500
-	Offset   int    // >=0，超出总数返回空 events 但 total 正确
+	Category     string // 精确匹配 AuditCategory
+	NodeID       string // 精确匹配 NodeID
+	Status       string // 精确匹配 AuditStatus
+	Q            string // 模糊搜索（大小写不敏感子串）
+	Actor        string // 精确匹配 Actor（用户名）
+	CredentialID string // 精确匹配 CredentialID（PAT id）
+	SinceTS      int64  // timestamp_unix >= 该值（0 表示不限下界）
+	UntilTS      int64  // timestamp_unix <= 该值（0 表示不限上界）
+	Limit        int    // 默认 100，clamp 1..500
+	Offset       int    // >=0，超出总数返回空 events 但 total 正确
 }
 
 // AuditListResponse 审计查询响应（HTTP wire 类型）。
