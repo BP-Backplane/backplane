@@ -338,8 +338,8 @@ func TestAIRegressionsBaselineInsufficient(t *testing.T) {
 	se := mon.history.data["n1|docker:cid1"]
 	cur := mon.history.aggregateWindow("n1|docker:cid1", curFrom, curTo)
 	base := mon.history.aggregateWindow("n1|docker:cid1", baseFrom, baseTo)
-	if base.n < 5 || base.valid < 5 {
-		t.Fatalf("baseline window must hold losslessly-tiered samples (>=5 for sufficient data), got n=%d valid=%d", base.n, base.valid)
+	if baseRef := aiHistRawRefOf(se, baseFrom, baseTo); base.n != baseRef.n || base.valid != baseRef.valid || base.n < 1 {
+		t.Fatalf("baseline window must match raw reference (lossless, >=1), got n=%d valid=%d, want n=%d valid=%d", base.n, base.valid, baseRef.n, baseRef.valid)
 	}
 	// 当前窗口守恒：cur.n == raw 参考（fine 逐条 + minute/coarse 桶内样本数）。
 	if ref := aiHistRawRefOf(se, curFrom, curTo); cur.n != ref.n {
