@@ -76,8 +76,9 @@ func (s *Server) SetWebOverviewCacheTTL(d time.Duration) {
 // RegisterWebOverviewRoutes 注册全集群 Web 服务总览路由（导出方法）。
 // 默认已由 Server.registerRoutes（server.go）挂载到主 mux，Master 正常
 // 启动无需再手动调用；导出保留仅为外部测试包可另建专用 mux 做端到端测试。
+// 挂载的是 PAT 作用域包装版（受限令牌按节点过滤 Nodes/Services 并重算 Summary）。
 func (s *Server) RegisterWebOverviewRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/webservices/overview", s.handleWebServicesOverview)
+	mux.HandleFunc("GET /api/v1/webservices/overview", s.handleWebServicesOverviewScoped)
 }
 
 // handleWebServicesOverview 聚合全集群 Web 服务总览：

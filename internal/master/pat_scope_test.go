@@ -6,6 +6,7 @@ package master
 //   - TestPATScopeAlertsScopedHTTP：告警历史/计数/ack 按 node_ids/分组收窄；
 //   - TestPATScopeAIScopedHTTP：AI 历史/回归按节点作用域过滤与 403；
 //   - TestPATScopeBMCPowerGate：通用指令通道 bmc_power 收敛到专用验证端点；
+//   - TestPATScopeWSEventsScoped：WS 事件流按受限令牌 node_ids 过滤；
 //   - TestPATScopeRoleMatrix：维护窗口（viewer/operator）与 AI 历史查询角色矩阵。
 
 import (
@@ -15,11 +16,14 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -242,8 +246,11 @@ func TestPATScopeDefaultDenyHTTP(t *testing.T) {
 	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/auth/tokens", empty), http.StatusForbidden)
 	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/audit", empty), http.StatusForbidden)
 	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/auth/session", empty), http.StatusOK)
-	// 指令通道豁免 PAT 权限：admin 空策略可下发（无代理会话 → 502，绝非 403）。
+	// 指令通道豁免 PAT 权限：admin 空策略可下发普通动作（无代理会话 → 502，绝非 403）。
 	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/node-a/command", `{"action":"service_control"}`, empty), http.StatusBadGateway)
+	// P0-01：action=bmc_power 收敛到 POST /api/v1/bmc/power 语义——空策略（含
+	// admin 角色）受限令牌一律 403，绝不放行进专用 BMC 电源链路。
+	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/node-a/command", `{"action":"bmc_power","params":{"target_ip":"192.0.2.10","operation":"off","confirm":true}}`, empty), http.StatusForbidden)
 
 	// nodes.read-only admin 令牌：已映射权限路由按权限放行/拒绝。
 	reader := patCreateToken(t, ts, admin, `{"name":"reader","role":"admin","ttl_days":7,"policy":{"permissions":["nodes.read"],"groups":[],"node_ids":[]}}`)
@@ -251,6 +258,8 @@ func TestPATScopeDefaultDenyHTTP(t *testing.T) {
 	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/topology", reader), http.StatusForbidden)
 	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/versions/inventory", reader), http.StatusOK)
 	patRequireCode(t, patDoStatus(t, ts, "GET", "/api/v1/ai/history", reader), http.StatusForbidden)
+	// bmc_power 对受限令牌一律 403（权限目录外动作）。
+	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/node-a/command", `{"action":"bmc_power","params":{"target_ip":"192.0.2.10","operation":"off","confirm":true}}`, reader), http.StatusForbidden)
 }
 
 func patDoStatus(t *testing.T, ts *httptest.Server, method, path, bearer string) int {
@@ -372,6 +381,21 @@ func TestPATScopeAIScopedHTTP(t *testing.T) {
 	// 指定作用域内节点 200 且仅含该节点数据。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?node_id=node-a", "", nil, scoped)
 	patRequireStatus(t, resp, raw, http.StatusOK)
+	// P1-02：step=1 在 30d 范围被抬到 ~21 分钟（2016 点上限）——响应 step_sec
+	// 必须为 ceil(30d/2016)，且点数有界（≤2016），绝不按 step=1 输出百万点。
+	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/history?range=30d&step=1", "", nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusOK)
+	var bounded aiHistoryAPIResponse
+	if err := json.Unmarshal([]byte(raw), &bounded); err != nil {
+		t.Fatal(err)
+	}
+	wantStep := int64((30*24*3600 + aiHistoryMaxPoints - 1) / aiHistoryMaxPoints)
+	if bounded.StepSec != wantStep {
+		t.Fatalf("scoped history step not bounded: got %d, want %d", bounded.StepSec, wantStep)
+	}
+	if len(bounded.Points) > aiHistoryMaxPoints {
+		t.Fatalf("scoped history points unbounded: %d > %d", len(bounded.Points), aiHistoryMaxPoints)
+	}
 
 	// 回归：越权节点 403；无 node_id 时 findings 全部落在作用域内。
 	resp, raw = patDoJSONBody(t, ts, "GET", "/api/v1/ai/regressions?node_id=node-b", "", nil, scoped)
@@ -436,7 +460,7 @@ func TestPATScopeBMCPowerGate(t *testing.T) {
 	}
 	admin := patScopeLogin(t, ts)
 
-	// 通用指令通道 off 未带 confirm：被专用端点门禁拦截（400），且未下发。
+	// 通用指令通道（无限制 Cookie 会话）off 未带 confirm：被专用端点门禁拦截（400），且未下发。
 	resp, raw := patDoJSONBody(t, ts, "POST", "/api/v1/nodes/n1/command",
 		`{"action":"bmc_power","params":{"target_ip":"192.0.2.10","operation":"off"}}`, admin)
 	patRequireStatus(t, resp, raw, http.StatusBadRequest)
@@ -455,6 +479,127 @@ func TestPATScopeBMCPowerGate(t *testing.T) {
 	nested, ok := calls[0].Params["bmc_power_request"].(map[string]any)
 	if !ok || nested["target_ip"] != "192.0.2.10" || nested["operation"] != "off" || nested["confirm"] != true {
 		t.Fatalf("generic bmc_power must forward nested bmc_power_request: %+v", calls[0].Params)
+	}
+
+	// P0-01：受限令牌（policy != nil，即使 admin 角色）经通用指令通道下发
+	// bmc_power 一律 403，绝不进入专用 BMC 电源链路（无下发副作用）。
+	scoped := patCreateToken(t, ts, admin, `{"name":"scoped-bmc","role":"admin","ttl_days":7,"policy":{"permissions":["nodes.read"],"groups":[],"node_ids":["n1"]}}`)
+	before := len(fake.powerCalls())
+	resp, raw = patDoJSONBody(t, ts, "POST", "/api/v1/nodes/n1/command",
+		`{"action":"bmc_power","params":{"target_ip":"192.0.2.10","operation":"reset","confirm":true}}`, nil, scoped)
+	patRequireStatus(t, resp, raw, http.StatusForbidden)
+	if len(fake.powerCalls()) != before {
+		t.Fatalf("scoped PAT bmc_power must not dispatch: %+v", fake.powerCalls())
+	}
+	// 对照：同令牌普通动作不受影响（fake 执行器有会话 → 200，绝非 403）。
+	patRequireCode(t, patDoStatusBody(t, ts, "POST", "/api/v1/nodes/n1/command", `{"action":"service_control"}`, scoped), http.StatusOK)
+}
+
+// ---------------- WebSocket 事件流作用域 ----------------
+
+// TestPATScopeWSEventsScoped 验证 GET /api/v1/ws/events 的受限令牌过滤：
+// 订阅者只收到 node_id 落在作用域内的事件；作用域外节点事件与无 node_id 的
+// 集群级事件一律丢弃；无限制 Cookie 会话全量透传。
+func TestPATScopeWSEventsScoped(t *testing.T) {
+	srv, ts, _ := patScopeTestServer(t, nil)
+	for _, n := range []NodeRecord{
+		{ID: "node-a", Status: graph.StatusOnline, Meta: NodeMeta{Group: "lab"}},
+		{ID: "node-b", Status: graph.StatusOnline, Meta: NodeMeta{Group: "prod"}},
+	} {
+		if err := srv.store.SaveNode(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admin := patScopeLogin(t, ts)
+	scoped := patCreateToken(t, ts, admin, `{"name":"ws","role":"viewer","ttl_days":7,"policy":{"permissions":["nodes.read"],"groups":[],"node_ids":["node-a"]}}`)
+
+	dial := func(bearer string) *websocket.Conn {
+		t.Helper()
+		wsURL, _ := url.Parse(ts.URL)
+		wsURL.Scheme = "ws"
+		wsURL.Path = "/api/v1/ws/events"
+		hdr := http.Header{}
+		if bearer != "" {
+			hdr.Set("Authorization", "Bearer "+bearer)
+		}
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL.String(), hdr)
+		if err != nil {
+			t.Fatalf("dial events ws: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	dialCookie := func(cookie *http.Cookie) *websocket.Conn {
+		t.Helper()
+		wsURL, _ := url.Parse(ts.URL)
+		wsURL.Scheme = "ws"
+		wsURL.Path = "/api/v1/ws/events"
+		hdr := http.Header{}
+		if cookie != nil {
+			hdr.Set("Cookie", cookie.Name+"="+cookie.Value)
+		}
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL.String(), hdr)
+		if err != nil {
+			t.Fatalf("dial events ws (cookie): %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+
+	// 受限令牌订阅：node-a 事件放行，node-b 事件与集群级事件丢弃。
+	conn := dial(scoped)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 1})
+	srv.events.Publish("cluster_reset", "", nil)
+	srv.events.Publish("node_updated", "node-a", map[string]any{"x": 2})
+	gotA := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			continue
+		}
+		var evt Event
+		if err := json.Unmarshal(msg, &evt); err != nil {
+			t.Fatalf("decode ws frame: %v", err)
+		}
+		if evt.NodeID != "node-a" || evt.Type != "node_updated" {
+			t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", evt)
+		}
+		gotA = true
+		break
+	}
+	if !gotA {
+		t.Fatal("scoped PAT did not receive in-scope node-a event")
+	}
+
+	// 无限制 Cookie 会话：全量透传（含集群级事件）。携带 admin 会话 Cookie。
+	cookieConn := dialCookie(admin)
+	_ = cookieConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 3})
+	srv.events.Publish("cluster_reset", "", nil)
+	gotB, gotCluster := false, false
+	deadline = time.Now().Add(2 * time.Second)
+	for !(gotB && gotCluster) && time.Now().Before(deadline) {
+		_ = cookieConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, msg, err := cookieConn.ReadMessage()
+		if err != nil {
+			continue
+		}
+		var evt Event
+		if err := json.Unmarshal(msg, &evt); err != nil {
+			t.Fatalf("decode ws frame: %v", err)
+		}
+		if evt.NodeID == "node-b" {
+			gotB = true
+		}
+		if evt.NodeID == "" && evt.Type == "cluster_reset" {
+			gotCluster = true
+		}
+	}
+	if !gotB || !gotCluster {
+		t.Fatalf("unrestricted session should see all events, gotB=%v gotCluster=%v", gotB, gotCluster)
 	}
 }
 
