@@ -13,7 +13,10 @@ import (
 
 func TestRunJobNodeServiceControlSuccess(t *testing.T) {
 	exec := newJobTestExecutor()
-	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "restarted", Data: map[string]any{"confirmed": true, "state": "active"}}
+	// 真实 Linux Agent 形态：Data 嵌套 service（systemctl show 解析结果）。
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "vllm.service：已重启", Data: map[string]any{
+		"service": map[string]any{"name": "vllm.service", "active_state": "active", "sub_state": "running"},
+	}}
 	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}})
 	job := BatchJob{Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "vllm.service", Operation: "restart"}}
 	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
@@ -22,6 +25,33 @@ func TestRunJobNodeServiceControlSuccess(t *testing.T) {
 	}
 	if res.Data == nil || res.Data.Service == nil || !res.Data.Service.Confirmed || res.Data.Service.State != "active" {
 		t.Fatalf("bad service data: %+v", res.Data)
+	}
+}
+
+func TestRunJobNodeServiceControlAsyncAccepted(t *testing.T) {
+	// 异步接受（--no-block 重启）：无确认状态数据 → Confirmed=false。
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "已触发 vllm.service 重启，连接将在数秒内恢复"}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "vllm.service", Operation: "restart"}}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeSucceeded {
+		t.Fatalf("status %s err %s", res.Status, res.Error)
+	}
+	if res.Data == nil || res.Data.Service == nil || res.Data.Service.Confirmed {
+		t.Fatalf("async acceptance must not be confirmed: %+v", res.Data)
+	}
+}
+
+func TestRunJobNodeServiceControlLegacyFlat(t *testing.T) {
+	// 旧版扁平 confirmed/state 形态继续兼容。
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"confirmed": true, "state": "active"}}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "x.service", Operation: "start"}}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Data == nil || res.Data.Service == nil || !res.Data.Service.Confirmed || res.Data.Service.State != "active" {
+		t.Fatalf("bad legacy service data: %+v", res.Data)
 	}
 }
 
@@ -81,6 +111,94 @@ func TestRunJobNodeHardwareSnapshotKeepsTopologyTimestamp(t *testing.T) {
 	}
 	if !hasSmartDegraded {
 		t.Fatalf("smart degradation missing: %+v", res.Data.Hardware.Findings)
+	}
+}
+
+func TestRunJobNodeHardwareSnapshotAccelerators(t *testing.T) {
+	// 加速卡显式输出：温度/显存/ECC 来自拓扑报告 GPUMetrics（P1-14）。
+	exec := newJobTestExecutor()
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	if err := srv.store.SaveTopologyReport("n1", protocol.NodeTopologyReport{
+		NodeID: "n1", CollectedAt: time.Now().Unix(),
+		GPUMetrics: []protocol.GPUDynamicMetric{{
+			Name: "GPU-0", UtilGPU: 55, MemUsedMB: 40000, MemTotalMB: 80000,
+			TempC: 71.5, ECCCorrected: 2, ECCUncorrected: 1,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job := BatchJob{Type: JobHardwareSnapshot, TimeoutSec: 10}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeSucceeded {
+		t.Fatalf("status %s err %s", res.Status, res.Error)
+	}
+	if res.Data == nil || res.Data.Hardware == nil || len(res.Data.Hardware.GPUs) != 1 {
+		t.Fatalf("missing accelerator data: %+v", res.Data)
+	}
+	gpu := res.Data.Hardware.GPUs[0]
+	if gpu.TempC != 71.5 || gpu.MemUsedMB != 40000 || gpu.ECCErr != 3 {
+		t.Fatalf("bad accelerator summary: %+v", gpu)
+	}
+}
+
+func TestRunJobNodeHardwareSnapshotSmartAgentError(t *testing.T) {
+	// disk_smart 返回 agent 错误：采集失败显式记 finding，节点仍成功（健康独立维度）。
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: false, Error: "smartctl 不存在"}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobHardwareSnapshot, TimeoutSec: 10}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeSucceeded {
+		t.Fatalf("expected succeeded, got %+v", res)
+	}
+	var found bool
+	for _, f := range res.Data.Hardware.Findings {
+		if f.Check == "smart" && strings.Contains(f.Summary, "smartctl") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("smart agent error not surfaced: %+v", res.Data.Hardware.Findings)
+	}
+}
+
+func TestRunJobNodeAISnapshotGatewayAndRegressions(t *testing.T) {
+	// 网关窗口摘要 + 既有回归发现（历史足够时）。
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+		CollectedAtUnix: 12345,
+		Services: []protocol.AIServiceRecord{{
+			Name: "vllm", Engine: "vllm-pjh", Status: "healthy",
+			Metrics: &protocol.AIMetricsSnapshot{
+				RequestsRunning: 1, RequestsTotal: 100, RequestErrorsTotal: 7, ErrorRatePct: 7.0,
+			},
+			Gateway: &protocol.AIGatewayMonitor{Mode: "pjh", ActiveCount: 3},
+		}},
+	}}}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	// 注入历史序列制造回归：TTFT 当前窗口显著恶化。
+	now := time.Now().Unix()
+	minute := now - (now % 60)
+	srv.aiMonitor.history.mu.Lock()
+	srv.aiMonitor.history.data["n1|svc1"] = &aiHistorySeries{
+		NodeID: "n1", Key: "n1|svc1", RecordID: "svc1", Name: "vllm", UpdatedAt: now,
+		Minute: []aiHistBucket{
+			{T: minute - 4200, N: 10, Valid: 10, SumGen: 1000, SumTTFT: 40, SumTPOT: 8, SumE2E: 100, SumQTime: 2, SumPrefill: 10, SumKV: 20, SumPrefix: 30, SumPre: 0, RunSum: 2, WaitSum: 1, MaxTTFT: 50},
+			{T: minute - 120, N: 10, Valid: 10, SumGen: 400, SumTTFT: 400, SumTPOT: 80, SumE2E: 900, SumQTime: 20, SumPrefill: 90, SumKV: 90, SumPrefix: 5, SumPre: 0, RunSum: 8, WaitSum: 7, MaxTTFT: 900},
+		},
+	}
+	srv.aiMonitor.history.mu.Unlock()
+	job := BatchJob{Type: JobAISnapshot, TimeoutSec: 10}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeSucceeded {
+		t.Fatalf("status %s err %s", res.Status, res.Error)
+	}
+	svc := res.Data.AI.Services[0]
+	if svc.GatewayActive != 3 || svc.GatewayMode != "pjh" || svc.GatewayRequests != 100 || svc.GatewayErrors != 7 || svc.GatewayErrorRatePct != 7.0 {
+		t.Fatalf("bad gateway summary: %+v", svc)
+	}
+	if len(res.Data.AI.Regressions) == 0 {
+		t.Fatalf("expected regression findings, got %+v", res.Data.AI)
 	}
 }
 

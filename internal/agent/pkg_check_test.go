@@ -9,14 +9,78 @@ import (
 )
 
 func TestParseAptUpgradable(t *testing.T) {
+	// 真实 APT 输出：name/suite 之后的字段是新版本；已装版本取自方括号；
+	// 仓库套件（noble-updates）绝非已装版本（P1-15）。
 	out := "Listing...\nlinux-libc-dev/noble-updates 6.8.0-25.30 [upgradable from: 6.8.0-25.29]\ncurl/stable 8.5.0 [upgradable from: 8.4.0]\n"
 	items := parseAptUpgradable(out)
 	if len(items) != 2 {
 		t.Fatalf("expected 2 items, got %d: %+v", len(items), items)
 	}
-	if items[0].Name != "linux-libc-dev" || items[0].Version != "noble-updates" || items[0].New != "6.8.0-25.30" {
-		t.Fatalf("bad item: %+v", items)
+	if items[0].Name != "linux-libc-dev" || items[0].Version != "6.8.0-25.29" || items[0].New != "6.8.0-25.30" {
+		t.Fatalf("bad item: %+v", items[0])
 	}
+	if items[1].Name != "curl" || items[1].Version != "8.4.0" || items[1].New != "8.5.0" {
+		t.Fatalf("bad item: %+v", items[1])
+	}
+}
+
+func TestParseAptUpgradableArchColumn(t *testing.T) {
+	// 带架构列的标准 APT 输出：架构列不得污染 new_version（P1-15）。
+	out := "curl/noble-updates 8.5.0-1ubuntu2 amd64 [upgradable from: 8.4.0-1ubuntu1]\n"
+	items := parseAptUpgradable(out)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %+v", items)
+	}
+	if items[0].Name != "curl" || items[0].New != "8.5.0-1ubuntu2" || items[0].Version != "8.4.0-1ubuntu1" {
+		t.Fatalf("bad item with arch column: %+v", items[0])
+	}
+}
+
+func TestWithCountPreservesFullCount(t *testing.T) {
+	// 计数基于截断前的完整列表；恰 200 条不标 truncated（P1-15）。
+	mk := func(n int) protocol.PackageUpdateCheck {
+		items := make([]protocol.PackageUpdateItem, 0, n)
+		for i := range n {
+			items = append(items, protocol.PackageUpdateItem{Name: "p" + itoaAgent(i)})
+		}
+		return protocol.PackageUpdateCheck{Supported: true, Packages: items}
+	}
+	res := withCount(mk(200))
+	if res.AvailableCount != 200 || res.Truncated || len(res.Packages) != 200 {
+		t.Fatalf("exactly 200 must not truncate: %+v count=%d", res.Truncated, res.AvailableCount)
+	}
+	res = withCount(mk(201))
+	if res.AvailableCount != 201 || !res.Truncated || len(res.Packages) != pkgCheckMaxPackages {
+		t.Fatalf("201 must keep full count and truncate: count=%d truncated=%v kept=%d", res.AvailableCount, res.Truncated, len(res.Packages))
+	}
+}
+
+func TestRunPkgUpdateCheckAptExitFailure(t *testing.T) {
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, name string, _ []string, _ ...string) (string, int, int64, error) {
+		if name != "apt" {
+			t.Fatalf("unexpected command %q", name)
+		}
+		return "", 100, 5, nil
+	}
+	if _, err := runPkgUpdateCheck(context.Background(), "apt"); err == nil {
+		t.Fatal("expected error for apt exit 100")
+	}
+}
+
+func itoaAgent(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b [20]byte
+	pos := len(b)
+	for i > 0 {
+		pos--
+		b[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(b[pos:])
 }
 
 func TestParseDnfCheckUpdate(t *testing.T) {

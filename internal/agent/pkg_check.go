@@ -74,14 +74,17 @@ type boundedBuffer struct {
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
+	// 始终消费全部输入（返回原始长度），超出上限的部分丢弃；短写会让
+	// os/exec 以 io.ErrShortWrite 终止命令。
+	n := len(p)
 	room := b.max - b.buf.Len()
-	if room <= 0 {
-		return len(p), nil
+	if room > 0 {
+		if len(p) > room {
+			p = p[:room]
+		}
+		_, _ = b.buf.Write(p)
 	}
-	if len(p) > room {
-		p = p[:room]
-	}
-	return b.buf.Write(p)
+	return n, nil
 }
 
 func (b *boundedBuffer) String() string { return b.buf.String() }
@@ -130,9 +133,12 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 	now := time.Now().Unix()
 	switch managerID {
 	case "apt":
-		out, _, _, err := pkgCheckRunner(ctx, "apt", []string{"list", "--upgradable"})
+		out, exit, _, err := pkgCheckRunner(ctx, "apt", []string{"list", "--upgradable"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
+		}
+		if exit != 0 {
+			return protocol.PackageUpdateCheck{}, fmt.Errorf("apt list --upgradable 退出码 %d", exit)
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseAptUpgradable(out)}, nil
 	case "dnf":
@@ -186,27 +192,33 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 	}
 }
 
-// finishPkgCheckList 统一截断软件包列表并回填 AvailableCount/Truncated。
-func finishPkgCheckList(items []protocol.PackageUpdateItem) []protocol.PackageUpdateItem {
-	if len(items) > pkgCheckMaxPackages {
-		items = items[:pkgCheckMaxPackages]
-	}
-	return items
-}
-
+// withCount 统一回填 AvailableCount/Truncated：计数基于完整可用列表（截断前），
+// 仅在确实丢弃记录时标记 truncated（P1-15）。
 func withCount(res protocol.PackageUpdateCheck) protocol.PackageUpdateCheck {
-	res.Packages = finishPkgCheckList(res.Packages)
-	res.AvailableCount = len(res.Packages)
-	if len(res.Packages) == pkgCheckMaxPackages {
+	total := len(res.Packages)
+	if total > pkgCheckMaxPackages {
+		res.Packages = res.Packages[:pkgCheckMaxPackages]
 		res.Truncated = true
 	}
+	res.AvailableCount = total
 	return res
+}
+
+// pkgCheckArchTokens 是 APT 输出中可能出现的架构列取值（用于跳过取版本列）。
+var pkgCheckArchTokens = map[string]bool{
+	"amd64": true, "i386": true, "arm64": true, "armhf": true, "armel": true,
+	"all": true, "riscv64": true, "s390x": true, "ppc64el": true, "powerpc": true,
+	"mips": true, "mipsel": true, "loong64": true, "x86_64": true,
 }
 
 // parseAptUpgradable 解析 `apt list --upgradable` 输出：
 //
 //	listing...
 //	linux-libc-dev/noble-updates 6.8.0-25.30 [upgradable from: 6.8.0-25.29]
+//	curl/stable 8.5.0-1ubuntu2 amd64 [upgradable from: 8.4.0-1ubuntu1]
+//
+// 语义：已装版本取自 [upgradable from: ...]（仓库套件名绝非版本）；新版本取
+// name/source 之后第一个非架构列字段；架构列存在时不影响版本判定（P1-15）。
 func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 	var items []protocol.PackageUpdateItem
 	for _, line := range strings.Split(out, "\n") {
@@ -219,16 +231,23 @@ func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 			continue
 		}
 		head := strings.Fields(line[:idx])
-		newVer := strings.TrimSuffix(strings.TrimSpace(line[idx+len(" [upgradable from: "):]), "]")
 		if len(head) == 0 {
 			continue
 		}
-		nameVer := head[0]
-		if len(head) > 1 {
-			newVer = head[len(head)-1]
+		installed := strings.TrimSuffix(strings.TrimSpace(line[idx+len(" [upgradable from: "):]), "]")
+		name, _ := splitPkgNameVersion(head[0])
+		newVer := ""
+		for _, field := range head[1:] {
+			if pkgCheckArchTokens[strings.ToLower(field)] {
+				continue
+			}
+			newVer = field
+			break
 		}
-		name, version := splitPkgNameVersion(nameVer)
-		items = append(items, protocol.PackageUpdateItem{Name: name, Version: version, New: newVer})
+		if newVer == "" {
+			newVer = installed
+		}
+		items = append(items, protocol.PackageUpdateItem{Name: name, Version: installed, New: newVer})
 	}
 	return items
 }

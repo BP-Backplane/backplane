@@ -6,7 +6,11 @@ package master
 // 恢复语义（规格 3.6）：
 //   - 终态任务原样恢复；
 //   - 曾运行/曾排队/未完成的只读采集 → 标 interrupted，执行结果未知，需显式重提；
+//     恢复后的文档立即落盘（P1-13：先持久化再暴露存储）；
 //   - 损坏文件隔离（移入 jobs/corrupt/），不影响其他任务。
+//
+// 修订语义（P1-09）：每次 Save 携带单调修订号；先落盘成功后才替换内存文档；
+// 旧修订（并发 worker 的陈旧快照）被拒绝，绝不覆盖新修订。
 
 import (
 	"encoding/json"
@@ -26,6 +30,7 @@ type JobStore struct {
 	dir    string
 	logger *log.Logger
 	jobs   map[string]*jobStoreDoc
+	revs   map[string]int64 // 每任务当前修订号
 	nowFn  func() time.Time
 	closed bool
 }
@@ -38,6 +43,7 @@ func newJobStore(dir string, logger *log.Logger) (*JobStore, error) {
 		dir:    filepath.Join(dir, "jobs"),
 		logger: logger,
 		jobs:   make(map[string]*jobStoreDoc),
+		revs:   make(map[string]int64),
 		nowFn:  time.Now,
 	}
 	if err := os.MkdirAll(st.dir, 0o700); err != nil {
@@ -75,10 +81,18 @@ func (st *JobStore) loadExisting() error {
 			st.quarantineCorrupt(name)
 			continue
 		}
+		if doc.Revision <= 0 {
+			doc.Revision = 1
+		}
 		if !isJobTerminalStatus(doc.Job.Status) {
 			markJobInterrupted(&doc.Job, "Master 重启，执行结果未知")
+			// P1-13：恢复状态立即落盘，先于存储暴露。
+			if err := st.persistDoc(&doc); err != nil {
+				st.logger.Printf("warning: 任务 %s 恢复状态落盘失败: %v", doc.Job.ID, err)
+			}
 		}
 		st.jobs[doc.Job.ID] = &doc
+		st.revs[doc.Job.ID] = doc.Revision
 	}
 	return nil
 }
@@ -120,7 +134,8 @@ func (st *JobStore) persistDoc(doc *jobStoreDoc) error {
 	return writeFileAtomic(st.pathFor(doc.Job.ID), raw)
 }
 
-// Create 持久化新任务（创建先于 HTTP 202 返回）。
+// Create 持久化新任务（创建先于 HTTP 202 返回），并执行保留清理（P1-13：
+// 保留策略在正常运行期间持续生效，不只有关闭时一次）。
 func (st *JobStore) Create(doc *jobStoreDoc) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -130,15 +145,21 @@ func (st *JobStore) Create(doc *jobStoreDoc) error {
 	if _, exists := st.jobs[doc.Job.ID]; exists {
 		return fmt.Errorf("任务 %s 已存在", doc.Job.ID)
 	}
+	if doc.Revision <= 0 {
+		doc.Revision = 1
+	}
 	if err := st.persistDoc(doc); err != nil {
 		return err
 	}
 	st.jobs[doc.Job.ID] = doc
+	st.revs[doc.Job.ID] = doc.Revision
+	st.enforceRetentionLocked()
 	return nil
 }
 
-// Save 持久化任务当前状态（终态节点结果/进度/状态变更均须落盘后才发布）。
-func (st *JobStore) Save(job BatchJob) error {
+// Save 以单调修订号持久化任务状态：先原子落盘，成功后才替换已发布的内存文档；
+// 修订号不高于当前值的陈旧快照被拒绝（P1-09）。
+func (st *JobStore) Save(job BatchJob, rev int64) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
@@ -148,8 +169,17 @@ func (st *JobStore) Save(job BatchJob) error {
 	if !ok {
 		return fmt.Errorf("任务 %s 不存在", job.ID)
 	}
-	doc.Job = job
-	return st.persistDoc(doc)
+	if rev <= st.revs[job.ID] {
+		return fmt.Errorf("任务 %s 修订号过期（%d ≤ %d）", job.ID, rev, st.revs[job.ID])
+	}
+	next := cloneBatchJob(job)
+	nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: rev, Job: next, Auth: doc.Auth}
+	if err := st.persistDoc(nextDoc); err != nil {
+		return err
+	}
+	st.jobs[job.ID] = nextDoc
+	st.revs[job.ID] = rev
+	return nil
 }
 
 // Get 返回任务副本。
@@ -213,53 +243,47 @@ func (st *JobStore) MarkInterruptedActive(reason string) {
 			continue
 		}
 		markJobInterrupted(&doc.Job, reason)
+		doc.Revision++
+		st.revs[doc.Job.ID] = doc.Revision
 		_ = st.persistDoc(doc)
 	}
 }
 
-// enforceRetention 清理终态任务：超过 30 天或超出 500 条的最旧终态任务；
-// 绝不删除活动任务。
-func (st *JobStore) enforceRetention() {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+// enforceRetentionLocked 清理终态任务：超过 30 天或超出 500 条的最旧终态任务；
+// 绝不删除活动任务。调用方持有 st.mu。
+func (st *JobStore) enforceRetentionLocked() {
 	now := st.nowFn()
 	cutoff := now.Add(-time.Duration(jobsRetentionDays) * 24 * time.Hour).Unix()
 	type terminalDoc struct {
 		id   string
 		when int64
 	}
-	var terminals []terminalDoc
-	for id, doc := range st.jobs {
-		if !isJobTerminalStatus(doc.Job.Status) {
-			continue
-		}
-		when := doc.Job.FinishedAtUnix
-		if when == 0 {
-			when = doc.Job.CreatedAtUnix
-		}
-		terminals = append(terminals, terminalDoc{id: id, when: when})
-	}
 	drop := func(id string) {
 		delete(st.jobs, id)
+		delete(st.revs, id)
 		_ = os.Remove(st.pathFor(id))
 	}
-	for _, term := range terminals {
+	collect := func() []terminalDoc {
+		var terminals []terminalDoc
+		for id, doc := range st.jobs {
+			if !isJobTerminalStatus(doc.Job.Status) {
+				continue
+			}
+			when := doc.Job.FinishedAtUnix
+			if when == 0 {
+				when = doc.Job.CreatedAtUnix
+			}
+			terminals = append(terminals, terminalDoc{id: id, when: when})
+		}
+		return terminals
+	}
+	for _, term := range collect() {
 		if term.when < cutoff {
 			drop(term.id)
 		}
 	}
 	// 重新收集（过期删除后）并按时间升序裁剪到上限。
-	terminals = terminals[:0]
-	for id, doc := range st.jobs {
-		if !isJobTerminalStatus(doc.Job.Status) {
-			continue
-		}
-		when := doc.Job.FinishedAtUnix
-		if when == 0 {
-			when = doc.Job.CreatedAtUnix
-		}
-		terminals = append(terminals, terminalDoc{id: id, when: when})
-	}
+	terminals := collect()
 	sort.Slice(terminals, func(i, j int) bool { return terminals[i].when < terminals[j].when })
 	for len(terminals) > jobsRetentionTerminal {
 		drop(terminals[0].id)
@@ -275,8 +299,8 @@ func (st *JobStore) Close() error {
 		return nil
 	}
 	st.closed = true
+	st.enforceRetentionLocked()
 	st.mu.Unlock()
-	st.enforceRetention()
 	return nil
 }
 

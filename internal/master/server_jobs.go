@@ -8,6 +8,13 @@ package master
 // GET  /api/v1/jobs/{id}/nodes/{nid} 单节点输出
 // POST /api/v1/jobs/{id}/cancel     请求取消
 // GET  /api/v1/jobs/{id}/export     JSON / CSV 导出
+//
+// 全部响应出口共用同一授权感知投影（P0-03）：jobsResolveAccess 归属裁决 +
+// 当前作用域结果过滤 + 进度重算（jobsFilterResultsByScope）。
+//
+// Idempotency-Key（P1-11）：原子预留（先占位后提交），绑定发起主体与规范化
+// 请求体（结构化字段归一后哈希，字段顺序/空白差异不产生新任务）；映射持久化
+// 到 <DataDir>/jobs/idempotency.json 并有界保留（超出上限淘汰最旧）。
 
 import (
 	"crypto/sha256"
@@ -16,6 +23,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,8 +34,24 @@ import (
 
 // jobsIdempotencyEntry 绑定 Idempotency-Key 到发起主体与规范化请求体。
 type jobsIdempotencyEntry struct {
-	bodyHash string
-	jobID    string
+	BodyHash      string `json:"body_hash"`
+	JobID         string `json:"job_id,omitempty"`
+	Principal     string `json:"principal"`
+	CreatedAtUnix int64  `json:"created_at_unix"`
+}
+
+// jobsIdempotencyMaxEntries 是有界保留上限（超出淘汰最旧条目）。
+const jobsIdempotencyMaxEntries = 512
+
+// jobsCanonicalRequest 是规范化请求表示：字段序固定、字符串归一，
+// 语义相同的请求（键序/空白差异）哈希一致。
+type jobsCanonicalRequest struct {
+	Type        string    `json:"type"`
+	Group       string    `json:"group"`
+	Concurrency int       `json:"concurrency,omitempty"`
+	TimeoutSec  int       `json:"timeout_sec,omitempty"`
+	Params      JobParams `json:"params,omitempty"`
+	Confirm     bool      `json:"confirm,omitempty"`
 }
 
 func newJobID() string {
@@ -34,6 +60,64 @@ func newJobID() string {
 		return fmt.Sprintf("job_%d", time.Now().UnixNano())
 	}
 	return "job_" + hex
+}
+
+// jobsIdemPath 返回 Idempotency 映射的持久化文件路径。
+func (s *Server) jobsIdemPath() string {
+	return filepath.Join(s.cfg.DataDir, "jobs", "idempotency.json")
+}
+
+// jobsIdemLoad 启动时加载持久化的 Idempotency 映射（缺失/损坏静默忽略）。
+func (s *Server) jobsIdemLoad() {
+	raw, err := os.ReadFile(s.jobsIdemPath())
+	if err != nil {
+		return
+	}
+	var entries map[string]jobsIdempotencyEntry
+	if json.Unmarshal(raw, &entries) != nil {
+		return
+	}
+	if s.jobsIdempotency == nil {
+		s.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	}
+	for k, v := range entries {
+		s.jobsIdempotency[k] = v
+	}
+}
+
+// jobsIdemEvictLocked 有界保留：超出上限时淘汰 CreatedAtUnix 最旧条目。
+func (s *Server) jobsIdemEvictLocked() {
+	if len(s.jobsIdempotency) <= jobsIdempotencyMaxEntries {
+		return
+	}
+	type kv struct {
+		key string
+		at  int64
+	}
+	all := make([]kv, 0, len(s.jobsIdempotency))
+	for k, v := range s.jobsIdempotency {
+		all = append(all, kv{k, v.CreatedAtUnix})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].at != all[j].at {
+			return all[i].at < all[j].at
+		}
+		return all[i].key < all[j].key
+	})
+	for _, item := range all[:len(s.jobsIdempotency)-jobsIdempotencyMaxEntries] {
+		delete(s.jobsIdempotency, item.key)
+	}
+}
+
+// jobsIdemPersistLocked 持久化映射（best-effort；调用方持有 jobsIdemMu）。
+func (s *Server) jobsIdemPersistLocked() {
+	raw, err := json.Marshal(s.jobsIdempotency)
+	if err != nil {
+		return
+	}
+	path := s.jobsIdemPath()
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	_ = writeFileAtomic(path, raw)
 }
 
 func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
@@ -128,27 +212,48 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Idempotency-Key（可选）：绑定发起主体与规范化请求体，重试返回既有任务。
+	// Idempotency-Key：原子预留（先占位后提交），绑定发起主体与规范化请求体。
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	idemEntryKey := user.Username + "|" + idemKey
+	idemMapKey := user.Username
+	if cred != nil {
+		idemMapKey = "pat:" + cred.ID
+	}
+	idemMapKey += "|" + idemKey
 	bodyHash := ""
 	if idemKey != "" {
-		sum := sha256.Sum256(body)
+		canon, _ := json.Marshal(jobsCanonicalRequest{
+			Type: jobType, Group: group, Concurrency: concurrency, TimeoutSec: timeoutSec,
+			Params:  JobParams{Unit: strings.TrimSpace(req.Params.Unit), Operation: strings.TrimSpace(req.Params.Operation), Manager: strings.ToLower(strings.TrimSpace(req.Params.Manager))},
+			Confirm: req.Confirm,
+		})
+		sum := sha256.Sum256(canon)
 		bodyHash = hex.EncodeToString(sum[:])
 		s.jobsIdemMu.Lock()
-		entry, existing := s.jobsIdempotency[idemEntryKey]
-		if existing && entry.bodyHash != bodyHash {
-			s.jobsIdemMu.Unlock()
-			writeJSONError(w, http.StatusConflict, "Idempotency-Key 已绑定不同请求体")
-			return
-		}
-		if existing && entry.jobID != "" {
-			if job, ok := s.jobManager.store.Get(entry.jobID); ok {
+		entry, existing := s.jobsIdempotency[idemMapKey]
+		if existing {
+			if entry.BodyHash != bodyHash {
 				s.jobsIdemMu.Unlock()
-				writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+				writeJSONError(w, http.StatusConflict, "Idempotency-Key 已绑定不同请求体")
+				return
+			}
+			if entry.JobID != "" {
+				job, ok := s.jobManager.store.Get(entry.JobID)
+				s.jobsIdemMu.Unlock()
+				if ok {
+					writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+					return
+				}
+				// 既有任务已被保留清理淘汰：同键重建。
+				delete(s.jobsIdempotency, idemMapKey)
+			} else {
+				s.jobsIdemMu.Unlock()
+				writeJSONError(w, http.StatusConflict, "Idempotency-Key 请求处理中，请稍后重试")
 				return
 			}
 		}
+		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
+		s.jobsIdemEvictLocked()
+		s.jobsIdemPersistLocked()
 		s.jobsIdemMu.Unlock()
 	}
 
@@ -175,12 +280,23 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	recomputeJobProgress(&job)
 	auth := jobsAuthFromRequest(user, cred, scope)
 	if err := s.jobManager.Submit(job, auth); err != nil {
+		if idemKey != "" {
+			// 提交失败：释放预留，允许同键重试。
+			s.jobsIdemMu.Lock()
+			delete(s.jobsIdempotency, idemMapKey)
+			s.jobsIdemPersistLocked()
+			s.jobsIdemMu.Unlock()
+		}
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	if idemKey != "" {
 		s.jobsIdemMu.Lock()
-		s.jobsIdempotency[idemEntryKey] = jobsIdempotencyEntry{bodyHash: bodyHash, jobID: job.ID}
+		if e, ok := s.jobsIdempotency[idemMapKey]; ok && e.JobID == "" {
+			e.JobID = job.ID
+			s.jobsIdempotency[idemMapKey] = e
+		}
+		s.jobsIdemPersistLocked()
 		s.jobsIdemMu.Unlock()
 	}
 	s.auditRecord(r, AuditCategoryOperations, "job_create", "", job.ID, AuditStatusSuccess,
@@ -198,7 +314,7 @@ func (s *Server) handleJobList(w http.ResponseWriter, r *http.Request) {
 	out := make([]BatchJob, 0, len(jobs))
 	for _, job := range jobs {
 		auth, ok := s.jobManager.store.GetAuth(job.ID)
-		if !ok || !jobsCanViewJob(auth, user, cred) {
+		if !ok || jobsResolveAccess(auth, user, cred) == jobsAccessNone {
 			continue
 		}
 		jobsFilterResultsByScope(&job, scope, s)
@@ -207,6 +323,7 @@ func (s *Server) handleJobList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out, "count": len(out)})
 }
 
+// loadVisibleJob 是详情/节点/取消/导出共用的可见性入口：归属裁决 + 作用域投影。
 func (s *Server) loadVisibleJob(w http.ResponseWriter, r *http.Request) (BatchJob, jobAuthMeta, bool) {
 	id := r.PathValue("id")
 	job, ok := s.jobManager.store.Get(id)
@@ -217,7 +334,7 @@ func (s *Server) loadVisibleJob(w http.ResponseWriter, r *http.Request) (BatchJo
 	user := requestConsoleUser(r)
 	cred, _ := r.Context().Value(patCredentialKey{}).(*apiToken)
 	auth, _ := s.jobManager.store.GetAuth(id)
-	if !jobsCanViewJob(auth, user, cred) {
+	if jobsResolveAccess(auth, user, cred) == jobsAccessNone {
 		writeJSONError(w, http.StatusForbidden, "无权查看该任务")
 		return BatchJob{}, jobAuthMeta{}, false
 	}
@@ -255,7 +372,8 @@ func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	user := requestConsoleUser(r)
 	cred, _ := r.Context().Value(patCredentialKey{}).(*apiToken)
-	if !jobsCanCancelJob(auth, user, cred) {
+	// 取消权限与可见性同源（提交者本人或管理员，P0-01 权威策略）。
+	if jobsResolveAccess(auth, user, cred) == jobsAccessNone {
 		writeJSONError(w, http.StatusForbidden, "仅任务提交者或管理员可取消")
 		return
 	}
@@ -268,6 +386,8 @@ func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 取消响应同样走授权感知投影（作用域过滤 + 进度重算，P0-03）。
+	jobsFilterResultsByScope(&updated, requestPATScope(r), s)
 	s.auditRecord(r, AuditCategoryOperations, "job_cancel", "", job.ID, AuditStatusSuccess,
 		"请求取消任务 "+job.ID, map[string]string{"job_type": job.Type, "group": job.Group})
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": updated})

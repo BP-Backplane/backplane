@@ -206,6 +206,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 		s.jobManager = newJobManager(s, jobStore)
 	}
 	s.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	s.jobsIdemLoad()
 	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)

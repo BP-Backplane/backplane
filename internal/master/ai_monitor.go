@@ -437,8 +437,12 @@ func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AI
 	var snap protocol.AIServicesSnapshot
 	if resp.Data != nil {
 		if raw, ok := resp.Data["ai_snapshot"]; ok && raw != nil {
-			if b, mErr := json.Marshal(raw); mErr == nil {
-				_ = json.Unmarshal(b, &snap)
+			b, mErr := json.Marshal(raw)
+			if mErr != nil {
+				return protocol.AIServicesSnapshot{}, fmt.Errorf("AI 快照序列化失败: %w", mErr)
+			}
+			if uErr := json.Unmarshal(b, &snap); uErr != nil {
+				return protocol.AIServicesSnapshot{}, fmt.Errorf("AI 快照解析失败: %w", uErr)
 			}
 		}
 	}
@@ -458,6 +462,21 @@ func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AI
 }
 
 func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, node NodeRecord) {
+	// 与 CollectNode 共享同一 in-flight 守卫（P1-14）：后台监控与 Job Center
+	// 绝不对同一节点同时重复下发 ai_services_list；已被占用则跳过本轮。
+	m.collectMu.Lock()
+	if m.collecting[node.ID] {
+		m.collectMu.Unlock()
+		return
+	}
+	m.collecting[node.ID] = true
+	m.collectMu.Unlock()
+	defer func() {
+		m.collectMu.Lock()
+		delete(m.collecting, node.ID)
+		m.collectMu.Unlock()
+	}()
+
 	manuals := m.store.ListManualAIEndpoints(node.ID)
 	params := map[string]any{}
 	if len(manuals) > 0 {
