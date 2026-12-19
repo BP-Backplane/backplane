@@ -378,6 +378,10 @@ const (
 //     一个间隔时无任何邻居，回退 diagAIGatewayDefaultCadenceSec。孤立大间隔
 //     因此按既定节奏折算为多个缺失轮询，而不是自成一档节奏；
 //   - 窗口首尾未被采样覆盖的时间按边界间隔的节奏折算进期望；
+//   - 期望值绝不低于窗口内归档采样数（P1-19 R7）：每条归档采样都是一次真实
+//     轮询机会（无论有效与否），而抖动带内的间隔（如 [12,15]、[18,15]）按段
+//     节奏折算 g/c 可以全部 <1，使分段总和低于采样数，把覆盖率分母压小、
+//     虚增覆盖率越过 60% 门槛；
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -456,6 +460,13 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	}
 	if trail := float64(to - ts[n-1]); trail > 0 {
 		expected += trail / gapCad[n-2]
+	}
+	// P1-19 R7：期望采样数下限 = 窗口内归档采样数。每条归档采样都是一次真实
+	// 轮询机会，分段折算（含抖动带内 g/c<1 的间隔与首尾折算）总和可以低于
+	// 采样数；不取 max 会把分母压小、虚增覆盖率（如 12 采样折成 11.5、20 采样
+	// 折成 18.1667），使 7/11.5=60.87%、11/18.1667=60.55% 错误越过 60% 门槛。
+	if obsFloor := float64(n); expected < obsFloor {
+		expected = obsFloor
 	}
 	return expected
 }
