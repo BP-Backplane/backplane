@@ -199,8 +199,8 @@ func (s *Server) runPerfAnalysis(ctx context.Context, nodeID string, online, sta
 		NowUnix:          nowUnix,
 	}
 	if s.aiMonitor != nil {
-		// P1-19：覆盖率期望值按实际生效的 AI 轮询周期计算。
-		diagInput.AIGateways = s.aiMonitor.history.aiGatewayEvidenceForNode(nodeID, nowUnix, s.aiMonitor.PollIntervalSeconds())
+		// P1-19（R3）：覆盖率期望值由各窗口自身历史节奏独立推算，与当前轮询配置无关。
+		diagInput.AIGateways = s.aiMonitor.history.aiGatewayEvidenceForNode(nodeID, nowUnix)
 		diagInput.Accelerators = s.aiMonitor.accelHistory.evidence(nodeID, nowUnix)
 	}
 	if alertStore := s.alertStore.Load(); alertStore != nil {

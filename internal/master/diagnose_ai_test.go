@@ -309,7 +309,7 @@ func TestAIGatewayWindowResetAtIngestion(t *testing.T) {
 		valid, req, errs := aiGatewaySampleDelta(se, snap(float64(5+(i-10)*10), float64(1+(i-10))), tS)
 		se.Fine = append(se.Fine, aiHistSample{T: tS, Valid: true, GatewayValid: valid, GatewayRequests: req, GatewayErrors: errs})
 	}
-	evs := st.aiGatewayEvidenceForNode("n1", now, diagAIGatewayDefaultPollSec)
+	evs := st.aiGatewayEvidenceForNode("n1", now)
 	if len(evs) != 1 {
 		t.Fatalf("expected 1 evidence, got %+v", evs)
 	}
@@ -402,7 +402,7 @@ func TestAIGatewayEvidenceFromHistoryStore(t *testing.T) {
 		NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "DeepSeek Gateway", UpdatedAt: now,
 		Fine: fine,
 	}
-	evs := st.aiGatewayEvidenceForNode("n1", now, diagAIGatewayDefaultPollSec)
+	evs := st.aiGatewayEvidenceForNode("n1", now)
 	if len(evs) != 1 {
 		t.Fatalf("expected 1 evidence, got %+v", evs)
 	}
@@ -473,7 +473,7 @@ func TestDiagnoseAIOnlyCorroboratedDevicesListed(t *testing.T) {
 	}
 }
 
-// 验收（P1-19）：覆盖率期望值按实际配置的 AI 轮询周期计算（注入时钟 + 直接构造
+// 验收（P1-19）：覆盖率期望值由各窗口自身历史节奏推算（注入时钟 + 直接构造
 // 窗口样本）。非默认周期（5s/30s/300s）下完整采样必须得到 100% 覆盖率并能触发
 // 骤升；采样缺失按比例折减并仍然受 60% 阈值约束。
 func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
@@ -508,7 +508,7 @@ func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
 			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
 			Fine: fine,
 		}
-		evs := st.aiGatewayEvidenceForNode("n1", now, c.pollSec)
+		evs := st.aiGatewayEvidenceForNode("n1", now)
 		if len(evs) != 1 {
 			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
 		}
@@ -522,6 +522,87 @@ func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
 		spike, _ := aiGatewayErrorSpike(ev, now)
 		if spike != c.wantSpike {
 			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, c.wantSpike, ev)
+		}
+	}
+}
+
+// 验收（P1-19 R3）：两个窗口的覆盖率期望值各自由本窗口自身历史节奏（相邻采样
+// 间隔中位数）独立推算，与当前轮询配置完全无关。轮询周期在窗口之间变更（60s→15s、
+// 15s→60s）以及窗口内部过渡（前慢后快、前快后慢）时，满采样窗口必须得到按自身
+// 节奏计算的覆盖率并能触发骤升，绝不被当前节奏错误压低。旧实现用当前周期套两个
+// 窗口：60s 基线（5 样本）在 15s 当前周期下只有 25% 覆盖率而被错误抑制。
+func TestAIGatewayCoverageFollowsIntervalChange(t *testing.T) {
+	now := s5Now
+	gapSamples := func(step int64, from, to int64, req, errs float64) []aiHistSample {
+		var out []aiHistSample
+		for ts := from; ts < to; ts += step {
+			out = append(out, aiHistSample{T: ts, Valid: true, GatewayValid: true, GatewayRequests: req, GatewayErrors: errs})
+		}
+		return out
+	}
+	cases := []struct {
+		name     string
+		fine     []aiHistSample
+		wantBase float64
+		wantCur  float64
+	}{
+		{
+			// 基线 60s 满采样（5 样本），当前 15s 满采样（20 样本）。
+			name: "60s→15s 周期间变更",
+			fine: append(
+				gapSamples(60, now-600, now-300, 30, 0),
+				gapSamples(15, now-300, now, 10, 1)...),
+			wantBase: 100, wantCur: 100,
+		},
+		{
+			// 反方向：基线 15s 满采样，当前 60s 满采样（5 样本）。
+			name: "15s→60s 周期间变更",
+			fine: append(
+				gapSamples(15, now-600, now-300, 30, 0),
+				gapSamples(60, now-300, now, 10, 1)...),
+			wantBase: 100, wantCur: 100,
+		},
+		{
+			// 基线窗口内部 60s→15s 过渡：2 个 60s 样本 + 12 个 15s 样本，间隔
+			// 中位数 15 → 期望 20，14 有效 → 70%；当前窗口 15s 满采样。
+			name: "基线窗口内 60s→15s 过渡",
+			fine: append(
+				append(
+					gapSamples(60, now-600, now-480, 30, 0),
+					gapSamples(15, now-480, now-300, 30, 0)...),
+				gapSamples(15, now-300, now, 10, 1)...),
+			wantBase: 70, wantCur: 100,
+		},
+		{
+			// 当前窗口内部 15s→60s 过渡：9 个 15s 样本 + 3 个 60s 样本，间隔
+			// 中位数 15 → 期望 20，12 有效 → 60%（恰达阈值）；基线 15s 满采样。
+			name: "当前窗口内 15s→60s 过渡",
+			fine: append(
+				gapSamples(15, now-600, now-300, 30, 0),
+				append(
+					gapSamples(15, now-300, now-165, 10, 1),
+					gapSamples(60, now-165, now, 10, 1)...)...),
+			wantBase: 100, wantCur: 60,
+		},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: c.fine,
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		if ev.BaselineCoveragePct != c.wantBase || ev.CoveragePct != c.wantCur {
+			t.Fatalf("%s: coverage = base %.1f cur %.1f, want %.1f/%.1f (%+v)",
+				c.name, ev.BaselineCoveragePct, ev.CoveragePct, c.wantBase, c.wantCur, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		if !spike {
+			t.Fatalf("%s: interval change must not suppress spike: %+v", c.name, ev)
 		}
 	}
 }
