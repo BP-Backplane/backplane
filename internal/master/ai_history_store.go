@@ -1157,15 +1157,20 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 	return out
 }
 
-// nodeRegressionTargets 返回节点全部有历史的回归目标（key 确定性排序，无上限；
-// serviceID 非空时精确过滤）。S1 告警回归判定用——HTTP 端点的 64 上限是展示
-// 截断，告警必须覆盖全部服务。
-func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string) []aiRegressionTarget {
+// nodeRegressionTargets 返回节点当前监控的回归目标（key 确定性排序，无上限；
+// serviceID 非空时精确过滤）。minUpdatedAt 非 0 时排除最后观测早于该时刻的
+// 退役序列（P1-02：与 HTTP 回归端点 se.UpdatedAt < baseFrom 过滤同口径，
+// 历史保留期内已退役的无关服务不参与当前监控集判定）。S1 告警回归判定用——
+// HTTP 端点的 64 上限是展示截断，告警必须覆盖全部服务。
+func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string, minUpdatedAt int64) []aiRegressionTarget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []aiRegressionTarget
 	for _, se := range s.data {
 		if se.NodeID != nodeID {
+			continue
+		}
+		if minUpdatedAt > 0 && se.UpdatedAt < minUpdatedAt {
 			continue
 		}
 		if !aiServiceMatchesFilter(se, serviceID) {

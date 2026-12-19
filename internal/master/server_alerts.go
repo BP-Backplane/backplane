@@ -140,12 +140,21 @@ func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	merged := base
+	// apply 字段级合并：字段缺省 = 保留既有值；字段显式出现 = 覆盖（含显式空串
+	// 清除，如 service_id/metric 置 ""）。解码失败必须 400，不得当作缺省静默
+	// 忽略（P1-03：旧实现把 JSON 解码失败与字段缺省同等处理，非法值无声丢失）。
+	invalid := false
 	apply := func(key string, dst any) bool {
 		raw, present := fields[key]
 		if !present {
 			return false
 		}
-		return json.Unmarshal(raw, dst) == nil
+		if err := json.Unmarshal(raw, dst); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("字段 %s 值无效", key))
+			invalid = true
+			return false
+		}
+		return true
 	}
 	var (
 		name        string
@@ -156,10 +165,12 @@ func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, p
 		durationSec int
 		cooldownSec int
 		window      string
-		minRequests int
-		metric      string
 		serviceID   string
+		metric      string
 	)
+	// min_requests 用指针区分三态：缺省 = 保留；显式 null = 清除（回落默认）；
+	// 显式数值 = 覆盖（正整数，0 非法 400——P1-03：min_requests 须为正）。
+	var minRequests *int
 	if apply("name", &name) {
 		merged.Name = strings.TrimSpace(name)
 	}
@@ -186,13 +197,24 @@ func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, p
 		merged.Window = strings.TrimSpace(window)
 	}
 	if apply("min_requests", &minRequests) {
-		merged.MinRequests = minRequests
+		switch {
+		case minRequests == nil:
+			merged.MinRequests = 0 // 显式 null：清除，回落默认
+		case *minRequests == 0:
+			writeJSONError(w, http.StatusBadRequest, "min_requests 须为正整数（清除请传 null）")
+			invalid = true
+		default:
+			merged.MinRequests = *minRequests
+		}
 	}
 	if apply("metric", &metric) {
 		merged.Metric = strings.TrimSpace(metric)
 	}
 	if apply("service_id", &serviceID) {
 		merged.ServiceID = strings.TrimSpace(serviceID)
+	}
+	if invalid {
+		return
 	}
 	// id 字段不允许改（保持与路径一致）。
 	merged.ID = id

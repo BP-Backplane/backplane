@@ -54,6 +54,11 @@ type alertRuleState struct {
 	activeEvent  bool   // 存在活跃（firing）告警事件
 	lastNotifyTS int64  // 上次 TriggerEvent 通知时间（活跃期间去重刷新也更新，冷却基准取活跃窗口的最后通知）
 	lastDetail   string // 上次写入事件 Detail（活跃期间仅 Detail 变化才刷新，避免每 tick 写盘）
+	// affectedServices 为 S1 AI 告警活跃事件的受影响服务身份（与事件 AIServices
+	// 同步：触发/活跃刷新写入，rehydrate 还原）。恢复判定（P1-01）：全部受影响
+	// 服务都必须在本轮观测中有新鲜健康证据（alertCheckResult.healthy）才允许
+	// 自动 resolve；任一受影响服务消失/证据不足时保持活跃事件。非 AI 规则恒为空。
+	affectedServices []string
 	// needsOutboxReconcile 标记该活跃事件的重启后发件箱补投递待办（P1-05）：
 	// rehydrate 重建时置位，runTick 末端 reconcileOutboxLocked 消费（DispatchAlert
 	// 补建/迁移投递记录并驱动一次投递）后按发件箱持久化结果清除：投递凭据已持久化
@@ -191,6 +196,9 @@ func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 		st.lastNotifyTS = e.TriggeredAtUnix
 		st.lastDetail = e.Detail
 		st.needsOutboxReconcile = true
+		// S1 AI 告警（P1-01）：受影响服务身份随事件持久化，rehydrate 必须还原，
+		// 否则重启后「先前受影响服务消失」的恢复证据核对失去基准。
+		st.affectedServices = append([]string(nil), e.AIServices...)
 	}
 
 	// resolved 阶段崩溃窗口补查：近期 resolved 且无 resolved 投递凭据的事件入待办。
@@ -478,8 +486,34 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 	// 恢复正常：清除计时；活跃告警走自动 resolve。
 	st.sinceTS = 0
 	if st.activeEvent {
+		// S1 AI 告警（P1-01）：恢复必须有既有受影响服务的新鲜健康证据。
+		// 先前受影响服务消失（网关下线/序列退役/流量不足）时，其余健康服务
+		// 不能替代其恢复证据：保持活跃事件，直到该服务重新出现并健康，或
+		// 人工 ack。非 AI 规则与无受影响身份记录（旧事件）不受影响。
+		if isAIAlertRule(rule.Type) && !aiRecoveryEvidenceComplete(st.affectedServices, res.healthy) {
+			return
+		}
 		ev.resolveActiveLocked(rule, node, st, nowTS)
 	}
+}
+
+// aiRecoveryEvidenceComplete 报告既有活跃 AI 事件的恢复证据是否完整（P1-01）：
+// 每个先前受影响服务都必须出现在本轮新鲜健康服务集合（res.healthy）中。
+// affected 为空（非 AI 规则/旧事件无身份记录）时恒完整。
+func aiRecoveryEvidenceComplete(affected, healthy []string) bool {
+	if len(affected) == 0 {
+		return true
+	}
+	set := make(map[string]bool, len(healthy))
+	for _, h := range healthy {
+		set[h] = true
+	}
+	for _, a := range affected {
+		if !set[a] {
+			return false
+		}
+	}
+	return true
 }
 
 // alertCheckResult 单规则判定结果。
@@ -490,6 +524,7 @@ type alertCheckResult struct {
 	detail             string   // 触发/刷新事件的详情文本
 	recoverWithoutData bool     // 数据不可得但仍视为恢复（仅 node_offline 上线）
 	services           []string // S1 AI 规则：受影响服务身份（持久化到事件 AIServices，供恢复证据与 rehydrate）
+	healthy            []string // S1 AI 规则恢复路径：本轮全部新鲜健康服务身份（P1-01 恢复证据核对）
 }
 
 // isAIAlertRule 报告规则类型是否为 S1 AI 告警。
@@ -748,6 +783,8 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	st.activeEvent = true
 	st.lastNotifyTS = nowTS
 	st.lastDetail = res.detail
+	// S1 AI 告警（P1-01）：记录受影响服务身份供恢复证据核对（与事件 AIServices 同步）。
+	st.affectedServices = append([]string(nil), res.services...)
 	// 补投递待办按投递凭据落盘结果消费（P1-05）：DispatchAlert 确认发件箱记录
 	// 已持久化（返回 true 或事件已有投递记录）才清除；Ensure 落盘失败时保留待办，
 	// 由后续 runTick 重试补投递。
@@ -859,18 +896,24 @@ func (ev *AlertEvaluator) markFiringReconcileLocked(nodeID, ruleID string) {
 // refreshActiveLocked 活跃期间刷新事件 Detail/标题（TriggerEvent 去重路径）。
 // 同时携带当前命中的静默窗口（若有）：维护窗口在活跃期内新建时，事件经去重
 // 刷新补上静默标记；未命中时保留既有标记（清除由过期补发路径负责）。
+// S1 AI 告警（P1-01）：携带 res.services 同步刷新事件 AIServices 与内存态
+// affectedServices——旧实现走无服务的 TriggerEventWithSilence，受影响身份在
+// 活跃刷新后丢失，恢复证据核对失去最新基准。
 func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, nowTS int64) {
 	var window *AlertSilenceWindow
 	if w := ev.matchingSilenceLocked(node, rule.Type, nowTS); w != nil {
 		window = w
 	}
-	event, _, err := ev.alerts.TriggerEventWithSilence(rule, node.ID, hostname, rule.Name, res.detail, window, nowTS)
+	event, _, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, rule.Name, res.detail, window, res.services, nowTS)
 	if err != nil {
 		return
 	}
 	st := ev.state[node.ID][rule.ID]
 	if st != nil {
 		st.lastDetail = res.detail
+		if len(res.services) > 0 {
+			st.affectedServices = append([]string(nil), res.services...)
+		}
 	}
 	_ = event
 }

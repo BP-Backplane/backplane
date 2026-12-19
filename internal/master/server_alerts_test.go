@@ -154,6 +154,73 @@ func TestAlertRulesGetDefaultAndPutMergeSemantics(t *testing.T) {
 	alertRequireStatus(t, resp, raw, http.StatusBadRequest)
 }
 
+// TestAlertRuleAIEditorClearsFilters P1-03：告警编辑器必须可靠清除既有 AI
+// 过滤——显式空串（service_id/metric）与显式 null（min_requests）= 清除，
+// 字段缺省 = 保留；非法/畸形字段值一律 400，不得静默忽略。
+func TestAlertRuleAIEditorClearsFilters(t *testing.T) {
+	srv, store := alertTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	const ruleID = "ar_ai_error_rate_high"
+	rule, ok := store.GetRule(ruleID)
+	if !ok {
+		t.Fatalf("default rule %s missing", ruleID)
+	}
+	rule.ServiceID = "docker:vllm"
+	rule.MinRequests = 50
+	rule.Metric = "ttft"
+	if _, err := store.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+
+	type upRes struct {
+		OK   bool      `json:"ok"`
+		Rule AlertRule `json:"rule"`
+	}
+	put := func(body map[string]any) AlertRule {
+		t.Helper()
+		resp, raw := alertDoJSON(t, ts, http.MethodPut, "/api/v1/alerts/rules/"+ruleID, body)
+		alertRequireStatus(t, resp, raw, http.StatusOK)
+		var ur upRes
+		if err := json.Unmarshal(raw, &ur); err != nil || !ur.OK {
+			t.Fatalf("decode upsert: %v body=%s", err, string(raw))
+		}
+		return ur.Rule
+	}
+
+	// 显式空串清除 service_id / metric；缺省 window 保留。
+	got := put(map[string]any{"service_id": "", "metric": ""})
+	if got.ServiceID != "" || got.Metric != "" {
+		t.Fatalf("显式空串应清除过滤: %+v", got)
+	}
+	if got.Window != "5m" {
+		t.Fatalf("缺省 window 应保留: %+v", got)
+	}
+
+	// 显式 null 清除 min_requests（回落 0/默认）；显式 0 → 400；正整数覆盖。
+	got = put(map[string]any{"min_requests": nil})
+	if got.MinRequests != 0 {
+		t.Fatalf("min_requests null 应清除: %+v", got)
+	}
+	resp, raw := alertDoJSON(t, ts, http.MethodPut, "/api/v1/alerts/rules/"+ruleID, map[string]any{"min_requests": 0})
+	alertRequireStatus(t, resp, raw, http.StatusBadRequest)
+	got = put(map[string]any{"min_requests": 30})
+	if got.MinRequests != 30 {
+		t.Fatalf("min_requests 30 应生效: %+v", got)
+	}
+
+	// 畸形字段值 → 400（旧实现静默忽略并保留旧值）。
+	for _, bad := range []map[string]any{
+		{"threshold": "abc"},
+		{"service_id": 123},
+		{"window": true},
+	} {
+		resp, raw = alertDoJSON(t, ts, http.MethodPut, "/api/v1/alerts/rules/"+ruleID, bad)
+		alertRequireStatus(t, resp, raw, http.StatusBadRequest)
+	}
+}
+
 // ---------------- 事件历史 ----------------
 
 // alertSeedEvent 直接经 store 造一条 firing 事件。

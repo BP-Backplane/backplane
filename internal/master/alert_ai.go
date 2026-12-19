@@ -149,7 +149,13 @@ func (p *aiAlertEvaluator) evalErrorRate(rule AlertRule, nodeID string, now time
 		return alertCheckResult{} // 无合格服务：证据不足（不触发也不误恢复）
 	}
 	if len(breached) == 0 {
-		return alertCheckResult{dataOK: true, sampleTS: nowUnix} // 全部健康：恢复
+		// 全部健康：恢复。healthy 携带本轮全部新鲜合格服务身份（P1-01）：
+		// 评估器据此核对既有活跃事件的受影响服务是否都有新鲜恢复证据。
+		healthy := make([]string, 0, len(eligible))
+		for _, a := range eligible {
+			healthy = append(healthy, aiSvcDisplayName(a))
+		}
+		return alertCheckResult{dataOK: true, sampleTS: nowUnix, healthy: healthy}
 	}
 
 	// 确定性选取最严重观测：错误率降序，同率按名称升序。
@@ -201,9 +207,13 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	if hist == nil {
 		return alertCheckResult{}
 	}
-	targets := hist.nodeRegressionTargets(nodeID, rule.ServiceID)
+	// P1-02：只把「比较窗口内仍有观测」的序列当作当前监控集。历史保留期内已
+	// 退役（最后观测早于基线窗口起点）的无关服务不参与充分性判定，否则其
+	// 数据不足会永久阻塞当前健康服务的恢复。既有活跃事件的受影响服务身份
+	// （事件 AIServices / 评估器 affectedServices）仍由评估器单独核对恢复证据。
+	targets := hist.nodeRegressionTargets(nodeID, rule.ServiceID, baseFrom)
 	if len(targets) == 0 {
-		return alertCheckResult{} // 无任何历史序列：证据不足
+		return alertCheckResult{} // 无任何比较窗口内序列：证据不足
 	}
 
 	type svcOutcome struct {
@@ -244,7 +254,17 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	}
 	if len(breaching) == 0 {
 		if allSufficient && anySufficient {
-			return alertCheckResult{dataOK: true, sampleTS: nowUnix} // 全部充分且健康：恢复
+			// 全部当前监控服务充分且健康：恢复。healthy 携带全部当前监控服务
+			// 身份（P1-01）：评估器据此核对既有活跃事件的受影响服务恢复证据。
+			healthy := make([]string, 0, len(targets))
+			for _, t := range targets {
+				if t.name != "" {
+					healthy = append(healthy, t.name)
+				} else {
+					healthy = append(healthy, t.svcID())
+				}
+			}
+			return alertCheckResult{dataOK: true, sampleTS: nowUnix, healthy: healthy}
 		}
 		return alertCheckResult{} // 证据不足：保持活跃事件，不触发不恢复
 	}
