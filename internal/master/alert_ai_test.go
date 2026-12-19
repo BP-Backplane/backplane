@@ -1018,7 +1018,7 @@ func TestAIAlertTerminalResolvePersistFailureKeepsAffected(t *testing.T) {
 	defer func() { _ = ev.Close() }()
 	st := ev.alerts
 	aiDisableOthers(t, st, "ar_ai_error_rate_high")
-	aiOnlyErrorRateRule(t, st, 5, 10) // 默认 5m 窗口
+	rule := aiOnlyErrorRateRule(t, st, 5, 10) // 默认 5m 窗口
 
 	seedAISnapshotCustom(t, mon, "n1", base, []string{"svc-a", "svc-b"}, map[string][2]float64{
 		"svc-a": {1000, 10}, "svc-b": {1000, 10},
@@ -1034,8 +1034,9 @@ func TestAIAlertTerminalResolvePersistFailureKeepsAffected(t *testing.T) {
 	}
 
 	// t0+40s：svc-a 最后有效观测；t0+100..250s 无效载荷爬升（不推进有效观测时间）；
-	// t0+300s：svc-a 重新给出有效健康观测（10 请求 0 错误），窗口内 svc-a 健康、
-	// 在场、有效观测新鲜 → 空集终态恢复条件齐备。
+	// t0+316s：svc-a 重新给出新鲜有效健康观测（10 请求 0 错误），且 t0+15s 超阈
+	// 样本已滑出 5m 评估窗口（窗口起点 t0+20s）→ svc-a 在场、健康、有效观测
+	// 新鲜 → 空集终态恢复条件齐备。
 	seedAISnapshotCustom(t, mon, "n1", base.Add(40*time.Second), []string{"svc-a", "svc-b"}, map[string][2]float64{
 		"svc-a": {1150, 72}, "svc-b": {1250, 16},
 	})
@@ -1060,32 +1061,51 @@ func TestAIAlertTerminalResolvePersistFailureKeepsAffected(t *testing.T) {
 			},
 		})
 	}
-	seedAISnapshotCustom(t, mon, "n1", base.Add(300*time.Second), []string{"svc-a", "svc-b"}, map[string][2]float64{
+	seedAISnapshotCustom(t, mon, "n1", base.Add(316*time.Second), []string{"svc-a", "svc-b"}, map[string][2]float64{
 		"svc-a": {1180, 72}, "svc-b": {1300, 17},
 	})
 
-	// t0+310s 评估：终态恢复（pruned 为空）触发 resolve，落盘失败。事件保持
-	// firing 且 AIServices 仍为 [svc-a key]；内存 affectedServices 不得前移为空。
-	st.persistEventsFn = func([]AlertEvent) error { return fmt.Errorf("磁盘写失败") }
-	ev.nowFn = func() time.Time { return base.Add(310 * time.Second) }
+	// t0+320s 评估：5m 窗口 [t0+20s, t0+320s) 不再包含 t0+15s 超阈样本，本轮无
+	// 超阈 → 空集终态恢复（pruned 为空）触发 resolve，落盘失败。事件保持 firing
+	// 且 AIServices 仍为 [svc-a key]；内存 affectedServices 不得前移为空。必须
+	// 验证 resolved 状态写盘确实被尝试（且失败）。
+	resolveWriteAttempts := 0
+	st.persistEventsFn = func(events []AlertEvent) error {
+		for _, e := range events {
+			if e.Status == AlertStatusResolved {
+				resolveWriteAttempts++
+			}
+		}
+		return fmt.Errorf("磁盘写失败")
+	}
+	ev.nowFn = func() time.Time { return base.Add(320 * time.Second) }
 	evalOnce(ev)
 	if rec.count("alert_resolved") != 0 {
 		t.Fatalf("resolve 落盘失败不得报告恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+	if resolveWriteAttempts != 1 {
+		t.Fatalf("终态恢复必须实际尝试一次 resolved 状态写盘: attempts = %d", resolveWriteAttempts)
 	}
 	events, _ := st.ListEvents("")
 	if len(events) != 1 || events[0].Status != AlertStatusFiring || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|docker:csvc-a" {
 		t.Fatalf("resolve 落盘失败后事件应保留受影响身份: %+v", events)
 	}
+	rst := ev.state["n1"][rule.ID]
+	if rst == nil || len(rst.affectedServices) != 1 || rst.affectedServices[0] != "n1|docker:csvc-a" {
+		t.Fatalf("resolve 落盘失败后内存 affectedServices 应保留 svc-a: %+v", rst)
+	}
 
-	// t0+330s 评估：svc-a 消失（最新快照仅 svc-b），svc-b 健康。内存受影响集合
-	// 保留 [svc-a] → 恢复证据不全，事件保持 firing（不得凭 svc-b 单独 resolve）。
-	seedRawSnapshot(t, mon, "n1", base.Add(320*time.Second), []protocol.AIServiceRecord{
+	// t0+340s 快照 + t0+350s 评估：持久化已恢复；svc-a 消失（最新快照仅
+	// svc-b），svc-b 健康。内存受影响集合保留 [svc-a] → 恢复证据不全，事件
+	// 保持 firing（不得凭 svc-b 单独 resolve）。
+	st.persistEventsFn = nil
+	seedRawSnapshot(t, mon, "n1", base.Add(340*time.Second), []protocol.AIServiceRecord{
 		{
 			ID: "svc-b", NodeID: "n1", Name: "svc-b", ContainerID: "csvc-b",
 			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 6400, RequestErrorsTotal: 29},
 		},
 	})
-	ev.nowFn = func() time.Time { return base.Add(330 * time.Second) }
+	ev.nowFn = func() time.Time { return base.Add(350 * time.Second) }
 	evalOnce(ev)
 	if rec.count("alert_resolved") != 0 {
 		t.Fatalf("svc-a 消失后不得凭 svc-b 健康证据 resolve: resolved = %d", rec.count("alert_resolved"))
@@ -1094,11 +1114,13 @@ func TestAIAlertTerminalResolvePersistFailureKeepsAffected(t *testing.T) {
 	if len(events) != 1 || events[0].Status != AlertStatusFiring || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|docker:csvc-a" {
 		t.Fatalf("svc-a 消失后事件 AIServices 应仍为 svc-a: %+v", events)
 	}
+	if rst := ev.state["n1"][rule.ID]; rst == nil || len(rst.affectedServices) != 1 || rst.affectedServices[0] != "n1|docker:csvc-a" {
+		t.Fatalf("svc-a 消失后内存 affectedServices 应仍为 svc-a: %+v", rst)
+	}
 
-	// t0+350s：持久化恢复，svc-a 重新出现并给出有效健康观测（10 请求 1 错误）→
-	// 终态恢复提交成功。
-	st.persistEventsFn = nil
-	seedRawSnapshot(t, mon, "n1", base.Add(340*time.Second), []protocol.AIServiceRecord{
+	// t0+360s：svc-a 重新出现并给出有效健康观测（10 请求 1 错误，窗口错误率
+	// 2.5%）→ 终态恢复提交成功。
+	seedRawSnapshot(t, mon, "n1", base.Add(360*time.Second), []protocol.AIServiceRecord{
 		{
 			ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csvc-a",
 			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 1190, RequestErrorsTotal: 73},
@@ -1108,7 +1130,7 @@ func TestAIAlertTerminalResolvePersistFailureKeepsAffected(t *testing.T) {
 			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 6410, RequestErrorsTotal: 29},
 		},
 	})
-	ev.nowFn = func() time.Time { return base.Add(350 * time.Second) }
+	ev.nowFn = func() time.Time { return base.Add(370 * time.Second) }
 	evalOnce(ev)
 	if rec.count("alert_resolved") != 1 {
 		t.Fatalf("svc-a 重新给出新鲜健康证据后应 resolve: resolved = %d", rec.count("alert_resolved"))
