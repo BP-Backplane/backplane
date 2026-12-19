@@ -275,8 +275,8 @@ func TestAIAlertBeyond64Services(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("事件异常: %+v", events)
 	}
-	if len(events[0].AIServices) != 1 || events[0].AIServices[0] != "svc-64" {
-		t.Fatalf("受影响服务应仅 svc-64: %+v", events[0].AIServices)
+	if len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|docker:csvc-64" {
+		t.Fatalf("受影响服务应仅 svc-64（history key 身份）: %+v", events[0].AIServices)
 	}
 }
 
@@ -489,7 +489,7 @@ func TestAIAlertMissingGatewayNoFalseRecovery(t *testing.T) {
 		t.Fatalf("触发次数 = %d, 期望 1", rec.count("alert_triggered"))
 	}
 	events, _ := st.ListEvents("")
-	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "svc-a" {
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|docker:csvc-a" {
 		t.Fatalf("事件/受影响服务异常: %+v", events)
 	}
 
@@ -565,11 +565,219 @@ func TestAIAlertRegressionRetiredHistoryNoBlock(t *testing.T) {
 		t.Fatalf("回归告警触发次数 = %d, 期望 1（退役服务不得阻塞触发）", rec.count("alert_triggered"))
 	}
 	events, _ := st.ListEvents("")
-	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "live-svc" {
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|live" {
 		t.Fatalf("事件/受影响服务异常: %+v", events)
 	}
 
 	// 恢复阶段：活跃服务继续健康 100ms 采样铺满新窗口；退役服务保持陈旧。
+	// 末次新鲜观测（>90s 陈旧不得作为恢复证据，P1-01 R2 case 3）。
+	now2 := now.Add(time.Hour)
+	for i := 0; i < samples; i++ {
+		svcLive.Metrics.AvgTTFTMs = 100.0
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcLive}, now.Add(time.Duration(i)*150*time.Second))
+	}
+	hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcLive}, now2.Add(-10*time.Second))
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("退役服务不得阻塞恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|live" {
+		t.Fatalf("事件/受影响服务异常（history key 身份）: %+v", events)
+	}
+}
+
+// gwSeed 单个网关观测种子：id（容器 ID 后缀）、自定义显示名、累计 (requests, errors)。
+type gwSeed struct {
+	id   string
+	name string
+	req  float64
+	errs float64
+}
+
+// seedGwSnapshot 注入自定义显示名与累计计数的网关节点快照并落 history。
+// 容器 ID = "c"+id，history key = n1|docker:<id>（aiServiceHistoryKey 模型）。
+func seedGwSnapshot(t *testing.T, mon *AIMonitor, nodeID string, ts time.Time, svcs []gwSeed) {
+	t.Helper()
+	var services []protocol.AIServiceRecord
+	for _, s := range svcs {
+		services = append(services, protocol.AIServiceRecord{
+			ID: s.id, NodeID: nodeID, Name: s.name, ContainerID: "c" + s.id,
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid:          true,
+				GatewayCountersValid: true,
+				RequestsTotal:        s.req,
+				RequestErrorsTotal:   s.errs,
+			},
+		})
+	}
+	mon.mu.Lock()
+	mon.snapshots[nodeID] = &nodeAISnapshot{
+		Snapshot:    protocol.AIServicesSnapshot{CollectedAtUnix: ts.Unix(), Services: services},
+		CollectedAt: ts.Unix(),
+		LastGoodAt:  ts.Unix(),
+	}
+	mon.mu.Unlock()
+	mon.history.recordSnapshot(nodeID, services, ts)
+}
+
+// TestAIAlertStableIdentityRenameAndCollision P1-01（R2 case 1/2）：
+//  1. 显示名相同的两个网关以 history key 区分受影响身份（不互相吞并）；
+//  2. 受影响网关 A 消失、同显示名网关 B 超阈时，活跃刷新保留 A 的未解析身份
+//     并并入 B（不丢弃 A）；
+//  3. A 改名后容器 ID 不变 → 身份稳定，A/B 均给出新鲜健康证据后恢复。
+func TestAIAlertStableIdentityRenameAndCollision(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, _, rec, mon, _ := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_error_rate_high")
+	rule := aiOnlyErrorRateRule(t, st, 5, 20)
+	rule.Window = "1m" // 短窗口：让 A 的触发流量快速滑出窗口，构造「A 消失 + B 超阈」阶段
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+
+	// t0：两个网关共享显示名 "gw"（容器 ID ca/cb）。
+	seedGwSnapshot(t, mon, "n1", base, []gwSeed{
+		{id: "a", name: "gw", req: 1000, errs: 10},
+		{id: "b", name: "gw", req: 1000, errs: 10},
+	})
+	// t0+15s：cA 错误率 60% 超阈（200 请求 120 错误），cB 健康（2.5%）。
+	seedGwSnapshot(t, mon, "n1", base.Add(15*time.Second), []gwSeed{
+		{id: "a", name: "gw", req: 1200, errs: 130},
+		{id: "b", name: "gw", req: 1200, errs: 15},
+	})
+	ev.nowFn = func() time.Time { return base.Add(20 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|docker:ca" {
+		t.Fatalf("同显示名网关应以 history key 区分受影响身份: %+v", events[0].AIServices)
+	}
+
+	// t0+40s：cA 消失（改名 "gw-renamed" 后从快照移除），cB 超阈（400 请求 190 错误）。
+	seedGwSnapshot(t, mon, "n1", base.Add(40*time.Second), []gwSeed{
+		{id: "b", name: "gw", req: 1400, errs: 200},
+	})
+	// t0+80s：cA 的触发流量（t0+15s）已滑出 1m 窗口。刷新必须保留未恢复的 cA
+	// 身份并并入新超阈的 cB，不得用当前超阈集合整体替换。
+	ev.nowFn = func() time.Time { return base.Add(80 * time.Second) }
+	evalOnce(ev)
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("活跃事件应保持 firing: %+v", events)
+	}
+	if len(events[0].AIServices) != 2 || events[0].AIServices[0] != "n1|docker:ca" || events[0].AIServices[1] != "n1|docker:cb" {
+		t.Fatalf("刷新必须保留未恢复的 cA 并并入新超阈的 cB: %+v", events[0].AIServices)
+	}
+
+	// t0+100s：cA 以新显示名 "gw-renamed" 重新出现（容器 ID 不变 → 身份稳定）
+	// 且健康（100 请求 1 错误），cB 恢复健康（100 请求 4 错误 = 4% < 5%）。
+	seedGwSnapshot(t, mon, "n1", base.Add(100*time.Second), []gwSeed{
+		{id: "a", name: "gw-renamed", req: 1300, errs: 131},
+		{id: "b", name: "gw", req: 1500, errs: 204},
+	})
+	ev.nowFn = func() time.Time { return base.Add(110 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("改名后身份稳定，恢复证据齐备应 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("事件应 resolved: %+v", events)
+	}
+}
+
+// TestAIAlertStaleObservationNotRecoveryEvidence P1-01（R2 case 3）：节点快照
+// 新鲜但受影响服务最近一次观测已超新鲜度上限（90s）时，窗口内的残留合格流量
+// 不得作为该身份的恢复证据；出现新鲜健康观测后才恢复。
+func TestAIAlertStaleObservationNotRecoveryEvidence(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, _, rec, mon, _ := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_error_rate_high")
+	aiOnlyErrorRateRule(t, st, 5, 20) // 默认 5m 窗口
+
+	seedGwSnapshot(t, mon, "n1", base, []gwSeed{{id: "a", name: "gw-a", req: 1000, errs: 10}})
+	// t0+20s：错误率 11.8% 超阈（5000 请求 590 错误）。
+	seedGwSnapshot(t, mon, "n1", base.Add(20*time.Second), []gwSeed{{id: "a", name: "gw-a", req: 6000, errs: 600}})
+	ev.nowFn = func() time.Time { return base.Add(25 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+
+	// t0+320s：a 给出最后一次健康观测（1000 请求 10 错误）后静默。
+	seedGwSnapshot(t, mon, "n1", base.Add(320*time.Second), []gwSeed{{id: "a", name: "gw-a", req: 7000, errs: 610}})
+	// t0+420s：节点快照新鲜，但 a 最近观测在 100s 前（>90s）：窗口内残留
+	// 合格流量（1000 请求，1% 错误率）不构成新鲜恢复证据 → 保持活跃。
+	setAISnapshotFresh(mon, "n1", base.Add(420*time.Second))
+	ev.nowFn = func() time.Time { return base.Add(420 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("陈旧观测不得作为恢复证据: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("恢复证据不新鲜时事件应保持 firing: %+v", events)
+	}
+
+	// t0+500s：a 给出新鲜健康观测 → 恢复。
+	seedGwSnapshot(t, mon, "n1", base.Add(500*time.Second), []gwSeed{{id: "a", name: "gw-a", req: 7200, errs: 612}})
+	ev.nowFn = func() time.Time { return base.Add(505 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("新鲜健康证据齐备后应 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+}
+
+// TestAIAlertRegressionStaleNoRecovery P1-01（R2 case 3，回归规则）：当前比较
+// 窗口内有充足健康样本但最近一次观测超新鲜度上限（90s）时不得恢复；补一条
+// 新鲜观测后恢复。
+func TestAIAlertRegressionStaleNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+
+	svcLive := protocol.AIServiceRecord{ID: "live", NodeID: "n1", Name: "live-svc", Metrics: &protocol.AIMetricsSnapshot{SampleValid: true}}
+	const samples = 24 // 每 150s 一个采样，1h 覆盖 24 个
+	for i := 0; i < samples*2; i++ {
+		ts := base.Add(time.Duration(i) * 150 * time.Second)
+		svcLive.Metrics.AvgTTFTMs = 100.0
+		if i >= samples {
+			svcLive.Metrics.AvgTTFTMs = 200.0
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcLive}, ts)
+	}
+	now := base.Add(time.Duration(samples*2) * 150 * time.Second)
+	setAISnapshotFresh(mon, "n1", now)
+	ev.nowFn = func() time.Time { return now }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("回归告警触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "n1|live" {
+		t.Fatalf("事件/受影响服务异常（history key 身份）: %+v", events)
+	}
+
+	// 恢复阶段：新窗口铺满健康 100ms 采样，但最近一次观测在 150s 前（>90s，
+	// 陈旧）：不得作为恢复证据，事件保持 firing。
 	now2 := now.Add(time.Hour)
 	for i := 0; i < samples; i++ {
 		svcLive.Metrics.AvgTTFTMs = 100.0
@@ -578,11 +786,20 @@ func TestAIAlertRegressionRetiredHistoryNoBlock(t *testing.T) {
 	setAISnapshotFresh(mon, "n1", now2)
 	ev.nowFn = func() time.Time { return now2 }
 	evalOnce(ev)
-	if rec.count("alert_resolved") != 1 {
-		t.Fatalf("退役服务不得阻塞恢复: resolved = %d", rec.count("alert_resolved"))
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("陈旧观测不得作为回归恢复证据: resolved = %d", rec.count("alert_resolved"))
 	}
 	events, _ = st.ListEvents("")
-	if len(events) != 1 || events[0].Status != AlertStatusResolved {
-		t.Fatalf("事件应 resolved: %+v", events)
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("恢复证据不新鲜时事件应保持 firing: %+v", events)
+	}
+
+	// 补一条新鲜健康观测 → 恢复。
+	hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcLive}, now2.Add(-10*time.Second))
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("新鲜健康证据齐备后应 resolve: resolved = %d", rec.count("alert_resolved"))
 	}
 }

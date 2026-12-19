@@ -87,10 +87,11 @@ func (a aiWindowAgg) prefixAvg() float64 {
 }
 
 type aiRegressionTarget struct {
-	key      string
-	recordID string
-	node     string
-	name     string
+	key       string
+	recordID  string
+	node      string
+	name      string
+	updatedAt int64 // 序列最近一次观测时间（P1-01 R2：恢复证据新鲜度判定）
 }
 
 // evaluateAIRegressions 构建回归检测响应。allowedNode（非 nil 时）在目标选择阶段
@@ -125,7 +126,7 @@ func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID
 		if allowedNode != nil && !allowedNode(se.NodeID) {
 			continue
 		}
-		targets = append(targets, aiRegressionTarget{key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name})
+		targets = append(targets, aiRegressionTarget{key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name, updatedAt: se.UpdatedAt})
 	}
 	s.aiMonitor.history.mu.Unlock()
 	resp := aiRegressionsAPIResponse{
