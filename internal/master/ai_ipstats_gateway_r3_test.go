@@ -120,12 +120,14 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	if res.TotalReqs != 11 {
 		t.Fatalf("final rolling window must equal lifetime here: %+v", res.Rows)
 	}
-	// Case A（P1-04/R4）：实际 f194b78 升级文档——边界只有 {k,c}，无桶元数据/
-	// 记录时间。count-only 边界消费时聚合贡献已覆盖滚动窗口，观察自身桶贡献
-	// 不得重复计入：lifetime 与滚动窗口均保持 10（旧实现滚动窗口变 18）。
+	// Case A（P1-04/R4/R5）：实际 f194b78 升级文档——边界只有 {k,c}，无桶元数据/
+	// 记录时间；序列 lifetime 已含聚合的错误/token 维度（10/2/100/50）。消费
+	// count-only 边界时历史聚合已把重叠请求的错误/token 计入 lifetime，不得重复
+	// 累加：8 条精确观察（合计 1 err / 50 pt / 35 ct）消费后 lifetime 保持
+	// 10/2/100/50（旧实现 10/3/150/85），滚动窗口保持 10（旧实现 18）。
 	dirA := t.TempDir()
 	mA := now.Unix() - 120
-	legacyDoc := fmt.Sprintf(`{"version":2,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.9","requests":10,"last_seen_unix":%d,"approximate":true,"min":{"%d":{"r":10}},"hour":{"%d":{"r":10}}}],"gw_high_water":[{"k":"n1|svc|gw|10.0.0.9","r":10,"u":%d}],"gw_agg_boundary":[{"k":"n1|svc|gw|10.0.0.9","c":8}]}`,
+	legacyDoc := fmt.Sprintf(`{"version":2,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.9","requests":10,"errors":2,"prompt_tokens":100,"completion_tokens":50,"last_seen_unix":%d,"approximate":true,"min":{"%d":{"r":10}},"hour":{"%d":{"r":10}}}],"gw_high_water":[{"k":"n1|svc|gw|10.0.0.9","r":10,"u":%d}],"gw_agg_boundary":[{"k":"n1|svc|gw|10.0.0.9","c":8}]}`,
 		mA, mA, mA, now.Unix())
 	if err := os.WriteFile(filepath.Join(dirA, "ai-ip-stats.json"), []byte(legacyDoc), 0o600); err != nil {
 		t.Fatal(err)
@@ -138,18 +140,23 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 		stA.Close()
 		t.Fatalf("f194b78 count-only boundary must load as legacy: %+v", qA)
 	}
+	// 8 条精确观察：合计 1 错误（a3）/ 50 pt / 35 ct。
 	var obsA []protocol.AIGatewayIPObservation
-	for i := 3; i <= 10; i++ {
+	obsA = append(obsA, protocol.AIGatewayIPObservation{
+		RequestID: "a3", ClientIP: "10.0.0.9", Status: 500,
+		PromptTokens: 20, CompletionTokens: 15, FinishedAtUnix: float64(now.Unix() - 60),
+	})
+	for i, tc := range [][2]int{{5, 3}, {5, 3}, {5, 3}, {5, 3}, {5, 3}, {3, 3}, {2, 2}} {
 		obsA = append(obsA, protocol.AIGatewayIPObservation{
-			RequestID: fmt.Sprintf("a%d", i), ClientIP: "10.0.0.9", Status: 200,
-			PromptTokens: 10, CompletionTokens: 5, FinishedAtUnix: float64(now.Unix() - 60 + int64(i-3)),
+			RequestID: fmt.Sprintf("a%d", 4+i), ClientIP: "10.0.0.9", Status: 200,
+			PromptTokens: tc[0], CompletionTokens: tc[1], FinishedAtUnix: float64(now.Unix() - 59 + int64(i)),
 		})
 	}
 	stA.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obsA}, now)
 	res = stA.query(nil, aiIPQueryFilter{Window: "all"}, 0)
-	if res.TotalReqs != 10 {
+	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
 		stA.Close()
-		t.Fatalf("count-only reconcile lifetime must stay 10: %+v", res.Rows)
+		t.Fatalf("count-only reconcile lifetime must stay 10/2/100/50 (not 10/3/150/85): %+v", res.Rows)
 	}
 	res = stA.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
 	if res.TotalReqs != 10 {
@@ -159,8 +166,16 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	if err := stA.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	// Case B（P1-04/R4）：多聚合桶（分钟 A=5、分钟 B=1）按桶分条记录；对账后
-	// 滚动总数 6（旧实现单边界只指向分钟 B，滚动总数变 10）。
+	// 重启：全维度与耗尽的边界从盘恢复，lifetime 不重计。
+	stA2 := newAIIPStatsStore(dirA)
+	defer stA2.Close()
+	res = stA2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
+		t.Fatalf("count-only dimensions must persist across restart: %+v", res.Rows)
+	}
+	// Case B（P1-04/R4/R5）：多聚合桶（分钟 A=5、分钟 B=1）按桶分条记录；重启后
+	// 同键 FIFO 顺序按稳定排序恢复；对账后滚动总数 6（旧实现单边界只指向分钟 B，
+	// 滚动总数变 10）。
 	dirB := t.TempDir()
 	minA := minuteKey(now.Unix()) - 180
 	minB := minuteKey(now.Unix()) - 60
@@ -177,6 +192,18 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	if len(qB) != 2 || qB[0].Count != 5 || qB[0].MinuteAt != minA || qB[1].Count != 1 || qB[1].MinuteAt != minB {
 		stB.Close()
 		t.Fatalf("aggregate buckets must be tracked per minute: %+v", qB)
+	}
+	if err := stB.Close(); err != nil {
+		t.Fatalf("close B: %v", err)
+	}
+	// 重启：多桶 FIFO 顺序（A 先 B 后）必须确定性恢复。
+	stB = newAIIPStatsStore(dirB)
+	stB.mu.Lock()
+	qB = stB.gwAggBoundary["n1|svc|gw|10.0.0.2"]
+	stB.mu.Unlock()
+	if len(qB) != 2 || qB[0].Count != 5 || qB[0].MinuteAt != minA || qB[1].Count != 1 || qB[1].MinuteAt != minB {
+		stB.Close()
+		t.Fatalf("multi-bucket FIFO order must survive restart deterministically: %+v", qB)
 	}
 	var obsB []protocol.AIGatewayIPObservation
 	for i := 0; i < 5; i++ {
@@ -421,5 +448,128 @@ func TestAIGatewayEvictedBaselinePreventsReplay(t *testing.T) {
 	res = st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 105 {
 		t.Fatalf("counter reset must recount: %+v", res.Rows)
+	}
+}
+
+// TestAIGatewayHWExpiryBaselineSurvivesForSeries 验收 R2-P1-02（R5）：高水位按
+// 保留期过期且序列存活时，淘汰基线绑定序列生命周期（保留时间随裁剪刷新），
+// 不得以原（已过期）时间戳写入后立即被同一 hwCutoff 删除；未变化的后续聚合
+// （100 -> 100）增量 0，lifetime 保持 100 而非 200；存活条目接管后基线删除。
+func TestAIGatewayHWExpiryBaselineSurvivesForSeries(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
+	}, now)
+	// 高水位过期（超过 7d 保留期），对应序列存活。
+	st.mu.Lock()
+	e := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	e.UpdatedAt = now.Unix() - aiGatewayHWRetentionSec - 100
+	st.gwHighWater["n1|svc|gw|10.0.0.1"] = e
+	st.mu.Unlock()
+	st.trimExpiredLocked(now)
+	st.mu.Lock()
+	_, hwOK := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
+	st.mu.Unlock()
+	if hwOK {
+		t.Fatal("expired high-watermark must be removed")
+	}
+	if !blOK || bl.Counts.Requests != 100 {
+		t.Fatalf("expired estimator must retain baseline for surviving series: %+v", bl)
+	}
+	if se == nil || !se.Approximate {
+		t.Fatalf("surviving series must be marked approximate: %+v", se)
+	}
+	// 重复裁剪：只要序列存活，基线不因时间被删除。
+	st.trimExpiredLocked(now.Add(time.Hour))
+	st.mu.Lock()
+	_, blStillOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	st.mu.Unlock()
+	if !blStillOK {
+		t.Fatal("baseline must survive trimming while its series survives")
+	}
+	// 未变化聚合轮询：100 -> 100 增量 0，lifetime 保持 100（不是 200）。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
+	}, now.Add(2*time.Hour))
+	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 100 {
+		t.Fatalf("unchanged aggregate after expiry must not replay: %+v", res.Rows)
+	}
+	st.mu.Lock()
+	_, blGone := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	_, hwBack := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	st.mu.Unlock()
+	if blGone {
+		t.Fatal("live high-water entry must take over the baseline")
+	}
+	if !hwBack {
+		t.Fatal("live high-water entry must be rebuilt from the baseline")
+	}
+}
+
+// TestAIGatewayDualWriteV1UpgradeAcceptsSubSecond 验收 R3-P1-02（R5）：实际
+// 8c7dac1 双写文档（gw_seen_fmt=2：T+0.10 观察的 V2 条目与合成 V1 "|1" 条目
+// 并存），升级加载丢弃合成 V1 条目；T+0.10 由 V2 条目去重，亚秒区分的 T+0.20
+// 观察正常接受（旧实现合成 V1 条目同秒取整碰撞，T+0.20 被误拒）。当前格式
+// （gw_seen_fmt=3）文档的 "|1" 条目为真正的历史 V1，兼容去重保留。
+func TestAIGatewayDualWriteV1UpgradeAcceptsSubSecond(t *testing.T) {
+	now := time.Now()
+	base := now.Add(-time.Hour)
+	dir := t.TempDir()
+	fpV2 := aiGatewayFingerprint("n1", "svc", "10.0.0.1", "r1", float64(base.Unix())+0.10, 200)
+	fpV1 := aiGatewayFingerprintV1("n1", "svc", "10.0.0.1", "r1", float64(base.Unix())+0.10, 200)
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":2,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.1","requests":1,"last_seen_unix":%d}],"gateway_seen":["%s|%d","%s|%d|1"]}`,
+		base.Unix(), fpV2, base.Unix(), fpV1, base.Unix())
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.mu.Lock()
+	v1Len := len(st.gatewaySeenV1)
+	_, v2OK := st.gatewaySeen[fpV2]
+	st.mu.Unlock()
+	if v1Len != 0 {
+		t.Fatalf("8c7dac1 synthetic dual-written V1 entries must be dropped on upgrade: %d", v1Len)
+	}
+	if !v2OK {
+		t.Fatal("V2 entry of the dual-written document must survive upgrade")
+	}
+	// 重放 T+0.10（V2 条目去重）+ 亚秒区分的 T+0.20（必须接受）。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.10},
+		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.20},
+	}}, now)
+	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 2 {
+		t.Fatalf("T+0.20 must be accepted despite the synthetic V1 twin: %+v", res.Rows)
+	}
+	// 当前格式文档（gw_seen_fmt=3）："|1" 条目为真正的历史 V1，兼容去重保留。
+	dir2 := t.TempDir()
+	fpV1b := aiGatewayFingerprintV1("n1", "svc", "10.0.0.2", "r9", float64(base.Unix())+0.3, 200)
+	doc2 := fmt.Sprintf(`{"version":2,"gw_seen_fmt":3,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.2","requests":1,"last_seen_unix":%d}],"gateway_seen":["%s|%d|1"]}`,
+		base.Unix(), fpV1b, base.Unix())
+	if err := os.WriteFile(filepath.Join(dir2, "ai-ip-stats.json"), []byte(doc2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2 := newAIIPStatsStore(dir2)
+	defer st2.Close()
+	st2.mu.Lock()
+	_, v1OK := st2.gatewaySeenV1[fpV1b]
+	st2.mu.Unlock()
+	if !v1OK {
+		t.Fatal("current-format historical V1 entries must load into the compat set")
+	}
+	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r9", ClientIP: "10.0.0.2", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.3},
+	}}, now)
+	res = st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 1 {
+		t.Fatalf("historical V1 entry must still dedup under current format: %+v", res.Rows)
 	}
 }
