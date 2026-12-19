@@ -99,6 +99,10 @@ type AlertEvent struct {
 	// AIServices 记录触发该事件的受影响 AI 服务名（S1 AI 告警）：多服务恢复
 	// 判定与重启 rehydrate 依赖该身份列表；仅 AI 规则填充，omitempty。
 	AIServices []string `json:"ai_services,omitempty"`
+	// AIServicesVer 为 AIServices 身份格式版本（R3-P1-01）：0 = Round-2 遗留
+	// 显示名，2 = 稳定 history key（aiAIServicesIdentityVer）。rehydrate 对
+	// 低版本身份经评估器 aiKeyResolver 迁移后再做恢复证据核对。
+	AIServicesVer int `json:"ai_services_ver,omitempty"`
 	// DeliveryState 为该事件通知投递的聚合状态（由通知发件箱 alert_notification_outbox
 	// 派生并写回，仅内存态、不随事件历史持久化）：pending（待发送）/ suppressed（已静默）/
 	// delivered（已投递）/ failed（投递失败）；空串表示该事件暂无投递记录。

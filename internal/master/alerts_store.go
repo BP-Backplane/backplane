@@ -450,9 +450,13 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 			e.RuleType = rule.Type
 			e.TriggeredAtUnix = now
 			// P1-01（R2）：调用方（评估器活跃刷新）传入跨刷新合并后的完整受影响
-			// 身份集合（未恢复旧身份 + 新超阈身份）；store 直接整体替换。
+			// 身份集合（未恢复旧身份 + 新超阈身份）；store 直接整体替换（含清空：
+			// 恢复路径增量移除后可能全部恢复）。R3-P1-01：同步写入身份格式版本。
+			e.AIServices = append([]string(nil), services...)
 			if len(services) > 0 {
-				e.AIServices = append([]string(nil), services...)
+				e.AIServicesVer = aiAIServicesIdentityVer
+			} else {
+				e.AIServicesVer = 0
 			}
 			if silence != nil {
 				e.Silenced = true
@@ -486,6 +490,7 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 	}
 	if len(services) > 0 {
 		ev.AIServices = append([]string(nil), services...)
+		ev.AIServicesVer = aiAIServicesIdentityVer
 	}
 	if silence != nil {
 		ev.Silenced = true
