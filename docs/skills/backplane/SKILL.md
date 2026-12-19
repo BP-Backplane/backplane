@@ -70,12 +70,17 @@ curl -X POST /api/v1/jobs -d '{"type":"service_control","group":"<分组>","para
 # stop/restart 必须显式 confirm=true；concurrency 1-16（默认 6）；timeout_sec 5-300（默认 60）
 # 可选 Idempotency-Key 头：同键同体重试返回既有任务，同键不同体 409
 
-curl /api/v1/jobs                      # {"jobs":[...],"count":N} 任务摘要列表（管理员可见全部，非管理员仅本人任务）
+curl /api/v1/jobs                      # {"jobs":[...],"count":N} 任务摘要列表（跨主体监督仅限 Cookie 管理员与无限制 admin PAT；受限 PAT 一律 owner-only，仅见同凭据任务）
 curl /api/v1/jobs/<id>                 # 详情：progress{total,pending,running,succeeded,failed,completed} + 逐节点结果
 curl /api/v1/jobs/<id>/nodes/<node_id> # 单节点输出（≤64KiB 含省略号标记，超出 truncated=true）
-curl -X POST /api/v1/jobs/<id>/cancel  # → 202 {"job":{...}}（提交者或管理员；pending 节点不再启动）
+curl -X POST /api/v1/jobs/<id>/cancel  # → 202 {"job":{...}}（提交者本人，或 Cookie 管理员/无限制 admin PAT；pending 节点不再启动）
 curl /api/v1/jobs/<id>/export?format=json|csv  # 导出（CSV 经公式前缀中和）
 ```
+
+任务授权（与实现一致）：
+
+- 创建：最低角色 service_control/hardware_snapshot/ai_snapshot=operator、package_check=admin（viewer 一律 403）。受限 PAT（policy 显式）拒绝 service_control 与 package_check；hardware_snapshot 需 `inspections.run`+`nodes.read`+`topology.read`+`metrics.read`；ai_snapshot 需 `inspections.run`+`ai.read`+`nodes.read`；分组/节点另受令牌 groups/node_ids 作用域约束（分组不覆盖 403，目标按作用域过滤）。
+- 可见性/取消/导出：Cookie 会话管理员与无限制 admin PAT 跨主体可见全部任务；受限 admin PAT（即使 admin 角色）一律 owner-only，仅见同一凭据创建的任务；无限制 PAT 非管理员仅见同凭据任务；Cookie 非管理员仅见本账号任务。受限 PAT 的节点结果按令牌 node/group 实时作用域过滤。
 
 节点状态：`pending/running/succeeded/failed/timed_out/offline/unsupported/cancelled/interrupted`；任务状态：`queued/running/succeeded/partial/failed/cancelling/cancelled/interrupted`。package_check 走 Agent `pkg_check_updates` 只读检查（apt/dnf/pacman/apk/zypper/brew；DNF 退出码 100=有更新；老 Agent/不支持平台 per-node `unsupported`）。保留策略：终态任务 30 天 / 500 条。
 

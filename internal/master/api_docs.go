@@ -439,7 +439,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	// ---- 任务中心（S3 Job Center） ----
 	add("/api/v1/jobs", map[string]oaOpSpec{
 		"get": {
-			summary: "任务中心：任务摘要列表（管理员可见全部；非管理员仅本人任务，结果按当前作用域过滤）", opID: "listJobs",
+			summary: "任务中心：任务摘要列表（跨主体监督仅限 Cookie 管理员与无限制 admin PAT；受限 PAT 一律 owner-only；节点结果按当前令牌作用域过滤）", opID: "listJobs",
+			extra: map[string]any{
+				"description": "任务可见性权威策略（与实现一致）：Cookie 会话管理员与无限制 admin PAT（policy 省略，Policy==nil）跨主体可见全部任务；受限 admin PAT（policy 显式，即使 admin 角色）一律 owner-only，仅见同一凭据创建的任务；无限制 PAT 非管理员仅见同凭据任务；Cookie 非管理员仅见本账号创建的任务。可见即可取消（同一裁决）。受限 PAT 的节点结果另按令牌 node_ids/groups 实时作用域过滤。",
+			},
 			success: "200", successDesc: "OK", successSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -449,7 +452,7 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 			},
 		},
 		"post": {
-			summary: "创建分组批量任务（service_control/hardware_snapshot/ai_snapshot/package_check），持久化后回 202 异步执行", opID: "createJob",
+			summary: "创建分组批量任务（service_control/hardware_snapshot/ai_snapshot/package_check；类型级授权见 x-roles-by-type / x-pat-permissions-by-type），持久化后回 202 异步执行", opID: "createJob",
 			params: []map[string]any{
 				{
 					"name": "Idempotency-Key", "in": "header", "required": false,
@@ -459,20 +462,35 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 			body:    oaRequestBody(oaRef("JobCreateRequest")),
 			success: "202", successDesc: "已创建（queued）", successSchema: map[string]any{"type": "object", "properties": map[string]any{"job": oaRef("BatchJob")}},
 			errors: []int{400, 403, 409, 413, 429, 503},
+			extra: map[string]any{
+				"description": "类型级授权矩阵（在路由级最低角色 operator 之上按类型收敛）：最低角色 service_control/hardware_snapshot/ai_snapshot=operator、package_check=admin（viewer 一律 403）；受限 PAT（policy 显式）拒绝 service_control 与 package_check；hardware_snapshot 需 inspections.run+nodes.read+topology.read+metrics.read；ai_snapshot 需 inspections.run+ai.read+nodes.read；另受令牌 groups/node_ids 作用域约束（分组不覆盖 403，目标节点按作用域过滤）。",
+				"x-roles-by-type": map[string]any{
+					"service_control":   "operator",
+					"hardware_snapshot": "operator",
+					"ai_snapshot":       "operator",
+					"package_check":     "admin",
+				},
+				"x-pat-permissions-by-type": map[string]any{
+					"service_control":   patRouteDenied,
+					"hardware_snapshot": "inspections.run+nodes.read+topology.read+metrics.read",
+					"ai_snapshot":       "inspections.run+ai.read+nodes.read",
+					"package_check":     patRouteDenied,
+				},
+			},
 		},
 	})
 	add("/api/v1/jobs/{id}", map[string]oaOpSpec{
-		"get": {summary: "任务详情（元数据、进度与节点结果；管理员可见全部，非管理员仅本人任务）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("BatchJob"), errors: []int{403, 404}},
+		"get": {summary: "任务详情（元数据、进度与节点结果；可见性同任务列表：Cookie/无限制 admin PAT 管理员监督，受限 PAT owner-only）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("BatchJob"), errors: []int{403, 404}},
 	})
 	add("/api/v1/jobs/{id}/nodes/{node_id}", map[string]oaOpSpec{
-		"get": {summary: "单节点执行输出（管理员可见全部，非管理员仅本人任务）", opID: "getJobNode", params: []map[string]any{oaPathParam("id", "作业 ID"), oaPathParam("node_id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("JobNodeResult"), errors: []int{403, 404}},
+		"get": {summary: "单节点执行输出（可见性同任务详情）", opID: "getJobNode", params: []map[string]any{oaPathParam("id", "作业 ID"), oaPathParam("node_id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("JobNodeResult"), errors: []int{403, 404}},
 	})
 	add("/api/v1/jobs/{id}/cancel", map[string]oaOpSpec{
-		"post": {summary: "请求取消任务（提交者本人或管理员；pending 节点不再启动）", opID: "cancelJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "202", successDesc: "cancelling", successSchema: map[string]any{"type": "object", "properties": map[string]any{"job": oaRef("BatchJob")}}, errors: []int{403, 404, 409, 500}},
+		"post": {summary: "请求取消任务（提交者本人，或 Cookie 管理员/无限制 admin PAT；受限 PAT 仅本人任务；pending 节点不再启动）", opID: "cancelJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "202", successDesc: "cancelling", successSchema: map[string]any{"type": "object", "properties": map[string]any{"job": oaRef("BatchJob")}}, errors: []int{403, 404, 409, 500}},
 	})
 	add("/api/v1/jobs/{id}/export", map[string]oaOpSpec{
 		"get": {
-			summary: "导出任务（format=json|csv，默认 json；均为附件流；管理员可见全部，非管理员仅本人任务）", opID: "exportJob",
+			summary: "导出任务（format=json|csv，默认 json；均为附件流；可见性同任务详情）", opID: "exportJob",
 			params: []map[string]any{
 				oaPathParam("id", "作业 ID"),
 				oaQueryParam("format", oaEnum("json", "csv"), "导出格式，默认 json", false),
@@ -1052,7 +1070,7 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 		},
 		"JobCreateRequest": map[string]any{
 			"type":        "object",
-			"description": "S3 作业中心创建请求（BatchJobCreateRequest，严格解析：未知字段 400）。group 必须为已有节点分组；service_control 的 stop/restart 必须 confirm=true。",
+			"description": "S3 作业中心创建请求（BatchJobCreateRequest，严格解析：未知字段 400）。group 必须为已有节点分组；service_control 的 stop/restart 必须 confirm=true。类型级授权：最低角色 service_control/hardware_snapshot/ai_snapshot=operator、package_check=admin；受限 PAT（policy 显式）拒绝 service_control 与 package_check，hardware_snapshot 需 inspections.run+nodes.read+topology.read+metrics.read，ai_snapshot 需 inspections.run+ai.read+nodes.read（另受 groups/node_ids 作用域约束）。",
 			"properties": map[string]any{
 				"type":        oaEnum("service_control", "hardware_snapshot", "ai_snapshot", "package_check"),
 				"group":       oaStringProp("目标分组（必填，≤128 字节，须存在且含节点）"),
@@ -1214,53 +1232,50 @@ func (s *Server) buildCommandSchemaEntries() []commandSchemaEntry {
 // llmsTXTBody — LLM 上下文优化纯文本索引（约 2-4KB）。
 const llmsTXTBody = `# Backplane API for AI Agents
 
-Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent，Go 实现）。
+Backplane：局域网 Agent 集群管理与观测系统（Master + Agent）。
 
 ## Base URL 与认证
 - http://srv-backplane.lan:8080 （内网直连）
-- 认证二选一：
-  1. 控制台会话 Cookie: Cookie: backplane_session=<token>（登录后下发，HttpOnly）
-  2. Bearer PAT: Authorization: Bearer bp_pat_...（POST /api/v1/auth/tokens 生成，name/role/ttl_days[/policy]）
-- Agent 注册口令走 POST /api/v1/tokens（reusable/ttl_seconds），与 PAT 是两套体系。
+- 认证：Cookie backplane_session=<token>（登录下发，HttpOnly）或 Bearer PAT: Authorization: Bearer bp_pat_...（POST /api/v1/auth/tokens 生成，name/role/ttl_days[/policy]）
+- Agent 注册口令走 POST /api/v1/tokens，与 PAT 两套体系。
 - PAT policy 省略=角色 RBAC 内无限制；显式（含空对象）=受限：permissions/groups/node_ids 空集合即该维度全拒绝。
-- 免认证端点：GET /api/v1/health、GET /llms.txt、GET /docs
+- 免认证：/api/v1/health、/llms.txt、/docs
 
-## 只读排障工作流（推荐顺序）
-1. GET /api/v1/nodes 拿节点列表；GET /api/v1/nodes/{id}、/topology、/metrics/history、/kernel-logs
-2. POST /api/v1/inspections {"group":"<分组>","checks":[...]} 分组巡检（NDJSON）
+## 只读排障工作流
+1. GET /api/v1/nodes 节点列表；GET /api/v1/nodes/{id}、/topology、/metrics/history、/kernel-logs
+2. POST /api/v1/inspections {"group","checks"} 巡检（NDJSON）
 3. GET /api/v1/alerts/rules、/alerts/history；POST /api/v1/alerts/history/{id}/ack 确认
-4. 维护窗口：GET /api/v1/alerts/silences；POST /alerts/silences/preview 预览后 POST /alerts/silences 创建；DELETE /alerts/silences/{id}
-5. GET /api/v1/versions/inventory；PUT /api/v1/versions/baseline 设基线
+4. 静默：GET /api/v1/alerts/silences；POST /alerts/silences/preview 预览后创建；DELETE /alerts/silences/{id}
+5. GET /api/v1/versions/inventory；PUT /api/v1/versions/baseline
 
 ## AI 观测
 - GET /api/v1/ai/overview、/ai/endpoints、/nodes/{id}/ai
-- GET /api/v1/ai/ip-stats?source=proxy|gateway&window=30m|1h|24h|7d|all&group_by=ip|ip_source
-- GET /api/v1/ai/history?range=30m|1h|6h|24h|7d|30d&step=<秒>（返回生效 step_sec，最大 2016 点）
-- GET /api/v1/ai/regressions?window=30m|1h|6h|24h|7d&baseline=previous（insufficient_data 为信息性成功）
+- GET /api/v1/ai/ip-stats?source=proxy|gateway&window=30m..all&group_by=ip|ip_source
+- GET /api/v1/ai/history?range=30m..30d&step=<秒>（生效 step_sec，最大 2016 点）
+- GET /api/v1/ai/regressions?window=30m..7d&baseline=previous（insufficient_data 为信息性成功）
 
 ## BMC 电源
-- POST /api/v1/bmc/power {"target_ip","operation":"on|off|cycle","confirm":true(off/cycle 必须)}
-- GET /api/v1/bmc/operations/{id} 轮询验证：verified(on/off)=成功；cycle 看 agent_recovery waiting/recovered/unavailable（缺失=旧服务器仅物理验证）；waiting_agent/timed_out/indeterminate=终态失败
-- 失败派发响应保留 operation_id，可续查，勿盲目重发
+- POST /api/v1/bmc/power {target_ip,operation:on|off|cycle,confirm:true(off/cycle 必须)}
+- GET /api/v1/bmc/operations/{id} 轮询验证：verified(on/off)=成功；cycle 看 agent_recovery waiting/recovered/unavailable（缺失=旧服务器）；waiting_agent/timed_out/indeterminate=失败
+- 失败派发保留 operation_id 可续查，勿盲目重发
 
 ## 任务中心（S3 Job Center）
 - POST /api/v1/jobs {"type":"service_control|hardware_snapshot|ai_snapshot|package_check","group":"<分组>","concurrency":1-16,"timeout_sec":5-300,"params":{...},"confirm":true} → 202 {"job":{...}}；stop/restart 必须 confirm=true；可选 Idempotency-Key 头
-- GET /api/v1/jobs → {"jobs":[...],"count":N}（管理员可见全部，非管理员仅本人任务）；GET /api/v1/jobs/{id} 详情（progress+results）；GET /api/v1/jobs/{id}/nodes/{node_id} 单节点输出；POST /api/v1/jobs/{id}/cancel → 202 {"job":{...}}；GET /api/v1/jobs/{id}/export?format=json|csv
-- 任务状态 queued/running/succeeded/partial/failed/cancelling/cancelled/interrupted；progress={total,pending,running,succeeded,failed,completed}
-- 保留 30 天或 500 条终态；Master 重启后运行中任务标 interrupted（变更不自动重放）；老 Agent package_check 记 per-node unsupported
-
-## 机器可读目录
-- OpenAPI 3.1: GET /api/v1/openapi.json；命令目录: GET /api/v1/commands/schema；HTML: GET /docs
+- 类型级授权：最低角色 service_control/hardware_snapshot/ai_snapshot=operator、package_check=admin（viewer 403）；受限 PAT 拒绝 service_control/package_check；hardware_snapshot 需 inspections.run+nodes.read+topology.read+metrics.read；ai_snapshot 需 inspections.run+ai.read+nodes.read；分组/节点受令牌作用域约束
+- GET /api/v1/jobs → {"jobs":[...],"count":N}（跨主体监督仅限 Cookie 管理员与无限制 admin PAT；受限 PAT 一律 owner-only，仅见同凭据任务；结果按令牌作用域过滤）；GET /api/v1/jobs/{id} 详情；GET /api/v1/jobs/{id}/nodes/{node_id} 单节点输出；POST /api/v1/jobs/{id}/cancel → 202（提交者本人或 Cookie/无限制 admin PAT 管理员）；GET /api/v1/jobs/{id}/export?format=json|csv
+- 状态 queued/running/succeeded/partial/failed/cancelling/cancelled/interrupted；progress={total,pending,running,succeeded,failed,completed}
+- 保留 30 天/500 条终态；重启后运行中标 interrupted（不自动重放）；老 Agent package_check 记 unsupported
 
 ## CLI（bpctl，零依赖，--json 单文档 stdout）
-- bpctl --json tokens list/create/revoke <id>（PAT 管理，admin）
-- bpctl --json alerts silence list|preview|create|delete <id>（预览 POST /api/v1/alerts/silences/preview）
+- bpctl --json tokens list/create/revoke <id>（admin）
+- bpctl --json alerts silence list|preview|create|delete <id>（preview POST /api/v1/alerts/silences/preview）
 - bpctl --json bmc power --target-ip <ip> --operation cycle --confirm --wait [--timeout 180s --interval 5s]；bmc operation <id> 续查
-- bpctl --json ai regressions|history；health/summary/nodes/inspect/cmd/files/audit/versions 同 REST 语义
+- bpctl --json ai regressions|history；health/summary/nodes/inspect/cmd/files/audit/versions 同 REST
+- 机器可读：GET /api/v1/openapi.json、/api/v1/commands/schema、/docs
 - 退出码：0 成功/验证通过；1 传输/服务端错误；2 参数无效；3 终态未验证或 fail-on 命中；4 等待超时/取消
 
 ## 响应格式
-- 成功 JSON：HTTP 2xx；失败 JSON：{"error":"..."}（部分端点附 ok:false）；巡检为 NDJSON
-- PAT 撤销 DELETE /api/v1/auth/tokens/{id} 返回 204 空响应
-- POST /api/v1/auth/tokens {"name":"ci","role":"admin","ttl_days":30} → {"token":{...},"secret":"bp_pat_..."}（secret 仅一次）
+- 失败 JSON：{"error":"..."}（部分端点附 ok:false）；巡检 NDJSON；成功 HTTP 2xx
+- DELETE /api/v1/auth/tokens/{id} 撤销 PAT，204 空响应
+- POST /api/v1/auth/tokens {name,role,ttl_days} → {token,secret}（secret 仅一次）
 `
