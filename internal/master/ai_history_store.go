@@ -1142,9 +1142,11 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 		keys = append(keys, k)
 	}
 	names := make(map[string]string, len(s.data))
+	updated := make(map[string]int64, len(s.data))
 	for k, se := range s.data {
 		if se.NodeID == nodeID {
 			names[k] = se.Name
+			updated[k] = se.UpdatedAt
 		}
 	}
 	s.mu.Unlock()
@@ -1152,7 +1154,7 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 	out := make([]aiGatewaySvcAgg, 0, len(keys))
 	for _, k := range keys {
 		agg := s.aggregateWindow(k, from, to)
-		out = append(out, aiGatewaySvcAgg{key: k, name: names[k], valid: agg.gwValid, req: agg.gwReq, errs: agg.gwErr})
+		out = append(out, aiGatewaySvcAgg{key: k, name: names[k], valid: agg.gwValid, req: agg.gwReq, errs: agg.gwErr, updatedAt: updated[k]})
 	}
 	return out
 }

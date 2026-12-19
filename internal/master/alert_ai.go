@@ -45,6 +45,11 @@ const (
 	aiAlertDefaultErrorRateThreshold = 5.0
 	aiAlertDefaultMinRequests        = 20
 	aiAlertMaxDetailServices         = 3
+	// aiAlertServiceFreshSec 单个服务恢复证据的新鲜度上限（秒）：与节点快照
+	// 新鲜度（aiSnapshotStaleLocked 90s）同口径。窗口内任意位置的旧观测
+	// （如窗口起点的残留流量）不足以作为「当前服务仍在且健康」的证据
+	// （P1-01 R2 case 3）。
+	aiAlertServiceFreshSec = 90
 )
 
 type aiAlertEvaluator struct {
@@ -80,7 +85,7 @@ func (p *aiAlertEvaluator) nodeAIFresh(nodeID string, nowUnix int64) bool {
 // nodeRegressionTargetsFrom 构造节点回归目标（确定性 key 排序，无 64 上限——
 // 告警评估器必须覆盖全部服务，展示上限仅属于 HTTP 端点）。
 func nodeRegressionTargetsFrom(se *aiHistorySeries) aiRegressionTarget {
-	return aiRegressionTarget{key: se.Key, recordID: se.RecordID, node: se.NodeID, name: se.Name}
+	return aiRegressionTarget{key: se.Key, recordID: se.RecordID, node: se.NodeID, name: se.Name, updatedAt: se.UpdatedAt}
 }
 
 // aiServiceMatchesFilter 报告序列是否命中规则的 service_id 精确过滤（空 = 全部）。
@@ -96,11 +101,12 @@ func aiServiceMatchesFilter(se *aiHistorySeries, serviceID string) bool {
 // ---------------- 网关错误率 ----------------
 
 type aiGatewaySvcAgg struct {
-	key   string
-	name  string
-	valid int
-	req   float64
-	errs  float64
+	key       string
+	name      string
+	valid     int
+	req       float64
+	errs      float64
+	updatedAt int64 // 序列最近一次观测时间（P1-01 R2：恢复证据新鲜度判定）
 }
 
 func (p *aiAlertEvaluator) evalErrorRate(rule AlertRule, nodeID string, now time.Time) alertCheckResult {
@@ -148,13 +154,18 @@ func (p *aiAlertEvaluator) evalErrorRate(rule AlertRule, nodeID string, now time
 	if len(eligible) == 0 {
 		return alertCheckResult{} // 无合格服务：证据不足（不触发也不误恢复）
 	}
+	// P1-01（R2）：服务身份 = history key（aiServiceHistoryKey 模型），显示名
+	// 仅用于 Detail。恢复证据要求观测新鲜（最近一次观测在 aiAlertServiceFreshSec
+	// 内）：窗口起点的残留流量不构成「服务当前仍在」的证据。
+	var healthy []string
+	for _, a := range eligible {
+		if nowUnix-a.updatedAt <= aiAlertServiceFreshSec {
+			healthy = append(healthy, a.key)
+		}
+	}
 	if len(breached) == 0 {
 		// 全部健康：恢复。healthy 携带本轮全部新鲜合格服务身份（P1-01）：
 		// 评估器据此核对既有活跃事件的受影响服务是否都有新鲜恢复证据。
-		healthy := make([]string, 0, len(eligible))
-		for _, a := range eligible {
-			healthy = append(healthy, aiSvcDisplayName(a))
-		}
 		return alertCheckResult{dataOK: true, sampleTS: nowUnix, healthy: healthy}
 	}
 
@@ -180,9 +191,11 @@ func (p *aiAlertEvaluator) evalErrorRate(rule AlertRule, nodeID string, now time
 	}
 	services := make([]string, 0, len(breached))
 	for _, b := range breached {
-		services = append(services, aiSvcDisplayName(b))
+		services = append(services, b.key)
 	}
-	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services}
+	// 活跃刷新合并（P1-01 R2 case 2）：healthy 同时携带，评估器据此保留尚未
+	// 恢复的既有受影响身份，仅移除本轮已有新鲜健康证据者。
+	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services, healthy: healthy}
 }
 
 // ---------------- 推理性能回归 ----------------
@@ -217,6 +230,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	}
 
 	type svcOutcome struct {
+		key        string
 		name       string
 		findings   []aiRegressionFinding
 		sufficient bool
@@ -240,7 +254,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 			}
 			actionable = append(actionable, f)
 		}
-		outcomes = append(outcomes, svcOutcome{name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData})
+		outcomes = append(outcomes, svcOutcome{key: t.key, name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData})
 		if res.Sufficient {
 			anySufficient = true
 		} else {
@@ -252,18 +266,19 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	for _, o := range outcomes {
 		breaching = append(breaching, o.findings...)
 	}
+	// P1-01（R2）：服务身份 = history key（aiServiceHistoryKey 模型），显示名
+	// 仅用于 Detail。恢复证据要求观测新鲜（最近一次观测在 aiAlertServiceFreshSec
+	// 内）：比较窗口起点的残留序列不构成「服务当前仍在」的证据。
+	var healthy []string
+	for _, t := range targets {
+		if nowUnix-t.updatedAt <= aiAlertServiceFreshSec {
+			healthy = append(healthy, t.key)
+		}
+	}
 	if len(breaching) == 0 {
 		if allSufficient && anySufficient {
-			// 全部当前监控服务充分且健康：恢复。healthy 携带全部当前监控服务
+			// 全部当前监控服务充分且健康：恢复。healthy 携带全部新鲜监控服务
 			// 身份（P1-01）：评估器据此核对既有活跃事件的受影响服务恢复证据。
-			healthy := make([]string, 0, len(targets))
-			for _, t := range targets {
-				if t.name != "" {
-					healthy = append(healthy, t.name)
-				} else {
-					healthy = append(healthy, t.svcID())
-				}
-			}
 			return alertCheckResult{dataOK: true, sampleTS: nowUnix, healthy: healthy}
 		}
 		return alertCheckResult{} // 证据不足：保持活跃事件，不触发不恢复
@@ -298,16 +313,16 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	if len(breaching) > 1 {
 		detail += fmt.Sprintf("\n另有 %d 项回归发现", len(breaching)-1)
 	}
-	seen := map[string]bool{}
+	// 受影响服务身份 = 有可行动发现的序列 history key（确定性 target 排序）。
 	var services []string
-	for _, f := range breaching {
-		n := aiRegressionSvcName(f)
-		if !seen[n] {
-			seen[n] = true
-			services = append(services, n)
+	for _, o := range outcomes {
+		if len(o.findings) > 0 {
+			services = append(services, o.key)
 		}
 	}
-	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services}
+	// 活跃刷新合并（P1-01 R2 case 2）：healthy 同时携带，评估器据此保留尚未
+	// 恢复的既有受影响身份，仅移除本轮已有新鲜健康证据者。
+	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services, healthy: healthy}
 }
 
 // ---------------- 展示辅助 ----------------

@@ -449,6 +449,8 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 			e.Severity = rule.Severity
 			e.RuleType = rule.Type
 			e.TriggeredAtUnix = now
+			// P1-01（R2）：调用方（评估器活跃刷新）传入跨刷新合并后的完整受影响
+			// 身份集合（未恢复旧身份 + 新超阈身份）；store 直接整体替换。
 			if len(services) > 0 {
 				e.AIServices = append([]string(nil), services...)
 			}

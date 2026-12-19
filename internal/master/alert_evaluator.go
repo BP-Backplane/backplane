@@ -455,8 +455,12 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 	if res.breach {
 		// 活跃期间：刷新事件 Detail（TriggerEvent 去重语义），避免每 tick 无意义写盘。
 		if st.activeEvent {
-			if res.detail != "" && res.detail != st.lastDetail {
-				ev.refreshActiveLocked(rule, node, hostname, res, nowTS)
+			// P1-01（R2 case 2）：受影响集合跨刷新合并——既有未恢复身份保留，
+			// 仅移除本轮已有新鲜健康证据者，再并入新超阈身份。Detail 未变但
+			// 受影响集合变化时同样刷新元数据（事件 AIServices 同步）。
+			merged := aiMergeAffectedServices(st.affectedServices, res.services, res.healthy)
+			if (res.detail != "" && res.detail != st.lastDetail) || !aiSameServiceSet(merged, st.affectedServices) {
+				ev.refreshActiveLocked(rule, node, hostname, res, merged, nowTS)
 			}
 			return
 		}
@@ -510,6 +514,50 @@ func aiRecoveryEvidenceComplete(affected, healthy []string) bool {
 	}
 	for _, a := range affected {
 		if !set[a] {
+			return false
+		}
+	}
+	return true
+}
+
+// aiMergeAffectedServices 合并活跃刷新后的受影响服务集合（P1-01 R2 case 2）：
+// 既有 affected 中本轮已有新鲜健康证据（healthy）的身份移除（已恢复），其余
+// 身份保留（未恢复），再并入新超阈身份 services（去重，保持既有顺序优先）。
+func aiMergeAffectedServices(affected, services, healthy []string) []string {
+	healthySet := make(map[string]bool, len(healthy))
+	for _, h := range healthy {
+		healthySet[h] = true
+	}
+	out := make([]string, 0, len(affected)+len(services))
+	seen := make(map[string]bool, len(affected)+len(services))
+	for _, a := range affected {
+		if healthySet[a] || seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	for _, s := range services {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// aiSameServiceSet 报告两个服务身份集合是否相同（顺序无关，重复忽略）。
+func aiSameServiceSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]bool, len(a))
+	for _, x := range a {
+		set[x] = true
+	}
+	for _, x := range b {
+		if !set[x] {
 			return false
 		}
 	}
@@ -896,23 +944,24 @@ func (ev *AlertEvaluator) markFiringReconcileLocked(nodeID, ruleID string) {
 // refreshActiveLocked 活跃期间刷新事件 Detail/标题（TriggerEvent 去重路径）。
 // 同时携带当前命中的静默窗口（若有）：维护窗口在活跃期内新建时，事件经去重
 // 刷新补上静默标记；未命中时保留既有标记（清除由过期补发路径负责）。
-// S1 AI 告警（P1-01）：携带 res.services 同步刷新事件 AIServices 与内存态
-// affectedServices——旧实现走无服务的 TriggerEventWithSilence，受影响身份在
-// 活跃刷新后丢失，恢复证据核对失去最新基准。
-func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, nowTS int64) {
+// S1 AI 告警（P1-01）：services 为跨刷新合并后的受影响身份（aiMergeAffected
+// Services），同步刷新事件 AIServices 与内存态 affectedServices——旧实现走无
+// 服务的 TriggerEventWithSilence，受影响身份在活跃刷新后丢失，恢复证据核对
+// 失去最新基准。
+func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, services []string, nowTS int64) {
 	var window *AlertSilenceWindow
 	if w := ev.matchingSilenceLocked(node, rule.Type, nowTS); w != nil {
 		window = w
 	}
-	event, _, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, rule.Name, res.detail, window, res.services, nowTS)
+	event, _, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, rule.Name, res.detail, window, services, nowTS)
 	if err != nil {
 		return
 	}
 	st := ev.state[node.ID][rule.ID]
 	if st != nil {
 		st.lastDetail = res.detail
-		if len(res.services) > 0 {
-			st.affectedServices = append([]string(nil), res.services...)
+		if len(services) > 0 {
+			st.affectedServices = append([]string(nil), services...)
 		}
 	}
 	_ = event
