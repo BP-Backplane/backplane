@@ -8,11 +8,11 @@ import (
 func TestParseNVMeHealthLogAndSmartctlJSON(t *testing.T) {
 	// 1. Raw NVMe LID 0x02 512-byte SMART log decoding
 	buf := make([]byte, 512)
-	buf[0] = 0x00                                    // critical_warning
-	binary.LittleEndian.PutUint16(buf[1:3], 273+42)  // 42 C in Kelvin
-	buf[3] = 100                                     // available spare
-	buf[4] = 10                                      // spare threshold
-	buf[5] = 3                                       // percentage used
+	buf[0] = 0x00                                     // critical_warning
+	binary.LittleEndian.PutUint16(buf[1:3], 273+42)   // 42 C in Kelvin
+	buf[3] = 100                                      // available spare
+	buf[4] = 10                                       // spare threshold
+	buf[5] = 3                                        // percentage used
 	binary.LittleEndian.PutUint64(buf[128:136], 1234) // power_on_hours
 	binary.LittleEndian.PutUint64(buf[160:168], 2)    // media_errors
 

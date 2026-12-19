@@ -432,6 +432,59 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		},
 	})
 
+	// ---- 任务中心（S3 Job Center） ----
+	add("/api/v1/jobs", map[string]oaOpSpec{
+		"get": {summary: "任务中心：任务摘要列表（受限令牌仅本人任务，结果按当前作用域过滤）", opID: "listJobs", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{403}},
+		"post": {
+			summary: "创建分组批量任务（service_control/hardware_snapshot/ai_snapshot/package_check），持久化后回 202 异步执行", opID: "createJob",
+			params: []map[string]any{
+				{
+					"name": "Idempotency-Key", "in": "header", "required": false,
+					"schema": oaType("string"), "description": "可选幂等键：绑定发起主体与请求体，重试返回既有任务",
+				},
+			},
+			body: oaRequestBody(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"type":        oaEnum("service_control", "hardware_snapshot", "ai_snapshot", "package_check"),
+					"group":       oaStringProp("目标分组"),
+					"concurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": 16},
+					"timeout_sec": map[string]any{"type": "integer", "minimum": 5, "maximum": 300},
+					"params": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"unit":      oaStringProp("服务单元"),
+							"operation": oaEnum("start", "stop", "restart"),
+							"manager":   oaStringProp("包管理器"),
+						},
+					},
+					"confirm": oaBoolProp("stop/restart 必须显式 true"),
+				},
+				"required": []string{"type", "group"},
+			}),
+			success: "202", successDesc: "已创建（queued）", successSchema: oaRef("JobSummary"), errors: []int{400, 403, 409, 429},
+		},
+	})
+	add("/api/v1/jobs/{id}", map[string]oaOpSpec{
+		"get": {summary: "任务详情（元数据、进度与节点结果）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{403, 404}},
+	})
+	add("/api/v1/jobs/{id}/nodes/{node_id}", map[string]oaOpSpec{
+		"get": {summary: "单节点执行输出", opID: "getJobNode", params: []map[string]any{oaPathParam("id", "作业 ID"), oaPathParam("node_id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("JobNodeResult"), errors: []int{403, 404}},
+	})
+	add("/api/v1/jobs/{id}/cancel", map[string]oaOpSpec{
+		"post": {summary: "请求取消任务（提交者本人或管理员；pending 节点不再启动）", opID: "cancelJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "202", successDesc: "cancelling", successSchema: oaType("object"), errors: []int{403, 404, 409}},
+	})
+	add("/api/v1/jobs/{id}/export", map[string]oaOpSpec{
+		"get": {
+			summary: "导出任务（format=json|csv；CSV 经 encoding/csv 转义并中和公式前缀）", opID: "exportJob",
+			params: []map[string]any{
+				oaPathParam("id", "作业 ID"),
+				oaQueryParam("format", oaEnum("json", "csv"), "导出格式，默认 json", false),
+			},
+			success: "200", successDesc: "附件流", errors: []int{400, 403, 404},
+		},
+	})
+
 	// ---- 蓝图目录 ----
 	add("/api/v1/blueprints/catalog", map[string]oaOpSpec{
 		"get": {summary: "蓝图目录", opID: "getBlueprintCatalog", success: "200", successDesc: "OK", successSchema: oaType("object")},
@@ -1029,6 +1082,7 @@ func (s *Server) buildCommandSchemaEntries() []commandSchemaEntry {
 		{action: "apt_sources_save", desc: "保存 APT 源配置", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"content": map[string]any{"type": "string"}, "path": map[string]any{"type": "string"}, "run_update": map[string]any{"type": "boolean"}}}},
 		{action: "apt_sources_delete", desc: "删除 APT 源文件", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}}},
 		{action: "pkg_update", desc: "执行包管理器更新", role: "admin", readOnly: false, params: map[string]any{"type": "object"}},
+		{action: "pkg_check_updates", desc: "只读可升级包检查（apt list --upgradable / dnf -C check-update / pacman -Qu / apk version / zypper list-updates / brew outdated）", role: "viewer", readOnly: true, params: map[string]any{"type": "object", "properties": map[string]any{"manager": map[string]any{"type": "string", "enum": []any{"apt", "dnf", "pacman", "apk", "zypper", "brew"}}}}},
 		{action: "pkg_mirror_preview", desc: "预览切换包镜像源", role: "admin", readOnly: true, params: map[string]any{"type": "object", "properties": map[string]any{"mirror": map[string]any{"type": "string"}}, "required": []string{"mirror"}}},
 		{action: "pkg_mirror_apply", desc: "应用切换包镜像源", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"mirror": map[string]any{"type": "string"}, "run_update": map[string]any{"type": "boolean"}}, "required": []string{"mirror"}}},
 		{action: "pkg_sources_save", desc: "保存包源配置", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"content": map[string]any{"type": "string"}, "path": map[string]any{"type": "string"}, "run_update": map[string]any{"type": "boolean"}}}},
@@ -1086,6 +1140,7 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 - POST /api/v1/bmc/power {"target_ip","operation":"on|off|cycle","confirm":true(off/cycle 必须)}
 - GET /api/v1/bmc/operations/{id} 轮询验证：verified(on/off)=成功；cycle 看 agent_recovery waiting/recovered/unavailable；waiting_agent/timed_out/indeterminate=终态失败
 - 失败派发响应保留 operation_id，可续查，勿盲目重发
+5b. 任务中心：POST /api/v1/jobs {"type":"service_control|hardware_snapshot|ai_snapshot|package_check","group":"<分组>","params":{...},"confirm":true} 创建持久化异步任务（202）；GET /api/v1/jobs 列表；GET /api/v1/jobs/{id} 详情；POST /api/v1/jobs/{id}/cancel 取消；GET /api/v1/jobs/{id}/export?format=json|csv 导出。任务保留 30 天或 500 条终态；Master 重启后运行中任务标 interrupted（变更不自动重放）；老 Agent package_check 记 per-node unsupported
 
 ## 机器可读目录
 - OpenAPI 3.1: GET /api/v1/openapi.json；命令目录: GET /api/v1/commands/schema；HTML: GET /docs

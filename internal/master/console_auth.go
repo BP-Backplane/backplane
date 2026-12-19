@@ -530,6 +530,32 @@ func (a *ConsoleAuth) revokeAPIToken(id string) error {
 	return errors.New("令牌不存在")
 }
 
+// tokenByIDValid 报告指定 ID 的 PAT 是否仍存在（未撤销）且未过期（任务派发前复核用）。
+func (a *ConsoleAuth) tokenByIDValid(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, token := range a.tokens {
+		if token.ID == id {
+			if token.ExpiresAt != 0 && token.ExpiresAt < time.Now().Unix() {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// userRole 返回用户的当前角色（任务派发前复核账号存续与角色用）。
+func (a *ConsoleAuth) userRole(username string) (consoleRole, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	account, ok := a.accounts[username]
+	if !ok {
+		return "", false
+	}
+	return account.Role, true
+}
+
 // authenticateToken 校验明文令牌：前缀 + 哈希查找 + 过期检查，
 // 命中后安全更新 last_used_unix（仅内存，不阻塞磁盘 IO）。
 // 返回命中的令牌记录（含策略与创建者），未命中/过期返回 nil。

@@ -241,6 +241,14 @@ var patRoutePermissions = map[string]string{
 	"POST /api/v1/alerts/history/{id}/ack": PermAlertsAck,
 	// 巡检。
 	"POST /api/v1/inspections": PermInspectionsRun,
+	// 任务中心（S3）：路由级统一要求 inspections.run；任务类型级收敛在
+	// jobs_auth.go（service_control/package_check 对受限令牌拒绝）。
+	"POST /api/v1/jobs":                     PermInspectionsRun,
+	"GET /api/v1/jobs":                      PermInspectionsRun,
+	"GET /api/v1/jobs/{id}":                 PermInspectionsRun,
+	"GET /api/v1/jobs/{id}/nodes/{node_id}": PermInspectionsRun,
+	"POST /api/v1/jobs/{id}/cancel":         PermInspectionsRun,
+	"GET /api/v1/jobs/{id}/export":          PermInspectionsRun,
 	// 其余受保护路由：对受限令牌显式不开放。
 	"POST /api/v1/auth/password":                               patRouteDenied,
 	"GET /api/v1/auth/users":                                   patRouteDenied,
@@ -361,6 +369,10 @@ func patCommandDenial(cred *apiToken, cmd protocol.CommandRequest) (bool, string
 	}
 	if strings.TrimSpace(cmd.Action) == "bmc_power" {
 		return true, "令牌权限策略未开放 BMC 电源操作"
+	}
+	// S3：pkg_check_updates 属于任务中心 package_check（受限令牌 patRouteDenied 同款收敛）。
+	if strings.TrimSpace(cmd.Action) == protocol.ActionPkgCheckUpdates {
+		return true, "令牌权限策略未开放包升级检查"
 	}
 	return false, ""
 }

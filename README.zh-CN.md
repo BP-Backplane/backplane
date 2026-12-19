@@ -242,6 +242,7 @@ bpctl --json files ls <node-id> /etc/nginx
 ## 路线图
 
 ### 已完成里程碑
+- [x] **任务中心（分组批量任务）**：集群总览新增按分组的持久化异步任务：服务启停/重启、硬件健康快照、AI 服务快照、可升级包检查（`pkg_check_updates` 只读，支持 apt/dnf/pacman/apk/zypper/brew）。逐节点结果、取消、JSON/CSV 导出；终态任务保留 30 天/500 条；Master 重启后运行中任务标 `interrupted`（不自动重放）。API：`POST/GET /api/v1/jobs`、`GET /api/v1/jobs/{id}[/nodes/{id}][/export]`、`POST /api/v1/jobs/{id}/cancel`。
 - [x] **AI 友好 API 文档、PAT 与 `bpctl` CLI**：新增个人访问令牌（`bp_pat_` Bearer 认证）及管理界面、OpenAPI 3.1（`/api/v1/openapi.json`）、`/api/v1/commands/schema`、`/llms.txt`、自包含 `/docs`、零依赖 `bpctl` 命令行工具以及 [`docs/skills/backplane/SKILL.md`](docs/skills/backplane/SKILL.md)。
 - [x] **可观测性与故障诊断增强**：支持时间桶均值/峰值双曲线、图表暂停/同组联动缩放/上一周期对比、S.M.A.R.T. 硬盘本地基线与渐进式劣化对比、告警事件 ±15 分钟时间轴抽屉、多维分组巡检与 CSV 导出，以及 2–6 节点 AI 推理服务横向对比。
 - [x] **补充硬件告警规则与通知渠道**：支持 S.M.A.R.T. 坏道、硬盘过温、MCE / PCIe AER 专项规则，以及企业微信与邮件通知。

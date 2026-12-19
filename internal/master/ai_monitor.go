@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -112,6 +113,11 @@ type AIMonitor struct {
 	// （source=gateway），nil 时静默跳过。
 	ipStats *aiIPStatsStore
 
+	// collectMu/collecting 为 Job Center ai_snapshot 的同节点 in-flight 守卫，
+	// 避免后台监控与任务采集对同一节点重复下发。
+	collectMu  sync.Mutex
+	collecting map[string]bool
+
 	pollMu     sync.Mutex
 	lastPollAt time.Time
 
@@ -146,6 +152,7 @@ func NewAIMonitor(store Store, executor CommandExecutor, logger *log.Logger) *AI
 		maxTrendPoints: maxAITrendPoints,
 		snapshots:      make(map[string]*nodeAISnapshot),
 		nodeTrends:     make(map[string][]protocol.AITrendPoint),
+		collecting:     make(map[string]bool),
 	}
 }
 
@@ -366,6 +373,84 @@ func (m *AIMonitor) PollNode(ctx context.Context, nodeID string) {
 	}
 	m.pollSingleNode(ctx, exec, *node)
 	m.recordSingleNodeTrend(*node)
+}
+
+// CollectNode 立即对单个节点执行一次 ai_services_list 采集并返回快照（Job Center
+// ai_snapshot 用）。复用手工端点注入、节点所有权、超时语义；不改动监控缓存/趋势。
+// 同节点并发去重：后台监控与该采集不同时对同一节点重复下发（in-flight 守卫）。
+func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AIServicesSnapshot, error) {
+	m.mu.RLock()
+	exec := m.executor
+	m.mu.RUnlock()
+	if exec == nil {
+		return protocol.AIServicesSnapshot{}, errors.New("指令执行器未初始化")
+	}
+	m.collectMu.Lock()
+	if m.collecting[nodeID] {
+		m.collectMu.Unlock()
+		return protocol.AIServicesSnapshot{}, errors.New("节点正在被采集，请稍后重试")
+	}
+	m.collecting[nodeID] = true
+	m.collectMu.Unlock()
+	defer func() {
+		m.collectMu.Lock()
+		delete(m.collecting, nodeID)
+		m.collectMu.Unlock()
+	}()
+
+	node, ok := m.store.GetNode(nodeID)
+	if !ok {
+		return protocol.AIServicesSnapshot{}, errors.New("节点不存在")
+	}
+	if node.Status != graph.StatusOnline {
+		return protocol.AIServicesSnapshot{}, errors.New("节点离线")
+	}
+	if exec.ActiveCount() > 0 && !exec.HasSession(node.ID) {
+		return protocol.AIServicesSnapshot{}, errors.New("节点 Agent 会话不存在")
+	}
+
+	manuals := m.store.ListManualAIEndpoints(node.ID)
+	params := map[string]any{}
+	if len(manuals) > 0 {
+		params["manual_endpoints"] = manuals
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, perNodeAIPollTimeout)
+	defer cancel()
+	resp, err := exec.ExecuteCommand(cmdCtx, node.ID, protocol.CommandRequest{
+		Action: "ai_services_list",
+		Params: params,
+	})
+	if err != nil {
+		return protocol.AIServicesSnapshot{}, err
+	}
+	if resp == nil || !resp.OK {
+		msg := "AI 服务采集失败"
+		if resp != nil && strings.TrimSpace(resp.Error) != "" {
+			msg = strings.TrimSpace(resp.Error)
+		}
+		return protocol.AIServicesSnapshot{}, errors.New(msg)
+	}
+	var snap protocol.AIServicesSnapshot
+	if resp.Data != nil {
+		if raw, ok := resp.Data["ai_snapshot"]; ok && raw != nil {
+			if b, mErr := json.Marshal(raw); mErr == nil {
+				_ = json.Unmarshal(b, &snap)
+			}
+		}
+	}
+	if snap.CollectedAtUnix == 0 {
+		snap.CollectedAtUnix = time.Now().Unix()
+	}
+	for i := range snap.Services {
+		snap.Services[i].NodeID = node.ID
+		snap.Services[i].Hostname = node.Host.Hostname
+	}
+	if len(snap.GPUs) == 0 {
+		if rep, ok := m.store.GetTopologyReport(node.ID); ok && len(rep.GPUMetrics) > 0 {
+			snap.GPUs = append([]protocol.GPUDynamicMetric(nil), rep.GPUMetrics...)
+		}
+	}
+	return snap, nil
 }
 
 func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, node NodeRecord) {
