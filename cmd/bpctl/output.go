@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 )
+
+// bpctlStdin 是可注入的标准输入源（bmc power --password-stdin 读取密码），
+// 测试可替换。
+var bpctlStdin io.Reader = os.Stdin
 
 // apiURL joins the base URL with the given path.
 func (c *cli) apiURL(path string) string {
@@ -18,6 +24,13 @@ func (c *cli) apiURL(path string) string {
 
 // doRequest issues a request with Bearer auth and returns the raw body bytes.
 func (c *cli) doRequest(method, path string, body any) ([]byte, int, error) {
+	return c.doRequestContext(context.Background(), method, path, body)
+}
+
+// doRequestContext issues a context-aware request with Bearer auth and returns
+// the raw body bytes. Polling loops use it so cancellation and per-request
+// deadlines are honored independently of the shared http.Client timeout.
+func (c *cli) doRequestContext(ctx context.Context, method, path string, body any) ([]byte, int, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -26,7 +39,7 @@ func (c *cli) doRequest(method, path string, body any) ([]byte, int, error) {
 		}
 		rdr = strings.NewReader(string(b))
 	}
-	req, err := http.NewRequest(method, c.apiURL(path), rdr)
+	req, err := http.NewRequestWithContext(ctx, method, c.apiURL(path), rdr)
 	if err != nil {
 		return nil, 0, err
 	}

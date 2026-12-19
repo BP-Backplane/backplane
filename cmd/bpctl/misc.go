@@ -50,57 +50,6 @@ func (c *cli) cmdVersion() int {
 	return 0
 }
 
-func (c *cli) cmdAI(sub string, pos []string) int {
-	if sub == "" {
-		_, _ = fmt.Fprintf(c.stderr, "error: ai 需要子命令 (overview/endpoints/node)\n")
-		return 2
-	}
-	var path string
-	switch sub {
-	case "overview":
-		path = "/api/v1/ai/overview"
-	case "endpoints":
-		path = "/api/v1/ai/endpoints"
-	case "node":
-		if len(pos) == 0 {
-			_, _ = fmt.Fprintf(c.stderr, "error: ai node 需要节点 ID\n")
-			return 2
-		}
-		path = "/api/v1/nodes/" + url.PathEscape(pos[0]) + "/ai"
-	default:
-		_, _ = fmt.Fprintf(c.stderr, "error: 未知 ai 子命令 %q\n", sub)
-		return 2
-	}
-	var out map[string]any
-	if c.getJSON(path, &out) != 0 {
-		return 1
-	}
-	return c.emit(out)
-}
-
-func (c *cli) cmdBMC(sub string, pos []string) int {
-	if sub == "" {
-		_, _ = fmt.Fprintf(c.stderr, "error: bmc 需要子命令 (list)\n")
-		return 2
-	}
-	switch sub {
-	case "list":
-		var out struct {
-			BMCs []map[string]any `json:"bmcs"`
-		}
-		if c.getJSON("/api/v1/bmc", &out) != 0 {
-			return 1
-		}
-		if out.BMCs == nil {
-			out.BMCs = []map[string]any{}
-		}
-		return c.emit(out)
-	default:
-		_, _ = fmt.Fprintf(c.stderr, "error: 未知 bmc 子命令 %q\n", sub)
-		return 2
-	}
-}
-
 func (c *cli) cmdAudit(sub string, pos []string) int {
 	if sub == "" {
 		_, _ = fmt.Fprintf(c.stderr, "error: audit 需要子命令 (list)\n")

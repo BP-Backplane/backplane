@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -269,7 +270,20 @@ func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "不支持的 window，可选 30m/1h/6h/24h/7d")
 		return
 	}
+	// baseline 与文档一致：仅支持 previous（空值缺省 previous）；其余 400。
+	if !validateAIRegressionsBaseline(r.URL.Query()) {
+		writeJSONError(w, http.StatusBadRequest, "不支持的 baseline，仅支持 previous")
+		return
+	}
 	writeJSON(w, http.StatusOK, s.evaluateAIRegressions(windowStr, windowSec, nodeID, serviceID, nil, time.Now().Unix()))
+}
+
+// validateAIRegressionsBaseline 校验 baseline 查询参数：空值缺省 previous，
+// 仅接受 previous。无限制（handleAIRegressions）与受限令牌作用域
+// （handleAIRegressionsScoped）两条路径共用，保证文档与实现一致。
+func validateAIRegressionsBaseline(q url.Values) bool {
+	b := strings.TrimSpace(q.Get("baseline"))
+	return b == "" || b == "previous"
 }
 
 // svcID 优先返回记录 ID（与前端服务选择器的 value 一致），无记录 ID 时回退历史 key。
