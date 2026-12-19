@@ -364,21 +364,22 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	}
 
 	refresh := r.URL.Query().Get("refresh") == "1"
+	task := &perfAnalysisTask{done: make(chan struct{})}
+	// P1-21：缓存检查、在途检查与新任务注册在同一次锁获取内原子完成，
+	// 杜绝「两个并发调用方都判定无任务、各自派发采集并互相覆盖注册」的竞态。
+	// done 为完成即关闭通道 + 不可变 result：多个并发等待方都能收到结果。
 	s.perfMu.Lock()
 	cached, hasCached := s.perfCache[id]
-	cacheFresh := false
-	if !refresh && hasCached {
-		cacheFresh = time.Since(time.Unix(cached.AnalyzedAtUnix, 0)) < s.perfCacheTTL
+	cacheFresh := !refresh && hasCached && time.Since(time.Unix(cached.AnalyzedAtUnix, 0)) < s.perfCacheTTL
+	inFlight := s.perfFlight[id]
+	if inFlight == nil && !cacheFresh {
+		s.perfFlight[id] = task // 原子占位：本调用方成为唯一采集者
 	}
+	s.perfMu.Unlock()
 	if cacheFresh {
-		s.perfMu.Unlock()
 		writeJSON(w, http.StatusOK, perfReportForPAT(cached, scope))
 		return
 	}
-	// 防重入：已有采集在进行时，新请求等待其完成后直接复用结果（避免并发重复下发 30s 指令）。
-	// done 为完成即关闭通道 + 不可变 result：多个并发等待方都能收到结果。
-	inFlight := s.perfFlight[id]
-	s.perfMu.Unlock()
 	if inFlight != nil {
 		select {
 		case <-inFlight.done:
@@ -396,14 +397,12 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 
 	online := nodeRec.Status == graph.StatusOnline && s.executor.HasSession(id)
 	if !online && !hasCached {
+		s.perfMu.Lock()
+		delete(s.perfFlight, id)
+		s.perfMu.Unlock()
 		writeJSONError(w, http.StatusServiceUnavailable, "节点当前离线，无法执行性能深度采集（且尚无历史诊断缓存）")
 		return
 	}
-
-	task := &perfAnalysisTask{done: make(chan struct{})}
-	s.perfMu.Lock()
-	s.perfFlight[id] = task
-	s.perfMu.Unlock()
 
 	rep := s.runPerfAnalysis(r.Context(), id, online, hasCached, true)
 	if rep != nil && online && rep.Snapshot != nil {
@@ -419,7 +418,9 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	task.result = rep
 	close(task.done)
 	s.perfMu.Lock()
-	delete(s.perfFlight, id)
+	if s.perfFlight[id] == task { // 只移除本采集者自己注册的任务
+		delete(s.perfFlight, id)
+	}
 	s.perfMu.Unlock()
 
 	if rep == nil {

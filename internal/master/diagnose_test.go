@@ -620,7 +620,7 @@ func TestDiagnoseAIGatewayCorrelationWired(t *testing.T) {
 	ev := aiGatewayEvidence{
 		NodeID: "n1", ServiceID: "manual:gw-1", ServiceName: "DeepSeek Gateway",
 		CurrentRequests: 200, CurrentErrors: 20, BaselineRequests: 200, BaselineErrors: 2,
-		FromUnix: 1700000000 - 300, ToUnix: 1700000000, LastSampleUnix: 1700000000, CoveragePct: 100,
+		FromUnix: 1700000000 - 300, ToUnix: 1700000000, LastSampleUnix: 1700000000, CoveragePct: 100, BaselineCoveragePct: 100,
 	}
 	accs := []acceleratorEvidence{
 		{NodeID: "n1", Vendor: "nvidia", Index: 0, Timestamp: 1700000000 - 30, MemUsedMB: 62000, MemTotalMB: 64000, TempC: 70},

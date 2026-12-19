@@ -18,7 +18,7 @@ func s5SpikeEvidence(curErr, curReq, baseErr, baseReq uint64) aiGatewayEvidence 
 		CurrentRequests: curReq, CurrentErrors: curErr,
 		BaselineRequests: baseReq, BaselineErrors: baseErr,
 		FromUnix: s5Now - diagAIGatewayWindowSec, ToUnix: s5Now,
-		LastSampleUnix: s5Now, CoveragePct: 100,
+		LastSampleUnix: s5Now, CoveragePct: 100, BaselineCoveragePct: 100,
 	}
 	if curReq > 0 {
 		ev.CurrentRatePct = 100 * float64(curErr) / float64(curReq)
@@ -109,10 +109,13 @@ func TestDiagnoseAISpikeWithHuaweiNPUTemp(t *testing.T) {
 	}
 }
 
-// 验收：严重骤升 + 显存与高温同时 → critical。
+// 验收：严重骤升 + 显存与高温同时 → critical（同一设备两条不同时间戳观测）。
 func TestDiagnoseAISpikeSevereBothConditionsCritical(t *testing.T) {
 	evs := []aiGatewayEvidence{s5SpikeEvidence(50, 200, 1, 200)} // 0.5% → 25%
-	accs := []acceleratorEvidence{s5Accel("nvidia", 0, s5Now-20, 62400, 64000, 89)}
+	accs := []acceleratorEvidence{
+		s5Accel("nvidia", 0, s5Now-20, 62400, 64000, 89),
+		s5Accel("nvidia", 0, s5Now-10, 62600, 64000, 90),
+	}
 	fs, sev := s5Run(t, evs, accs, nil)
 	f := s5FindAI(fs)
 	if f == nil || f.Severity != "critical" || sev != "critical" {
@@ -254,16 +257,76 @@ func TestDiagnoseAIZeroMemTotalNoDivZero(t *testing.T) {
 	}
 }
 
-// 验收：计数器复位/网关重启（当前窗口累计低于基线）→ 无伪骤升。
-func TestDiagnoseAICounterResetNoSpike(t *testing.T) {
-	evs := []aiGatewayEvidence{s5SpikeEvidence(5, 50, 20, 200)} // 当前累计 50 < 基线 200
+// 验收（P1-19）：当前窗口流量低于基线（200 → 100 请求）不是计数器复位，
+// 1% → 10% 的有效比较必须判定骤升。
+func TestDiagnoseAITrafficDropStillSpikes(t *testing.T) {
+	evs := []aiGatewayEvidence{s5SpikeEvidence(10, 100, 2, 200)} // 当前 100 请求 10%，基线 200 请求 1%
 	accs := []acceleratorEvidence{
 		s5Accel("nvidia", 0, s5Now-30, 63000, 64000, 70),
 		s5Accel("nvidia", 1, s5Now-15, 63100, 64000, 71),
 	}
 	fs, _ := s5Run(t, evs, accs, nil)
-	if f := s5FindAI(fs); f != nil {
-		t.Fatalf("counter reset must not spike: %+v", f)
+	f := s5FindAI(fs)
+	if f == nil {
+		t.Fatalf("traffic drop 200→100 with 1%%→10%% must spike: %+v", fs)
+	}
+}
+
+// 验收（P1-19）：计数器复位在采样归档时处理（复位区间标记无网关观测并被排除），
+// 窗口聚合复用 S1 共享实现后当前窗口仍得到干净的增量且不制造伪骤升。
+func TestAIGatewayWindowResetAtIngestion(t *testing.T) {
+	st := newAIHistoryStore("")
+	now := time.Now().Unix()
+	se := &aiHistorySeries{NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "DeepSeek Gateway", UpdatedAt: now}
+	st.data[se.Key] = se
+	snap := func(reqTotal, errTotal float64) *protocol.AIMetricsSnapshot {
+		return &protocol.AIMetricsSnapshot{RequestsTotal: reqTotal, RequestErrorsTotal: errTotal, GatewayCountersValid: true}
+	}
+	// 基线窗口 [now-600, now-300)：累计 10→200 请求、0→3.8 错误（首样本建立基线，
+	// 其余 19 个区间各 10 请求 0.2 错误，~1%），全部有效。
+	for i := 0; i < 20; i++ {
+		tS := now - 600 + int64(i)*15
+		valid, req, errs := aiGatewaySampleDelta(se, snap(float64((i+1)*10), float64(i)*2.0/10), tS)
+		se.Fine = append(se.Fine, aiHistSample{T: tS, Valid: true, GatewayValid: valid, GatewayRequests: req, GatewayErrors: errs})
+	}
+	// 当前窗口前 10 条：累计延续 210→300 请求、4.8→12.8 错误（每样本 10 请求 1 错误）。
+	for i := 0; i < 10; i++ {
+		tS := now - 300 + int64(i)*15
+		valid, req, errs := aiGatewaySampleDelta(se, snap(float64(210+i*10), 4.8+float64(i)), tS)
+		se.Fine = append(se.Fine, aiHistSample{T: tS, Valid: true, GatewayValid: valid, GatewayRequests: req, GatewayErrors: errs})
+	}
+	// 第 11 条：计数器复位（300 → 5），该区间必须标记无效并排除出增量。
+	tS := now - 300 + 10*15
+	valid, req, errs := aiGatewaySampleDelta(se, snap(5, 1), tS)
+	se.Fine = append(se.Fine, aiHistSample{T: tS, Valid: true, GatewayValid: valid, GatewayRequests: req, GatewayErrors: errs})
+	if valid {
+		t.Fatal("reset interval must be marked gateway-invalid")
+	}
+	// 复位后 9 条：累计 15→95 请求、2→10 错误（每样本 10 请求 1 错误）。
+	for i := 11; i < 20; i++ {
+		tS := now - 300 + int64(i)*15
+		valid, req, errs := aiGatewaySampleDelta(se, snap(float64(5+(i-10)*10), float64(1+(i-10))), tS)
+		se.Fine = append(se.Fine, aiHistSample{T: tS, Valid: true, GatewayValid: valid, GatewayRequests: req, GatewayErrors: errs})
+	}
+	evs := st.aiGatewayEvidenceForNode("n1", now)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 evidence, got %+v", evs)
+	}
+	ev := evs[0]
+	// 当前窗口：19 个有效采样（复位区间无效不计），190 请求、19 错误（10%）。
+	if ev.CurrentRequests != 190 || ev.CurrentErrors != 19 {
+		t.Fatalf("current window wrong (reset interval must be excluded): %+v", ev)
+	}
+	// 基线窗口：19 个有效采样，190 请求、3.8 错误（uint64 截断为 3，~1.6%）。
+	if ev.BaselineRequests != 190 || ev.BaselineErrors != 3 {
+		t.Fatalf("baseline window wrong: %+v", ev)
+	}
+	if ev.CoveragePct != 95 || ev.BaselineCoveragePct != 100 {
+		t.Fatalf("coverage must count only gateway-valid samples (current 19/20, baseline 20/20): %+v", ev)
+	}
+	spike, _ := aiGatewayErrorSpike(ev, now) // ~1.6% → 10%，+8.4pp，10 ≥ 2×1.6
+	if !spike {
+		t.Fatalf("post-reset window must still spike on clean deltas: %+v", ev)
 	}
 }
 
@@ -293,7 +356,7 @@ func TestDiagnoseAIStaleTopologyFallbackExcluded(t *testing.T) {
 	}
 }
 
-// 骤升判定单元：相对倍数与基线安静区、覆盖率、时间新鲜度。
+// 骤升判定单元：相对倍数与基线安静区、双窗口覆盖率、时间新鲜度。
 func TestAIGatewayErrorSpikeRules(t *testing.T) {
 	cases := []struct {
 		name string
@@ -305,7 +368,9 @@ func TestAIGatewayErrorSpikeRules(t *testing.T) {
 		{"rate below 5%", s5SpikeEvidence(8, 200, 1, 200), false},                           // 4%
 		{"relative below 2x with quiet baseline", s5SpikeEvidence(18, 200, 10, 200), false}, // 5%→9%: rise 4pp, 9<10, base>=1%
 		{"quiet baseline exempt", s5SpikeEvidence(12, 200, 1, 200), true},                   // 0.5%→6%: rise 5.5pp, base<1%
-		{"coverage low", func() aiGatewayEvidence { e := s5SpikeEvidence(20, 200, 2, 200); e.CoveragePct = 50; return e }(), false},
+		{"traffic drop 200->100 valid", s5SpikeEvidence(10, 100, 2, 200), true},             // P1-19：流量下降不是复位
+		{"current coverage low", func() aiGatewayEvidence { e := s5SpikeEvidence(20, 200, 2, 200); e.CoveragePct = 50; return e }(), false},
+		{"baseline coverage low", func() aiGatewayEvidence { e := s5SpikeEvidence(20, 200, 2, 200); e.BaselineCoveragePct = 50; return e }(), false},
 		{"stale evidence", func() aiGatewayEvidence { e := s5SpikeEvidence(20, 200, 2, 200); e.ToUnix = s5Now - 400; return e }(), false},
 	}
 	for _, c := range cases {
@@ -316,20 +381,21 @@ func TestAIGatewayErrorSpikeRules(t *testing.T) {
 	}
 }
 
-// 历史聚合路径：aiGatewayEvidenceForNode 从 Fine 累计计数构造窗口证据并触发骤升。
+// 历史聚合路径：aiGatewayEvidenceForNode 复用 S1 共享窗口聚合（采样期增量）
+// 构造窗口证据并触发骤升。
 func TestAIGatewayEvidenceFromHistoryStore(t *testing.T) {
 	st := newAIHistoryStore("")
 	now := time.Now().Unix()
 	var fine []aiHistSample
-	// 基线窗口 [now-600, now-300)：累计 0→200 请求、0→2 错误（1%）。
-	// 当前窗口 [now-300, now]：累计 200→400 请求、2→22 错误（10%），20 条采样。
+	// 基线窗口 [now-600, now-300)：每采样 10 请求 0.1 错误 → 200 请求 2 错误（1%）。
 	for i := 0; i < 20; i++ {
 		tS := now - 600 + int64(i)*15
-		fine = append(fine, aiHistSample{T: tS, Valid: true, ReqT: float64(i)*10 + 10, ErrT: float64(i / 10)})
+		fine = append(fine, aiHistSample{T: tS, Valid: true, GatewayValid: true, GatewayRequests: 10, GatewayErrors: 0.1})
 	}
-	for i := 20; i < 40; i++ {
-		tS := now - 300 + int64(i-20)*15
-		fine = append(fine, aiHistSample{T: tS, Valid: true, ReqT: float64(i)*10 + 10, ErrT: 2 + float64((i-20)*20)/10})
+	// 当前窗口 [now-300, now)：每采样 10 请求 1 错误 → 200 请求 20 错误（10%）。
+	for i := 0; i < 20; i++ {
+		tS := now - 300 + int64(i)*15
+		fine = append(fine, aiHistSample{T: tS, Valid: true, GatewayValid: true, GatewayRequests: 10, GatewayErrors: 1})
 	}
 	st.data["n1|manual:gw-1"] = &aiHistorySeries{
 		NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "DeepSeek Gateway", UpdatedAt: now,
@@ -340,18 +406,69 @@ func TestAIGatewayEvidenceFromHistoryStore(t *testing.T) {
 		t.Fatalf("expected 1 evidence, got %+v", evs)
 	}
 	ev := evs[0]
-	if ev.CurrentRequests != 190 || ev.CurrentErrors != 38 {
+	if ev.CurrentRequests != 200 || ev.CurrentErrors != 20 {
 		t.Fatalf("current window wrong: %+v", ev)
 	}
-	if ev.BaselineRequests != 190 || ev.BaselineErrors != 1 {
+	if ev.BaselineRequests != 200 || ev.BaselineErrors != 2 {
 		t.Fatalf("baseline window wrong: %+v", ev)
 	}
-	if ev.CoveragePct < diagAIGatewayMinCoveragePct {
+	if ev.CoveragePct < diagAIGatewayMinCoveragePct || ev.BaselineCoveragePct < diagAIGatewayMinCoveragePct {
 		t.Fatalf("coverage wrong: %+v", ev)
+	}
+	if ev.ServiceID != "manual:gw-1" {
+		t.Fatalf("service id wrong: %+v", ev)
 	}
 	spike, _ := aiGatewayErrorSpike(ev, now)
 	if !spike {
 		t.Fatalf("history-derived evidence must spike: %+v", ev)
+	}
+}
+
+// 验收（P1-20）：单条异常观测同时命中显存与温度只算一条样本，
+// 绝不满足「至少两条不同样本」要求。
+func TestDiagnoseAISingleReadingNoFinding(t *testing.T) {
+	evs := []aiGatewayEvidence{s5SpikeEvidence(20, 200, 2, 200)}
+	accs := []acceleratorEvidence{
+		s5Accel("nvidia", 0, s5Now-30, 63000, 64000, 90), // 98.4% 显存 + 90°C，一条观测双条件命中
+	}
+	fs, _ := s5Run(t, evs, accs, nil)
+	if f := s5FindAI(fs); f != nil {
+		t.Fatalf("one dual-condition reading must not satisfy two-sample requirement: %+v", f)
+	}
+}
+
+// 验收（P1-20）：设备标签与 culprits 只收录确有异常命中的设备，
+// 健康设备绝不因独立收集标签而进入 finding。
+func TestDiagnoseAIOnlyCorroboratedDevicesListed(t *testing.T) {
+	evs := []aiGatewayEvidence{s5SpikeEvidence(20, 200, 2, 200)}
+	accs := []acceleratorEvidence{
+		s5Accel("nvidia", 0, s5Now-30, 63000, 64000, 70), // 异常：98.4% 显存
+		s5Accel("nvidia", 2, s5Now-25, 30000, 64000, 60), // 健康
+		s5Accel("nvidia", 0, s5Now-15, 63100, 64000, 71), // 异常：98.6% 显存
+		s5Accel("nvidia", 2, s5Now-5, 31000, 64000, 61),  // 健康
+	}
+	fs, _ := s5Run(t, evs, accs, nil)
+	f := s5FindAI(fs)
+	if f == nil {
+		t.Fatal("expected VRAM correlation finding from device #0")
+	}
+	joined := ""
+	for _, e := range f.Evidence {
+		joined += e + "\n"
+	}
+	if !contains(joined, "NVIDIA GPU #0") {
+		t.Fatalf("corroborated device missing from evidence: %v", f.Evidence)
+	}
+	if contains(joined, "NVIDIA GPU #2") {
+		t.Fatalf("healthy device must not appear in evidence: %v", f.Evidence)
+	}
+	for _, c := range f.Culprits {
+		if contains(c, "#2") {
+			t.Fatalf("healthy device must not be a culprit: %v", f.Culprits)
+		}
+	}
+	if !contains(f.Summary, "NVIDIA GPU #0") || contains(f.Summary, "#2") {
+		t.Fatalf("summary must list only corroborated devices: %q", f.Summary)
 	}
 }
 
