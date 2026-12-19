@@ -178,19 +178,6 @@ func (m *AIMonitor) SetPollInterval(d time.Duration) {
 	}
 }
 
-// PollIntervalSeconds 返回当前生效的 AI 轮询周期（秒）。供诊断窗口覆盖率期望值
-// 使用（P1-19：期望采样数必须按实际配置周期计算，绝不硬编码）。
-func (m *AIMonitor) PollIntervalSeconds() int64 {
-	m.mu.RLock()
-	d := m.pollInterval
-	m.mu.RUnlock()
-	sec := int64(d / time.Second)
-	if sec <= 0 {
-		sec = int64(defaultAIPollInterval / time.Second)
-	}
-	return sec
-}
-
 // SetExecutor allows updating the command executor (e.g. in unit tests).
 func (m *AIMonitor) SetExecutor(exec CommandExecutor) {
 	m.mu.Lock()

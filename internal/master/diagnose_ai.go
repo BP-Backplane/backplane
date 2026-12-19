@@ -51,10 +51,6 @@ const (
 	diagAIAccelProximitySec = int64(120)
 	// diagAIAccelMinReadings 确立关联所需的最少异常加速卡读数（不同样本/条件命中数）。
 	diagAIAccelMinReadings = 2
-	// diagAIGatewayDefaultPollSec AI 轮询周期缺省值（秒）。实际期望采样数必须按
-	// 真实配置周期计算（P1-19）：AIPollIntervalSec 可配置 5–300 秒，硬编码 15 秒
-	// 会让非默认周期下的完整采样覆盖率严重偏低（30 秒周期永远达不到 60% 阈值）。
-	diagAIGatewayDefaultPollSec = int64(15)
 )
 
 // aiGatewayEvidence 是一个 AI 网关服务的 5 分钟窗口错误率证据（由 aiHistoryStore
@@ -349,35 +345,64 @@ func aiGatewayCoveragePct(gwValid int, expected float64) float64 {
 	return pct
 }
 
+// aiWindowCadenceSec 从窗口 [from, to) 自身的归档采样独立估算该窗口的有效轮询
+// 周期（秒）：相邻采样间隔的中位数。P1-19（R3）：当前窗口与基线窗口的覆盖率
+// 期望值各自由本窗口历史节奏推算，绝不用当前 pollInterval 套两个窗口——轮询周期
+// 在窗口之间（甚至窗口内部）变更时，旧节奏采集的基线仍按自身节奏评估覆盖率。
+// 无采样返回 0（覆盖率记 0）；单采样视为覆盖整个窗口；中位数对窗口中部缺失采样
+// 稳健（间隔仍由真实节奏主导）。
+func aiWindowCadenceSec(samples []aiHistSample, from, to int64) float64 {
+	ts := make([]int64, 0, len(samples))
+	for _, smp := range samples {
+		if smp.T >= from && smp.T < to {
+			ts = append(ts, smp.T)
+		}
+	}
+	if len(ts) == 0 {
+		return 0
+	}
+	if len(ts) == 1 {
+		return float64(to - from)
+	}
+	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+	gaps := make([]float64, 0, len(ts)-1)
+	for i := 1; i < len(ts); i++ {
+		gaps = append(gaps, float64(ts[i]-ts[i-1]))
+	}
+	sort.Float64s(gaps)
+	return gaps[len(gaps)/2]
+}
+
 // aiGatewayEvidenceForNode 为节点上所有上报过网关累计计数的服务构造当前/基线
-// 5 分钟窗口证据。now 为注入的当前 Unix 秒；pollSec 为实际生效的 AI 轮询周期
-// （秒，P1-19：期望采样数 = 窗口秒数 / 实际周期，绝不硬编码），用于窗口覆盖率
-// 期望值。窗口增量与网关有效采样数完全复用 S1 告警路径的共享聚合（半开区间
-// [from, to)，边界样本只属于当前窗口，无丢失无双计；计数器复位/间隔过大/不一致
-// 区间在采样归档时已标记为无网关观测）。
-func (s *aiHistoryStore) aiGatewayEvidenceForNode(nodeID string, now int64, pollSec int64) []aiGatewayEvidence {
+// 5 分钟窗口证据。now 为注入的当前 Unix 秒。两个窗口的覆盖率期望值各自由本窗口
+// 归档样本的历史节奏独立推算（aiWindowCadenceSec：期望采样数 = 窗口秒数 / 本窗口
+// 节奏），与当前轮询配置无关，周期变更/窗口内过渡均正确处理。窗口增量与网关有效
+// 采样数完全复用 S1 告警路径的共享聚合（半开区间 [from, to)，边界样本只属于当前
+// 窗口，无丢失无双计；计数器复位/间隔过大/不一致区间在采样归档时已标记为无网关
+// 观测）。
+func (s *aiHistoryStore) aiGatewayEvidenceForNode(nodeID string, now int64) []aiGatewayEvidence {
 	if s == nil || nodeID == "" {
 		return nil
 	}
-	if pollSec <= 0 {
-		pollSec = diagAIGatewayDefaultPollSec
-	}
 	curFrom := now - diagAIGatewayWindowSec
 	baseFrom := now - 2*diagAIGatewayWindowSec
-	expected := float64(diagAIGatewayWindowSec) / float64(pollSec)
 	curAggs := s.gatewayWindowAggs(nodeID, "", curFrom, now)
 	baseAggs := s.gatewayWindowAggs(nodeID, "", baseFrom, curFrom)
 	baseByKey := make(map[string]aiGatewaySvcAgg, len(baseAggs))
 	for _, a := range baseAggs {
 		baseByKey[a.key] = a
 	}
-	// 最近一条网关有效采样的时间戳（仅作参考展示，不参与判定）。
+	// 最近一条网关有效采样的时间戳（仅作参考展示，不参与判定）与各窗口独立节奏。
 	lastT := make(map[string]int64)
+	curCad := make(map[string]float64, len(curAggs))
+	baseCad := make(map[string]float64, len(baseAggs))
 	s.mu.Lock()
 	for k, se := range s.data {
 		if se.NodeID != nodeID {
 			continue
 		}
+		curCad[k] = aiWindowCadenceSec(se.Fine, curFrom, now)
+		baseCad[k] = aiWindowCadenceSec(se.Fine, baseFrom, curFrom)
 		for i := len(se.Fine) - 1; i >= 0; i-- {
 			if se.Fine[i].T >= curFrom && se.Fine[i].GatewayValid {
 				lastT[k] = se.Fine[i].T
@@ -410,8 +435,8 @@ func (s *aiHistoryStore) aiGatewayEvidenceForNode(nodeID string, now int64, poll
 		if base.req > 0 {
 			ev.BaselineRatePct = 100 * base.errs / base.req
 		}
-		ev.CoveragePct = aiGatewayCoveragePct(cur.valid, expected)
-		ev.BaselineCoveragePct = aiGatewayCoveragePct(base.valid, expected)
+		ev.CoveragePct = aiGatewayCoveragePct(cur.valid, float64(diagAIGatewayWindowSec)/curCad[cur.key])
+		ev.BaselineCoveragePct = aiGatewayCoveragePct(base.valid, float64(diagAIGatewayWindowSec)/baseCad[cur.key])
 		out = append(out, ev)
 	}
 	return out
