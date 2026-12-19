@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"git.itouc.cn/Backplane/backplane/internal/topology"
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -91,7 +92,7 @@ func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeRes
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.FinishedAtUnix = time.Now().Unix()
 	if err != nil {
-		res.Error = truncateJobText(err.Error(), jobsMaxNodeOutput)
+		res.Error, res.Truncated = truncateJobText(err.Error(), jobsMaxNodeOutput)
 		switch {
 		case errors.Is(nodeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
 			res.Status = JobNodeTimedOut
@@ -122,7 +123,7 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 	if resp == nil {
 		return errors.New("节点未返回执行结果")
 	}
-	res.Output = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	res.Output, res.Truncated = truncateJobText(resp.Output, jobsMaxNodeOutput)
 	data := &JobServiceData{Unit: unit, Operation: op}
 	if resp.OK {
 		res.Status = JobNodeSucceeded
@@ -283,7 +284,7 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 	if resp == nil {
 		return errors.New("节点未返回检查结果")
 	}
-	res.Output = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	res.Output, res.Truncated = truncateJobText(resp.Output, jobsMaxNodeOutput)
 	var check protocol.PackageUpdateCheck
 	if resp.OK && resp.Data != nil {
 		if raw, ok := resp.Data["pkg_check"]; ok && raw != nil {
@@ -316,11 +317,15 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 	return nil
 }
 
-// truncateJobText 按字节上限截断节点文本输出（rune 边界安全）。
-func truncateJobText(s string, max int) string {
+// truncateJobText 按字节上限截断节点文本输出（回退到 rune 边界，不产生替换符），
+// 返回截断文本与是否发生截断。
+func truncateJobText(s string, max int) (string, bool) {
 	if len(s) <= max {
-		return s
+		return s, false
 	}
-	runes := []rune(s[:max])
-	return string(runes) + "…"
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…", true
 }

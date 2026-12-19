@@ -61,6 +61,8 @@ func exportJobCSV(job BatchJob) ([]byte, error) {
 		if res.Data != nil && res.Data.Package != nil && res.Data.Package.Supported {
 			summary = fmt.Sprintf("可升级 %d 个包", res.Data.Package.AvailableCount)
 		}
+		summaryText, _ := truncateJobText(summary, 512)
+		errText, _ := truncateJobText(res.Error, 512)
 		record := []string{
 			neutralizeCSVFormula(job.ID),
 			neutralizeCSVFormula(job.Type),
@@ -70,8 +72,8 @@ func exportJobCSV(job BatchJob) ([]byte, error) {
 			neutralizeCSVFormula(res.Hostname),
 			neutralizeCSVFormula(res.Status),
 			strconv.FormatInt(res.DurationMs, 10),
-			neutralizeCSVFormula(truncateJobText(summary, 512)),
-			neutralizeCSVFormula(truncateJobText(res.Error, 512)),
+			neutralizeCSVFormula(summaryText),
+			neutralizeCSVFormula(errText),
 			neutralizeCSVFormula(res.ErrorCode),
 		}
 		if err := w.Write(record); err != nil {
