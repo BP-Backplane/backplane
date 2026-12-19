@@ -46,6 +46,9 @@ type AuditStore struct {
 	events           []AuditEvent // 按追加序存储；查询时按时间倒序
 	persistEventsFn  func([]AuditEvent) error
 	eventsLoadFailed bool // 加载时 audit_log.json 读取失败或备份失败；置 true 后写入拒绝覆盖目标文件
+	// persistedIDs 是已成功落盘的事件 ID 集合（P1-16）：内存中存在但尚未持久化
+	// 的事件（落盘失败后保留）绝不因 ID 重复而被当作已交付确认。
+	persistedIDs map[string]struct{}
 
 	logger *log.Logger // 写盘失败等 best-effort 错误的日志输出；nil 时用包级默认
 }
@@ -114,6 +117,18 @@ func (st *AuditStore) loadEvents() {
 		return
 	}
 	st.events = saved
+	st.markPersistedLocked()
+}
+
+// markPersistedLocked 把当前全部内存事件标记为已持久化（调用方持有写锁，
+// 且最近一次 persistEventsLocked 成功）。
+func (st *AuditStore) markPersistedLocked() {
+	if st.persistedIDs == nil {
+		st.persistedIDs = make(map[string]struct{}, len(st.events))
+	}
+	for i := range st.events {
+		st.persistedIDs[st.events[i].ID] = struct{}{}
+	}
 }
 
 // preserveCorruptFile 尽力把损坏文件的原始字节保存为 <path>.corrupt.<unix>。
@@ -182,9 +197,19 @@ func (st *AuditStore) Record(ev AuditEvent) error {
 	}
 
 	// P1-13/P1-16：按 ID 去重——携带确定性 ID 的重试/重启对账重复写入幂等，
-	// 绝不重复追加同一事件。
+	// 绝不重复追加同一事件。P1-16：仅已持久化的事件才算重复确认；内存中但
+	// 尚未落盘的事件（前次写盘失败保留）必须重试真实持久化，写盘成功后才
+	// 确认交付（绝不对未提交事件返回虚假成功）。
 	for i := range st.events {
 		if st.events[i].ID == out.ID {
+			if _, ok := st.persistedIDs[out.ID]; ok {
+				return nil
+			}
+			if err := st.persistEventsLocked(); err != nil {
+				st.auditLog().Printf("error: 审计事件 %s 重试落盘失败（仍未持久化）: %v", out.ID, err)
+				return err
+			}
+			st.markPersistedLocked()
 			return nil
 		}
 	}
@@ -200,6 +225,7 @@ func (st *AuditStore) Record(ev AuditEvent) error {
 		st.auditLog().Printf("error: 审计事件落盘失败（已保留在内存，不影响业务）: %v", err)
 		return err
 	}
+	st.markPersistedLocked()
 	return nil
 }
 
@@ -292,7 +318,11 @@ func (st *AuditStore) Close() error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.closed = true
-	return st.persistEventsLocked()
+	if err := st.persistEventsLocked(); err != nil {
+		return err
+	}
+	st.markPersistedLocked()
+	return nil
 }
 
 // ---------------- 脱敏与深拷贝 ----------------

@@ -100,6 +100,15 @@ func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsA
 			return jobsAccessAdmin
 		}
 		if auth.AuthMethod == "cookie" && auth.Actor != "" && auth.Actor == user.Username {
+			// P0-01：Cookie 归属绑定稳定账号生成身份——账号删除后重建的同名
+			// 账号（新 AccountID）绝不继承历史任务；旧任务无 AccountID 时按
+			// 用户名回退（兼容）。
+			if auth.AccountID != "" && user.AccountID != "" {
+				if auth.AccountID == user.AccountID {
+					return jobsAccessOwner
+				}
+				return jobsAccessNone
+			}
 			return jobsAccessOwner
 		}
 		return jobsAccessNone
@@ -149,6 +158,13 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 	role, ok := s.cfg.ConsoleAuth.userRole(auth.Actor)
 	if !ok {
 		return nil, errors.New("创建任务的账号已不存在")
+	}
+	// P0-01：账号删除重建后同名新账号绝不继承历史任务的执行授权。
+	if auth.AccountID != "" {
+		accountID, ok := s.cfg.ConsoleAuth.userAccountID(auth.Actor)
+		if !ok || accountID != auth.AccountID {
+			return nil, errors.New("创建任务的账号已不存在或已被删除重建")
+		}
 	}
 	if !roleAllows(role, jobsTypeMinRole(jobType)) {
 		return nil, errors.New("创建任务的账号角色已变更")
@@ -215,7 +231,7 @@ func jobsFilterResultsByScope(job *BatchJob, scope tokenPolicyScope, s *Server) 
 
 // jobsAuthFromRequest 构造任务落盘的私有授权元数据（绝不存 bearer 秘密/会话 Cookie）。
 func jobsAuthFromRequest(user consoleUser, cred *apiToken, scope tokenPolicyScope) jobAuthMeta {
-	meta := jobAuthMeta{Actor: user.Username, Role: string(user.Role)}
+	meta := jobAuthMeta{Actor: user.Username, AccountID: user.AccountID, Role: string(user.Role)}
 	if cred != nil {
 		meta.AuthMethod = "pat"
 		meta.CredentialID = cred.ID

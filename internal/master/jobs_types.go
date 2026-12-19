@@ -67,13 +67,15 @@ const (
 	jobsSaveRetries = 3
 	// jobsRecoveryInterval 是待恢复迁移队列的重试周期（P1-09）。
 	jobsRecoveryInterval = 30 * time.Second
-	// jobsSaveRecoveryMaxAttempts 是单条待恢复迁移的最大重试次数（P1-09：有界恢复）。
-	jobsSaveRecoveryMaxAttempts = 20
 	// jobsIdemWaitTimeout 是并发同键请求等待既有预留完成的上限（P1-11）。
 	jobsIdemWaitTimeout = 5 * time.Second
 	// jobsAuditedMapLimit 是终态审计去重表的有界上限（P1-13：进程本地表绝不无界增长）。
 	jobsAuditedMapLimit = 4096
 )
+
+// jobsSaveRecoveryMaxAttempts 是单条待恢复迁移的重试观测阈值（P1-09：超过后
+// 仍绝不丢弃，保留至持久化/恢复；var 供测试压缩观测）。
+var jobsSaveRecoveryMaxAttempts = 20
 
 // JobProgress 是任务进度计数（completed = 已结束节点数）。
 type JobProgress struct {
@@ -105,8 +107,12 @@ type JobServiceData struct {
 	Unit      string `json:"unit"`
 	Operation string `json:"operation"`
 	// Confirmed 表示 Agent 返回了确认状态；false 表示仅接受异步操作或结果未知。
-	Confirmed bool   `json:"confirmed,omitempty"`
-	State     string `json:"state,omitempty"`
+	Confirmed bool `json:"confirmed,omitempty"`
+	// Outcome 是状态与操作语义的精确分类（P1-14）：confirmed（目标态达成）/
+	// async（activating/deactivating 过渡态，仅异步接受）/ contradictory
+	// （状态与操作矛盾，如 start 后 inactive）/ unknown（状态缺失或无法判定）。
+	Outcome string `json:"outcome,omitempty"`
+	State   string `json:"state,omitempty"`
 }
 
 // JobHardwareData 是 hardware_snapshot 节点结果。
@@ -214,8 +220,11 @@ type JobNodeSummary struct {
 }
 
 // jobAuthMeta 是私有授权元数据（随任务文档落盘，绝不出现在公共 API）。
+// AccountID 绑定 Cookie 会话的稳定账号生成身份（P0-01：账号删除重建后
+// 同名新账号绝不继承历史任务的归属与幂等所有权）。
 type jobAuthMeta struct {
 	Actor        string   `json:"actor"`
+	AccountID    string   `json:"account_id,omitempty"`
 	AuthMethod   string   `json:"auth_method"` // cookie | pat
 	CredentialID string   `json:"credential_id,omitempty"`
 	Restricted   bool     `json:"restricted"`

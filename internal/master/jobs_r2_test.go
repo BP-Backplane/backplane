@@ -189,11 +189,12 @@ func TestJobPersistFailureRetainsRunAndHoldsAdmission(t *testing.T) {
 	}
 }
 
-// ---------------- P1-13：恢复落盘失败隔离 / 终态保留 / 审计对账 ----------------
+// ---------------- P1-13：恢复落盘失败发布 / 终态保留 / 审计对账 ----------------
 
-// TestJobStoreRecoveryPersistFailureQuarantines 验证 P1-13：恢复状态落盘
-// 失败（含重试）的文档被隔离，绝不发布未提交的恢复状态。
-func TestJobStoreRecoveryPersistFailureQuarantines(t *testing.T) {
+// TestJobStoreRecoveryPersistFailurePublishes 验证 P1-13（R4）：恢复状态落盘
+// 失败（含重试）时内存照常发布 interrupted 恢复态（有效文档绝不因瞬时落盘
+// 故障被隔离），后续 Save/关停落盘收敛磁盘状态。
+func TestJobStoreRecoveryPersistFailurePublishes(t *testing.T) {
 	dir := t.TempDir()
 	st, err := newJobStore(dir, nil)
 	if err != nil {
@@ -207,7 +208,7 @@ func TestJobStoreRecoveryPersistFailureQuarantines(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Close()
-	// 重建存储并注入恢复落盘故障：文档必须隔离而非发布。
+	// 重建存储并注入恢复落盘故障：文档必须发布 interrupted 恢复态，绝不隔离。
 	st2 := &JobStore{
 		dir:          filepath.Join(dir, "jobs"),
 		logger:       log.New(io.Discard, "", 0),
@@ -219,15 +220,12 @@ func TestJobStoreRecoveryPersistFailureQuarantines(t *testing.T) {
 	if err := st2.loadExisting(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := st2.Get("job_rec"); ok {
-		t.Fatal("uncommitted recovered doc must not be published")
+	job, ok := st2.Get("job_rec")
+	if !ok || job.Status != JobStatusInterrupted {
+		t.Fatalf("interrupted recovery state must be published: ok=%v status=%q", ok, job.Status)
 	}
-	if len(st2.jobs) != 0 {
-		t.Fatalf("recovered docs published despite persist failure: %+v", st2.jobs)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "jobs", "corrupt", "job_job_rec.json"))
-	if err != nil || len(raw) == 0 {
-		t.Fatalf("recovered doc not quarantined: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "jobs", "corrupt", "job_job_rec.json")); err == nil {
+		t.Fatal("recovered doc must not be quarantined on transient persist failure")
 	}
 }
 
@@ -247,7 +245,8 @@ func TestJobRetentionOnTerminalTransition(t *testing.T) {
 	old := BatchJob{ID: "job_oldterm", Type: JobPackageCheck, Group: "g", Status: JobStatusRunning,
 		CreatedAtUnix: now.Add(-40 * 24 * time.Hour).Unix(), Concurrency: 1, TimeoutSec: 10}
 	recomputeJobProgress(&old)
-	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: old, Auth: jobAuthMeta{}}); err != nil {
+	// FinalAudited=true：审计对账完成的终态任务才参与保留清理（P1-13）。
+	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: old, Auth: jobAuthMeta{}, FinalAudited: true}); err != nil {
 		t.Fatal(err)
 	}
 	// 迁移到终态（完成时间 40 天前）→ 保存即触发保留清理。

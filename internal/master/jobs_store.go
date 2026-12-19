@@ -25,6 +25,10 @@ import (
 	"time"
 )
 
+// errJobStaleRevision 标记被更新修订取代的陈旧待恢复迁移（P1-09）：存储已持有
+// 更新修订时拒绝旧快照，恢复队列据此干净丢弃（绝非存储 I/O 失败，绝不无限重试）。
+var errJobStaleRevision = errors.New("修订号已被更新修订取代")
+
 type JobStore struct {
 	mu     sync.Mutex
 	dir    string
@@ -91,13 +95,12 @@ func (st *JobStore) loadExisting() error {
 		}
 		if !isJobTerminalStatus(doc.Job.Status) {
 			markJobInterrupted(&doc.Job, "Master 重启，执行结果未知")
-			// P1-13：恢复状态必须先落盘成功才发布 recovered 文档；落盘失败
-			// （含一次重试）则隔离该文档，绝不发布未提交的恢复状态。
+			// P1-13：恢复状态先尝试落盘；瞬时落盘失败（含一次重试）绝不隔离
+			// 有效文档——内存发布 interrupted 恢复态，后续 Save/关停落盘会
+			// 收敛磁盘状态。
 			if err := st.persistDoc(&doc); err != nil {
 				if err2 := st.persistDoc(&doc); err2 != nil {
-					st.logger.Printf("warning: 任务 %s 恢复状态落盘失败，文档已隔离: %v", doc.Job.ID, err2)
-					st.quarantineCorrupt(name)
-					continue
+					st.logger.Printf("warning: 任务 %s 恢复状态落盘失败（保留内存恢复态，不隔离）: %v", doc.Job.ID, err2)
 				}
 			}
 		}
@@ -190,7 +193,7 @@ func (st *JobStore) Save(job BatchJob, rev int64) error {
 		return fmt.Errorf("任务 %s 不存在", job.ID)
 	}
 	if rev <= st.revs[job.ID] {
-		return fmt.Errorf("任务 %s 修订号过期（%d ≤ %d）", job.ID, rev, st.revs[job.ID])
+		return fmt.Errorf("任务 %s 修订号过期（%d ≤ %d）: %w", job.ID, rev, st.revs[job.ID], errJobStaleRevision)
 	}
 	if st.saveErrFn != nil {
 		if err := st.saveErrFn(job, rev); err != nil {
@@ -355,6 +358,11 @@ func (st *JobStore) enforceRetentionLocked() {
 		var terminals []terminalDoc
 		for id, doc := range st.jobs {
 			if !isJobTerminalStatus(doc.Job.Status) {
+				continue
+			}
+			// P1-13：终态审计对账未完成（FinalAudited=false，含待恢复队列中
+			// 尚未落盘终态的任务）绝不删除——恢复义务独立于保留策略。
+			if !doc.FinalAudited {
 				continue
 			}
 			when := doc.Job.FinishedAtUnix

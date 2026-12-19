@@ -157,7 +157,7 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 						state = svc.SubState
 					}
 					if state != "" {
-						data.Confirmed = confirmServiceState(op, state)
+						data.Confirmed, data.Outcome = confirmServiceState(op, state)
 						data.State = state
 					}
 				}
@@ -165,14 +165,23 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 		}
 		if state, ok := resp.Data["state"].(string); ok && state != "" {
 			data.State = state
-			data.Confirmed = confirmServiceState(op, state)
+			data.Confirmed, data.Outcome = confirmServiceState(op, state)
 		} else if raw, ok := resp.Data["confirmed"].(bool); ok && data.State == "" {
 			// 旧版扁平形态且无状态：沿用 Agent 的 confirmed 标志。
 			data.Confirmed = raw
+			if raw {
+				data.Outcome = "confirmed"
+			} else {
+				data.Outcome = "unknown"
+			}
 		}
 	} else {
 		res.Status = JobNodeFailed
-		res.ErrorCode = "agent_error"
+		// P1-16：Agent 显式 Code 透传（service_partial 等），无 Code 才是明确拒绝。
+		res.ErrorCode = resp.Code
+		if res.ErrorCode == "" {
+			res.ErrorCode = "agent_error"
+		}
 		res.Error, trunc = truncateJobText(resp.Error, jobsMaxNodeOutput)
 		res.Truncated = res.Truncated || trunc
 	}
@@ -180,15 +189,38 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 	return nil
 }
 
-// confirmServiceState 按操作语义判断返回状态是否构成确认（P1-14）。
-func confirmServiceState(op, state string) bool {
+// confirmServiceState 按操作语义判定返回状态并给出精确分类（P1-14）：
+//   - confirmed：start/restart 后 active/running；stop 后 inactive/dead；
+//   - async：过渡态（activating/deactivating），仅异步接受；
+//   - contradictory：状态与操作矛盾（start 后 inactive/failed、stop 后
+//     active/activating/failed）；
+//   - unknown：状态缺失或无法判定。
+func confirmServiceState(op, state string) (bool, string) {
 	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "active", "activating", "running":
-		return op == "start" || op == "restart"
-	case "inactive", "failed":
-		return op == "stop"
+	case "":
+		return false, "unknown"
 	}
-	return false
+	switch op {
+	case "start", "restart":
+		switch strings.ToLower(strings.TrimSpace(state)) {
+		case "active", "running":
+			return true, "confirmed"
+		case "activating":
+			return false, "async"
+		case "inactive", "failed":
+			return false, "contradictory"
+		}
+	case "stop":
+		switch strings.ToLower(strings.TrimSpace(state)) {
+		case "inactive", "dead":
+			return true, "confirmed"
+		case "deactivating", "stopping":
+			return false, "async"
+		case "active", "running", "activating", "failed":
+			return false, "contradictory"
+		}
+	}
+	return false, "unknown"
 }
 
 func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, res *JobNodeResult) error {
@@ -230,7 +262,9 @@ func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, re
 		}
 	}
 	if smartErr != nil {
-		hw.Findings = append(hw.Findings, nodeInspectionFinding{Check: "smart", Severity: "warning", Summary: "disk_smart 采集失败：" + smartErr.Error()})
+		// P1-14：结构化发现摘要同样受输出上限约束（省略 SMART 超长错误）。
+		summary, _ := truncateJobText("disk_smart 采集失败："+smartErr.Error(), jobsMaxNodeOutput)
+		hw.Findings = append(hw.Findings, nodeInspectionFinding{Check: "smart", Severity: "warning", Summary: summary})
 	}
 	res.Data = &JobNodeData{Hardware: hw}
 	// P1-14：SMART 采集失败（含超时/取消传播）不再产出成功目标。

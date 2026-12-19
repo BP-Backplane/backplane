@@ -138,9 +138,12 @@ func isCoreBackplaneService(name string) bool {
 }
 
 // normalizeAndValidateServiceName trims and validates an SCM service name
-// coming from a master command. The ".service"-style suffix that the shared
-// web UI may append is stripped; names are matched against the real SCM
-// inventory at runtime, so the local charset check is intentionally lenient.
+// coming from a master command. Identity derivation shares the frozen
+// protocol.NormalizeServiceUnitForOS contract with the master scheduler lock
+// key (P1-10): lowercase plus repeated ".service" suffix stripping, so
+// "Acme.Service" and "Acme.Service.service" resolve to the same SCM identity
+// ("acme"; sc.exe matching is case-insensitive). Names are matched against
+// the real SCM inventory at runtime, so the local charset check is lenient.
 func normalizeAndValidateServiceName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if name == "" {
@@ -152,7 +155,7 @@ func normalizeAndValidateServiceName(raw string) (string, error) {
 	if strings.ContainsAny(name, "\t\r\n") {
 		return "", errWinServiceNameInvalid
 	}
-	return strings.TrimSuffix(name, ".service"), nil
+	return protocol.NormalizeServiceUnitForOS(name, true), nil
 }
 
 // checkWinServiceControlPolicy enforces the core-service protection: bp-agent

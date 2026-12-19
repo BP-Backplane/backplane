@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/graph"
@@ -138,25 +139,33 @@ type JobManager struct {
 	admissionHeld bool
 	// pendingSaves 是落盘失败的待恢复迁移队列（P1-09）：recoveryLoop 有界重试，
 	// 成功后清空并恢复服务变更准入；finalAudit 非空时重试成功后补记终态审计。
+	// P1-09：重试耗尽绝不丢弃条目——保留到持久化/恢复/被更新修订取代为止。
 	pendingSaves  map[string]jobPendingSave
 	pendingAudits map[string]AuditEvent // 落盘失败的逐目标变更审计（P1-16，有界）
 	rootCtx       context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
-	store         *JobStore
-	server        *Server
-	runs          map[string]*jobRunState
-	queue         []string // FIFO 等待活动槽位的任务 ID（含持久化中的预留）
-	active        int      // 已启动未结束的任务数（上限 jobsMaxActiveJobs）
-	wake          chan struct{}
-	idle          chan struct{} // 全局节点操作信号量（容量 jobsGlobalConcurrency）
-	units         *jobsKeyedMutex
+	// loopWg 跟踪调度/保留/恢复循环 goroutine（P1-12：Shutdown join 后才关闭
+	// 依赖存储，杜绝关停后循环触碰已关闭存储）。
+	loopWg sync.WaitGroup
+	store  *JobStore
+	server *Server
+	runs   map[string]*jobRunState
+	queue  []string // FIFO 等待活动槽位的任务 ID（含持久化中的预留）
+	active int      // 已启动未结束的任务数（上限 jobsMaxActiveJobs）
+	wake   chan struct{}
+	idle   chan struct{} // 全局节点操作信号量（容量 jobsGlobalConcurrency）
+	units  *jobsKeyedMutex
 	// retentionInterval 是保留清理周期（P1-13；测试可缩短）。
 	retentionInterval time.Duration
+	// retentionWake 通知 retentionLoop 立即以最新周期重建计时器（P1-13 测试注入）。
+	retentionWake chan struct{}
 	// recoveryInterval 是待恢复迁移队列的重试周期（P1-09；测试可缩短）。
 	recoveryInterval time.Duration
 	// recoveryWake 通知 recoveryLoop 立即以最新周期重建计时器并重试（P1-09）。
 	recoveryWake chan struct{}
+	// retentionRuns 统计周期性保留清理执行次数（P1-13 测试观测用）。
+	retentionRuns atomic.Int64
 }
 
 // jobPendingSave 是一条待恢复的状态迁移（P1-09）：落盘失败的任务快照与修订号，
@@ -187,10 +196,12 @@ func newJobManager(s *Server, store *JobStore) *JobManager {
 		retentionInterval: time.Hour,
 		recoveryInterval:  jobsRecoveryInterval,
 		recoveryWake:      make(chan struct{}, 1),
+		retentionWake:     make(chan struct{}, 1),
 	}
-	go m.dispatchLoop()
-	go m.retentionLoop()
-	go m.recoveryLoop()
+	m.loopWg.Add(3)
+	go func() { defer m.loopWg.Done(); m.dispatchLoop() }()
+	go func() { defer m.loopWg.Done(); m.retentionLoop() }()
+	go func() { defer m.loopWg.Done(); m.recoveryLoop() }()
 	return m
 }
 
@@ -208,8 +219,13 @@ func (m *JobManager) retentionLoop() {
 		case <-m.rootCtx.Done():
 			t.Stop()
 			return
+		case <-m.retentionWake:
+			// 周期被测试注入变更：立即以最新周期重建计时器。
+			t.Stop()
+			continue
 		case <-t.C:
 			t.Stop()
+			m.retentionRuns.Add(1)
 			m.store.EnforceRetention()
 		}
 	}
@@ -241,7 +257,10 @@ func (m *JobManager) recoveryLoop() {
 	}
 }
 
-// recoverPending 重试全部待恢复迁移（有界次数）；全部排空后恢复服务变更准入。
+// recoverPending 重试全部待恢复迁移；成功排空后恢复服务变更准入。
+// P1-09：重试耗尽绝不丢弃条目（保留到持久化/恢复为止）；被更新修订取代的
+// 陈旧迁移（errJobStaleRevision）干净丢弃，绝不当作存储 I/O 失败无限重试；
+// 成功恢复的终态任务从运行表摘除。
 func (m *JobManager) recoverPending() {
 	m.mu.Lock()
 	pending := m.pendingSaves
@@ -252,12 +271,21 @@ func (m *JobManager) recoverPending() {
 	for id, p := range pending {
 		if err := m.store.Save(p.job, p.rev); err != nil {
 			p.attempts++
-			if p.attempts < jobsSaveRecoveryMaxAttempts {
-				m.requeuePendingSaveLocked(id, p)
-			} else {
-				m.server.logger.Printf("warning: 任务 %s 待恢复迁移重试耗尽（rev %d）: %v", id, p.rev, err)
+			if errors.Is(err, errJobStaleRevision) {
+				// 存储已持有更新修订：陈旧快照被取代，干净丢弃。
+				m.server.logger.Printf("info: 任务 %s 待恢复迁移 rev %d 已被更新修订取代，丢弃", id, p.rev)
+				continue
 			}
+			m.requeuePendingSaveLocked(id, p)
+			m.server.logger.Printf("warning: 任务 %s 待恢复迁移重试 %d 失败（rev %d）: %v", id, p.attempts, p.rev, err)
 			continue
+		}
+		// P1-09/P1-13：成功恢复的终态任务从运行表摘除（运行表只保留未结束
+		// 或落盘失败待接管的运行态）。
+		if isJobTerminalStatus(p.job.Status) {
+			m.mu.Lock()
+			delete(m.runs, id)
+			m.mu.Unlock()
 		}
 		if p.finalAudit != "" {
 			m.auditJobFinal(p.auth, p.job, p.finalAudit)
@@ -277,8 +305,9 @@ func (m *JobManager) recoverPending() {
 		}
 	}
 	m.mu.Lock()
+	// P1-09：仅在待恢复队列经成功保存真实排空后才恢复服务变更准入；重试耗尽
+	// 留下的条目仍在队列中，准入保持挂起。
 	if len(m.pendingSaves) == 0 && m.admissionHeld {
-		// P1-09：持久化恢复健康后才恢复服务变更准入。
 		m.admissionHeld = false
 	}
 	m.mu.Unlock()
@@ -553,7 +582,7 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 		go func() {
 			defer nodeWG.Done()
 			for idx := range idxCh {
-				m.runNodeWorker(ctx, run, auth, running, jobID, idx)
+				m.runNodeWorker(ctx, run, auth, running, idx)
 			}
 		}()
 	}
@@ -602,9 +631,12 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 	}
 }
 
-// runNodeWorker 执行单节点派发全流程：全局信号量 → 取消感知单元锁 → 取消复查 →
-// admission 持久化 → 派发终界授权复核 → 执行 → 结果落盘。
-func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth jobAuthMeta, running BatchJob, jobID string, idx int) {
+// runNodeWorker 执行单节点派发全流程：全局信号量 → 取消感知单元锁 → 取消与
+// admission 复查 → admission 持久化（阻塞准备）→ 可变状态获取（snapshot +
+// 节点/会话查找）→ 派发终界授权复核 → 执行 → 结果落盘。
+// P0-02：全部阻塞的锁/IO 获取（单元锁等待、admission 持久化、snapshot、节点
+// 查找）都在终界授权复核之前完成；复核与进入执行器之间无任何阻塞操作。
+func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth jobAuthMeta, running BatchJob, idx int) {
 	select {
 	case m.idle <- struct{}{}:
 		defer func() { <-m.idle }()
@@ -616,8 +648,6 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		m.markNodeIdle(run, auth, idx)
 		return
 	}
-	target := running.Results[idx]
-	// P1-10：(nodeID, 归一化 unit) 冲突操作排他，取消感知。
 	if running.Type == JobServiceControl {
 		m.mu.Lock()
 		held := m.admissionHeld
@@ -626,7 +656,7 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 			m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
 			return
 		}
-		key := target.NodeID + "|" + jobsNormalizeUnit(running.Params.Unit)
+		key := running.Results[idx].NodeID + "|" + jobsNormalizeUnit(running.Params.Unit)
 		release, err := m.units.acquire(key, ctx)
 		if err != nil {
 			m.markNodeIdle(run, auth, idx)
@@ -636,6 +666,15 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		// P1-12：锁获取后立即复查取消，再进入 admission 与派发。
 		if ctx.Err() != nil {
 			m.markNodeIdle(run, auth, idx)
+			return
+		}
+		// P1-09：服务锁获取后复查 admission——等锁期间其他 worker 挂起准入的
+		// worker 绝不继续派发。
+		m.mu.Lock()
+		held = m.admissionHeld
+		m.mu.Unlock()
+		if held {
+			m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
 			return
 		}
 	}
@@ -648,14 +687,22 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化失败，变更未派发", "persist_failed")
 		return
 	}
-	// P0-02：派发终界集中复核置于全部阻塞准备（单元锁等待 + admission 持久化）
-	// 之后、执行之前：凭据完整契约 + 目标实时资格 + 取消。
+	// P0-02：可变状态获取（snapshot）先于终界授权复核完成。
+	job := run.snapshot()
+	if idx >= len(job.Results) {
+		m.markNodeResult(run, auth, idx, JobNodeFailed, "节点索引越界", "node_missing")
+		return
+	}
+	target := job.Results[idx]
+	// P0-02：派发终界集中复核置于全部阻塞准备之后、执行之前：凭据完整契约 +
+	// 目标实时资格 + 取消。复核后到 runNode 执行器之间仅有非阻塞的节点/会话
+	// 查找（store RLock / executor 会话表），无任何阻塞锁/IO。
 	tok, err := m.server.jobsRevalidateCredential(auth, running.Type)
 	if err != nil {
 		m.markNodeResult(run, auth, idx, JobNodeFailed, err.Error(), "credential_revoked")
 		return
 	}
-	if err := m.server.jobsRevalidateTarget(auth, running, target, tok); err != nil {
+	if err := m.server.jobsRevalidateTarget(auth, job, target, tok); err != nil {
 		m.markNodeResult(run, auth, idx, JobNodeFailed, err.Error(), "target_ineligible")
 		return
 	}
@@ -663,7 +710,12 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		m.markNodeIdle(run, auth, idx)
 		return
 	}
-	res := m.runNode(ctx, jobID, idx)
+	node, nodeOK := m.server.store.GetNode(target.NodeID)
+	if !nodeOK || node.Status != graph.StatusOnline || m.server.executor == nil || !m.server.executor.HasSession(target.NodeID) {
+		m.markNodeResult(run, auth, idx, JobNodeOffline, "Agent 未连接", "offline")
+		return
+	}
+	res := m.runNode(ctx, job, target)
 	// P1-12：关停驱动的取消一律记 interrupted（执行结果未知）。
 	if res.Status == JobNodeCancelled && m.isShutdown() {
 		res.Status = JobNodeInterrupted
@@ -868,19 +920,31 @@ func (m *JobManager) auditJobNodeMutation(auth jobAuthMeta, job BatchJob, res Jo
 	if res.Status != JobNodeSucceeded {
 		status = AuditStatusFailed
 	}
-	// P1-16：变更结果分类——确定拒绝 / 派发前失败 / 异步接受 / 取消 / 派发后未知。
+	// P1-16：变更结果分类——确定拒绝 / 部分执行 / 派发前失败 / 异步接受 /
+	// 状态矛盾 / 取消 / 关停中断未知 / 派发后未知。
 	outcome := "confirmed"
 	switch {
-	case res.Status == JobNodeSucceeded && res.Data != nil && res.Data.Service != nil && !res.Data.Service.Confirmed:
+	case res.Status == JobNodeSucceeded && res.Data != nil && res.Data.Service != nil && res.Data.Service.Outcome == "contradictory":
+		outcome = "contradictory（返回状态与操作语义矛盾，视同失败）"
+	case res.Status == JobNodeSucceeded && res.Data != nil && res.Data.Service != nil && !res.Data.Service.Confirmed && res.Data.Service.Outcome == "async":
+		outcome = "async_accepted（Agent 仅接受异步操作）"
+	case res.Status == JobNodeSucceeded && res.Data != nil && res.Data.Service != nil && !res.Data.Service.Confirmed && res.Data.Service.Outcome == "":
 		outcome = "async_accepted（Agent 仅接受异步操作）"
 	case res.Status == JobNodeCancelled:
 		outcome = "cancelled（任务取消，变更结果未知，不自动重试）"
+	case res.ErrorCode == "service_partial":
+		// P1-16：Windows restart 停止成功、启动失败属部分执行（服务停在停止态），
+		// 绝非明确拒绝。
+		outcome = "partial_applied（变更部分执行：停止成功、启动失败，服务当前为停止态）"
 	case res.ErrorCode == "agent_error":
 		outcome = "rejected（Agent 明确拒绝）"
 	case res.Status == JobNodeTimedOut:
 		outcome = "ambiguous（超时，执行结果未知，不自动重试）"
 	case res.ErrorCode == "credential_revoked" || res.ErrorCode == "target_ineligible" || res.ErrorCode == "persist_failed":
 		outcome = "pre_dispatch_failed（派发前失败，变更未执行）"
+	case res.Status == JobNodeInterrupted:
+		// P1-14：关停中断的已派发变更属未知执行结果，绝不当作普通失败/拒绝。
+		outcome = "unknown（Master 关停中断，执行结果未知，不自动重试）"
 	case res.Status == JobNodeFailed:
 		// P1-16：派发后断连/传输失败属歧义变更结果，绝不当作确定失败。
 		outcome = "ambiguous（派发后连接中断或执行失败，执行结果未知，不自动重试）"
@@ -927,16 +991,9 @@ func (m *JobManager) auditJobNodeMutation(auth jobAuthMeta, job BatchJob, res Jo
 }
 
 // runNode 执行单节点任务（含 panic 恢复与逐类型实现，见 jobs_runners.go）。
-func (m *JobManager) runNode(ctx context.Context, jobID string, idx int) (res JobNodeResult) {
-	run, ok := m.lookupRun(jobID)
-	if !ok {
-		return JobNodeResult{Status: JobNodeFailed, Error: "任务状态丢失"}
-	}
-	job := run.snapshot()
-	if idx >= len(job.Results) {
-		return JobNodeResult{Status: JobNodeFailed, Error: "节点索引越界"}
-	}
-	target := job.Results[idx]
+// P0-02：可变状态（run/job/target）由调用方在终界授权复核前获取并传入，
+// 本函数到执行器之间无任何锁获取/阻塞 IO。
+func (m *JobManager) runNode(ctx context.Context, job BatchJob, target JobNodeResult) (res JobNodeResult) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			res = JobNodeResult{
@@ -952,8 +1009,11 @@ func (m *JobManager) runNode(ctx context.Context, jobID string, idx int) (res Jo
 }
 
 // Shutdown 执行关停序列：拒绝新任务 → 取消调度器与节点上下文 → 排空队列 →
-// join worker → 落盘 interrupted → 补记审计 → 关存储 → 关完成屏障。并发调用
-// 经单一完成屏障收敛（P1-12）：后到者等待首完成者收尾（含存储清理）。
+// join worker → join 调度/保留/恢复循环 → 最终排空待恢复迁移 → 落盘
+// interrupted → 补记审计 → 关存储 → 关完成屏障。并发调用经单一完成屏障收敛
+// （P1-12）：后到者等待首完成者收尾（含存储清理）。
+// P1-12 锁序：单一锁序 m.mu → run.mu，且本函数在逐 run 获取 run.mu 前完全
+// 释放 m.mu（worker 路径 run.mu → m.mu 绝不与之交错）。
 func (m *JobManager) Shutdown() {
 	m.mu.Lock()
 	if m.closed {
@@ -962,18 +1022,12 @@ func (m *JobManager) Shutdown() {
 		return
 	}
 	m.closed = true
-	// 关停时仍非终态的任务 ID（interrupted 审计只归因本次关停中断的任务，
-	// 历史中断任务绝不重复补记，P1-13）。
-	pendingAudit := make(map[string]bool, len(m.runs))
-	for id, run := range m.runs {
-		run.mu.Lock()
-		if !isJobTerminalStatus(run.job.Status) {
-			pendingAudit[id] = true
-		}
-		run.mu.Unlock()
-	}
-	cancels := make([]context.CancelFunc, 0, len(m.runs))
+	runs := make([]*jobRunState, 0, len(m.runs))
 	for _, run := range m.runs {
+		runs = append(runs, run)
+	}
+	cancels := make([]context.CancelFunc, 0, len(runs))
+	for _, run := range runs {
 		cancels = append(cancels, run.cancel)
 	}
 	// 排空队列：未启动任务归还 wg 名额并摘除（终态由 MarkInterruptedActive 落盘）。
@@ -986,11 +1040,26 @@ func (m *JobManager) Shutdown() {
 	}
 	m.queue = nil
 	m.mu.Unlock()
+	// 关停时仍非终态的任务 ID（interrupted 审计只归因本次关停中断的任务，
+	// 历史中断任务绝不重复补记，P1-13）。m.mu 已释放，逐个获取 run.mu。
+	pendingAudit := make(map[string]bool, len(runs))
+	for _, run := range runs {
+		run.mu.Lock()
+		if !isJobTerminalStatus(run.job.Status) {
+			pendingAudit[run.job.ID] = true
+		}
+		run.mu.Unlock()
+	}
 	m.cancel()
 	for _, cancel := range cancels {
 		cancel()
 	}
 	m.wg.Wait()
+	// P1-12：join 调度/保留/恢复循环，之后才做最终排空并关闭依赖存储。
+	m.loopWg.Wait()
+	// P1-12/P1-09：关闭存储前最终排空待恢复迁移与变更审计（失败条目保留在
+	// 队列中由日志显式记录，绝不静默）。
+	m.recoverPending()
 	// 兜底：任何残留非终态任务（竞态窗口）标 interrupted 并落盘。
 	if err := m.store.MarkInterruptedActive("Master 关停，执行结果未知"); err != nil {
 		m.server.logger.Printf("warning: 关停 interrupted 状态落盘失败: %v", err)

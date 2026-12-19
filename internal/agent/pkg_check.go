@@ -39,10 +39,11 @@ const pkgCheckTimeout = 60 * time.Second
 // pkgCheckLookPath 是命令存在性探测注入缝（P1-15：yum-only 主机回退测试用）。
 var pkgCheckLookPath = exec.LookPath
 
-// pkgCheckRunner 执行一条白名单命令并返回 stdout（合并 stderr）、退出码、耗时
-// 与 stdout 溢出标志（P1-15：溢出时保留列表不完整，计数仅是下界）。
-// 测试可替换；默认实现走 exec.CommandContext + 有界缓冲 + 确定性 locale。
-var pkgCheckRunner = func(ctx context.Context, name string, args []string, extraEnv ...string) (string, int, int64, bool, error) {
+// pkgCheckRunner 执行一条白名单命令并分别返回 stdout 与 stderr、退出码、耗时
+// 与 stdout 溢出标志（P1-15：stderr 诊断/信息输出绝不混入包记录解析；溢出时
+// 保留列表不完整，计数仅是下界）。测试可替换；默认实现走 exec.CommandContext
+// + 有界缓冲 + 确定性 locale。
+var pkgCheckRunner = func(ctx context.Context, name string, args []string, extraEnv ...string) (string, string, int, int64, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, pkgCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -54,21 +55,16 @@ var pkgCheckRunner = func(ctx context.Context, name string, args []string, extra
 	err := cmd.Run()
 	durationMs := time.Since(start).Milliseconds()
 	out := stdout.String()
-	if s := strings.TrimSpace(stderr.String()); s != "" {
-		if out != "" {
-			out += "\n"
-		}
-		out += s
-	}
+	errText := strings.TrimSpace(stderr.String())
 	exit := 0
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		exit = exitErr.ExitCode()
 		err = nil
 	} else if err != nil {
-		return out, -1, durationMs, stdout.overflowed, err
+		return out, errText, -1, durationMs, stdout.overflowed, err
 	}
-	return out, exit, durationMs, stdout.overflowed, nil
+	return out, errText, exit, durationMs, stdout.overflowed, nil
 }
 
 // boundedBuffer 是有上限的 io.Writer：超出上限的部分丢弃并记录溢出状态
@@ -159,7 +155,7 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 	// 仅是下界（Truncated 显式标记，P1-15）。
 	switch managerID {
 	case "apt":
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, "apt", []string{"list", "--upgradable"})
+		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "apt", []string{"list", "--upgradable"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -176,7 +172,9 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 				binary = "yum"
 			}
 		}
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, binary, []string{"-C", "check-update"})
+		// P1-15：仅 stdout 参与包记录解析；stderr 诊断（Loaded plugins 等
+		// 信息输出常走 stderr，也绝不混入计数）。
+		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, binary, []string{"-C", "check-update"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -186,7 +184,7 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseDnfCheckUpdate(out), Truncated: overflow}, nil
 	case "pacman":
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
+		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -195,7 +193,7 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parsePacmanQu(out), Truncated: overflow}, nil
 	case "apk":
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, "apk", []string{"version", "-l", "<"})
+		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "apk", []string{"version", "-l", "<"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -204,7 +202,7 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseApkOlder(out), Truncated: overflow}, nil
 	case "zypper":
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, "zypper", []string{"--non-interactive", "--no-refresh", "list-updates"})
+		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "zypper", []string{"--non-interactive", "--no-refresh", "list-updates"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -213,7 +211,7 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseZypperListUpdates(out), Truncated: overflow}, nil
 	case "brew":
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, "brew", []string{"outdated", "--json=v2"}, "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1")
+		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "brew", []string{"outdated", "--json=v2"}, "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1")
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -292,28 +290,37 @@ func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 	return items
 }
 
-// parseDnfCheckUpdate 解析 `dnf -C check-update` 输出（表头之后的
-// `name.arch  version  repo` 行；arch 可能带 i686/x86_64/noarch 等）。
+// parseDnfCheckUpdate 解析 `dnf -C check-update` / `yum -C check-update` 输出：
+// 只接受后端特有的包记录形态 `name.arch  version  repo`（version 列必须以
+// 数字开头）。诊断/信息输出（"Loaded plugins: fastestmirror"、"Last metadata
+// expiration check"、表头、空行、stderr 混入行）一律跳过，绝不混入计数
+// （P1-15：信息行曾把 "Loaded" 误计为包）。
 func parseDnfCheckUpdate(out string) []protocol.PackageUpdateItem {
 	var items []protocol.PackageUpdateItem
-	seenHeader := false
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
-			seenHeader = true
-			continue
-		}
-		if !seenHeader && (strings.HasPrefix(line, "Last metadata") || strings.HasPrefix(line, "Obsoleting") || strings.HasPrefix(line, "=")) {
+		if line == "" || strings.HasPrefix(line, "Last metadata") || strings.HasPrefix(line, "Obsoleting") ||
+			strings.HasPrefix(line, "=") || strings.HasPrefix(line, "Loaded plugins") {
 			continue
 		}
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
+		// 包记录校验：版本列必须以数字开头（排除 "Loaded plugins: fastestmirror"
+		// 这类任意多字段信息行）。
+		if !isVersionLikeField(fields[1]) {
+			continue
+		}
 		name, _ := splitPkgNameVersion(fields[0])
 		items = append(items, protocol.PackageUpdateItem{Name: name, New: fields[1]})
 	}
 	return items
+}
+
+// isVersionLikeField 报告字段是否形如包版本（首字符为数字）。
+func isVersionLikeField(s string) bool {
+	return s != "" && s[0] >= '0' && s[0] <= '9'
 }
 
 // parsePacmanQu 解析 `pacman -Qu`：`pkg 1.2.3-1 -> 1.2.4-1`。

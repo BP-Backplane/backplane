@@ -94,15 +94,16 @@ func TestJobStoreRetention(t *testing.T) {
 	}
 	now := time.Now()
 	st.nowFn = func() time.Time { return now }
-	// 过期终态任务（40 天前）。
+	// 过期终态任务（40 天前）。FinalAudited=true：审计对账完成的终态才参与
+	// 保留清理（P1-13）。
 	old := BatchJob{ID: "job_old", Type: JobPackageCheck, Group: "g", Status: JobStatusSucceeded,
 		CreatedAtUnix: now.Add(-40 * 24 * time.Hour).Unix(), FinishedAtUnix: now.Add(-40 * 24 * time.Hour).Unix()}
-	_ = st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: old, Auth: jobAuthMeta{}})
+	_ = st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: old, Auth: jobAuthMeta{}, FinalAudited: true})
 	// 超量终态任务（501 条，全部 1 天前）。
 	for i := 0; i < 501; i++ {
 		j := BatchJob{ID: "job_n" + itoa(i), Type: JobPackageCheck, Group: "g", Status: JobStatusFailed,
 			CreatedAtUnix: now.Add(-24 * time.Hour).Unix(), FinishedAtUnix: now.Add(-24 * time.Hour).Unix()}
-		_ = st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: j, Auth: jobAuthMeta{}})
+		_ = st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: j, Auth: jobAuthMeta{}, FinalAudited: true})
 	}
 	// 活动任务（running）绝不清理。
 	active := BatchJob{ID: "job_active", Type: JobAISnapshot, Group: "g", Status: JobStatusRunning, CreatedAtUnix: now.Add(-100 * 24 * time.Hour).Unix()}

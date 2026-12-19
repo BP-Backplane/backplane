@@ -59,11 +59,11 @@ func TestWithCountPreservesFullCount(t *testing.T) {
 func TestRunPkgUpdateCheckAptExitFailure(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, name string, _ []string, _ ...string) (string, int, int64, bool, error) {
+	pkgCheckRunner = func(_ context.Context, name string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
 		if name != "apt" {
 			t.Fatalf("unexpected command %q", name)
 		}
-		return "", 100, 5, false, nil
+		return "", "", 100, 5, false, nil
 	}
 	if _, err := runPkgUpdateCheck(context.Background(), "apt"); err == nil {
 		t.Fatal("expected error for apt exit 100")
@@ -77,12 +77,12 @@ func TestJobPkgYumFallback(t *testing.T) {
 	origLook := pkgCheckLookPath
 	t.Cleanup(func() { pkgCheckRunner = origRunner; pkgCheckLookPath = origLook })
 	var gotName string
-	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, int, int64, bool, error) {
+	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, string, int, int64, bool, error) {
 		gotName = name
 		if len(args) != 2 || args[0] != "-C" || args[1] != "check-update" {
 			t.Fatalf("unexpected args %v", args)
 		}
-		return "Last metadata expiration check: 0:01:00 ago.\n\nfirewall 1.2-1 fedora\n", 100, 5, false, nil
+		return "Last metadata expiration check: 0:01:00 ago.\n\nfirewall 1.2-1 fedora\n", "", 100, 5, false, nil
 	}
 	pkgCheckLookPath = func(name string) (string, error) {
 		if name == "yum" {
@@ -137,6 +137,39 @@ func TestParseDnfCheckUpdate(t *testing.T) {
 	}
 }
 
+// TestParseDnfCheckUpdateYumInformationalLines 验证 P1-15：YUM/DNF 信息输出
+// （Loaded plugins、Loading mirror speeds 等多字段信息行）绝不混入包计数；
+// 包记录必须满足 version 列以数字开头的形态校验。
+func TestParseDnfCheckUpdateYumInformationalLines(t *testing.T) {
+	out := "Loaded plugins: fastestmirror\n" +
+		"Loading mirror speeds from cached hostfile\n" +
+		"Last metadata expiration check: 0:00:01 ago.\n" +
+		"Obsoleting Packages\n" +
+		strings.Repeat("-", 40) + "\n" +
+		"nginx    1.24.0-1    base\n"
+	items := parseDnfCheckUpdate(out)
+	if len(items) != 1 || items[0].Name != "nginx" || items[0].New != "1.24.0-1" {
+		t.Fatalf("informational lines must not count as packages: %+v", items)
+	}
+}
+
+// TestRunPkgUpdateCheckStderrNotMerged 验证 P1-15：stderr 诊断（Loaded plugins
+// 等）经 runner 独立通道返回，绝不与 stdout 包记录混合解析。
+func TestRunPkgUpdateCheckStderrNotMerged(t *testing.T) {
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "kernel 6.8.0 updates\n", "Loaded plugins: fastestmirror\nLast metadata expiration check: now.\n", 100, 7, false, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Packages) != 1 || res.Packages[0].Name != "kernel" {
+		t.Fatalf("stderr must not pollute package records: %+v", res.Packages)
+	}
+}
+
 func TestParsePacmanQu(t *testing.T) {
 	items := parsePacmanQu("[sync] database is up to date\nlinux 6.8.1-1 -> 6.8.2-1\n")
 	if len(items) != 1 || items[0].Name != "linux" || items[0].Version != "6.8.1-1" || items[0].New != "6.8.2-1" {
@@ -179,11 +212,11 @@ func TestParseBrewOutdated(t *testing.T) {
 func TestRunPkgUpdateCheckDnfExit100IsUpdates(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, int, int64, bool, error) {
+	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, string, int, int64, bool, error) {
 		if name != "dnf" {
 			t.Fatalf("unexpected command %q", name)
 		}
-		return "Last metadata expiration check: now.\n\nnginx 1.24.0-1 bookworm\n", 100, 12, false, nil
+		return "Last metadata expiration check: now.\n\nnginx 1.24.0-1 bookworm\n", "", 100, 12, false, nil
 	}
 	res, err := runPkgUpdateCheck(context.Background(), "dnf")
 	if err != nil {
@@ -197,8 +230,8 @@ func TestRunPkgUpdateCheckDnfExit100IsUpdates(t *testing.T) {
 func TestRunPkgUpdateCheckDnfOtherExitIsError(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
-		return "boom\n", 1, 3, false, nil
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "boom\n", "", 1, 3, false, nil
 	}
 	if _, err := runPkgUpdateCheck(context.Background(), "dnf"); err == nil {
 		t.Fatal("expected error for dnf exit 1")
@@ -255,8 +288,8 @@ func TestBoundedBufferOverflowRecorded(t *testing.T) {
 func TestRunPkgUpdateCheckOverflowMarksTruncated(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
-		return strings.Repeat("curl/noble 8.5.0 [upgradable from: 8.4.0]\n", 5000), 0, 9, true, nil
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return strings.Repeat("curl/noble 8.5.0 [upgradable from: 8.4.0]\n", 5000), "", 0, 9, true, nil
 	}
 	res, err := runPkgUpdateCheck(context.Background(), "apt")
 	if err != nil {
@@ -273,8 +306,8 @@ func TestHandlePkgCheckUpdatesExecFailureDistinct(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
 	// apt 可解析（ResolvePkgManager 走 getPkgManager 白名单，不依赖探测）。
-	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
-		return "", -1, 1, false, context.DeadlineExceeded
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "", "", -1, 1, false, context.DeadlineExceeded
 	}
 	resp := handlePkgCheckUpdates(context.Background(), protocol.CommandRequest{
 		Action: protocol.ActionPkgCheckUpdates,
@@ -287,8 +320,8 @@ func TestHandlePkgCheckUpdatesExecFailureDistinct(t *testing.T) {
 		t.Fatalf("bad code: %+v", resp)
 	}
 	// brew 畸形 JSON → 执行失败语义（绝非零更新 unsupported）。
-	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
-		return `{"formulae":[{"name":"wp`, 0, 2, false, nil
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return `{"formulae":[{"name":"wp`, "", 0, 2, false, nil
 	}
 	resp = handlePkgCheckUpdates(context.Background(), protocol.CommandRequest{
 		Action: protocol.ActionPkgCheckUpdates,
