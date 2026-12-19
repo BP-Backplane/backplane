@@ -213,7 +213,8 @@ func TestAIAlertRegressionParity(t *testing.T) {
 	}
 
 	// 与 HTTP 端点共用的纯函数判定一致性：手动聚合两侧窗口必须同样检出 TTFT 回归。
-	targets := hist.nodeRegressionTargets("n1", "")
+	// minUpdatedAt=0：不启用退役序列过滤，全量历史序列参与。
+	targets := hist.nodeRegressionTargets("n1", "", 0)
 	if len(targets) != 1 {
 		t.Fatalf("序列数 = %d, 期望 1", len(targets))
 	}
@@ -414,4 +415,174 @@ func TestAIAlertConcurrentClose(t *testing.T) {
 		_ = ev.Close()
 	}()
 	wg.Wait()
+}
+
+// seedAISnapshotCustom 注入按服务自定义累计计数的快照并落 history（P1-01/P1-02 测试用）。
+// counters 按服务 ID 给出 [requests, errors] 累计值；服务名固定取服务 ID，
+// 保证同一服务跨快照身份稳定（恢复证据核对依赖稳定身份）。
+func seedAISnapshotCustom(t *testing.T, mon *AIMonitor, nodeID string, ts time.Time, ids []string, counters map[string][2]float64) {
+	t.Helper()
+	var services []protocol.AIServiceRecord
+	for _, id := range ids {
+		c := counters[id]
+		services = append(services, protocol.AIServiceRecord{
+			ID: id, NodeID: nodeID, Name: id, ContainerID: "c" + id,
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid:          true,
+				GatewayCountersValid: true,
+				RequestsTotal:        c[0],
+				RequestErrorsTotal:   c[1],
+			},
+		})
+	}
+	mon.mu.Lock()
+	mon.snapshots[nodeID] = &nodeAISnapshot{
+		Snapshot:    protocol.AIServicesSnapshot{CollectedAtUnix: ts.Unix(), Services: services},
+		CollectedAt: ts.Unix(),
+		LastGoodAt:  ts.Unix(),
+	}
+	mon.mu.Unlock()
+	mon.history.recordSnapshot(nodeID, services, ts)
+}
+
+// setAISnapshotFresh 把节点 AI 快照的新鲜度标记推到 ts（nodeAIFresh 判定用）。
+func setAISnapshotFresh(mon *AIMonitor, nodeID string, ts time.Time) {
+	mon.mu.Lock()
+	defer mon.mu.Unlock()
+	snap := mon.snapshots[nodeID]
+	if snap == nil {
+		snap = &nodeAISnapshot{}
+		mon.snapshots[nodeID] = snap
+	}
+	snap.CollectedAt = ts.Unix()
+	snap.LastGoodAt = ts.Unix()
+	snap.Snapshot.CollectedAtUnix = ts.Unix()
+}
+
+// TestAIAlertMissingGatewayNoFalseRecovery P1-01：触发事件的网关消失后，
+// 其余健康网关不得单独 resolve 活跃事件；受影响网关重新出现并给出新鲜
+// 健康证据后才恢复。
+func TestAIAlertMissingGatewayNoFalseRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, _, rec, mon, _ := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_error_rate_high")
+	rule := aiOnlyErrorRateRule(t, st, 5, 10)
+	rule.Window = "1m" // 短窗口：让触发流量快速滑出窗口，构造「受影响网关消失」阶段
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+
+	both := []string{"svc-a", "svc-b"}
+	// t0：双网关建立累计基线。
+	seedAISnapshotCustom(t, mon, "n1", base, both, map[string][2]float64{
+		"svc-a": {1000, 10}, "svc-b": {1000, 10},
+	})
+	// t0+15s：svc-a 错误率 60% 超阈（200 请求 120 错误），svc-b 健康（2.5%）。
+	seedAISnapshotCustom(t, mon, "n1", base.Add(15*time.Second), both, map[string][2]float64{
+		"svc-a": {1200, 130}, "svc-b": {1200, 15},
+	})
+	ev.nowFn = func() time.Time { return base.Add(20 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "svc-a" {
+		t.Fatalf("事件/受影响服务异常: %+v", events)
+	}
+
+	// t0+40s：svc-a 消失（不再出现在快照），svc-b 继续健康大量流量。
+	seedAISnapshotCustom(t, mon, "n1", base.Add(40*time.Second), []string{"svc-b"}, map[string][2]float64{
+		"svc-b": {6200, 25},
+	})
+	// t0+80s：svc-a 的触发流量（t0+15s）已滑出 1m 窗口，窗口内 svc-a 无网关
+	// 增量（仅 gap）→ 证据不足；svc-b 健康。活跃事件必须保持，不得误恢复。
+	ev.nowFn = func() time.Time { return base.Add(80 * time.Second) }
+	evalOnce(ev)
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("受影响网关消失后活跃事件应保持 firing: %+v", events)
+	}
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("svc-a 消失时不得误恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+
+	// t0+100s：svc-a 重新出现且健康（100 请求 1 错误），svc-b 继续健康。
+	seedAISnapshotCustom(t, mon, "n1", base.Add(100*time.Second), both, map[string][2]float64{
+		"svc-a": {1300, 131}, "svc-b": {6300, 26},
+	})
+	ev.nowFn = func() time.Time { return base.Add(110 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("受影响网关恢复证据齐备后应 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("事件应 resolved: %+v", events)
+	}
+}
+
+// TestAIAlertRegressionRetiredHistoryNoBlock P1-02：历史保留期内已退役的无关
+// 服务（最后观测早于比较窗口）不得阻塞当前健康服务的回归恢复。
+func TestAIAlertRegressionRetiredHistoryNoBlock(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+
+	svcLive := protocol.AIServiceRecord{ID: "live", NodeID: "n1", Name: "live-svc", Metrics: &protocol.AIMetricsSnapshot{SampleValid: true}}
+	svcRetired := protocol.AIServiceRecord{ID: "retired", NodeID: "n1", Name: "retired-svc", Metrics: &protocol.AIMetricsSnapshot{SampleValid: true}}
+
+	// 退役服务：最后观测早于基线窗口起点（baseFrom = now-7200 = base）。
+	hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcRetired}, base.Add(-time.Hour))
+
+	// 活跃服务：第一小时基线 TTFT 100ms，第二小时 200ms（100% 回归）。
+	const samples = 24
+	for i := 0; i < samples*2; i++ {
+		ts := base.Add(time.Duration(i) * 150 * time.Second)
+		svcLive.Metrics.AvgTTFTMs = 100.0
+		if i >= samples {
+			svcLive.Metrics.AvgTTFTMs = 200.0
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcLive}, ts)
+	}
+	now := base.Add(time.Duration(samples*2) * 150 * time.Second)
+	setAISnapshotFresh(mon, "n1", now)
+
+	ev.nowFn = func() time.Time { return now }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("回归告警触发次数 = %d, 期望 1（退役服务不得阻塞触发）", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || len(events[0].AIServices) != 1 || events[0].AIServices[0] != "live-svc" {
+		t.Fatalf("事件/受影响服务异常: %+v", events)
+	}
+
+	// 恢复阶段：活跃服务继续健康 100ms 采样铺满新窗口；退役服务保持陈旧。
+	now2 := now.Add(time.Hour)
+	for i := 0; i < samples; i++ {
+		svcLive.Metrics.AvgTTFTMs = 100.0
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svcLive}, now.Add(time.Duration(i)*150*time.Second))
+	}
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("退役服务不得阻塞恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("事件应 resolved: %+v", events)
+	}
 }
