@@ -4,166 +4,31 @@ package master
 //
 // vLLM/SGLang 的 /metrics 没有客户端 IP 维度，因此 per-IP 请求量由 Master 侧实现：
 //   - 任意方法的 /api/v1/ai/proxy/{service_id}/{path...} 将请求转发到目标 AI 服务
-//     （内存中 manual endpoint 或节点最新 AI 快照里发现的 endpoint），并按调用方 IP 计数。
-//   - 计数保存在内存（每服务上限 maxAIIPStatsPerService 条 IP，超出淘汰请求量最小者），
-//     并按节流持久化到 DataDir/ai-ip-stats.json（writeFileAtomic 原子落盘，进程重启不丢累计量）。
+//     （内存中 manual endpoint 或节点最新 AI 快照里发现的 endpoint），并按调用方 IP 计数
+//     （source=proxy）。
+//   - 网关上报（vllm-pjh /monitor/requests 观察记录）经 AIMonitor 摄取后以
+//     source=gateway 独立计数（ai_ipstats_gateway.go），两来源同址分行。
+//   - 计数保存在内存（每服务上限 maxAIIPStatsPerService 条 IP）并按代际模式持久化
+//     到 DataDir/ai-ip-stats.json（version 2：services 旧结构兼容 + series 全量序列
+//     + gateway_seen 去重指纹；实现见 ai_ipstats_store.go）。
 //   - 用户把客户端 base_url 指向代理即可得到 per-IP 请求归因。
 //
 // 鉴权：代理路径不带 /api/v1/ 前缀语义冲突，统一走 withConsoleAuth（需登录会话）；
 // 代理本身是 L7 转发，不注入额外鉴权（manual endpoint 的 APIKey 由 Rewrite 注入）。
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
-
-const (
-	maxAIIPStatsPerService = 10000 // 每服务最多保留的 IP 条数（超出按请求量淘汰最小者）
-	aiIPStatsFlushEvery    = 50    // 每 N 次记录强制落一次盘
-	aiIPStatsPersistEvery  = 30 * time.Second
-	aiIPStatsFile          = "ai-ip-stats.json"
-)
-
-type aiIPStatEntry struct {
-	Requests uint64 `json:"requests"`
-	LastSeen int64  `json:"last_seen_unix"`
-}
-
-type aiIPStatsFileDoc struct {
-	Services map[string]map[string]aiIPStatEntry `json:"services"` // serviceID -> ip -> entry
-}
-
-// aiIPStatsStore 是 per-IP 请求量计数的内存 + 磁盘存储（挂在 Server.aiIPStats）。
-type aiIPStatsStore struct {
-	mu       sync.Mutex
-	path     string
-	data     map[string]map[string]*aiIPStatEntry
-	dirty    int
-	lastSave time.Time
-}
-
-func newAIIPStatsStore(dataDir string) *aiIPStatsStore {
-	st := &aiIPStatsStore{data: make(map[string]map[string]*aiIPStatEntry)}
-	if dataDir != "" {
-		st.path = filepath.Join(dataDir, aiIPStatsFile)
-		st.load()
-	}
-	return st
-}
-
-func (s *aiIPStatsStore) load() {
-	if s.path == "" {
-		return
-	}
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		return
-	}
-	var doc aiIPStatsFileDoc
-	if json.Unmarshal(raw, &doc) != nil {
-		return
-	}
-	for svc, ips := range doc.Services {
-		if len(ips) == 0 {
-			continue
-		}
-		m := make(map[string]*aiIPStatEntry, len(ips))
-		for ip, e := range ips {
-			ip = strings.TrimSpace(ip)
-			if ip == "" || e.Requests == 0 {
-				continue
-			}
-			cp := e
-			m[ip] = &cp
-		}
-		if len(m) > 0 {
-			s.data[svc] = m
-		}
-	}
-}
-
-// record 记一次来自 ip 的请求；节流落盘（每 aiIPStatsFlushEvery 次或距上次落盘
-// 超过 aiIPStatsPersistEvery）。
-func (s *aiIPStatsStore) record(serviceID, ip string, now time.Time) {
-	if s == nil || serviceID == "" || ip == "" {
-		return
-	}
-	s.mu.Lock()
-	m, ok := s.data[serviceID]
-	if !ok {
-		m = make(map[string]*aiIPStatEntry)
-		s.data[serviceID] = m
-	}
-	e, ok := m[ip]
-	if !ok {
-		if len(m) >= maxAIIPStatsPerService {
-			s.evictSmallestLocked(m)
-		}
-		e = &aiIPStatEntry{}
-		m[ip] = e
-	}
-	e.Requests++
-	e.LastSeen = now.Unix()
-	s.dirty++
-	shouldSave := s.dirty >= aiIPStatsFlushEvery || time.Since(s.lastSave) >= aiIPStatsPersistEvery
-	s.mu.Unlock()
-
-	if shouldSave {
-		s.persist()
-	}
-}
-
-func (s *aiIPStatsStore) evictSmallestLocked(m map[string]*aiIPStatEntry) {
-	var victimIP string
-	victim := ^uint64(0)
-	for ip, e := range m {
-		if e.Requests < victim {
-			victimIP = ip
-			victim = e.Requests
-		}
-	}
-	if victimIP != "" {
-		delete(m, victimIP)
-	}
-}
-
-func (s *aiIPStatsStore) persist() {
-	s.mu.Lock()
-	if s.path == "" || s.dirty == 0 {
-		s.mu.Unlock()
-		return
-	}
-	doc := aiIPStatsFileDoc{Services: make(map[string]map[string]aiIPStatEntry, len(s.data))}
-	for svc, m := range s.data {
-		if len(m) == 0 {
-			continue
-		}
-		doc.Services[svc] = make(map[string]aiIPStatEntry, len(m))
-		for ip, e := range m {
-			doc.Services[svc][ip] = *e
-		}
-	}
-	raw, err := json.Marshal(doc)
-	s.dirty = 0
-	s.lastSave = time.Now()
-	s.mu.Unlock()
-	if err != nil {
-		return
-	}
-	_ = writeFileAtomic(s.path, raw)
-}
 
 // aiStatsKey 构造节点限定统计键：nodeID|serviceID（与 ai_history 的 node|service
 // 键同口径）。nodeID 为空（无归属的 manual endpoint 等）时退化为裸 serviceID（旧形态）。
@@ -181,51 +46,6 @@ func splitAIStatsKey(key string) (nodeID, serviceID string, ok bool) {
 		return key[:i], key[i+1:], true
 	}
 	return "", key, false
-}
-
-// snapshot 返回按 keep 过滤（nil = 全部逐服务明细）的 IP 统计，按请求量倒序、
-// 最多 limit 条。P0-02：keep 在排序/截断之前生效——受限令牌先按节点限定键
-// 过滤再取 top-N，作用域外服务不会把作用域内服务挤出截断窗口。键为节点限定
-// 身份 nodeID|serviceID（旧式裸键无节点归属，由调用方决定去留）。
-func (s *aiIPStatsStore) snapshot(keep func(serviceKey string) bool, limit int) (stats []aiIPStatRow, shown int, total uint64, truncated bool) {
-	if s == nil {
-		return nil, 0, 0, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var out []aiIPStatRow
-	for svc, m := range s.data {
-		if keep != nil && !keep(svc) {
-			continue
-		}
-		for ip, e := range m {
-			out = append(out, aiIPStatRow{AIIPStat: protocol.AIIPStat{IP: ip, Requests: e.Requests, LastSeenUnix: e.LastSeen}, ServiceID: svc})
-			total += e.Requests
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Requests != out[j].Requests {
-			return out[i].Requests > out[j].Requests
-		}
-		if out[i].LastSeenUnix != out[j].LastSeenUnix {
-			return out[i].LastSeenUnix > out[j].LastSeenUnix
-		}
-		return out[i].IP < out[j].IP
-	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-		truncated = true
-	}
-	return out, len(out), total, truncated
-}
-
-// aiIPStatRow 是 per-IP 统计的内存行：protocol.AIIPStat（对外契约冻结）+
-// 存储键 ServiceID（节点限定 nodeID|serviceID 或旧式裸 serviceID；仅内部使用，
-// 绝不序列化）。
-type aiIPStatRow struct {
-	protocol.AIIPStat
-	ServiceID string
 }
 
 // ---------------- AI 反向代理 handler ----------------
@@ -421,136 +241,154 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 	rp.ServeHTTP(w, r)
 }
 
-// handleAIIPStats GET /api/v1/ai/ip-stats?service_id=&node_id= 返回 per-IP 请求量。
-// service_id 可选：给定返回单服务明细；缺省返回全部服务按 IP 合并的总量。
-// node_id 用于消歧碰撞服务 ID 并回显。未配置 DataDir 时 aiIPStats 为 nil，snapshot 返回空集。
-// P0-02 统计键为节点限定身份 nodeID|serviceID；PAT 作用域过滤在 snapshot 内
-// 排序/截断之前生效：
+// handleAIIPStats GET /api/v1/ai/ip-stats 返回 per-IP 请求量（S2 来源区分 + 滚动窗口）。
+//
+// 查询参数：node_id / service_id / ip（精确归一化地址）/ source（proxy|gateway）/
+// window（30m|1h|24h|7d|all，默认 all）/ group_by（ip|ip_source，默认 ip）/
+// limit（正整数，上限 10000，默认 maxAIIPStatsPerService）。非法值 400。
+//
+// 查询顺序（S2 §2.6）：校验参数 → 解析调用者允许节点 → 应用节点/服务/手工端点
+// 归属限制 → 应用来源/IP/时间过滤 → 聚合作授权观察 → 计算作授权总量 → 按请求量
+// 倒序（再 IP、来源）排序 → 应用 limit。
+//
+// PAT 作用域（与旧版一致并修复 node_id 缺 service_id 不一致）：
+//   - 显式 node_id 越权 403；node_id 缺省 service_id 时也按节点前缀过滤代理与
+//     网关序列；
 //   - service_id 给定：解析候选（node_id 可消歧），受限令牌仅保留作用域内归属
 //     节点的限定键；全部越权 403；无歧义（单候选）时一并纳入旧式裸键（历史数据）
-//     ——仅限无限制令牌：裸键无节点归属，多候选场景下无法排除他节点历史计数
-//     （P1-01），受限令牌一律排除；
-//   - service_id 缺省：受限令牌仅保留节点前缀落在作用域内的限定键，旧式裸键
-//     （无节点归属）fail-closed 丢弃。
+//     ——仅限无限制令牌；服务已不在活动快照时仍支持按持久化节点限定身份查询；
+//   - 受限令牌一律排除旧式裸键（P1-01）。
+//
+// 代理关闭时网关上报与历史统计仍可查询（proxy_base 不下发）。
 func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
-	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
-	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	q := r.URL.Query()
+	serviceID := strings.TrimSpace(q.Get("service_id"))
+	nodeID := strings.TrimSpace(q.Get("node_id"))
+	ipFilter := strings.TrimSpace(q.Get("ip"))
+	sourceFilter := strings.TrimSpace(q.Get("source"))
+	window := strings.TrimSpace(q.Get("window"))
+	if window == "" {
+		window = "all"
+	}
+	groupBy := strings.TrimSpace(q.Get("group_by"))
+	if groupBy == "" {
+		groupBy = "ip"
+	}
+	limit := maxAIIPStatsPerService
+	if ls := strings.TrimSpace(q.Get("limit")); ls != "" {
+		n, err := strconv.Atoi(ls)
+		if err != nil || n <= 0 || n > maxAIIPStatsPerService {
+			writeJSONError(w, http.StatusBadRequest, "limit 须为 1 至 10000 的整数")
+			return
+		}
+		limit = n
+	}
+	switch window {
+	case "30m", "1h", "24h", "7d", "all":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "window 仅支持 30m / 1h / 24h / 7d / all")
+		return
+	}
+	switch sourceFilter {
+	case "", protocol.AIIPSourceProxy, protocol.AIIPSourceGateway:
+	default:
+		writeJSONError(w, http.StatusBadRequest, "source 仅支持 proxy / gateway")
+		return
+	}
+	switch groupBy {
+	case "ip", "ip_source":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "group_by 仅支持 ip / ip_source")
+		return
+	}
+	if ipFilter != "" {
+		parsed := net.ParseIP(strings.Trim(ipFilter, "[]"))
+		if parsed == nil {
+			writeJSONError(w, http.StatusBadRequest, "ip 须为合法的 IPv4/IPv6 地址")
+			return
+		}
+		ipFilter = parsed.String()
+	}
+
 	scope := requestPATScope(r)
 	if scope.active() && nodeID != "" && !scopeNodeAllowed(s, nodeID, scope) {
 		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该节点")
 		return
 	}
 
-	var keep func(serviceKey string) bool
+	// keep 决定哪些持久化序列参与聚合（在排序/截断之前生效）。
+	var keep func(aiIPSeriesKey) bool
+	nodeAllowed := func(n string) bool { return !scope.active() || scopeNodeAllowed(s, n, scope) }
 	if serviceID != "" {
 		cands := s.resolveAIServiceEndpointCandidates(serviceID, nodeID)
+		keys := make(map[aiIPSeriesKey]bool)
+		authorized := 0
+		for _, c := range cands {
+			if !nodeAllowed(c.NodeID) {
+				continue
+			}
+			keys[aiIPSeriesKey{NodeID: c.NodeID, ServiceID: c.ServiceID}] = true
+			authorized++
+		}
+		// 历史查询：服务已不在活动快照（或候选被作用域排除）时，持久化的
+		// 节点限定身份仍可按 serviceID 匹配；受限令牌须节点可验证（在作用域内）。
+		serviceMatch := func(k aiIPSeriesKey) bool {
+			if k.ServiceID != serviceID {
+				return false
+			}
+			if k.NodeID == "" {
+				// 旧式裸键：无节点归属，仅无限制令牌 + 单候选（或无候选）时纳入。
+				return !scope.active() && len(cands) <= 1
+			}
+			return nodeAllowed(k.NodeID)
+		}
 		if len(cands) == 0 {
-			// 服务不存在：受限令牌按越权处理（宁缺勿泄露），无限制令牌返回空集。
+			// 服务不存在：受限令牌按越权处理（宁缺勿泄露），无限制令牌按持久化
+			// 历史键查询（节点限定键须节点在作用域内）。
 			if scope.active() {
 				writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该 AI 服务所属节点")
 				return
 			}
-			keep = func(string) bool { return false }
+			keep = func(k aiIPSeriesKey) bool { return serviceMatch(k) }
 		} else {
-			keys := make(map[string]bool, len(cands)+1)
-			authorized := 0
-			for _, c := range cands {
-				if scope.active() && !scopeNodeAllowed(s, c.NodeID, scope) {
-					continue
+			keep = func(k aiIPSeriesKey) bool {
+				if keys[aiIPSeriesKey{NodeID: k.NodeID, ServiceID: k.ServiceID}] {
+					return true
 				}
-				keys[aiStatsKey(c.NodeID, c.ServiceID)] = true
-				authorized++
-			}
-			// 旧式裸键无节点归属：仅在服务当前无歧义（单候选）且调用方为无限制
-			// 令牌时可安全归属。受限令牌一律排除（P1-01）：多候选场景下裸键可能
-			// 混有其他节点的历史计数，无法独立确立归属即不展示。
-			if len(cands) == 1 && authorized > 0 && !scope.active() {
-				keys[serviceID] = true
+				return serviceMatch(k)
 			}
 			if scope.active() && authorized == 0 {
 				writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该 AI 服务所属节点")
 				return
 			}
-			keep = func(k string) bool { return keys[k] }
 		}
+	} else if nodeID != "" {
+		// 仅 node_id：代理与网关序列一律按节点前缀过滤（修复旧版不一致）。
+		keep = func(k aiIPSeriesKey) bool { return k.NodeID == nodeID }
 	} else if scope.active() {
-		// 缺省 service_id 的全量视图：跨服务合并会泄露全集群 IP 计数，仅保留
-		// 节点限定键中归属节点落在作用域内的条目（裸键无法过滤，一并丢弃）。
-		keep = func(k string) bool {
-			ownerNode, _, ok := splitAIStatsKey(k)
-			return ok && scopeNodeAllowed(s, ownerNode, scope)
+		// 缺省全量视图：跨服务合并会泄露全集群 IP 计数，仅保留节点限定键中
+		// 归属节点落在作用域内的条目（裸键无法过滤，一并丢弃）。
+		keep = func(k aiIPSeriesKey) bool {
+			return k.NodeID != "" && nodeAllowed(k.NodeID)
 		}
 	}
 
-	rows, _, _, truncated := s.aiIPStats.snapshot(keep, maxAIIPStatsPerService)
+	winSec := aiIPWindowSeconds(window)
+	nowUnix := time.Now().Unix()
+	fromUnix := int64(0)
+	if winSec > 0 {
+		fromUnix = nowUnix - winSec
+	}
+	res := s.aiIPStats.query(keep, aiIPQueryFilter{
+		NodeID: nodeID, ServiceID: serviceID, Source: sourceFilter, IP: ipFilter,
+		Window: window, FromUnix: fromUnix, GroupBy: groupBy,
+	}, limit)
 
-	// Merge proxy-attributed IP stats with gateway-reported client IPs (e.g. vllm-pjh /monitor/requests)
-	// while enforcing the exact same nodeID/serviceID/PAT scope filters.
-	merged := make(map[string]*protocol.AIIPStat, len(rows))
-	var order []string
-	mergeIP := func(ip string, reqs uint64, lastSeen int64) {
-		if ip == "" || reqs == 0 {
-			return
-		}
-		if e, ok := merged[ip]; ok {
-			e.Requests += reqs
-			if lastSeen > e.LastSeenUnix {
-				e.LastSeenUnix = lastSeen
-			}
-			return
-		}
-		merged[ip] = &protocol.AIIPStat{
-			IP:           ip,
-			Requests:     reqs,
-			LastSeenUnix: lastSeen,
-		}
-		order = append(order, ip)
+	stats := make([]protocol.AIIPStat, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		stats = append(stats, row.AIIPStat)
 	}
 
-	for _, row := range rows {
-		mergeIP(row.IP, row.Requests, row.LastSeenUnix)
-	}
-
-	if s.aiMonitor != nil {
-		ov := s.aiMonitor.Overview()
-		for _, svc := range ov.Services {
-			if svc.Gateway == nil || len(svc.Gateway.ClientIPs) == 0 {
-				continue
-			}
-			if scope.active() && !scopeNodeAllowed(s, svc.NodeID, scope) {
-				continue
-			}
-			if nodeID != "" && svc.NodeID != nodeID {
-				continue
-			}
-			if serviceID != "" && svc.ID != serviceID && svc.ManualID != serviceID {
-				continue
-			}
-			for _, cip := range svc.Gateway.ClientIPs {
-				mergeIP(cip.IP, cip.Requests, cip.LastSeenUnix)
-			}
-		}
-	}
-
-	stats := make([]protocol.AIIPStat, 0, len(merged))
-	for _, ip := range order {
-		stats = append(stats, *merged[ip])
-	}
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].Requests != stats[j].Requests {
-			return stats[i].Requests > stats[j].Requests
-		}
-		return stats[i].IP < stats[j].IP
-	})
-	if len(stats) > maxAIIPStatsPerService {
-		stats = stats[:maxAIIPStatsPerService]
-		truncated = true
-	}
-	var total uint64
-	for _, st := range stats {
-		total += st.Requests
-	}
-	shown := len(stats)
 	proxyEnabled := s.aiProxyEnabled.Load()
 	proxyBase := ""
 	if serviceID != "" && proxyEnabled {
@@ -561,11 +399,17 @@ func (s *Server) handleAIIPStats(w http.ResponseWriter, r *http.Request) {
 		NodeID:       nodeID,
 		ProxyBase:    proxyBase,
 		ProxyEnabled: proxyEnabled,
-		Generated:    time.Now().Unix(),
-		TotalIPs:     shown,
-		TotalReqs:    total,
-		Truncated:    truncated,
+		Generated:    nowUnix,
+		TotalIPs:     res.TotalIPs,
+		TotalReqs:    res.TotalReqs,
+		Truncated:    res.Truncated,
 		Stats:        stats,
+		Window:       window,
+		Source:       sourceFilter,
+		FromUnix:     fromUnix,
+		ToUnix:       nowUnix,
+		TotalRows:    res.TotalRows,
+		Partial:      res.Partial,
 	})
 }
 

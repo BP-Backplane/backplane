@@ -295,6 +295,7 @@ func TestAIIPStatsMergesAcrossServicesAndEvictsOverflow(t *testing.T) {
 		t.Fatalf("NewFileStore: %v", err)
 	}
 	srv := NewServerWithExecutor(Config{DataDir: dir}, store, NewHub(store, nil), nil, nil)
+	now := time.Now()
 
 	// Same IP hitting two services merges in the aggregated (no service_id) view.
 	srv.aiIPStats.record("svc-a", "10.1.1.1", time.Now())
@@ -322,14 +323,21 @@ func TestAIIPStatsMergesAcrossServicesAndEvictsOverflow(t *testing.T) {
 	// Overflow eviction: fill one service beyond the cap, smallest-request IP is dropped.
 	st := srv.aiIPStats
 	st.mu.Lock()
-	st.data["svc-cap"] = make(map[string]*aiIPStatEntry, maxAIIPStatsPerService+1)
 	for i := 0; i < maxAIIPStatsPerService; i++ {
-		st.data["svc-cap"][string(rune('A'+i%26))+strings.Repeat("x", i)+".10"] = &aiIPStatEntry{Requests: uint64(i + 1)}
+		st.data[aiIPSeriesKey{ServiceID: "svc-cap", Source: protocol.AIIPSourceProxy, IP: fmt.Sprintf("10.%d.%d.10", i/250, i%250)}] = &aiIPSeries{
+			Requests: uint64(i + 1), LastSeen: now.Unix(), UpdatedAt: now.Unix(),
+			Minute: map[int64]aiIPBucketCounts{}, Hour: map[int64]aiIPBucketCounts{},
+		}
 	}
 	st.mu.Unlock()
-	st.record("svc-cap", "9.9.9.9", time.Now()) // triggers eviction of the smallest (Requests=1)
+	st.record("svc-cap", "9.9.9.9", now) // triggers eviction of the smallest (Requests=1)
 	st.mu.Lock()
-	n := len(st.data["svc-cap"])
+	n := 0
+	for k := range st.data {
+		if k.ServiceID == "svc-cap" {
+			n++
+		}
+	}
 	st.mu.Unlock()
 	if n > maxAIIPStatsPerService {
 		t.Fatalf("expected cap %d, got %d", maxAIIPStatsPerService, n)
@@ -676,21 +684,19 @@ func TestAIIPStatsLegacyBareKeyHiddenFromScopedPAT(t *testing.T) {
 	// 遗留混合归属统计：裸键记录来自他节点的历史流量（旧形态无法区分归属），
 	// 另有节点限定键供作用域内对照。
 	now := time.Now()
+	mkSeries := func(nodeID, serviceID, ip string) aiIPSeriesKey {
+		return aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceProxy, IP: ip}
+	}
+	mkLegacy := func(reqs uint64) *aiIPSeries {
+		return &aiIPSeries{Requests: reqs, LastSeen: now.Unix(), Approximate: true, Legacy: true, UpdatedAt: now.Unix(), Minute: map[int64]aiIPBucketCounts{}, Hour: map[int64]aiIPBucketCounts{}}
+	}
 	srv.aiIPStats.mu.Lock()
-	srv.aiIPStats.data["docker:vllm-main"] = map[string]*aiIPStatEntry{
-		"10.9.9.9": {Requests: 42, LastSeen: now.Unix()},
-		"10.8.8.8": {Requests: 7, LastSeen: now.Unix()},
-	}
-	srv.aiIPStats.data["node-a|docker:vllm-main"] = map[string]*aiIPStatEntry{
-		"10.0.0.1": {Requests: 5, LastSeen: now.Unix()},
-	}
-	srv.aiIPStats.data["node-b|docker:vllm-main"] = map[string]*aiIPStatEntry{
-		"10.0.0.2": {Requests: 3, LastSeen: now.Unix()},
-	}
+	srv.aiIPStats.data[mkSeries("", "docker:vllm-main", "10.9.9.9")] = mkLegacy(42)
+	srv.aiIPStats.data[mkSeries("", "docker:vllm-main", "10.8.8.8")] = mkLegacy(7)
+	srv.aiIPStats.data[mkSeries("node-a", "docker:vllm-main", "10.0.0.1")] = mkLegacy(5)
+	srv.aiIPStats.data[mkSeries("node-b", "docker:vllm-main", "10.0.0.2")] = mkLegacy(3)
 	// 单候选服务的裸键历史（该服务当前只在 node-a 快照中存在）。
-	srv.aiIPStats.data["docker:vllm-solo"] = map[string]*aiIPStatEntry{
-		"10.7.7.7": {Requests: 11, LastSeen: now.Unix()},
-	}
+	srv.aiIPStats.data[mkSeries("", "docker:vllm-solo", "10.7.7.7")] = mkLegacy(11)
 	srv.aiIPStats.mu.Unlock()
 
 	ts := httptest.NewServer(srv.Handler())

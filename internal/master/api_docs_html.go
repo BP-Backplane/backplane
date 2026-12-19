@@ -40,7 +40,7 @@ a { color: #0969da; }
 <tr><td class="method">POST</td><td>/api/v1/inspections</td><td>分组巡检（NDJSON，findings/severity；opt-in 健康类别 raid/smart/network/firmware/pressure 输出 health[] coverage：healthy|degraded|unavailable|unsupported）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/ai/overview</td><td>AI 服务总览</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/ai/endpoints</td><td>手工 AI 端点列表</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/ai/ip-stats</td><td>AI IP 统计</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/ai/ip-stats</td><td>AI IP 统计（source/window/group_by/limit，代理与网关来源区分）</td></tr>
 <tr><td class="method">ANY</td><td>/api/v1/ai/proxy/{service_id}/{path...}</td><td>AI 透明代理（不泄漏会话 Cookie）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/bmc</td><td>BMC 列表</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/bmc/probe-batch</td><td>批量 BMC 探测</td></tr>
