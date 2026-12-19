@@ -253,6 +253,7 @@ bpctl --json files ls <node-id> /etc/nginx
 - [x] **Agent 与 Master 控制台热升级 & 系统设置**：支持 `latest / stable` 更新检查、Master 平滑重启与在线升级、批量 SHA-256 校验下发 Agent 自更新、运行间隔热调整与实时广播，以及 **PostgreSQL / MySQL** 外部数据库自动迁移。
 - [x] **AI 推理与训练服务监控**：自动探测主流推理/训练框架，关联 GPU/NPU 显存、吞吐与近 30 分钟趋势，并支持节点导航按需自动显隐。
 - [x] **AI 客户端 IP 归因（S2）**：`GET /api/v1/ai/ip-stats` 区分反向代理观察（`source=proxy`）与网关上报归因（`source=gateway`，按请求 ID + 完成时间戳去重）。计数持久化于 `DataDir/ai-ip-stats.json`（版本化，位于 SQL 迁移快照之外：lifetime 总量 + 稀疏分钟桶保留 24h、小时桶保留 7d；去重指纹保留 24h）。支持 `30m/1h/24h/7d/all` 窗口、精确 IP 过滤与 `group_by=ip|ip_source`；合并计数为观察数，不保证是唯一推理请求。旧版 Agent 回退为近似高水位估算（`approximate=true`），导入的旧版文件对窗口结果标记 `partial=true`；受限 PAT 需 `ai.read` 且两个来源一致执行节点作用域过滤。
+- [x] **AI 网关错误率骤升 × 加速卡资源压力关联诊断（S5）**：性能诊断新增 `ai` 类别：基于 AI 历史累计计数的 5 分钟窗口错误率骤升（≥5%、+3pp、≥2× 基线、流量与覆盖率门槛），关联同节点 ±2 分钟内加速卡实测显存（≥90%，真实 MemUsed/MemTotal）与温度（≥85°C）观测；Master 侧维护 30 分钟/每设备 360 条的有界观测环（拓扑回退用 CollectedAt 时间戳）。仅表达时间关联（无服务-卡映射时显式标注节点级），计数器复位/低流量/低覆盖率不产生伪骤升；`temp_high` 告警事件仅在同期实测高温佐证下引用。受限 PAT：`ai.read` 缺失剔除 AI findings，`alerts.read` 缺失剔除告警佐证行，过滤后重算 overall_severity；网关卡片支持来源 IP 点击下钻、失败请求错误码与超量失败汇总。
 - [x] **全厂商卡间互联矩阵与 3D 硬件蓝图**：统一呈现昇腾 HCCS / NVIDIA NVLink / MetaX / xGMI 互联矩阵与链路健康；上线 Three.js PBR 3D 服务器数字孪生与 [Backplane-Blueprint](https://git.itouc.cn/Backplane/Backplane-Blueprint) 远端同步。
 - [x] **跨平台终端与可视化文件管理**：支持 Linux / Windows（CMD & PowerShell、NTFS ACL）/ macOS 与 LXC / Docker / Podman 文件浏览、CodeMirror 6（常规/Vim）编辑及流式传输。
 - [x] **容器化部署**：提供支持多架构的 `Dockerfile` 和 `docker-compose.yml`。

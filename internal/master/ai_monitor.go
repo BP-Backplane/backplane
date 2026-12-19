@@ -112,6 +112,9 @@ type AIMonitor struct {
 	// ipStats 为 S2 per-IP 统计存储：pollSingleNode 成功后摄取网关客户端归因
 	// （source=gateway），nil 时静默跳过。
 	ipStats *aiIPStatsStore
+	// accelHistory 为 S5 有界加速卡观测环：成功轮询的真实 GPU 观测（拓扑回退用
+	// CollectedAt 时间戳）入环，供诊断关联；始终非 nil。
+	accelHistory *aiAcceleratorHistory
 
 	// collectMu/collecting 为 Job Center ai_snapshot 的同节点 in-flight 守卫，
 	// 避免后台监控与任务采集对同一节点重复下发。
@@ -153,6 +156,7 @@ func NewAIMonitor(store Store, executor CommandExecutor, logger *log.Logger) *AI
 		snapshots:      make(map[string]*nodeAISnapshot),
 		nodeTrends:     make(map[string][]protocol.AITrendPoint),
 		collecting:     make(map[string]bool),
+		accelHistory:   newAIAcceleratorHistory(),
 	}
 }
 
@@ -524,10 +528,14 @@ func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, no
 		snap.Services[i].NodeID = node.ID
 		snap.Services[i].Hostname = node.Host.Hostname
 	}
-	if len(snap.GPUs) == 0 {
-		if rep, ok := m.store.GetTopologyReport(node.ID); ok && len(rep.GPUMetrics) > 0 {
-			snap.GPUs = append([]protocol.GPUDynamicMetric(nil), rep.GPUMetrics...)
-		}
+	// S5：先捕获 GPU 观测来源（新鲜轮询 vs 拓扑回退），再执行拓扑回退填充。
+	// 回退观测必须以 NodeTopologyReport.CollectedAt 为时间戳入环，绝不重新打上
+	// 当前时间戳（陈旧回退由诊断邻近窗口排除，不制造伪新鲜读数）。
+	if len(snap.GPUs) > 0 {
+		m.accelHistory.record(node.ID, snap.GPUs, nowUnix, false)
+	} else if rep, ok := m.store.GetTopologyReport(node.ID); ok && len(rep.GPUMetrics) > 0 {
+		snap.GPUs = append([]protocol.GPUDynamicMetric(nil), rep.GPUMetrics...)
+		m.accelHistory.record(node.ID, rep.GPUMetrics, rep.CollectedAt, true)
 	}
 
 	m.mu.Lock()

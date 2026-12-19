@@ -1175,7 +1175,7 @@ export interface FileReadResult {
 // ============================================================================
 
 export type WebSvcKind = "nginx" | "apache" | "php-fpm" | "mysql" | "tomcat";
-export type DiagCategory = "cpu" | "io" | "memory" | "network" | "web_service";
+export type DiagCategory = "cpu" | "io" | "memory" | "network" | "web_service" | "ai";
 export type DiagSeverity = "critical" | "warning" | "info";
 export type DiskSaturationLevel = "none" | "high" | "critical";
 export type WebSvcStatus = "healthy" | "degraded" | "down" | "partial";

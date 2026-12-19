@@ -12,6 +12,7 @@ import type {
 } from "../types/backplane";
 import { AIServicesView } from "./AIServicesView";
 import { NodeWorkspace } from "./NodeWorkspace";
+import { gatewayService } from "./ai/aiGatewayFixtures";
 
 // React 19 的 act 需要该环境标记，否则 react-dom 会告警。
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,6 +31,10 @@ interface AiCall {
 let aiCalls: AiCall[] = [];
 /** 捕获发往集群 AI overview 接口的请求。 */
 let overviewCalls: AiCall[] = [];
+/** 捕获发往 /api/v1/ai/ip-stats 的请求（S5 网关下钻测试用）。 */
+let ipStatsCalls: AiCall[] = [];
+/** 为 true 时 ip-stats 响应挂起，由测试显式 resolve（乱序/竞态测试用）。 */
+let ipStatsPending = false;
 
 const NODE_ID = "n1";
 const AI_URL_RE = /^\/api\/v1\/nodes\/[^/]+\/ai(\?|$)/;
@@ -118,6 +123,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   aiCalls = [];
   overviewCalls = [];
+  ipStatsCalls = [];
+  ipStatsPending = false;
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string) => {
@@ -131,7 +138,21 @@ beforeEach(() => {
           overviewCalls.push({ url, resolve });
         });
       }
-      // ip-stats 等其他接口：立即返回空数据，静默降级。
+      if (url.startsWith("/api/v1/ai/ip-stats")) {
+        let resolveFn: (res: FakeRes) => void = () => undefined;
+        const p = new Promise<FakeRes>((resolve) => {
+          resolveFn = resolve;
+        });
+        ipStatsCalls.push({ url, resolve: resolveFn });
+        if (!ipStatsPending) {
+          resolveFn({
+            ok: true,
+            json: async () => ({ generated_unix: 0, total_ips: 0, total_requests: 0, stats: [] }),
+          });
+        }
+        return p;
+      }
+      // 其他接口：立即返回空数据，静默降级。
       return Promise.resolve<FakeRes>({
         ok: true,
         json: async () => ({ generated_unix: 0, total_ips: 0, total_requests: 0, stats: [] }),
@@ -460,5 +481,334 @@ describe("AIServicesView AI 服务并排对比（F-05）", () => {
     expect(boxes[6].disabled).toBe(true);
 
     act(() => root.unmount());
+  });
+});
+
+// ─────────────────────────── S5 · 网关监控与 IP 下钻 ───────────────────────────
+
+function overviewWith(services: AIServiceRecord[]): AIOverviewResponse {
+  return {
+    collected_at_unix: 1_700_000_000,
+    summary: {
+      total_services: services.length,
+      inference_services: services.length,
+      training_jobs: 0,
+      healthy_services: 0,
+      degraded_services: services.length,
+      loaded_models: 0,
+      total_gpus: 0,
+      gpu_util_avg_pct: 0,
+      vram_used_mb: 0,
+      vram_total_mb: 0,
+      vram_util_pct: 0,
+      gen_toks_per_sec: 0,
+      prompt_toks_per_sec: 0,
+      requests_running: 0,
+      requests_waiting: 0,
+      kv_cache_avg_pct: 0,
+      nodes_with_ai: 1,
+      online_nodes: 1,
+    },
+    services,
+    nodes: [],
+    trends: [],
+    manual_endpoints: [],
+  };
+}
+
+function detailWith(services: AIServiceRecord[]): AINodeDetailResponse {
+  return {
+    node_id: NODE_ID,
+    hostname: "node-1",
+    status: "online",
+    collected_at_unix: 1_700_000_000,
+    summary: summary(),
+    services,
+    trends: [],
+    manual_endpoints: [],
+  };
+}
+
+function ipStatsRes(payload: Record<string, unknown>, ok = true): FakeRes {
+  return { ok, json: async () => ({ generated_unix: 1, total_ips: 1, total_requests: 25, stats: [], ...payload }) };
+}
+
+function clickIpButton(container: HTMLElement, ip: string) {
+  const btn = Array.from(container.querySelectorAll("button")).find((b) =>
+    (b.textContent ?? "").includes(ip)
+  );
+  expect(btn).toBeTruthy();
+  act(() => btn!.click());
+}
+
+function setSelect(el: HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")!.set!;
+  setter.call(el, value);
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function lastIpStatsUrl(): string {
+  expect(ipStatsCalls.length).toBeGreaterThan(0);
+  return ipStatsCalls[ipStatsCalls.length - 1].url;
+}
+
+describe("AIServicesView S5 网关监控与 IP 下钻", () => {
+  it("集群视图渲染 vllm-pjh 网关监控（模式/就绪徽标/活跃数/降级状态）", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    const text = container.textContent ?? "";
+    expect(text).toContain("网关监控");
+    expect(text).toContain("pd");
+    expect(text).toContain("prefill:ready");
+    expect(text).toContain("decode:not-ready");
+    expect(text).toContain("活跃请求");
+    expect(text).toContain("3");
+    expect(text).toContain("降级");
+    act(() => root.unmount());
+  });
+
+  it("节点视图渲染网关监控", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()], nodeId: NODE_ID }));
+    });
+    await act(async () => {
+      aiCalls[0].resolve({ ok: true, json: async () => detailWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    const text = container.textContent ?? "";
+    expect(text).toContain("网关监控");
+    expect(text).toContain("prefill:ready");
+    expect(text).toContain("decode:not-ready");
+    act(() => root.unmount());
+  });
+
+  it("点击来源 IP 生成 node_id/service_id/ip/source 正确的 ip-stats 请求", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    clickIpButton(container, "10.0.0.8");
+    await flushMicrotasks();
+    const url = lastIpStatsUrl();
+    expect(url).toContain("node_id=node-a");
+    expect(url).toContain("service_id=manual%3Agw-1");
+    expect(url).toContain("ip=10.0.0.8");
+    expect(url).toContain("group_by=ip_source");
+    expect(url).toContain("window=all");
+    act(() => root.unmount());
+  });
+
+  it("跨节点相同服务 ID 不串卡、无 duplicate-key 告警", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const other = { ...gatewayService, id: "manual:gw-1", node_id: "node-b", hostname: "gpu-2" };
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord(), { ...nodeRecord(), id: "n2" }] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService, other]) });
+    });
+    await flushMicrotasks();
+    const text = container.textContent ?? "";
+    expect(text).toContain("ascend-01");
+    expect(text).toContain("gpu-2");
+    expect((text.match(/网关监控/g) ?? []).length).toBe(2);
+    const dup = errorSpy.mock.calls.filter((a) => String(a[0] ?? "").includes("same key"));
+    expect(dup).toHaveLength(0);
+    errorSpy.mockRestore();
+    act(() => root.unmount());
+  });
+
+  it("来源与时间窗口选择触发带参数的重拉；清除过滤恢复默认", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    // 先落地一次 ip-stats 数据让过滤器面板可见。
+    await act(async () => {
+      ipStatsCalls[0].resolve(ipStatsRes({ stats: [{ ip: "10.0.0.8", requests: 25, last_seen_unix: 1 }] }));
+    });
+    await flushMicrotasks();
+    const filters = container.querySelector('[data-testid="ip-stats-filters"]');
+    expect(filters).toBeTruthy();
+    const selects = filters!.querySelectorAll("select");
+    act(() => {
+      setSelect(selects[0] as HTMLSelectElement, "gateway");
+      setSelect(selects[1] as HTMLSelectElement, "30m");
+    });
+    await flushMicrotasks();
+    const url = lastIpStatsUrl();
+    expect(url).toContain("source=gateway");
+    expect(url).toContain("window=30m");
+    // 清除过滤：回到默认参数。
+    const clearBtn = container.querySelector('[data-testid="ip-stats-clear-filters"]');
+    expect(clearBtn).toBeTruthy();
+    act(() => clearBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flushMicrotasks();
+    const cleared = lastIpStatsUrl();
+    expect(cleared).toContain("window=all");
+    expect(cleared).not.toContain("source=");
+    act(() => root.unmount());
+  });
+
+  it("新选择后旧响应迟到：以最新选择的数据为准", async () => {
+    ipStatsPending = true;
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({
+        ok: true,
+        json: async () =>
+          overviewWith([
+            {
+              ...gatewayService,
+              gateway: {
+                ...gatewayService.gateway,
+                client_ips: [
+                  { ip: "10.0.0.8", requests: 25, errors: 2, last_seen_unix: 1 },
+                  { ip: "10.0.0.9", requests: 9, errors: 0, last_seen_unix: 1 },
+                ],
+              },
+            },
+          ]),
+      });
+    });
+    await flushMicrotasks();
+    // 挂载即发的 ip-stats（挂起）。
+    const mountCall = ipStatsCalls[ipStatsCalls.length - 1];
+    clickIpButton(container, "10.0.0.9");
+    await flushMicrotasks();
+    const second = ipStatsCalls[ipStatsCalls.length - 1];
+    expect(second.url).toContain("ip=10.0.0.9");
+    // 先落地新选择（10.0.0.9），再落地迟到的旧响应（10.0.0.8）。
+    await act(async () => {
+      second.resolve(ipStatsRes({ stats: [{ ip: "10.0.0.9", requests: 9, last_seen_unix: 2 }], total_requests: 9 }));
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      mountCall.resolve(ipStatsRes({ stats: [{ ip: "10.0.0.8", requests: 25, last_seen_unix: 1 }], total_requests: 25 }));
+    });
+    await flushMicrotasks();
+    const text = container.textContent ?? "";
+    expect(text).toContain("共 9 次观察");
+    expect(text).not.toContain("共 25 次观察");
+    act(() => root.unmount());
+  });
+
+  it("过滤后空结果给出可访问的清除过滤操作", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    clickIpButton(container, "10.0.0.8");
+    await flushMicrotasks();
+    const call = ipStatsCalls[ipStatsCalls.length - 1];
+    await act(async () => {
+      call.resolve(ipStatsRes({ stats: [], total_ips: 0, total_requests: 0 }));
+    });
+    await flushMicrotasks();
+    const text = container.textContent ?? "";
+    expect(text).toContain("当前过滤条件下暂无客户端 IP 观察记录");
+    expect(container.querySelector('[data-testid="ip-stats-clear-filters"]')).toBeTruthy();
+    act(() => root.unmount());
+  });
+
+  it("proxy_enabled=false 时网关统计仍可见并给出说明", async () => {
+    ipStatsPending = true;
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    const call = ipStatsCalls[ipStatsCalls.length - 1];
+    await act(async () => {
+      call.resolve(
+        ipStatsRes({
+          proxy_enabled: false,
+          proxy_base: "",
+          source: "gateway",
+          stats: [{ ip: "10.0.0.8", requests: 25, last_seen_unix: 1, source: "gateway", errors: 2 }],
+        })
+      );
+    });
+    await flushMicrotasks();
+    const text = container.textContent ?? "";
+    expect(text).toContain("网关上报");
+    expect(text).toContain("AI 反向代理已在系统设置中关闭");
+    expect(text).not.toContain("代理入口");
+    act(() => root.unmount());
+  });
+
+  it("ip-stats 403/500：面板静默隐藏，不影响服务卡片", async () => {
+    ipStatsPending = true;
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    const call = ipStatsCalls[ipStatsCalls.length - 1];
+    await act(async () => {
+      call.resolve(ipStatsRes({}, false));
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('[data-testid="ip-stats-panel"]')).toBeNull();
+    expect(container.textContent ?? "").toContain("网关监控");
+    act(() => root.unmount());
+  });
+
+  it("卸载后轮询取消：不再发起新的 ai/ip-stats 请求", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()], nodeId: NODE_ID }));
+    });
+    await act(async () => {
+      aiCalls[0].resolve({ ok: true, json: async () => detailWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    const aiBefore = aiCalls.length;
+    const ipBefore = ipStatsCalls.length;
+    act(() => root.unmount());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(35_000);
+    });
+    expect(aiCalls.length).toBe(aiBefore);
+    expect(ipStatsCalls.length).toBe(ipBefore);
   });
 });

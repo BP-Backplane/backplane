@@ -613,3 +613,23 @@ func TestDiagnoseFindingsSerializeNonNullArrays(t *testing.T) {
 func contains(s, sub string) bool {
 	return strings.Contains(s, sub)
 }
+
+// S5 接线：DiagnosePerformance 必须把 AI 网关骤升×加速卡压力关联纳入统一排序与
+// overall severity（category=ai）。
+func TestDiagnoseAIGatewayCorrelationWired(t *testing.T) {
+	ev := aiGatewayEvidence{
+		NodeID: "n1", ServiceID: "manual:gw-1", ServiceName: "DeepSeek Gateway",
+		CurrentRequests: 200, CurrentErrors: 20, BaselineRequests: 200, BaselineErrors: 2,
+		FromUnix: 1700000000 - 300, ToUnix: 1700000000, LastSampleUnix: 1700000000, CoveragePct: 100,
+	}
+	accs := []acceleratorEvidence{
+		{NodeID: "n1", Vendor: "nvidia", Index: 0, Timestamp: 1700000000 - 30, MemUsedMB: 62000, MemTotalMB: 64000, TempC: 70},
+		{NodeID: "n1", Vendor: "nvidia", Index: 1, Timestamp: 1700000000 - 15, MemUsedMB: 61952, MemTotalMB: 64000, TempC: 71},
+	}
+	fs, sev := DiagnosePerformance(DiagnoseInput{NodeID: "n1", Snapshot: healthySnapshot(), NowUnix: 1700000000, AIGateways: []aiGatewayEvidence{ev}, Accelerators: accs})
+	assertSeveritySorted(t, fs)
+	f := findingByID(fs, "ai_gateway_accelerator_pressure:manual:gw-1")
+	if f == nil || f.Category != "ai" || f.Severity != "warning" || sev != "warning" {
+		t.Fatalf("expected wired ai warning finding, got %+v sev=%q", fs, sev)
+	}
+}

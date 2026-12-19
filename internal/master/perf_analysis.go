@@ -33,10 +33,56 @@ const perfRecentHeartbeatWindow = 30 * time.Minute
 // 实际生效值取自 Server.perfCacheTTL（初始化为本常量，声明为 Server 字段便于单测注入）。
 const perfAnalysisRefreshTTL = 60 * time.Second
 
-// perfAnalysisTask 表示一次进行中的诊断采集，用于并发防重入：
-// done 收到非 nil 报告表示可对外返回 200，nil 表示采集失败（调用方回 502）。
+// perfAnalysisTask 表示一次进行中的诊断采集，用于并发防重入。result 在采集结束后
+// 写入不可变结果，done 为完成即关闭的通道：多个并发等待方全部能观察到完成（旧的
+// 单消费 chan 形态只会让一个等待方收到结果）。result==nil 表示采集失败（502）。
 type perfAnalysisTask struct {
-	done chan *protocol.PerfAnalysisReport
+	result *protocol.PerfAnalysisReport
+	done   chan struct{}
+}
+
+// perfReportForPAT 为受限 PAT 生成授权特定的响应副本（绝不原地修改共享缓存报告）：
+//   - ai.read 缺失：整体剔除 category=ai 的诊断 finding（含其 AI 证据与严重度）；
+//   - alerts.read 缺失：剔除全部「告警事件 」开头的佐证证据行；
+//   - 过滤后基于剩余 findings 重算 overall_severity。
+func perfReportForPAT(rep *protocol.PerfAnalysisReport, scope tokenPolicyScope) *protocol.PerfAnalysisReport {
+	if rep == nil || !scope.active() {
+		return rep
+	}
+	allowAI := scope.policy.allowsPermission(PermAIRead)
+	allowAlerts := scope.policy.allowsPermission(PermAlertsRead)
+	out := *rep
+	findings := make([]protocol.DiagFinding, 0, len(rep.Findings))
+	rank := map[string]int{"critical": 0, "warning": 1, "info": 2}
+	overall := "none"
+	overallRank := 99
+	for _, f := range rep.Findings {
+		if f.Category == "ai" && !allowAI {
+			continue
+		}
+		if !allowAlerts {
+			ev := make([]string, 0, len(f.Evidence))
+			changed := false
+			for _, e := range f.Evidence {
+				if strings.HasPrefix(e, "告警事件 ") {
+					changed = true
+					continue
+				}
+				ev = append(ev, e)
+			}
+			if changed {
+				f.Evidence = ev
+			}
+		}
+		if r, ok := rank[f.Severity]; ok && r < overallRank {
+			overallRank = r
+			overall = f.Severity
+		}
+		findings = append(findings, f)
+	}
+	out.Findings = findings
+	out.OverallSeverity = overall
+	return &out
 }
 
 // runPerfAnalysis 执行完整采集流程；返回 nil 表示深度快照获取失败且无可复用报告。
@@ -142,13 +188,36 @@ func (s *Server) runPerfAnalysis(ctx context.Context, nodeID string, online, sta
 	// 2. 最近 30 分钟心跳趋势（真实存储数据；PerfAnalysisReport 不含趋势字段，仅作为诊断输入）。
 	recentHeartbeats := s.store.GetNodeMetricsHistory(nodeID, time.Now().Add(-perfRecentHeartbeatWindow).Unix())
 
-	// 3. 真实规则引擎诊断（纯函数，不捏造任何数据）。
-	findings, overall := DiagnosePerformance(DiagnoseInput{
+	// 3. 真实规则引擎诊断（纯函数，不捏造任何数据）。S5：附上网关错误率窗口证据、
+	// 加速卡观测环证据与近期告警事件（全部为预先准备好的不可变输入）。
+	nowUnix := time.Now().Unix()
+	diagInput := DiagnoseInput{
 		NodeID:           nodeID,
 		Snapshot:         report.Snapshot,
 		WebServices:      report.WebServices,
 		RecentHeartbeats: recentHeartbeats,
-	})
+		NowUnix:          nowUnix,
+	}
+	if s.aiMonitor != nil {
+		diagInput.AIGateways = s.aiMonitor.history.aiGatewayEvidenceForNode(nodeID, nowUnix)
+		diagInput.Accelerators = s.aiMonitor.accelHistory.evidence(nodeID, nowUnix)
+	}
+	if alertStore := s.alertStore.Load(); alertStore != nil {
+		if events, _ := alertStore.ListEvents(""); len(events) > 0 {
+			// 仅保留本节点、且触发/解决时间落在骤升评估窗口附近的事件。
+			cutoff := nowUnix - 15*60
+			for _, e := range events {
+				if e.NodeID != nodeID {
+					continue
+				}
+				if e.TriggeredAtUnix < cutoff {
+					continue
+				}
+				diagInput.RecentAlertEvents = append(diagInput.RecentAlertEvents, e)
+			}
+		}
+	}
+	findings, overall := DiagnosePerformance(diagInput)
 	report.Findings = findings
 	report.OverallSeverity = overall
 	return report

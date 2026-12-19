@@ -279,6 +279,7 @@ export const DIAG_CATEGORY_LABELS: Record<DiagCategory, string> = {
   memory: "内存",
   network: "网络",
   web_service: "Web 服务",
+  ai: "AI 推理",
 };
 
 /** 时间片百分比格式器：1 位小数，非法值回退 "0.0%"。 */
