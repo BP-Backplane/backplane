@@ -42,6 +42,10 @@ var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
 type consoleUser struct {
 	Username string      `json:"username"`
 	Role     consoleRole `json:"role"`
+	// AccountID 是账号的稳定生成身份（P0-01）：删除后重建同名账号获得新 ID，
+	// Cookie 归属/幂等所有权绑定本字段而非用户名，历史任务绝不随用户名复用
+	// 而继承给重建账号。旧记录可能为空（兼容回退按用户名匹配）。
+	AccountID string `json:"account_id,omitempty"`
 }
 
 type consoleAccount struct {
@@ -240,6 +244,16 @@ func (a *ConsoleAuth) saveUser(username string, role consoleRole, password strin
 	}
 	if len(updated.Hash) == 0 {
 		updated.Hash, updated.Salt = old.Hash, old.Salt
+	}
+	// P0-01：账号生成身份——更新沿用旧 ID；新建（含删除后重建同名）分配新 ID。
+	if exists {
+		updated.AccountID = old.AccountID
+	} else {
+		id, err := randomHex(8)
+		if err != nil {
+			return err
+		}
+		updated.AccountID = "acc_" + id
 	}
 	return a.changeAccountLocked(username, &updated, password != "")
 }
@@ -560,6 +574,18 @@ func (a *ConsoleAuth) userRole(username string) (consoleRole, bool) {
 		return "", false
 	}
 	return account.Role, true
+}
+
+// userAccountID 返回用户的稳定账号生成身份（P0-01：任务派发前复核账号未被
+// 删除重建用；旧记录无 ID 时返回空串，调用方按用户名回退）。
+func (a *ConsoleAuth) userAccountID(username string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	account, ok := a.accounts[username]
+	if !ok {
+		return "", false
+	}
+	return account.AccountID, true
 }
 
 // authenticateToken 校验明文令牌：前缀 + 哈希查找 + 过期检查，

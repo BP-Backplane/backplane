@@ -18,6 +18,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -190,13 +191,23 @@ func handleServiceControlWindows(ctx context.Context, req protocol.CommandReques
 	}
 
 	if err := runScServiceOp(ctx, name, op); err != nil {
-		return protocol.CommandResponse{OK: false, Error: err.Error()}
+		resp := protocol.CommandResponse{OK: false, Error: err.Error()}
+		// P1-16：restart 的 stop 已成功、start 失败属部分执行（服务停在停止态），
+		// 绝非明确拒绝；显式 Code 供 Master 精确分类。
+		if errors.Is(err, errWinRestartPartial) {
+			resp.Code = "service_partial"
+		}
+		return resp
 	}
 	return protocol.CommandResponse{
 		OK:     true,
 		Output: fmt.Sprintf("%s：已%s", name, serviceOpLabel(op)),
 	}
 }
+
+// errWinRestartPartial 标记 restart 的部分执行：sc stop 成功、sc start 失败
+// （服务停在停止态）。Master 据此分类 partial_applied，绝不当作明确拒绝。
+var errWinRestartPartial = errors.New("restart 部分执行：停止成功、启动失败")
 
 func runScServiceOp(ctx context.Context, name, op string) error {
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -215,7 +226,7 @@ func runScServiceOp(ctx context.Context, name, op string) error {
 		}
 		out, err = exec.CommandContext(cctx, "sc", "start", name).CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("执行 sc start %s 失败: %s", name, winExecDetail(out, err))
+			return fmt.Errorf("%w（sc stop %s 已成功，服务当前为停止态）: %s", errWinRestartPartial, name, winExecDetail(out, err))
 		}
 		return nil
 	case "enable":

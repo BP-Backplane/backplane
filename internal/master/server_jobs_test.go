@@ -485,9 +485,15 @@ func TestJobIdempotencyRetainedKeyRebuild(t *testing.T) {
 	_ = admin
 	body := `{"type":"hardware_snapshot","group":"prod"}`
 	hash := jobsCanonHash(t, map[string]any{"type": "hardware_snapshot", "group": "prod"})
+	// P0-01：Cookie 主体的幂等键绑定账号生成身份（acc:<AccountID>）。
+	acctID, ok := srv.cfg.ConsoleAuth.userAccountID("admin")
+	if !ok || acctID == "" {
+		t.Fatal("admin account id missing")
+	}
+	idemKey := "acc:" + acctID + "|idem-rebuild"
 	srv.jobsIdemMu.Lock()
-	srv.jobsIdempotency["admin|idem-rebuild"] = jobsIdempotencyEntry{
-		BodyHash: hash, JobID: "job_gone", Principal: "admin|idem-rebuild",
+	srv.jobsIdempotency[idemKey] = jobsIdempotencyEntry{
+		BodyHash: hash, JobID: "job_gone", Principal: idemKey,
 		CreatedAtUnix: time.Now().Add(-time.Hour).Unix(),
 	}
 	srv.jobsIdemMu.Unlock()
@@ -502,11 +508,11 @@ func TestJobIdempotencyRetainedKeyRebuild(t *testing.T) {
 	if out.Job.ID == "" || out.Job.ID == "job_gone" {
 		t.Fatalf("retained-key rebuild must create new job: %s", raw)
 	}
-	// 映射已更新为新任务。
+	// 映射已更新为新任务，且在途标志已清除。
 	srv.jobsIdemMu.Lock()
-	e := srv.jobsIdempotency["admin|idem-rebuild"]
+	e := srv.jobsIdempotency[idemKey]
 	srv.jobsIdemMu.Unlock()
-	if e.JobID != out.Job.ID {
+	if e.JobID != out.Job.ID || e.InFlight {
 		t.Fatalf("mapping not completed: %+v", e)
 	}
 }
@@ -583,7 +589,7 @@ func TestJobIdempotencyStartupReconcile(t *testing.T) {
 }
 
 // TestJobIdempotencyEvictProtectsInflight 验证 P1-11：有界淘汰绝不淘汰
-// 在途预留（JobID 为空）。
+// 在途预留（InFlight 标志，无论是否已预分配 JobID）。
 func TestJobIdempotencyEvictProtectsInflight(t *testing.T) {
 	srv, _, _ := jobHTTPTestServer(t, newJobTestExecutor())
 	srv.jobsIdemMu.Lock()
@@ -594,7 +600,7 @@ func TestJobIdempotencyEvictProtectsInflight(t *testing.T) {
 			BodyHash: "h", JobID: fmt.Sprintf("job_%d", i), Principal: "admin", CreatedAtUnix: base + int64(i),
 		}
 	}
-	srv.jobsIdempotency["admin|inflight"] = jobsIdempotencyEntry{BodyHash: "h", Principal: "admin", CreatedAtUnix: base - 1000}
+	srv.jobsIdempotency["admin|inflight"] = jobsIdempotencyEntry{BodyHash: "h", Principal: "admin", CreatedAtUnix: base - 1000, InFlight: true, ReservationToken: "tok-inflight"}
 	srv.jobsIdemEvictLocked()
 	n := len(srv.jobsIdempotency)
 	_, inflight := srv.jobsIdempotency["admin|inflight"]

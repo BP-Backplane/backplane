@@ -33,11 +33,16 @@ import (
 )
 
 // jobsIdempotencyEntry 绑定 Idempotency-Key 到发起主体与规范化请求体。
+// 预留生命周期显式化（P1-11）：InFlight 表示提交仍在进行（ReservationToken
+// 标识本次预留所有权）；淘汰/重建/回滚全部以这两个字段为准，绝不以 JobID
+// 是否为空判断在途状态（新路径的在途预留已预分配 JobID）。
 type jobsIdempotencyEntry struct {
-	BodyHash      string `json:"body_hash"`
-	JobID         string `json:"job_id,omitempty"`
-	Principal     string `json:"principal"`
-	CreatedAtUnix int64  `json:"created_at_unix"`
+	BodyHash         string `json:"body_hash"`
+	JobID            string `json:"job_id,omitempty"`
+	Principal        string `json:"principal"`
+	CreatedAtUnix    int64  `json:"created_at_unix"`
+	InFlight         bool   `json:"in_flight,omitempty"`
+	ReservationToken string `json:"reservation_token,omitempty"`
 }
 
 // jobsIdempotencyMaxEntries 是有界保留上限（超出淘汰最旧条目）。
@@ -97,7 +102,8 @@ func (s *Server) jobsIdemLoad() {
 }
 
 // jobsIdemEvictLocked 有界保留：超出上限时淘汰 CreatedAtUnix 最旧条目；
-// 在途预留（JobID 为空）绝不淘汰（P1-11）。调用方持有 jobsIdemMu。
+// 在途预留（InFlight，无论是否已预分配 JobID）绝不淘汰（P1-11）。
+// 调用方持有 jobsIdemMu。
 func (s *Server) jobsIdemEvictLocked() {
 	if len(s.jobsIdempotency) <= jobsIdempotencyMaxEntries {
 		return
@@ -108,7 +114,7 @@ func (s *Server) jobsIdemEvictLocked() {
 	}
 	all := make([]kv, 0, len(s.jobsIdempotency))
 	for k, v := range s.jobsIdempotency {
-		if v.JobID == "" {
+		if v.InFlight {
 			continue
 		}
 		all = append(all, kv{k, v.CreatedAtUnix})
@@ -232,16 +238,22 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 
 	// Idempotency-Key（P1-11）：原子预留（先占位后提交），绑定发起主体与规范化
 	// 请求体。任务 ID 在预留持久化之前分配并随预留落盘：任务创建与映射关联
-	// 可跨崩溃对账。锁所有权单一：整个预留/等待/重建流程只在一对 Lock/Unlock 内
-	// 完成分支切换；在途预留（JobID 为空）等待其完成；重放等待对应任务进入存储。
+	// 可跨崩溃对账。预留生命周期显式化：InFlight + ReservationToken 标识在途
+	// 所有权；在途预留绝不被淘汰/重建/回滚；重放等待对应任务进入存储，等待
+	// 超时后仍在途的预留返回 409（绝不删除活跃预留）。
+	// P0-01：Cookie 主体的幂等键绑定账号生成身份（账号删除重建不继承预留）。
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	idemMapKey := user.Username
+	if user.AccountID != "" {
+		idemMapKey = "acc:" + user.AccountID
+	}
 	if cred != nil {
 		idemMapKey = "pat:" + cred.ID
 	}
 	idemMapKey += "|" + idemKey
 	bodyHash := ""
 	jobID := newJobID()
+	reservationToken := ""
 	if idemKey != "" {
 		canon, _ := json.Marshal(jobsCanonicalRequest{
 			Type: jobType, Group: group, Concurrency: concurrency, TimeoutSec: timeoutSec,
@@ -257,30 +269,8 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "Idempotency-Key 已绑定不同请求体")
 			return
 		}
-		if existing && entry.JobID == "" {
-			// 在途预留（无 JobID 的崩溃残留）：等待其完成（有界），一致返回既有受理操作。
-			deadline := time.Now().Add(jobsIdemWaitTimeout)
-			for entry.JobID == "" && time.Now().Before(deadline) {
-				s.jobsIdemMu.Unlock()
-				time.Sleep(10 * time.Millisecond)
-				s.jobsIdemMu.Lock()
-				e2, ok := s.jobsIdempotency[idemMapKey]
-				if !ok {
-					// 预留被淘汰：重新占位。
-					entry = jobsIdempotencyEntry{BodyHash: bodyHash, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
-					break
-				}
-				entry = e2
-			}
-			if entry.JobID == "" {
-				s.jobsIdemMu.Unlock()
-				writeJSONError(w, http.StatusConflict, "Idempotency-Key 请求处理中，请稍后重试")
-				return
-			}
-		}
 		if existing && entry.JobID != "" {
-			// 重放：等待对应任务进入存储（创建可能仍在途，有界）；近期预留才等待，
-			// 陈旧预留（任务已被保留清理淘汰）直接同键重建。
+			// 重放：等待对应任务进入存储（创建可能仍在途，有界）。
 			var job BatchJob
 			var found bool
 			deadline := time.Now().Add(jobsIdemWaitTimeout)
@@ -304,10 +294,44 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusForbidden, "无权查看该任务")
 				return
 			}
-			// 既有任务已被保留清理淘汰或从未创建：同键重建。
+			if entry.InFlight {
+				// P1-11：提交仍在途（JobID 已预分配但任务尚未进入存储）：
+				// 绝不删除活跃预留，返回可重试冲突。
+				s.jobsIdemMu.Unlock()
+				writeJSONError(w, http.StatusConflict, "Idempotency-Key 请求处理中，请稍后重试")
+				return
+			}
+			// 既有任务已被保留清理淘汰或从未创建（完成态陈旧预留）：同键重建。
 			delete(s.jobsIdempotency, idemMapKey)
+		} else if existing {
+			// 崩溃残留的空 JobID 预留（旧格式）：等待其完成（有界）。
+			deadline := time.Now().Add(jobsIdemWaitTimeout)
+			for entry.JobID == "" && time.Now().Before(deadline) {
+				s.jobsIdemMu.Unlock()
+				time.Sleep(10 * time.Millisecond)
+				s.jobsIdemMu.Lock()
+				e2, ok := s.jobsIdempotency[idemMapKey]
+				if !ok {
+					// 预留被淘汰：重新占位。
+					entry = jobsIdempotencyEntry{BodyHash: bodyHash, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
+					break
+				}
+				entry = e2
+			}
+			if entry.JobID == "" {
+				s.jobsIdemMu.Unlock()
+				writeJSONError(w, http.StatusConflict, "Idempotency-Key 请求处理中，请稍后重试")
+				return
+			}
 		}
-		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, JobID: jobID, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
+		token, err := randomHex(8)
+		if err != nil {
+			s.jobsIdemMu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, "分配 Idempotency-Key 预留令牌失败")
+			return
+		}
+		reservationToken = token
+		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, JobID: jobID, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix(), InFlight: true, ReservationToken: token}
 		s.jobsIdemEvictLocked()
 		if err := s.jobsIdemPersistLocked(); err != nil {
 			// P1-11：预留持久化失败回滚内存占位，同键可立即重试。
@@ -343,10 +367,12 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	auth := jobsAuthFromRequest(user, cred, scope)
 	if err := s.jobManager.Submit(job, auth); err != nil {
 		if idemKey != "" {
-			// 提交失败：释放预留，允许同键重试。
+			// 提交失败：仅当仍持有该预留（令牌匹配）时释放，允许同键重试。
 			s.jobsIdemMu.Lock()
-			delete(s.jobsIdempotency, idemMapKey)
-			_ = s.jobsIdemPersistLocked()
+			if e, ok := s.jobsIdempotency[idemMapKey]; ok && e.ReservationToken == reservationToken {
+				delete(s.jobsIdempotency, idemMapKey)
+				_ = s.jobsIdemPersistLocked()
+			}
 			s.jobsIdemMu.Unlock()
 		}
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
@@ -354,8 +380,9 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if idemKey != "" {
 		s.jobsIdemMu.Lock()
-		if e, ok := s.jobsIdempotency[idemMapKey]; ok && e.JobID == "" {
+		if e, ok := s.jobsIdempotency[idemMapKey]; ok && e.ReservationToken == reservationToken {
 			e.JobID = job.ID
+			e.InFlight = false
 			s.jobsIdempotency[idemMapKey] = e
 		}
 		if err := s.jobsIdemPersistLocked(); err != nil {

@@ -82,6 +82,14 @@ func TestNormalizeAndValidateServiceName(t *testing.T) {
 	if err != nil || name != "bp-agent" {
 		t.Fatalf("expected bp-agent, got %q err=%v", name, err)
 	}
+	// P1-10：与 Master 锁键共享归一化契约——小写 + 反复去 .service 后缀直到稳定。
+	name, err = normalizeAndValidateServiceName("  Acme.Service.service ")
+	if err != nil || name != "acme" {
+		t.Fatalf("expected acme, got %q err=%v", name, err)
+	}
+	if name, err := normalizeAndValidateServiceName("Acme.Service"); err != nil || name != "acme" {
+		t.Fatalf("expected acme, got %q err=%v", name, err)
+	}
 	if _, err := normalizeAndValidateServiceName("   "); err == nil {
 		t.Fatal("expected error for empty name")
 	}
