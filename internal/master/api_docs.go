@@ -434,7 +434,16 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 
 	// ---- 任务中心（S3 Job Center） ----
 	add("/api/v1/jobs", map[string]oaOpSpec{
-		"get": {summary: "任务中心：任务摘要列表（受限令牌仅本人任务，结果按当前作用域过滤）", opID: "listJobs", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{403}},
+		"get": {
+			summary: "任务中心：任务摘要列表（受限令牌仅本人任务，结果按当前作用域过滤）", opID: "listJobs",
+			success: "200", successDesc: "OK", successSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"jobs":  oaArray(oaRef("BatchJob")),
+					"count": oaIntProp("任务条数"),
+				},
+			},
+		},
 		"post": {
 			summary: "创建分组批量任务（service_control/hardware_snapshot/ai_snapshot/package_check），持久化后回 202 异步执行", opID: "createJob",
 			params: []map[string]any{
@@ -443,36 +452,19 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 					"schema": oaType("string"), "description": "可选幂等键：绑定发起主体与请求体，重试返回既有任务",
 				},
 			},
-			body: oaRequestBody(map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"type":        oaEnum("service_control", "hardware_snapshot", "ai_snapshot", "package_check"),
-					"group":       oaStringProp("目标分组"),
-					"concurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": 16},
-					"timeout_sec": map[string]any{"type": "integer", "minimum": 5, "maximum": 300},
-					"params": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"unit":      oaStringProp("服务单元"),
-							"operation": oaEnum("start", "stop", "restart"),
-							"manager":   oaStringProp("包管理器"),
-						},
-					},
-					"confirm": oaBoolProp("stop/restart 必须显式 true"),
-				},
-				"required": []string{"type", "group"},
-			}),
-			success: "202", successDesc: "已创建（queued）", successSchema: oaRef("JobSummary"), errors: []int{400, 403, 409, 429},
+			body:    oaRequestBody(oaRef("JobCreateRequest")),
+			success: "202", successDesc: "已创建（queued）", successSchema: map[string]any{"type": "object", "properties": map[string]any{"job": oaRef("BatchJob")}},
+			errors: []int{400, 403, 409, 413, 429, 503},
 		},
 	})
 	add("/api/v1/jobs/{id}", map[string]oaOpSpec{
-		"get": {summary: "任务详情（元数据、进度与节点结果）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{403, 404}},
+		"get": {summary: "任务详情（元数据、进度与节点结果）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("BatchJob"), errors: []int{403, 404}},
 	})
 	add("/api/v1/jobs/{id}/nodes/{node_id}", map[string]oaOpSpec{
 		"get": {summary: "单节点执行输出", opID: "getJobNode", params: []map[string]any{oaPathParam("id", "作业 ID"), oaPathParam("node_id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("JobNodeResult"), errors: []int{403, 404}},
 	})
 	add("/api/v1/jobs/{id}/cancel", map[string]oaOpSpec{
-		"post": {summary: "请求取消任务（提交者本人或管理员；pending 节点不再启动）", opID: "cancelJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "202", successDesc: "cancelling", successSchema: oaType("object"), errors: []int{403, 404, 409}},
+		"post": {summary: "请求取消任务（提交者本人或管理员；pending 节点不再启动）", opID: "cancelJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "202", successDesc: "cancelling", successSchema: map[string]any{"type": "object", "properties": map[string]any{"job": oaRef("BatchJob")}}, errors: []int{403, 404, 409, 500}},
 	})
 	add("/api/v1/jobs/{id}/export", map[string]oaOpSpec{
 		"get": {
@@ -569,12 +561,20 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	})
 
 	// ---- 告警 ----
+	ruleEnvelope := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"ok":   oaBoolProp("是否成功"),
+			"rule": oaRef("AlertRule"),
+		},
+		"required": []string{"ok", "rule"},
+	}
 	add("/api/v1/alerts/rules", map[string]oaOpSpec{
 		"get": {summary: "列出已配置告警规则", opID: "listAlertRules", success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"rules": oaArray(oaRef("AlertRule"))}}},
-		"put": {summary: "更新告警规则（字段级合并，body 读 id）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: oaRef("AlertRule"), body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
+		"put": {summary: "更新告警规则（字段级合并，body 读 id）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
 	})
 	add("/api/v1/alerts/rules/{id}", map[string]oaOpSpec{
-		"put": {summary: "更新指定告警规则（主路径）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("AlertRule"), body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
+		"put": {summary: "更新指定告警规则（主路径）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
 	})
 	add("/api/v1/alerts/history", map[string]oaOpSpec{
 		"get": {
@@ -772,11 +772,16 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"id":           oaStringProp("规则 ID"),
 				"name":         oaStringProp("规则名"),
 				"enabled":      oaBoolProp("是否启用"),
-				"type":         oaStringProp("规则类型（node_offline/cpu_high/...）"),
+				"type":         oaStringProp("规则类型（node_offline/cpu_high/ai_error_rate_high/ai_regression/...）"),
 				"severity":     oaEnum("info", "warning", "critical"),
 				"threshold":    map[string]any{"type": "number"},
 				"duration_sec": oaIntProp("持续秒数"),
 				"cooldown_sec": oaIntProp("冷却秒数"),
+				// S1 AI 规则专属字段（仅 ai_error_rate_high / ai_regression 生效）。
+				"window":       oaStringProp("AI 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）"),
+				"min_requests": oaIntProp("网关错误率最低请求数门槛"),
+				"metric":       oaStringProp("回归关注指标（空 = 全部）"),
+				"service_id":   oaStringProp("节点内精确服务过滤（空 = 全部服务）"),
 			},
 			"required": []string{"id", "name", "enabled", "type", "severity"},
 		},
@@ -936,6 +941,11 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"kv_cache_usage_pct":        map[string]any{"type": "number"},
 				"prefix_cache_hit_rate_pct": map[string]any{"type": "number"},
 				"preemption_total":          map[string]any{"type": "number"},
+				// S1 网关窗口增量与错误率（gateway_valid_samples=0 时三项均缺省）。
+				"gateway_valid_samples": oaIntProp("网关有效采样数（窗口内网关累计计数可用的采样个数）"),
+				"requests_delta":        map[string]any{"type": "number", "description": "窗口内网关请求数增量（累计计数器差分，复位区间不计入）"},
+				"request_errors_delta":  map[string]any{"type": "number", "description": "窗口内网关错误数增量"},
+				"error_rate_pct":        map[string]any{"type": []string{"number", "null"}, "description": "网关错误率百分比（分母为零缺省，区分零错误率与无网关数据）"},
 			},
 			"required": []string{"timestamp_unix", "sample_count", "valid_samples", "coverage_pct"},
 		},
@@ -988,44 +998,73 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 		},
 		"JobCreateRequest": map[string]any{
 			"type":        "object",
-			"description": "S3 作业中心创建请求（Job Center API 落地后启用完整契约）。",
+			"description": "S3 作业中心创建请求（BatchJobCreateRequest，严格解析：未知字段 400）。group 必须为已有节点分组；service_control 的 stop/restart 必须 confirm=true。",
 			"properties": map[string]any{
-				"type":     oaStringProp("作业类型"),
-				"node_ids": oaArray(oaType("string")),
-				"params":   map[string]any{"type": "object"},
+				"type":        oaEnum("service_control", "hardware_snapshot", "ai_snapshot", "package_check"),
+				"group":       oaStringProp("目标分组（必填，≤128 字节，须存在且含节点）"),
+				"concurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": 16, "description": "并发度，缺省 6"},
+				"timeout_sec": map[string]any{"type": "integer", "minimum": 5, "maximum": 300, "description": "单节点超时秒，缺省 60"},
+				"params": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"unit":      oaStringProp("服务单元（service_control 必填，≤256 字节）"),
+						"operation": oaEnum("start", "stop", "restart"),
+						"manager":   oaStringProp("包管理器（package_check 可选：apt/dnf/yum/pacman/apk/zypper/brew）"),
+					},
+				},
+				"confirm": oaBoolProp("stop/restart 必须显式 true"),
 			},
+			"required": []string{"type", "group"},
 		},
-		"JobSummary": map[string]any{
-			"type": "object",
+		"BatchJob": map[string]any{
+			"type":        "object",
+			"description": "任务公共 API 对象（不含授权元数据）。终态：succeeded/partial/failed/cancelled/interrupted；Master 重启后运行中任务标 interrupted，变更不自动重放。",
 			"properties": map[string]any{
-				"id":              oaStringProp("作业 ID"),
-				"type":            oaStringProp("作业类型"),
-				"status":          oaEnum("pending", "running", "succeeded", "failed", "cancelled"),
-				"created_by":      oaStringProp("创建者"),
-				"created_at_unix": oaIntProp("创建时间"),
-				"updated_at_unix": oaIntProp("最近更新时间"),
+				"id":               oaStringProp("任务 ID"),
+				"type":             oaEnum("service_control", "hardware_snapshot", "ai_snapshot", "package_check"),
+				"group":            oaStringProp("目标分组"),
+				"status":           oaEnum("queued", "running", "succeeded", "partial", "failed", "cancelling", "cancelled", "interrupted"),
+				"created_by":       oaStringProp("创建者"),
+				"created_at_unix":  oaIntProp("创建时间"),
+				"started_at_unix":  oaIntProp("开始执行时间"),
+				"finished_at_unix": oaIntProp("结束时间"),
+				"concurrency":      oaIntProp("并发度（1-16）"),
+				"timeout_sec":      oaIntProp("单节点超时秒（5-300）"),
+				"params":           map[string]any{"type": "object", "description": "任务参数（unit/operation/manager，按类型取用）"},
+				"progress":         oaRef("JobProgress"),
+				"results":          oaArray(oaRef("JobNodeResult")),
 			},
-			"required": []string{"id", "type", "status"},
+			"required": []string{"id", "type", "group", "status", "created_by", "created_at_unix", "concurrency", "timeout_sec", "progress"},
 		},
 		"JobNodeResult": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"node_id": oaStringProp("节点 ID"),
-				"status":  oaEnum("pending", "running", "succeeded", "failed", "skipped"),
-				"message": oaStringProp("结果说明"),
-				"output":  map[string]any{"description": "节点级输出（隔离失败，不互相污染）"},
+				"node_id":          oaStringProp("节点 ID"),
+				"hostname":         oaStringProp("主机名"),
+				"status":           oaEnum("pending", "running", "succeeded", "failed", "timed_out", "offline", "unsupported", "cancelled", "interrupted"),
+				"started_at_unix":  oaIntProp("开始时间"),
+				"finished_at_unix": oaIntProp("结束时间"),
+				"duration_ms":      oaIntProp("耗时毫秒"),
+				"output":           oaStringProp("节点级输出（≤64KiB，超出 truncated=true；各节点隔离，不互相污染）"),
+				"error_code":       oaStringProp("机器可读错误码"),
+				"error":            oaStringProp("错误说明"),
+				"truncated":        oaBoolProp("输出是否被截断"),
+				"data":             map[string]any{"type": "object", "description": "按任务类型的结构化载荷（service/hardware/ai/package），已脱敏"},
 			},
 			"required": []string{"node_id", "status"},
 		},
 		"JobProgress": map[string]any{
-			"type": "object",
+			"type":        "object",
+			"description": "任务进度计数（completed = 已结束节点数）。",
 			"properties": map[string]any{
-				"job_id": oaStringProp("作业 ID"),
-				"done":   oaIntProp("已完成节点数"),
-				"total":  oaIntProp("总节点数"),
-				"failed": oaIntProp("失败节点数"),
+				"total":     oaIntProp("目标节点总数"),
+				"pending":   oaIntProp("待启动节点数"),
+				"running":   oaIntProp("执行中节点数"),
+				"succeeded": oaIntProp("成功节点数"),
+				"failed":    oaIntProp("失败节点数（含 timed_out/offline/unsupported/cancelled/interrupted）"),
+				"completed": oaIntProp("已结束节点数"),
 			},
-			"required": []string{"job_id", "done", "total", "failed"},
+			"required": []string{"total", "pending", "running", "succeeded", "failed", "completed"},
 		},
 	}
 }
@@ -1138,9 +1177,14 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 
 ## BMC 电源
 - POST /api/v1/bmc/power {"target_ip","operation":"on|off|cycle","confirm":true(off/cycle 必须)}
-- GET /api/v1/bmc/operations/{id} 轮询验证：verified(on/off)=成功；cycle 看 agent_recovery waiting/recovered/unavailable；waiting_agent/timed_out/indeterminate=终态失败
+- GET /api/v1/bmc/operations/{id} 轮询验证：verified(on/off)=成功；cycle 看 agent_recovery waiting/recovered/unavailable（缺失=旧服务器仅物理验证）；waiting_agent/timed_out/indeterminate=终态失败
 - 失败派发响应保留 operation_id，可续查，勿盲目重发
-5b. 任务中心：POST /api/v1/jobs {"type":"service_control|hardware_snapshot|ai_snapshot|package_check","group":"<分组>","params":{...},"confirm":true} 创建持久化异步任务（202）；GET /api/v1/jobs 列表；GET /api/v1/jobs/{id} 详情；POST /api/v1/jobs/{id}/cancel 取消；GET /api/v1/jobs/{id}/export?format=json|csv 导出。任务保留 30 天或 500 条终态；Master 重启后运行中任务标 interrupted（变更不自动重放）；老 Agent package_check 记 per-node unsupported
+
+## 任务中心（S3 Job Center）
+- POST /api/v1/jobs {"type":"service_control|hardware_snapshot|ai_snapshot|package_check","group":"<分组>","concurrency":1-16,"timeout_sec":5-300,"params":{...},"confirm":true} → 202 {"job":{...}}；stop/restart 必须 confirm=true；可选 Idempotency-Key 头
+- GET /api/v1/jobs → {"jobs":[...],"count":N}；GET /api/v1/jobs/{id} 详情（progress+results）；GET /api/v1/jobs/{id}/nodes/{node_id} 单节点输出；POST /api/v1/jobs/{id}/cancel → 202 {"job":{...}}；GET /api/v1/jobs/{id}/export?format=json|csv
+- 任务状态 queued/running/succeeded/partial/failed/cancelling/cancelled/interrupted；progress={total,pending,running,succeeded,failed,completed}
+- 保留 30 天或 500 条终态；Master 重启后运行中任务标 interrupted（变更不自动重放）；老 Agent package_check 记 per-node unsupported
 
 ## 机器可读目录
 - OpenAPI 3.1: GET /api/v1/openapi.json；命令目录: GET /api/v1/commands/schema；HTML: GET /docs
