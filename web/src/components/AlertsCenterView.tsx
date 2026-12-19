@@ -352,9 +352,10 @@ export function AlertsCenterView({ refreshSignal = 0, onFiringCountChange }: Ale
     if (updated) {
       setRules((list) => list.map((r) => (r.id === updated.id ? updated : r)));
     } else {
-      setRules((list) =>
-        list.map((r) => (r.id === rule.id ? { ...r, ...res.rule } : r))
-      );
+      // 本地回退合并：min_requests=null（显式清除）归一为 undefined，
+      // 与 AlertRule 类型一致。
+      const patch = { ...res.rule, min_requests: res.rule.min_requests ?? undefined };
+      setRules((list) => list.map((r) => (r.id === rule.id ? { ...r, ...patch } : r)));
     }
     toast.success(`规则「${rule.name}」已保存`);
     onClose();
