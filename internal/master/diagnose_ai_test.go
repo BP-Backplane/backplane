@@ -696,6 +696,55 @@ func TestAIGatewayCoverageSparseOutageGaps(t *testing.T) {
 	}
 }
 
+// 验收（P1-19 R6）：同一窗口内完整 2× 节奏台阶（15s→30s）绝不被合并为一段。
+// R6 反例：当前窗口 [now-300, now) 归档 12 条采样，ts 0,15,30,45,60,90,120,
+// 150,180,210,240,270（4×15s 间隔 + 7×30s 间隔，真实期望 12）。旧算法把两段
+// 按相邻比值 ≤2 合并、取中位 30 → 期望 4×0.5+7×1+尾部 1 = 10 → 6/12=50% 被
+// 虚增为 60% 通过门槛；新算法按段锚定节奏分段折算 → 期望 12 → 6 条有效 =
+// 50% < 60% 拒绝，8 条有效 = 66.7% ≥ 60% 接受（60% 门槛两侧均覆盖）。
+func TestAIGatewayCoverageMixedCadenceStep(t *testing.T) {
+	now := s5Now
+	// 真实 15s→30s 节奏台阶：4×15s + 7×30s 间隔，共 12 条归档采样。
+	stepTS := []int64{0, 15, 30, 45, 60, 90, 120, 150, 180, 210, 240, 270}
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	cases := []struct {
+		name      string
+		validN    int
+		wantSpike bool
+	}{
+		{"6/12 = 50% 拒绝", 6, false},
+		{"8/12 = 66.7% 接受", 8, true},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(stepTS))
+		for i, off := range stepTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		if spike != c.wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, c.wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-20）：展示标签相同但 BDF 身份不同的两台设备不得合并。同一时间戳下
 // 设备 A（显存压力）与设备 B（高温）各计一条命中，凑满两条样本并产出双条件证据。
 func TestDiagnoseAIDistinctDevicesSameLabelNotCollapsed(t *testing.T) {
