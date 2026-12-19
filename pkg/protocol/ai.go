@@ -148,6 +148,10 @@ type AIGatewayIPObservation struct {
 	Status           int     `json:"status,omitempty"`
 	PromptTokens     int     `json:"prompt_tokens,omitempty"`
 	CompletionTokens int     `json:"completion_tokens,omitempty"`
+	// Approximate marks observations whose completion time is unavailable and was
+	// substituted with the request start time: the time bucket attribution is
+	// best-effort and Master marks the resulting series approximate.
+	Approximate bool `json:"approximate,omitempty"`
 }
 
 // AI IP stat source constants (S2).
