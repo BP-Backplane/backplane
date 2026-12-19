@@ -66,23 +66,40 @@ func newAIAlertEvaluator(monitor *AIMonitor, alerts *AlertStore) *aiAlertEvaluat
 }
 
 // ResolveAIIdentities 把遗留持久化的显示名身份迁移为当前稳定 history key
-// （R3-P1-01）：逐名查节点上显示名恰好相同的序列——唯一匹配映射为该 key；
-// 多匹配展开为全部 key（恢复需全部健康）；无匹配保留原名（保守：该身份永不
-// 匹配恢复证据，事件保持 firing 直至人工 ack）。
-func (p *aiAlertEvaluator) ResolveAIIdentities(nodeID string, names []string) []string {
+// （R3-P1-01 / R4）：已是稳定 key（nodeID|… 格式）的身份原样保留并视为已
+// 解析（不得把未带版本号的 Round-3 稳定 key 误判为未解析显示名）；显示名查
+// 节点上恰好同名的序列——唯一匹配映射为该 key，多匹配展开为全部 key（恢复需
+// 全部健康）；无匹配保留原名（该身份永不匹配恢复证据，事件保持 firing 直至
+// 人工 ack）。返回值第二个分量报告是否全部身份已解析：启动早期历史尚不可得
+// 时存在未解析显示名，评估器保留 affectedLegacy 标记，后续 tick 重试解析。
+func (p *aiAlertEvaluator) ResolveAIIdentities(nodeID string, names []string) ([]string, bool) {
 	out := make([]string, 0, len(names))
+	allResolved := true
 	for _, n := range names {
+		if aiIsStableIdentity(nodeID, n) {
+			out = append(out, n)
+			continue
+		}
 		var keys []string
 		if p.monitor != nil && p.monitor.history != nil {
 			keys = p.monitor.history.seriesKeysByName(nodeID, n)
 		}
 		if len(keys) == 0 {
 			out = append(out, n)
+			allResolved = false
 			continue
 		}
 		out = append(out, keys...)
 	}
-	return out
+	return out, allResolved
+}
+
+// aiIsStableIdentity 报告身份是否为当前稳定 history key 格式（nodeID|id，
+// aiServiceHistoryKey 产物；含 docker:/systemd:/manual:/pid: 前缀）。显示名
+// 一般不含 "|"，即便含 "|" 也要求以 nodeID| 开头才算稳定 key。
+func aiIsStableIdentity(nodeID, identity string) bool {
+	prefix := nodeID + "|"
+	return nodeID != "" && strings.HasPrefix(identity, prefix) && len(identity) > len(prefix)
 }
 
 func (p *aiAlertEvaluator) EvaluateNodeAI(nodeID string, rules []AlertRule, now time.Time) map[string]alertCheckResult {
@@ -107,13 +124,13 @@ func (p *aiAlertEvaluator) nodeAIFresh(nodeID string, nowUnix int64) bool {
 }
 
 // nodeRegressionTargetsFrom 构造节点回归目标（确定性 key 排序，无 64 上限——
-// 告警评估器必须覆盖全部服务，展示上限仅属于 HTTP 端点）。lastSnap 为节点最近
-// 一次快照采样时间（在场判定基准，P1-01 R3）。
-func nodeRegressionTargetsFrom(se *aiHistorySeries, lastSnap int64) aiRegressionTarget {
+// 告警评估器必须覆盖全部服务，展示上限仅属于 HTTP 端点）。lastSnapGen 为节点
+// 最近一次快照的单调代号（在场判定基准，P1-01 R3/R4）。
+func nodeRegressionTargetsFrom(se *aiHistorySeries, lastSnapGen uint64) aiRegressionTarget {
 	return aiRegressionTarget{
 		key: se.Key, recordID: se.RecordID, node: se.NodeID, name: se.Name,
 		updatedAt: se.UpdatedAt, lastValid: se.LastValidTS,
-		present: lastSnap != 0 && se.UpdatedAt == lastSnap,
+		present: lastSnapGen != 0 && se.LastSnapGen == lastSnapGen,
 	}
 }
 

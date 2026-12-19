@@ -49,9 +49,10 @@ type WebhookAlertDispatcher interface {
 }
 
 // aiIdentityResolver 抽象遗留显示名身份到稳定 history key 的迁移（R3-P1-01）：
-// aiAlertEvaluator 实现（查询 history 中同显示名序列）。
+// aiAlertEvaluator 实现（查询 history 中同显示名序列）。返回迁移后的身份列表
+// 与是否全部解析（存在未解析显示名时 false，调用方保留遗留标记待后续 tick 重试）。
 type aiIdentityResolver interface {
-	ResolveAIIdentities(nodeID string, names []string) []string
+	ResolveAIIdentities(nodeID string, names []string) ([]string, bool)
 }
 
 // alertRuleState 单节点单规则的评估内存态（全部字段由 AlertEvaluator.mu 保护）。
@@ -67,7 +68,8 @@ type alertRuleState struct {
 	affectedServices []string
 	// affectedLegacy 标记 affectedServices 为遗留显示名身份（R3-P1-01：事件
 	// AIServicesVer 低于 aiAIServicesIdentityVer，Round-2 持久化的是显示名而非
-	// history key）。首个 AI 评估 tick 经 aiKeyResolver 迁移为稳定 key 后清除。
+	// history key）。经 aiKeyResolver 全部解析为稳定 key 后清除；启动早期历史
+	// 不可得时存在未解析显示名则保留标记，后续 tick 重试（R4）。
 	affectedLegacy bool
 	// needsOutboxReconcile 标记该活跃事件的重启后发件箱补投递待办（P1-05）：
 	// rehydrate 重建时置位，runTick 末端 reconcileOutboxLocked 消费（DispatchAlert
@@ -446,12 +448,15 @@ func (ev *AlertEvaluator) evalNode(node NodeRecord, rules []AlertRule, now time.
 //   - check 结果 recovered（或 ok=false 且 allowRecoverWithoutData）：恢复 → 冷却判定或自动 resolve。
 func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st *alertRuleState, nowTS int64) {
 	hostname := node.Host.Hostname
-	// R3-P1-01：遗留显示名身份（AIServicesVer < aiAIServicesIdentityVer）在首个
-	// AI 评估 tick 迁移为稳定 history key 后再参与恢复证据核对。resolver 未注入
-	// 时保持原样（永不匹配，保守保持 firing）。
+	// R3-P1-01 / R4：遗留显示名身份（AIServicesVer < aiAIServicesIdentityVer）在
+	// AI 评估 tick 迁移为稳定 history key 后再参与恢复证据核对。启动早期历史
+	// 可能尚不可得（服务还没进过 history）：只要存在未解析显示名就保留
+	// affectedLegacy，后续 tick 重试，不得一次性清除。resolver 未注入时保持原样
+	// （永不匹配，保守保持 firing）。
 	if isAIAlertRule(rule.Type) && st.affectedLegacy && ev.aiKeyResolver != nil {
-		st.affectedServices = ev.aiKeyResolver.ResolveAIIdentities(node.ID, st.affectedServices)
-		st.affectedLegacy = false
+		keys, resolved := ev.aiKeyResolver.ResolveAIIdentities(node.ID, st.affectedServices)
+		st.affectedServices = keys
+		st.affectedLegacy = !resolved
 	}
 	res := ev.checkRule(rule, node, nowTS)
 
@@ -520,16 +525,21 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 		// 不能替代其恢复证据：保持活跃事件，直到该服务重新出现并健康，或
 		// 人工 ack。非 AI 规则与无受影响身份记录（旧事件）不受影响。
 		if isAIAlertRule(rule.Type) {
-			// P1-01（R3）：增量恢复持久化——本轮无超阈时，把已有新鲜健康证据
+			// P1-01（R3/R4）：增量恢复持久化——本轮无超阈时，把已有新鲜健康证据
 			// 的身份逐个从受影响集移除并同步落盘（事件 AIServices），否则部分
 			// 恢复必须等待全部先前受影响服务同时健康才能推进。全部恢复（pruned
-			// 为空）时同 tick 直接 resolve，不再额外清空落盘身份。
+			// 为空）时同 tick 直接 resolve，不再额外清空落盘身份。内存态仅在
+			// 持久化成功后前移（R4）：写盘失败时保留原受影响集合，下一轮 tick
+			// 重试，避免重启后增量恢复进度丢失。
 			pruned := aiMergeAffectedServices(st.affectedServices, nil, res.healthy)
 			if len(pruned) != len(st.affectedServices) {
+				persisted := true
 				if len(pruned) > 0 {
-					ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, nowTS)
+					persisted = ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, nowTS)
 				}
-				st.affectedServices = pruned
+				if persisted {
+					st.affectedServices = pruned
+				}
 			}
 			if !aiRecoveryEvidenceComplete(st.affectedServices, res.healthy) {
 				return
@@ -985,15 +995,16 @@ func (ev *AlertEvaluator) markFiringReconcileLocked(nodeID, ruleID string) {
 // S1 AI 告警（P1-01）：services 为跨刷新合并后的受影响身份（aiMergeAffected
 // Services），同步刷新事件 AIServices 与内存态 affectedServices——旧实现走无
 // 服务的 TriggerEventWithSilence，受影响身份在活跃刷新后丢失，恢复证据核对
-// 失去最新基准。
-func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, services []string, nowTS int64) {
+// 失去最新基准。返回值报告持久化是否成功（P1-01 R4）：失败时内存态不得前移，
+// 调用方据此决定是否采用 services。
+func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, services []string, nowTS int64) bool {
 	var window *AlertSilenceWindow
 	if w := ev.matchingSilenceLocked(node, rule.Type, nowTS); w != nil {
 		window = w
 	}
 	event, _, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, rule.Name, res.detail, window, services, nowTS)
 	if err != nil {
-		return
+		return false
 	}
 	st := ev.state[node.ID][rule.ID]
 	if st != nil {
@@ -1003,6 +1014,7 @@ func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, h
 		}
 	}
 	_ = event
+	return true
 }
 
 // resolveActiveLocked 自动恢复：ResolveRuleNodeEvent → Publish("alert_resolved") → DispatchAlert。
