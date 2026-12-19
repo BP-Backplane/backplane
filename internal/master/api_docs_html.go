@@ -48,6 +48,7 @@ a { color: #0969da; }
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/topology</td><td>硬件拓扑</td></tr>
 <tr><td class="method">PUT</td><td>/api/v1/nodes/{id}/topology/layout</td><td>保存拓扑布局</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/metrics/history</td><td>历史指标采样</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/perf-analysis</td><td>性能深度诊断（PAT：metrics.read；AI findings 需 ai.read；告警佐证行需 alerts.read）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/kernel-logs</td><td>已持久化内核日志</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/nodes/{id}/command</td><td>执行 Agent 指令（action 见命令目录；413 请求体超限）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/files/download</td><td>下载节点文件</td></tr>

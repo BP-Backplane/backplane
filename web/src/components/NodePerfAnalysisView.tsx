@@ -62,6 +62,7 @@ const CATEGORY_FILTERS: Array<{ id: CategoryFilter; label: string }> = [
   { id: "memory", label: "内存" },
   { id: "network", label: "网络" },
   { id: "web_service", label: "Web 服务" },
+  { id: "ai", label: "AI 推理" },
 ];
 
 const SEVERITY_FILTERS: Array<{ id: SeverityFilter; label: string }> = [
