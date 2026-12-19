@@ -473,23 +473,25 @@ func TestDiagnoseAIOnlyCorroboratedDevicesListed(t *testing.T) {
 	}
 }
 
-// 验收（P1-19）：覆盖率期望值由各窗口自身历史节奏推算（注入时钟 + 直接构造
+// 验收（P1-19）：覆盖率期望值由各窗口自身历史节奏分段推算（注入时钟 + 直接构造
 // 窗口样本）。非默认周期（5s/30s/300s）下完整采样必须得到 100% 覆盖率并能触发
-// 骤升；采样缺失按比例折减并仍然受 60% 阈值约束。
+// 骤升；采样缺失按比例折减并仍然受 60% 阈值约束。单采样窗口无节奏证据：按默认
+// 15s 节奏折算期望（5 分钟窗口仅 ~5%），绝不因「单采样覆盖整窗」而通过门槛。
 func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
 	now := s5Now
 	cases := []struct {
-		name       string
-		pollSec    int64
-		curSamples int   // 当前窗口实际归档样本数（基线窗口恒为满采样）
-		reqPer     int64 // 当前窗口每样本请求数
-		wantCurPct float64
-		wantSpike  bool
+		name        string
+		pollSec     int64
+		curSamples  int   // 当前窗口实际归档样本数（基线窗口按同节奏满采样）
+		reqPer      int64 // 当前窗口每样本请求数
+		wantCurPct  float64
+		wantBasePct float64
+		wantSpike   bool
 	}{
-		{"30s 完整采样", 30, 10, 10, 100, true},
-		{"300s 完整采样", 300, 1, 300, 100, true},
-		{"5s 完整采样", 5, 60, 2, 100, true},
-		{"30s 半数缺失", 30, 5, 20, 50, false},
+		{"30s 完整采样", 30, 10, 10, 100, 100, true},
+		{"300s 单采样（无节奏证据）", 300, 1, 300, 5, 5, false},
+		{"5s 完整采样", 5, 60, 2, 100, 100, true},
+		{"30s 半数缺失", 30, 5, 20, 50, 100, false},
 	}
 	for _, c := range cases {
 		st := newAIHistoryStore("")
@@ -516,8 +518,8 @@ func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
 		if ev.CoveragePct != c.wantCurPct {
 			t.Fatalf("%s: current coverage = %.1f, want %.1f (%+v)", c.name, ev.CoveragePct, c.wantCurPct, ev)
 		}
-		if ev.BaselineCoveragePct != 100 {
-			t.Fatalf("%s: baseline coverage = %.1f, want 100", c.name, ev.BaselineCoveragePct)
+		if ev.BaselineCoveragePct != c.wantBasePct {
+			t.Fatalf("%s: baseline coverage = %.1f, want %.1f (%+v)", c.name, ev.BaselineCoveragePct, c.wantBasePct, ev)
 		}
 		spike, _ := aiGatewayErrorSpike(ev, now)
 		if spike != c.wantSpike {
@@ -526,11 +528,12 @@ func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
 	}
 }
 
-// 验收（P1-19 R3）：两个窗口的覆盖率期望值各自由本窗口自身历史节奏（相邻采样
-// 间隔中位数）独立推算，与当前轮询配置完全无关。轮询周期在窗口之间变更（60s→15s、
-// 15s→60s）以及窗口内部过渡（前慢后快、前快后慢）时，满采样窗口必须得到按自身
-// 节奏计算的覆盖率并能触发骤升，绝不被当前节奏错误压低。旧实现用当前周期套两个
-// 窗口：60s 基线（5 样本）在 15s 当前周期下只有 25% 覆盖率而被错误抑制。
+// 验收（P1-19 R3/R4）：两个窗口的覆盖率期望值各自由本窗口自身历史节奏分段
+// （相邻间隔 + 局部节奏中位数）独立推算，与当前轮询配置完全无关。轮询周期在
+// 窗口之间变更（60s→15s、15s→60s）以及窗口内部过渡（前慢后快、前快后慢）时，
+// 满采样窗口必须得到按自身节奏计算的 ~100% 覆盖率并能触发骤升，绝不被全局
+// 中位数或当前节奏错误压低。R4 反例：前 180s @60s（3 样本）+ 后 120s @15s
+// （8 样本）共 11 样本满采样，旧中位数算法只有 55% 而被错误拒绝。
 func TestAIGatewayCoverageFollowsIntervalChange(t *testing.T) {
 	now := s5Now
 	gapSamples := func(step int64, from, to int64, req, errs float64) []aiHistSample {
@@ -563,26 +566,39 @@ func TestAIGatewayCoverageFollowsIntervalChange(t *testing.T) {
 			wantBase: 100, wantCur: 100,
 		},
 		{
-			// 基线窗口内部 60s→15s 过渡：2 个 60s 样本 + 12 个 15s 样本，间隔
-			// 中位数 15 → 期望 20，14 有效 → 70%；当前窗口 15s 满采样。
+			// 基线窗口内部 60s→15s 过渡：2 个 60s 样本 + 12 个 15s 样本，各段按
+			// 自身节奏分段计，满采样 → 100%；当前窗口 15s 满采样。
 			name: "基线窗口内 60s→15s 过渡",
 			fine: append(
 				append(
 					gapSamples(60, now-600, now-480, 30, 0),
 					gapSamples(15, now-480, now-300, 30, 0)...),
 				gapSamples(15, now-300, now, 10, 1)...),
-			wantBase: 70, wantCur: 100,
+			wantBase: 100, wantCur: 100,
 		},
 		{
-			// 当前窗口内部 15s→60s 过渡：9 个 15s 样本 + 3 个 60s 样本，间隔
-			// 中位数 15 → 期望 20，12 有效 → 60%（恰达阈值）；基线 15s 满采样。
+			// 当前窗口内部 15s→60s 过渡：9 个 15s 样本 + 3 个 60s 样本，满采样
+			// → 100%；基线 15s 满采样。
 			name: "当前窗口内 15s→60s 过渡",
 			fine: append(
 				gapSamples(15, now-600, now-300, 30, 0),
 				append(
 					gapSamples(15, now-300, now-165, 10, 1),
 					gapSamples(60, now-165, now, 10, 1)...)...),
-			wantBase: 100, wantCur: 60,
+			wantBase: 100, wantCur: 100,
+		},
+		{
+			// R4 反例（P1-19）：当前窗口前 180s @60s（3 样本：now-300/-240/-180）
+			// + 后 120s @15s（8 样本：now-120 … now-15），共 11 样本满采样。
+			// 旧全局中位数算法：中位间隔 15s → 期望 20 → 11/20 = 55% < 60% 被
+			// 错误拒绝；分段节奏算法期望 11 → 100%。
+			name: "R4 反例：180s@60s + 120s@15s 满采样",
+			fine: append(
+				gapSamples(15, now-600, now-300, 30, 0),
+				append(
+					gapSamples(60, now-300, now-179, 10, 1),
+					gapSamples(15, now-120, now, 10, 1)...)...),
+			wantBase: 100, wantCur: 100,
 		},
 	}
 	for _, c := range cases {
