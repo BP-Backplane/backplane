@@ -68,8 +68,9 @@ func (s *Server) jobsIdemPath() string {
 }
 
 // jobsIdemLoad 启动时加载持久化的 Idempotency 映射（缺失/损坏静默忽略）。
-// 崩溃残留的在途预留（JobID 为空）无法恢复对应任务，启动时直接丢弃
-// （P1-11：预留-提交-映射作为同一逻辑操作可对账）。
+// 启动对账（P1-11）：JobID 为空的在途预留无法恢复对应任务，直接丢弃；
+// JobID 对应任务已不在存储（保留清理淘汰/从未创建）的条目同样丢弃，
+// 同键请求将重建。
 func (s *Server) jobsIdemLoad() {
 	raw, err := os.ReadFile(s.jobsIdemPath())
 	if err != nil {
@@ -85,6 +86,11 @@ func (s *Server) jobsIdemLoad() {
 	for k, v := range entries {
 		if v.JobID == "" {
 			continue
+		}
+		if s.jobManager != nil {
+			if _, ok := s.jobManager.store.Get(v.JobID); !ok {
+				continue
+			}
 		}
 		s.jobsIdempotency[k] = v
 	}
@@ -225,9 +231,9 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Idempotency-Key（P1-11）：原子预留（先占位后提交），绑定发起主体与规范化
-	// 请求体。锁所有权单一：整个预留/等待/重建流程只在一对 Lock/Unlock 内完成
-	// 分支切换；在途预留（JobID 为空）等待其完成并返回既有受理操作；保留键
-	// 对应的任务已被淘汰时同键重建。
+	// 请求体。任务 ID 在预留持久化之前分配并随预留落盘：任务创建与映射关联
+	// 可跨崩溃对账。锁所有权单一：整个预留/等待/重建流程只在一对 Lock/Unlock 内
+	// 完成分支切换；在途预留（JobID 为空）等待其完成；重放等待对应任务进入存储。
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	idemMapKey := user.Username
 	if cred != nil {
@@ -235,6 +241,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	idemMapKey += "|" + idemKey
 	bodyHash := ""
+	jobID := newJobID()
 	if idemKey != "" {
 		canon, _ := json.Marshal(jobsCanonicalRequest{
 			Type: jobType, Group: group, Concurrency: concurrency, TimeoutSec: timeoutSec,
@@ -251,7 +258,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if existing && entry.JobID == "" {
-			// 在途预留：等待其完成（有界），一致返回既有受理操作（P1-11）。
+			// 在途预留（无 JobID 的崩溃残留）：等待其完成（有界），一致返回既有受理操作。
 			deadline := time.Now().Add(jobsIdemWaitTimeout)
 			for entry.JobID == "" && time.Now().Before(deadline) {
 				s.jobsIdemMu.Unlock()
@@ -272,20 +279,39 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if existing && entry.JobID != "" {
-			job, ok := s.jobManager.store.Get(entry.JobID)
-			if ok {
+			// 重放：等待对应任务进入存储（创建可能仍在途，有界）；近期预留才等待，
+			// 陈旧预留（任务已被保留清理淘汰）直接同键重建。
+			var job BatchJob
+			var found bool
+			deadline := time.Now().Add(jobsIdemWaitTimeout)
+			for {
+				job, found = s.jobManager.store.Get(entry.JobID)
+				if found || time.Now().After(deadline) || time.Now().Unix()-entry.CreatedAtUnix >= int64(jobsIdemWaitTimeout.Seconds()) {
+					break
+				}
 				s.jobsIdemMu.Unlock()
-				// P0-03：幂等重放响应同样走授权感知投影（作用域过滤 + 进度重算）。
-				projectJobResponse(&job, scope, s)
-				writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+				time.Sleep(10 * time.Millisecond)
+				s.jobsIdemMu.Lock()
+			}
+			if found {
+				auth, _ := s.jobManager.store.GetAuth(entry.JobID)
+				s.jobsIdemMu.Unlock()
+				// P0-03：幂等重放响应同样走授权感知投影（归属裁决 + 作用域过滤 + 进度重算）。
+				if projectJobResponse(&job, auth, user, cred, scope, s) {
+					writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+					return
+				}
+				writeJSONError(w, http.StatusForbidden, "无权查看该任务")
 				return
 			}
-			// 既有任务已被保留清理淘汰：同键重建。
+			// 既有任务已被保留清理淘汰或从未创建：同键重建。
 			delete(s.jobsIdempotency, idemMapKey)
 		}
-		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
+		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, JobID: jobID, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
 		s.jobsIdemEvictLocked()
 		if err := s.jobsIdemPersistLocked(); err != nil {
+			// P1-11：预留持久化失败回滚内存占位，同键可立即重试。
+			delete(s.jobsIdempotency, idemMapKey)
 			s.jobsIdemMu.Unlock()
 			writeJSONError(w, http.StatusServiceUnavailable, "Idempotency-Key 预留持久化失败，请稍后重试")
 			return
@@ -302,7 +328,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		results = append(results, JobNodeResult{NodeID: node.ID, Hostname: name, Status: JobNodePending})
 	}
 	job := BatchJob{
-		ID:            newJobID(),
+		ID:            jobID,
 		Type:          jobType,
 		Group:         group,
 		Status:        JobStatusQueued,
@@ -341,15 +367,20 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("创建任务 %s：%s @ %s（%d 台）", job.ID, job.Type, job.Group, len(results)), map[string]string{
 			"job_type": job.Type, "group": job.Group, "targets": fmt.Sprint(len(results)),
 		})
-	// P0-03：创建响应与其余出口共用同一授权感知投影（作用域过滤 + 进度重算）。
-	projectJobResponse(&job, scope, s)
+	// P0-03：创建响应与其余出口共用同一授权感知投影（归属裁决 + 作用域过滤 + 进度重算）。
+	projectJobResponse(&job, auth, user, cred, scope, s)
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
-// projectJobResponse 是所有成功响应的统一投影入口（P0-03）：当前作用域结果
-// 过滤 + 进度重算。列表/详情/节点/取消/导出经 loadVisibleJob 同样使用。
-func projectJobResponse(job *BatchJob, scope tokenPolicyScope, s *Server) {
+// projectJobResponse 是所有成功响应的统一授权感知投影（P0-03）：接收落盘授权
+// 元数据、当前主体与当前作用域，执行归属裁决（不可见返回 false）、当前作用域
+// 结果过滤与进度重算。创建/重放/列表/详情/节点/取消/导出全部经由本函数。
+func projectJobResponse(job *BatchJob, auth jobAuthMeta, user consoleUser, cred *apiToken, scope tokenPolicyScope, s *Server) bool {
+	if jobsResolveAccess(auth, user, cred) == jobsAccessNone {
+		return false
+	}
 	jobsFilterResultsByScope(job, scope, s)
+	return true
 }
 
 func (s *Server) handleJobList(w http.ResponseWriter, r *http.Request) {
@@ -360,16 +391,19 @@ func (s *Server) handleJobList(w http.ResponseWriter, r *http.Request) {
 	out := make([]BatchJob, 0, len(jobs))
 	for _, job := range jobs {
 		auth, ok := s.jobManager.store.GetAuth(job.ID)
-		if !ok || jobsResolveAccess(auth, user, cred) == jobsAccessNone {
+		if !ok {
 			continue
 		}
-		jobsFilterResultsByScope(&job, scope, s)
+		// P0-03：统一授权感知投影（归属裁决 + 作用域过滤 + 进度重算）。
+		if !projectJobResponse(&job, auth, user, cred, scope, s) {
+			continue
+		}
 		out = append(out, job)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out, "count": len(out)})
 }
 
-// loadVisibleJob 是详情/节点/取消/导出共用的可见性入口：归属裁决 + 作用域投影。
+// loadVisibleJob 是详情/节点/取消/导出共用的可见性入口：统一授权感知投影。
 func (s *Server) loadVisibleJob(w http.ResponseWriter, r *http.Request) (BatchJob, jobAuthMeta, bool) {
 	id := r.PathValue("id")
 	job, ok := s.jobManager.store.Get(id)
@@ -380,11 +414,10 @@ func (s *Server) loadVisibleJob(w http.ResponseWriter, r *http.Request) (BatchJo
 	user := requestConsoleUser(r)
 	cred, _ := r.Context().Value(patCredentialKey{}).(*apiToken)
 	auth, _ := s.jobManager.store.GetAuth(id)
-	if jobsResolveAccess(auth, user, cred) == jobsAccessNone {
+	if !projectJobResponse(&job, auth, user, cred, requestPATScope(r), s) {
 		writeJSONError(w, http.StatusForbidden, "无权查看该任务")
 		return BatchJob{}, jobAuthMeta{}, false
 	}
-	jobsFilterResultsByScope(&job, requestPATScope(r), s)
 	return job, auth, true
 }
 
@@ -432,8 +465,8 @@ func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// 取消响应同样走授权感知投影（作用域过滤 + 进度重算，P0-03）。
-	jobsFilterResultsByScope(&updated, requestPATScope(r), s)
+	// 取消响应同样走授权感知投影（P0-03：归属裁决 + 作用域过滤 + 进度重算）。
+	projectJobResponse(&updated, auth, user, cred, requestPATScope(r), s)
 	s.auditRecord(r, AuditCategoryOperations, "job_cancel", "", job.ID, AuditStatusSuccess,
 		"请求取消任务 "+job.ID, map[string]string{"job_type": job.Type, "group": job.Group})
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": updated})

@@ -65,6 +65,10 @@ const (
 	jobsDocVersion         = 1
 	// jobsSaveRetries 是状态落盘的有界重试次数（P1-09：持久化失败不静默）。
 	jobsSaveRetries = 3
+	// jobsRecoveryInterval 是待恢复迁移队列的重试周期（P1-09）。
+	jobsRecoveryInterval = 30 * time.Second
+	// jobsSaveRecoveryMaxAttempts 是单条待恢复迁移的最大重试次数（P1-09：有界恢复）。
+	jobsSaveRecoveryMaxAttempts = 20
 	// jobsIdemWaitTimeout 是并发同键请求等待既有预留完成的上限（P1-11）。
 	jobsIdemWaitTimeout = 5 * time.Second
 	// jobsAuditedMapLimit 是终态审计去重表的有界上限（P1-13：进程本地表绝不无界增长）。

@@ -884,21 +884,21 @@ func oaValidate(t *testing.T, schemas map[string]any, schema map[string]any, val
 
 // TestTruncateJobTextSetsFlag 验证截断函数返回截断标志（P1-17：runner 据此置
 // JobNodeResult.truncated），多字节截断保持 rune 边界安全，且截断后总长
-// （含省略号）绝不超上限（文档化 ≤64KiB 契约）。
+// （含省略号）绝不超上限（文档化 ≤64KiB 契约，P1-14/P1-17）。
 func TestTruncateJobTextSetsFlag(t *testing.T) {
 	short, cut := truncateJobText("abc", 8)
 	if short != "abc" || cut {
 		t.Errorf("short: %q cut=%v", short, cut)
 	}
 	long, cut := truncateJobText(strings.Repeat("x", 20), 8)
-	if !cut || long != strings.Repeat("x", 5)+"…" {
+	if !cut || long != strings.Repeat("x", 5)+"…" || len(long) > 8 {
 		t.Errorf("long: %q cut=%v", long, cut)
 	}
 	if len(long) != 8 {
 		t.Errorf("truncated length = %d, want exactly 8 (ellipsis counted in cap)", len(long))
 	}
 	multi, cut := truncateJobText(strings.Repeat("漢", 10), 8)
-	if !cut || len([]rune(multi)) != 2 { // 8 字节 → 1 个完整 rune + 省略号（rune 边界安全）
+	if !cut || len([]rune(multi)) != 2 || len(multi) > 8 { // 8 字节 → 1 个完整 rune + 省略号（共 6 字节）
 		t.Errorf("multi: %q cut=%v", multi, cut)
 	}
 	if len(multi) != 6 { // 3 字节 rune + 3 字节省略号

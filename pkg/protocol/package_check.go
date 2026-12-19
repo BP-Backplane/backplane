@@ -20,6 +20,10 @@ type PackageUpdateItem struct {
 
 // PackageUpdateCheck 是单次只读升级检查的结构化结果。
 // CacheAgeSec 仅在包管理器暴露缓存年龄时携带（指针：0 与缺失语义不同）。
+//
+// 截断语义（P1-15）：Truncated 与 ListTruncated 表达两种不同条件——
+//   - Truncated：命令输出溢出被截断，AvailableCount 仅是下界（计数不完整）；
+//   - ListTruncated：Packages 列表被裁剪到上限，AvailableCount 是精确计数。
 type PackageUpdateCheck struct {
 	Manager           string              `json:"manager"`
 	Supported         bool                `json:"supported"`
@@ -28,5 +32,6 @@ type PackageUpdateCheck struct {
 	Packages          []PackageUpdateItem `json:"packages,omitempty"`
 	CacheAgeSec       *int64              `json:"cache_age_sec,omitempty"`
 	Truncated         bool                `json:"truncated,omitempty"`
+	ListTruncated     bool                `json:"list_truncated,omitempty"`
 	UnavailableReason string              `json:"unavailable_reason,omitempty"`
 }

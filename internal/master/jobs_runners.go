@@ -104,7 +104,9 @@ func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeRes
 			if job.Type == JobServiceControl {
 				res.Output = "执行结果未知（超时后不自动重试）"
 			}
-		case errors.Is(err, context.Canceled):
+		case errors.Is(err, context.Canceled) || nodeCtx.Err() != nil:
+			// P1-12：节点上下文已取消（操作者取消/关停）时，传输层的普通断连
+			// 错误（hub 把取消映射为普通流错误）同样归类 cancelled，绝不当失败。
 			res.Status = JobNodeCancelled
 			res.ErrorCode = "cancelled"
 		default:
@@ -140,8 +142,8 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 		res.Status = JobNodeSucceeded
 		// Linux Agent 返回嵌套 service 数据（systemctl show 解析结果）；
 		// 旧版/其他平台的扁平 confirmed/state 形态继续兼容。
-		// P1-14：仅 JSON 解码成功不足以确认——必须有实际返回状态
-		// （active_state/sub_state 非空）才记 Confirmed。
+		// P1-14：操作专属确认——start/restart 期望 active/running，stop 期望
+		// inactive/failed；状态与操作不符或状态缺失只记异步接受（Confirmed=false）。
 		if raw, ok := resp.Data["service"]; ok && raw != nil {
 			b, mErr := json.Marshal(raw)
 			if mErr == nil {
@@ -149,28 +151,44 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 					ActiveState string `json:"active_state"`
 					SubState    string `json:"sub_state"`
 				}
-				if json.Unmarshal(b, &svc) == nil && (svc.ActiveState != "" || svc.SubState != "") {
-					data.Confirmed = true
-					data.State = svc.ActiveState
-					if data.State == "" {
-						data.State = svc.SubState
+				if json.Unmarshal(b, &svc) == nil {
+					state := svc.ActiveState
+					if state == "" {
+						state = svc.SubState
+					}
+					if state != "" {
+						data.Confirmed = confirmServiceState(op, state)
+						data.State = state
 					}
 				}
 			}
 		}
-		if raw, ok := resp.Data["confirmed"].(bool); ok {
-			data.Confirmed = raw
-		}
 		if state, ok := resp.Data["state"].(string); ok && state != "" {
 			data.State = state
+			data.Confirmed = confirmServiceState(op, state)
+		} else if raw, ok := resp.Data["confirmed"].(bool); ok && data.State == "" {
+			// 旧版扁平形态且无状态：沿用 Agent 的 confirmed 标志。
+			data.Confirmed = raw
 		}
 	} else {
 		res.Status = JobNodeFailed
 		res.ErrorCode = "agent_error"
-		res.Error = resp.Error
+		res.Error, trunc = truncateJobText(resp.Error, jobsMaxNodeOutput)
+		res.Truncated = res.Truncated || trunc
 	}
 	res.Data = &JobNodeData{Service: data}
 	return nil
+}
+
+// confirmServiceState 按操作语义判断返回状态是否构成确认（P1-14）。
+func confirmServiceState(op, state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "active", "activating", "running":
+		return op == "start" || op == "restart"
+	case "inactive", "failed":
+		return op == "stop"
+	}
+	return false
 }
 
 func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, res *JobNodeResult) error {
@@ -222,7 +240,9 @@ func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, re
 	if smartErr != nil {
 		res.Status = JobNodeFailed
 		res.ErrorCode = "smart_collect_failed"
-		res.Error = "disk_smart 采集失败：" + smartErr.Error()
+		var trunc bool
+		res.Error, trunc = truncateJobText("disk_smart 采集失败："+smartErr.Error(), jobsMaxNodeOutput)
+		res.Truncated = res.Truncated || trunc
 		return nil
 	}
 	res.Status = JobNodeSucceeded
@@ -337,7 +357,9 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 	if !resp.OK && resp.Code == "pkg_check_failed" {
 		res.Status = JobNodeFailed
 		res.ErrorCode = "check_failed"
-		res.Error = resp.Error
+		var trunc bool
+		res.Error, trunc = truncateJobText(resp.Error, jobsMaxNodeOutput)
+		res.Truncated = res.Truncated || trunc
 		return nil
 	}
 	var check protocol.PackageUpdateCheck
@@ -357,14 +379,18 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 		}
 		res.Status = JobNodeUnsupported
 		res.ErrorCode = "unsupported"
-		res.Output = reason
+		var trunc bool
+		res.Output, trunc = truncateJobText(reason, jobsMaxNodeOutput)
+		res.Truncated = res.Truncated || trunc
 		return nil
 	}
 	if !check.Supported {
 		res.Status = JobNodeUnsupported
 		res.ErrorCode = "unsupported"
 		if check.UnavailableReason != "" {
-			res.Output = check.UnavailableReason
+			var trunc bool
+			res.Output, trunc = truncateJobText(check.UnavailableReason, jobsMaxNodeOutput)
+			res.Truncated = res.Truncated || trunc
 		}
 		return nil
 	}
@@ -373,14 +399,17 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 }
 
 // truncateJobText 按字节上限截断节点文本输出（回退到 rune 边界，不产生替换符），
-// 返回截断文本与是否发生截断。P1-17：省略号（UTF-8 3 字节）计入上限，截断后
+// 返回截断文本与是否发生截断。P1-14/P1-17：省略号（UTF-8 3 字节）计入上限，截断后
 // 总长度绝不超 max，与文档化的 ≤64KiB 契约一致。
 func truncateJobText(s string, max int) (string, bool) {
 	if len(s) <= max {
 		return s, false
 	}
-	const ellipsis = "…"
+	const ellipsis = "…" // 3 字节
 	cut := max - len(ellipsis)
+	if cut < 0 {
+		cut = 0
+	}
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -50,8 +51,8 @@ func TestWithCountPreservesFullCount(t *testing.T) {
 		t.Fatalf("exactly 200 must not truncate: %+v count=%d", res.Truncated, res.AvailableCount)
 	}
 	res = withCount(mk(201))
-	if res.AvailableCount != 201 || !res.Truncated || len(res.Packages) != pkgCheckMaxPackages {
-		t.Fatalf("201 must keep full count and truncate: count=%d truncated=%v kept=%d", res.AvailableCount, res.Truncated, len(res.Packages))
+	if res.AvailableCount != 201 || !res.ListTruncated || res.Truncated || len(res.Packages) != pkgCheckMaxPackages {
+		t.Fatalf("201 must keep full count and truncate list only: count=%d list_truncated=%v truncated=%v kept=%d", res.AvailableCount, res.ListTruncated, res.Truncated, len(res.Packages))
 	}
 }
 
@@ -66,6 +67,47 @@ func TestRunPkgUpdateCheckAptExitFailure(t *testing.T) {
 	}
 	if _, err := runPkgUpdateCheck(context.Background(), "apt"); err == nil {
 		t.Fatal("expected error for apt exit 100")
+	}
+}
+
+// TestJobPkgYumFallback 验证 P1-15：DNF 后端在 dnf 缺失的 YUM-only 主机回退
+// yum -C check-update（检测到的后端必须有真实执行路径）。
+func TestJobPkgYumFallback(t *testing.T) {
+	origRunner := pkgCheckRunner
+	origLook := pkgCheckLookPath
+	t.Cleanup(func() { pkgCheckRunner = origRunner; pkgCheckLookPath = origLook })
+	var gotName string
+	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, int, int64, bool, error) {
+		gotName = name
+		if len(args) != 2 || args[0] != "-C" || args[1] != "check-update" {
+			t.Fatalf("unexpected args %v", args)
+		}
+		return "Last metadata expiration check: 0:01:00 ago.\n\nfirewall 1.2-1 fedora\n", 100, 5, false, nil
+	}
+	pkgCheckLookPath = func(name string) (string, error) {
+		if name == "yum" {
+			return "/usr/bin/yum", nil
+		}
+		return "", fmt.Errorf("exec: %q not found", name)
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotName != "yum" {
+		t.Fatalf("yum-only host must fall back to yum, got %q", gotName)
+	}
+	if !res.Supported || len(res.Packages) != 1 || res.Packages[0].Name != "firewall" {
+		t.Fatalf("bad yum check result: %+v", res)
+	}
+	// dnf 存在时仍用 dnf。
+	pkgCheckLookPath = func(string) (string, error) { return "/usr/bin/x", nil }
+	gotName = ""
+	if _, err := runPkgUpdateCheck(context.Background(), "dnf"); err != nil {
+		t.Fatal(err)
+	}
+	if gotName != "dnf" {
+		t.Fatalf("dnf host must use dnf, got %q", gotName)
 	}
 }
 

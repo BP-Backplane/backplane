@@ -289,6 +289,7 @@ func (st *JobStore) MarkInterruptedActive(reason string) error {
 }
 
 // MarkFinalAudited 持久化终态审计补记标记（P1-13/P1-16：重启后幂等，不重复补记）。
+// 克隆-交换：先持久化新文档，成功后才替换已发布内存文档（绝不就地改动）。
 func (st *JobStore) MarkFinalAudited(id string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -296,10 +297,13 @@ func (st *JobStore) MarkFinalAudited(id string) error {
 	if !ok || doc.FinalAudited {
 		return nil
 	}
-	doc.FinalAudited = true
-	doc.Revision++
-	st.revs[id] = doc.Revision
-	return st.persistDoc(doc)
+	next := jobStoreDoc{Version: doc.Version, Revision: doc.Revision + 1, Job: cloneBatchJob(doc.Job), Auth: doc.Auth, FinalAudited: true}
+	if err := st.persistDoc(&next); err != nil {
+		return err
+	}
+	st.jobs[id] = &next
+	st.revs[id] = next.Revision
+	return nil
 }
 
 // PendingFinalAudit 返回尚未补记终态审计的终态任务（启动对账用，P1-13）。

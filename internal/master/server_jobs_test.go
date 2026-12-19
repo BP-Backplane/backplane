@@ -478,7 +478,8 @@ func jobsCanonHash(t *testing.T, req map[string]any) string {
 }
 
 // TestJobIdempotencyRetainedKeyRebuild 验证 P1-11：保留键对应任务被淘汰后
-// 同键重建——锁所有权单一，绝不 double-unlock 崩溃。
+// 同键重建——锁所有权单一，绝不 double-unlock 崩溃。陈旧预留（任务已不在
+// 存储）立即重建，不空等。
 func TestJobIdempotencyRetainedKeyRebuild(t *testing.T) {
 	srv, ts, admin := jobHTTPTestServer(t, newJobTestExecutor())
 	_ = admin
@@ -486,7 +487,8 @@ func TestJobIdempotencyRetainedKeyRebuild(t *testing.T) {
 	hash := jobsCanonHash(t, map[string]any{"type": "hardware_snapshot", "group": "prod"})
 	srv.jobsIdemMu.Lock()
 	srv.jobsIdempotency["admin|idem-rebuild"] = jobsIdempotencyEntry{
-		BodyHash: hash, JobID: "job_gone", Principal: "admin|idem-rebuild", CreatedAtUnix: time.Now().Unix(),
+		BodyHash: hash, JobID: "job_gone", Principal: "admin|idem-rebuild",
+		CreatedAtUnix: time.Now().Add(-time.Hour).Unix(),
 	}
 	srv.jobsIdemMu.Unlock()
 	resp, raw := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", body, admin, "Idempotency-Key", "idem-rebuild")
@@ -544,14 +546,22 @@ func TestJobIdempotencyConcurrentSameKey(t *testing.T) {
 }
 
 // TestJobIdempotencyStartupReconcile 验证 P1-11：崩溃残留的在途预留
-// （JobID 为空）启动时对账丢弃；完成映射保留。
+// （JobID 为空）与 JobID 对应任务已不在存储的条目启动时对账丢弃；
+// 任务仍在存储的完成映射保留。
 func TestJobIdempotencyStartupReconcile(t *testing.T) {
 	srv, _, _ := jobHTTPTestServer(t, newJobTestExecutor())
+	// job_1 真实存在于存储；job_gone 不存在（保留清理淘汰/从未创建）。
+	job := BatchJob{ID: "job_1", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusSucceeded,
+		CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10}
+	recomputeJobProgress(&job)
+	if err := srv.jobManager.store.Create(&jobStoreDoc{Version: jobsDocVersion, Job: job, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(srv.cfg.DataDir, "jobs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	doc := `{"admin|k1":{"body_hash":"x","principal":"admin|k1","created_at_unix":1},"admin|k2":{"body_hash":"y","job_id":"job_1","principal":"admin|k2","created_at_unix":2}}`
+	doc := `{"admin|k1":{"body_hash":"x","principal":"admin|k1","created_at_unix":1},"admin|k2":{"body_hash":"y","job_id":"job_1","principal":"admin|k2","created_at_unix":2},"admin|k3":{"body_hash":"z","job_id":"job_gone","principal":"admin|k3","created_at_unix":3}}`
 	if err := os.WriteFile(srv.jobsIdemPath(), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -563,6 +573,9 @@ func TestJobIdempotencyStartupReconcile(t *testing.T) {
 	defer srv.jobsIdemMu.Unlock()
 	if _, ok := srv.jobsIdempotency["admin|k1"]; ok {
 		t.Fatal("incomplete reservation must be reconciled away on startup")
+	}
+	if _, ok := srv.jobsIdempotency["admin|k3"]; ok {
+		t.Fatal("reservation for missing job must be reconciled away on startup")
 	}
 	if e, ok := srv.jobsIdempotency["admin|k2"]; !ok || e.JobID != "job_1" {
 		t.Fatalf("complete mapping lost: %+v", e)
