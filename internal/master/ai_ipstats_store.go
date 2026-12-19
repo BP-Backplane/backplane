@@ -57,6 +57,13 @@ const (
 	// 为 V1 兼容条目（有界过渡：随 24h 保留期过期）。V1 兼容集合只收录升级前
 	// 以旧格式持久化的历史条目：命中即消费删除，新接受的 V2 观察不再写入。
 	aiGatewaySeenFmtV1 = 1
+	// R3-P1-02（R5）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1 文档：无标记条目
+	// 为 V2，"|1" 条目为 8c7dac1 对每条 V2 观察双写的合成 V1 指纹（%.0f 同秒取整
+	// 会碰撞亚秒级不同的观察，真实去重由其 V2 条目承担），升级加载时全部丢弃。
+	// 3 = 当前文档：无标记条目为 V2，"|1" 条目为真正的历史 V1 条目（自 #177 之前
+	// 文档加载，保留期内参与兼容去重）。
+	aiGatewaySeenFmtDualWrite = 2
+	aiGatewaySeenFmtCurrent   = 3
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
 	// FIFO 丢弃最旧桶贡献并标记序列近似）。
 	aiGatewayAggBoundaryMaxEntries = 64
@@ -112,9 +119,10 @@ type aiIPStatEntry struct {
 type aiIPStatsFileDoc struct {
 	Version   int   `json:"version,omitempty"`
 	Generated int64 `json:"generated_unix,omitempty"`
-	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：2 = 当前（无标记
-	// 条目为 V2 指纹）；缺省/1 = 旧文档（无标记条目为 V1 %.0f 格式指纹，加载进
-	// 兼容去重集合）。
+	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：3 = 当前（无标记
+	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1）；2 = 8c7dac1 文档（"|1" 条目为
+	// 合成双写 V1，加载丢弃）；缺省/1 = 旧文档（无标记条目为 V1 %.0f 格式指纹，
+	// 加载进兼容去重集合）。
 	GatewaySeenFmt    int                                 `json:"gw_seen_fmt,omitempty"`
 	Services          map[string]map[string]aiIPStatEntry `json:"services,omitempty"`
 	Series            []aiIPSeriesPersist                 `json:"series,omitempty"`
@@ -244,7 +252,8 @@ type aiIPStatsStore struct {
 	// gwEvictedBaseline 被上限/过期裁剪（对应序列仍存活）的高水位条目的最后
 	// 观测总量（R2-P1-02/R4）：估计器丢失后未变化的后续聚合以该基线为 prev，
 	// 不整体重放为新流量；只有真正的计数器归零/缩水才重置基线。随文档持久化，
-	// 受同一保留期与全局上限裁剪。键同 gwHighWater。
+	// 绑定存活序列生命周期（每次裁剪刷新保留时间，序列淘汰即删除），受全局上限
+	// 裁剪。键同 gwHighWater。
 	gwEvictedBaseline map[string]aiGatewayHWEntry
 	// gwAggBoundary 聚合-only 记账的迁移边界（P1-04）：键同 gwHighWater，值为
 	// 按聚合增量落入的分钟桶分条的 FIFO 队列（同分钟条目合并，见
@@ -344,6 +353,11 @@ func (s *aiIPStatsStore) loadDoc() {
 			continue
 		}
 		if fmtV == aiGatewaySeenFmtV1 {
+			if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite {
+				// 8c7dac1 合成双写 V1 条目（V2 观察的 %.0f 取整哈希）：升级加载
+				// 丢弃（R3-P1-02/R5），真实去重由同观察的 V2 条目承担。
+				continue
+			}
 			s.gatewaySeenV1[fp] = ts
 		}
 		s.gatewaySeen[fp] = ts
@@ -578,11 +592,22 @@ func (s *aiIPStatsStore) trimExpiredLocked(now time.Time) {
 	if len(s.gwHighWater) > maxAIGatewayHighWater {
 		s.trimGatewayHighWaterLocked()
 	}
-	// 被淘汰基线同样受保留期与全局上限约束（最后裁剪，覆盖本轮新增）。
+	// 被淘汰基线绑定存活序列生命周期（R2-P1-02/R5）：只要对应序列存活就刷新
+	// 保留时间至当前，否则刚过期的高水位以原（已过期）时间戳写入基线后立即被
+	// 同一 hwCutoff 删除，估计器丢失后未变化的聚合被整体重放；序列已淘汰则同步
+	// 删除基线。仍受全局上限裁剪（最后执行，覆盖本轮新增）。
 	for key, e := range s.gwEvictedBaseline {
-		if e.UpdatedAt < hwCutoff {
+		nodeID, serviceID, ip, ok := parseAIGatewayHWKey(key)
+		if !ok {
 			delete(s.gwEvictedBaseline, key)
+			continue
 		}
+		if _, exist := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: ip}]; !exist {
+			delete(s.gwEvictedBaseline, key)
+			continue
+		}
+		e.UpdatedAt = now.Unix()
+		s.gwEvictedBaseline[key] = e
 	}
 	if len(s.gwEvictedBaseline) > maxAIGatewayHighWater {
 		type bent struct {
@@ -678,6 +703,7 @@ func (s *aiIPStatsStore) dropGatewayEstimatorLocked(key aiIPSeriesKey) {
 	hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
 	delete(s.gwHighWater, hwKey)
 	delete(s.gwAggBoundary, hwKey)
+	delete(s.gwEvictedBaseline, hwKey)
 }
 
 // parseAIGatewayHWKey 解析高水位键 serviceKey|gw|ip。
@@ -876,22 +902,26 @@ func (s *aiIPStatsStore) acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy 
 				continue
 			}
 			b.Count--
-			subErr := minU64(d.Errors, b.Errors)
-			subPT := minU64(d.PromptTokens, b.PromptTokens)
-			subCT := minU64(d.CompletionTokens, b.CompletionTokens)
-			b.Errors -= subErr
-			b.PromptTokens -= subPT
-			b.CompletionTokens -= subCT
 			se.Requests += d.Requests - 1
-			se.Errors += d.Errors - subErr
-			se.PromptTokens += d.PromptTokens - subPT
-			se.CompletionTokens += d.CompletionTokens - subCT
 			se.Approximate = true
 			if b.LegacyCountOnly {
-				// 实际 f194b78 count-only 边界：桶位置无法重建，聚合贡献已
-				// 覆盖对应滚动窗口，观察自身的桶贡献不再重复计入（P1-04/R4）。
+				// 实际 f194b78 count-only 边界（仅 {k,c}，无错误/token 维度）：
+				// 历史聚合已把重叠请求的错误/token 计入序列 lifetime（b 中对应
+				// 维度不可重建），不得对重叠部分重复累加，只抵消请求数 1；超出
+				// b.Count 的后续观察不满足对账条件，正常整体计数。桶位置无法
+				// 重建，聚合贡献已覆盖对应滚动窗口，观察自身的桶贡献不再重复
+				// 计入（P1-04/R4/R5）。
 				obsBucketSuppressed = true
 			} else {
+				subErr := minU64(d.Errors, b.Errors)
+				subPT := minU64(d.PromptTokens, b.PromptTokens)
+				subCT := minU64(d.CompletionTokens, b.CompletionTokens)
+				b.Errors -= subErr
+				b.PromptTokens -= subPT
+				b.CompletionTokens -= subCT
+				se.Errors += d.Errors - subErr
+				se.PromptTokens += d.PromptTokens - subPT
+				se.CompletionTokens += d.CompletionTokens - subCT
 				sub := aiIPBucketCounts{Requests: 1, Errors: subErr, PromptTokens: subPT, CompletionTokens: subCT}
 				subBucket(se.Minute, b.MinuteAt, sub)
 				subBucket(se.Hour, b.HourAt, sub)
@@ -1219,7 +1249,7 @@ func (s *aiIPStatsStore) snapshotDocLocked() aiIPStatsFileDoc {
 	doc := aiIPStatsFileDoc{
 		Version:        2,
 		Generated:      time.Now().Unix(),
-		GatewaySeenFmt: 2,
+		GatewaySeenFmt: aiGatewaySeenFmtCurrent,
 		Services:       make(map[string]map[string]aiIPStatEntry),
 		GatewaySeen:    make([]string, 0, len(s.gatewaySeen)),
 	}
@@ -1301,7 +1331,9 @@ func (s *aiIPStatsStore) snapshotDocLocked() aiIPStatsFileDoc {
 			})
 		}
 	}
-	sort.Slice(doc.GwAggBoundary, func(i, j int) bool { return doc.GwAggBoundary[i].Key < doc.GwAggBoundary[j].Key })
+	// 稳定排序：同键条目保持内存队列原序（FIFO），重启后按序恢复；不稳定
+	// 排序会令同键多桶条目的对账顺序在重启间漂移（P1-04/R5）。
+	sort.SliceStable(doc.GwAggBoundary, func(i, j int) bool { return doc.GwAggBoundary[i].Key < doc.GwAggBoundary[j].Key })
 	return doc
 }
 
