@@ -396,10 +396,21 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	}
 
 	online := nodeRec.Status == graph.StatusOnline && s.executor.HasSession(id)
-	if !online && !hasCached {
+	// R2-P1-01：单一完成例程覆盖采集者的每一条退出路径（离线无缓存 503 / 采集
+	// 失败 / 采集成功）：发布终态结果、恰好一次关闭 done、条件移除自己注册的任务。
+	// 旧实现离线无缓存路径只删除任务不关 done，先拿到任务的并发等待方会一直阻塞
+	// 到自身请求上下文取消。
+	completeTask := func(rep *protocol.PerfAnalysisReport) {
+		task.result = rep
+		close(task.done)
 		s.perfMu.Lock()
-		delete(s.perfFlight, id)
+		if s.perfFlight[id] == task { // 只移除本采集者自己注册的任务
+			delete(s.perfFlight, id)
+		}
 		s.perfMu.Unlock()
+	}
+	if !online && !hasCached {
+		completeTask(nil)
 		writeJSONError(w, http.StatusServiceUnavailable, "节点当前离线，无法执行性能深度采集（且尚无历史诊断缓存）")
 		return
 	}
@@ -415,13 +426,7 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 		// 离线降级报告附加离线提示后原样返回，但不写入缓存。
 		rep.Warnings = append(rep.Warnings, "节点当前离线，本报告为离线降级输出，未覆盖已有诊断缓存")
 	}
-	task.result = rep
-	close(task.done)
-	s.perfMu.Lock()
-	if s.perfFlight[id] == task { // 只移除本采集者自己注册的任务
-		delete(s.perfFlight, id)
-	}
-	s.perfMu.Unlock()
+	completeTask(rep)
 
 	if rep == nil {
 		writeJSONError(w, http.StatusBadGateway, "性能深度采集失败：节点未返回有效 PerfSnapshot，请确认节点在线且 agent 支持 perf_deep_snapshot 动作")
