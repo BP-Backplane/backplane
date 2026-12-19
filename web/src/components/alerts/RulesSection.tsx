@@ -175,7 +175,10 @@ export function RuleEditModal({
           </button>
         </div>
         <p className="mt-1 text-xs text-zinc-400">
-          规则类型「{alertTypeLabel(rule.type)}」不可修改；参数留空表示不下发该字段
+          规则类型「{alertTypeLabel(rule.type)}」不可修改；
+          {isAI
+            ? "服务过滤/指标留空 = 全部，最低请求数留空 = 默认；阈值/持续/冷却留空表示不下发该字段"
+            : "参数留空表示不下发该字段"}
         </p>
 
         <div className="mt-4 space-y-3">

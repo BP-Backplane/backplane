@@ -271,6 +271,31 @@ describe("规则参数校验与归一化", () => {
       service_id: "svc",
     });
   });
+
+  it("AI filters clear explicitly: empty service_id/metric and null min_requests serialize (P1-03)", () => {
+    // 错误率规则：min_requests 留空 => 显式 null 清除（服务端回落默认），
+    // service_id 留空 => 显式空串清除。缺省省略会让服务端保留既有过滤。
+    const er = normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "5", window: "5m", min_requests: "", service_id: "" });
+    expect(er.ok).toBe(true);
+    if (!er.ok) return;
+    expect(er.rule.min_requests).toBeNull();
+    expect(er.rule.service_id).toBe("");
+    const erBody = rulePatchBody(er.rule);
+    expect("min_requests" in erBody).toBe(true);
+    expect(erBody.min_requests).toBeNull();
+    expect(erBody.service_id).toBe("");
+
+    // 回归规则：metric 留空 => 显式空串清除（全部指标）。
+    const rg = normalizeRuleDraft({ ...base, type: "ai_regression", threshold: "", window: "1h", metric: "", service_id: "" });
+    expect(rg.ok).toBe(true);
+    if (!rg.ok) return;
+    expect(rg.rule.metric).toBe("");
+    expect(rg.rule.service_id).toBe("");
+    const rgBody = rulePatchBody(rg.rule);
+    expect("metric" in rgBody).toBe(true);
+    expect(rgBody.metric).toBe("");
+    expect(rgBody.service_id).toBe("");
+  });
 });
 
 describe("Webhook 表单构造", () => {

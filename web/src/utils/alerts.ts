@@ -205,8 +205,11 @@ export interface RuleDraftNormalized {
   duration_sec?: number;
   cooldown_sec?: number;
   window?: string;
-  min_requests?: number;
+  /** AI 错误率规则：null = 显式清除（服务端回落默认），undefined = 不下发。 */
+  min_requests?: number | null;
+  /** AI 回归规则：显式空串 = 清除过滤（全部指标）。 */
   metric?: string;
+  /** AI 规则：显式空串 = 清除过滤（全部服务）。 */
   service_id?: string;
 }
 
@@ -316,6 +319,10 @@ export function normalizeRuleDraft(input: RuleDraftInput): RuleDraftResult {
         } else {
           rule.min_requests = mr;
         }
+      } else {
+        // 显式清除：下发 min_requests=null，服务端回落默认（P1-03：留空省略
+        // 属性会被服务端解释为保留既有值，过滤器无法清除）。
+        rule.min_requests = null;
       }
     } else {
       // ai_regression
@@ -327,12 +334,14 @@ export function normalizeRuleDraft(input: RuleDraftInput): RuleDraftResult {
       const metric = input.metric.trim();
       if (metric && !(AI_REGRESSION_METRICS as readonly string[]).includes(metric)) {
         errors.push(`回归指标须为 ${AI_REGRESSION_METRICS.join("/")} 或留空：${metric}`);
-      } else if (metric) {
+      } else {
+        // 显式空串 = 清除指标过滤（全部指标），必须下发（P1-03）。
         rule.metric = metric;
       }
     }
     const sid = input.service_id.trim();
-    if (sid) rule.service_id = sid;
+    // 显式空串 = 清除服务过滤（全部服务），必须下发（P1-03）。
+    rule.service_id = sid;
   }
 
   if (errors.length > 0) return { ok: false, errors };
