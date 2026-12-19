@@ -143,16 +143,17 @@ func oaErrorResponses(codes ...int) map[string]any {
 
 // oaOpSpec 描述单个操作的文档元数据。
 type oaOpSpec struct {
-	summary       string
-	opID          string
-	params        []map[string]any
-	body          map[string]any
-	success       string // 成功状态码（空串 = 无成功响应文档）
-	successDesc   string
-	successSchema map[string]any // nil = 无 JSON body（如 204）
-	errors        []int
-	noAuth        bool
-	extra         map[string]any
+	summary        string
+	opID           string
+	params         []map[string]any
+	body           map[string]any
+	success        string // 成功状态码（空串 = 无成功响应文档）
+	successDesc    string
+	successSchema  map[string]any // nil = 无 JSON body（如 204）
+	successContent map[string]any // 非 nil 时直接作为响应 content（多媒体类型，如导出 json+csv）
+	errors         []int
+	noAuth         bool
+	extra          map[string]any
 }
 
 // oaPathEntry 把一个路径下全部方法组装为 OpenAPI path item，并注入
@@ -171,7 +172,10 @@ func (s *Server) oaPathEntry(path string, ops map[string]oaOpSpec) map[string]an
 		responses := map[string]any{}
 		if op.success != "" {
 			resp := map[string]any{"description": op.successDesc}
-			if op.successSchema != nil {
+			switch {
+			case op.successContent != nil:
+				resp["content"] = op.successContent
+			case op.successSchema != nil:
 				resp["content"] = map[string]any{"application/json": map[string]any{"schema": op.successSchema}}
 			}
 			responses[op.success] = resp
@@ -468,12 +472,20 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	})
 	add("/api/v1/jobs/{id}/export", map[string]oaOpSpec{
 		"get": {
-			summary: "导出任务（format=json|csv；CSV 经 encoding/csv 转义并中和公式前缀）", opID: "exportJob",
+			summary: "导出任务（format=json|csv，默认 json；均为附件流）", opID: "exportJob",
 			params: []map[string]any{
 				oaPathParam("id", "作业 ID"),
 				oaQueryParam("format", oaEnum("json", "csv"), "导出格式，默认 json", false),
 			},
-			success: "200", successDesc: "附件流", errors: []int{400, 403, 404},
+			success: "200", successDesc: "附件流（format=json → application/json 信封；format=csv → text/csv，encoding/csv 转义并中和公式前缀）",
+			successContent: map[string]any{
+				"application/json": map[string]any{"schema": oaRef("JobExportResponse")},
+				"text/csv": map[string]any{
+					"type":        "string",
+					"description": "CSV 附件流：表头 job_id,job_type,group,job_status,node_id,hostname,node_status,duration_ms,summary,error,error_code；不可信字段公式前缀中和（=、+、-、@ 前置单引号）",
+				},
+			},
+			errors: []int{400, 403, 404},
 		},
 	})
 
@@ -571,10 +583,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	}
 	add("/api/v1/alerts/rules", map[string]oaOpSpec{
 		"get": {summary: "列出已配置告警规则", opID: "listAlertRules", success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"rules": oaArray(oaRef("AlertRule"))}}},
-		"put": {summary: "更新告警规则（字段级合并，body 读 id）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
+		"put": {summary: "更新告警规则（字段级补丁，body 读 id 兜底）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRuleUpdateRequest")), errors: []int{400, 404}},
 	})
 	add("/api/v1/alerts/rules/{id}", map[string]oaOpSpec{
-		"put": {summary: "更新指定告警规则（主路径）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
+		"put": {summary: "更新指定告警规则（主路径，字段级补丁）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRuleUpdateRequest")), errors: []int{400, 404}},
 	})
 	add("/api/v1/alerts/history", map[string]oaOpSpec{
 		"get": {
@@ -779,11 +791,32 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"cooldown_sec": oaIntProp("冷却秒数"),
 				// S1 AI 规则专属字段（仅 ai_error_rate_high / ai_regression 生效）。
 				"window":       oaStringProp("AI 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）"),
-				"min_requests": oaIntProp("网关错误率最低请求数门槛"),
+				"min_requests": oaIntProp("网关错误率最低请求数门槛（0 时省略；更新时显式传 null 清除回落默认）"),
 				"metric":       oaStringProp("回归关注指标（空 = 全部）"),
 				"service_id":   oaStringProp("节点内精确服务过滤（空 = 全部服务）"),
 			},
 			"required": []string{"id", "name", "enabled", "type", "severity"},
+		},
+		"AlertRuleUpdateRequest": map[string]any{
+			"type":        "object",
+			"description": "告警规则字段级补丁（PUT /api/v1/alerts/rules[/{id}]）：仅显式出现的字段覆盖既有值，缺省字段保留；集合路径从 body 读 id 兜底，路径 /{id} 时以路径为准（body id 忽略）。min_requests 显式 null = 清除（回落默认）。",
+			"properties": map[string]any{
+				"id":           oaStringProp("规则 ID（仅集合路径读取兜底；/{id} 路径忽略）"),
+				"name":         oaStringProp("规则名"),
+				"enabled":      oaBoolProp("是否启用"),
+				"type":         oaStringProp("规则类型（node_offline/cpu_high/ai_error_rate_high/ai_regression/...）"),
+				"severity":     oaEnum("info", "warning", "critical"),
+				"threshold":    map[string]any{"type": "number"},
+				"duration_sec": oaIntProp("持续秒数"),
+				"cooldown_sec": oaIntProp("冷却秒数"),
+				"window":       oaStringProp("AI 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）"),
+				"min_requests": map[string]any{
+					"anyOf":       []any{oaIntProp("网关错误率最低请求数门槛（正整数）"), map[string]any{"type": "null"}},
+					"description": "显式 null = 清除（回落默认）；显式正整数 = 覆盖；0 非法（400）",
+				},
+				"metric":     oaStringProp("回归关注指标（空串 = 全部）"),
+				"service_id": oaStringProp("节点内精确服务过滤（空串 = 全部服务）"),
+			},
 		},
 		"AlertEvent": map[string]any{
 			"type": "object",
@@ -984,8 +1017,8 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"proxy_enabled":  oaBoolProp("AI 代理是否启用"),
 				"generated_unix": oaIntProp("生成时间"),
 				"total_ips":      oaIntProp("去重 IP 总数"),
-				"total_reqs":     oaIntProp("请求总数"),
-				"truncated":      oaBoolProp("结果是否被 limit 截断"),
+				"total_requests": oaIntProp("请求总数"),
+				"truncated":      oaBoolProp("结果是否被 limit 截断（false 时省略）"),
 				"stats":          oaArray(oaRef("AIIPStat")),
 				"window":         oaStringProp("生效窗口（all=lifetime）"),
 				"source":         oaStringProp("生效来源过滤"),
@@ -994,7 +1027,7 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"total_rows":     oaIntProp("聚合前行数"),
 				"partial":        oaBoolProp("窗口历史不完整（旧版导入/桶被逐出）"),
 			},
-			"required": []string{"proxy_enabled", "generated_unix", "total_ips", "total_reqs", "truncated", "stats"},
+			"required": []string{"proxy_enabled", "generated_unix", "total_ips", "total_requests", "stats"},
 		},
 		"JobCreateRequest": map[string]any{
 			"type":        "object",
@@ -1065,6 +1098,15 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"completed": oaIntProp("已结束节点数"),
 			},
 			"required": []string{"total", "pending", "running", "succeeded", "failed", "completed"},
+		},
+		"JobExportResponse": map[string]any{
+			"type":        "object",
+			"description": "GET /api/v1/jobs/{id}/export?format=json（默认）响应信封；format=csv 返回 text/csv 附件流（见操作 responses）。",
+			"properties": map[string]any{
+				"exported_at_unix": oaIntProp("导出时间"),
+				"job":              oaRef("BatchJob"),
+			},
+			"required": []string{"exported_at_unix", "job"},
 		},
 	}
 }
