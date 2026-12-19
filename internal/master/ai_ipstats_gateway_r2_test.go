@@ -31,7 +31,7 @@ func TestAIGatewayAggBoundaryUpgradeReconcile(t *testing.T) {
 	st1 := newAIIPStatsStore(dir)
 	st1.ingestGatewayService("n1", "svc", gw, now)
 	st1.mu.Lock()
-	if got := st1.gwAggBoundary["n1|svc|gw|10.0.0.1"]; got != 8 {
+	if got := st1.gwAggBoundary["n1|svc|gw|10.0.0.1"].Count; got != 8 {
 		st1.mu.Unlock()
 		t.Fatalf("aggregate-only boundary must be 8, got %d", got)
 	}
@@ -48,7 +48,7 @@ func TestAIGatewayAggBoundaryUpgradeReconcile(t *testing.T) {
 	st2 := newAIIPStatsStore(dir)
 	defer st2.Close()
 	st2.mu.Lock()
-	if got := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"]; got != 8 {
+	if got := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"].Count; got != 8 {
 		st2.mu.Unlock()
 		t.Fatalf("boundary must persist across restart, got %d", got)
 	}
@@ -69,7 +69,7 @@ func TestAIGatewayAggBoundaryUpgradeReconcile(t *testing.T) {
 		t.Fatalf("upgrade batch must reconcile to 10, got %+v", res.Rows)
 	}
 	st2.mu.Lock()
-	if got := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"]; got != 0 {
+	if got := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"].Count; got != 0 {
 		st2.mu.Unlock()
 		t.Fatalf("boundary must be exhausted, got %d", got)
 	}
@@ -120,7 +120,7 @@ func TestAIGatewayLegacyPollSingleTransaction(t *testing.T) {
 	if !ok1 || hw1.Counts.Requests != 10 || !ok2 || hw2.Counts.Requests != 3 {
 		t.Fatalf("high-watermarks must commit with the poll: %+v %+v", hw1, hw2)
 	}
-	if st2.gwAggBoundary["n1|svc|gw|10.0.0.1"] == 0 {
+	if st2.gwAggBoundary["n1|svc|gw|10.0.0.1"].Count == 0 {
 		// covered 扣减后 8 条聚合-only；重启重放 covered 为空但高水位已推进，
 		// 边界保持 8。
 		t.Fatal("aggregate-only boundary must survive restart replay")
@@ -176,8 +176,8 @@ func TestAIGatewayLegacyZeroResetBumpsGeneration(t *testing.T) {
 	if hw.Counts.Requests != 0 || hw.Counts.Errors != 0 {
 		t.Fatalf("zero reset must zero high-water: %+v", hw)
 	}
-	if hasBoundary && b != 0 {
-		t.Fatalf("zero reset must clear boundary: %d", b)
+	if hasBoundary && b.Count != 0 {
+		t.Fatalf("zero reset must clear boundary: %d", b.Count)
 	}
 	if seriesReq != 10 {
 		t.Fatalf("lifetime counts must survive reset: %d", seriesReq)
@@ -214,7 +214,7 @@ func TestAIGatewayHighWaterBoundedExpiryAndApproximate(t *testing.T) {
 	trimmedKey := aiHWTestKey(total - 25)
 	seriesKey := aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: aiHWTestIP(total - 25)}
 	st.data[seriesKey] = &aiIPSeries{Requests: 3, UpdatedAt: now.Unix()}
-	st.gwAggBoundary[trimmedKey] = 2
+	st.gwAggBoundary[trimmedKey] = aiGatewayAggBoundary{Count: 2, CreatedAt: now.Unix()}
 	st.trimExpiredLocked(now)
 	hwLen := len(st.gwHighWater)
 	bLen := len(st.gwAggBoundary)
@@ -255,7 +255,7 @@ func TestAIGatewaySeriesEvictionDropsEstimator(t *testing.T) {
 			&aiIPSeries{Requests: uint64(i + 1), UpdatedAt: now.Unix()}
 	}
 	st.gwHighWater["n1|svc|gw|10.0.0.0"] = aiGatewayHWEntry{Counts: aiIPBucketCounts{Requests: 5}, UpdatedAt: now.Unix()}
-	st.gwAggBoundary["n1|svc|gw|10.0.0.0"] = 3
+	st.gwAggBoundary["n1|svc|gw|10.0.0.0"] = aiGatewayAggBoundary{Count: 3, CreatedAt: now.Unix()}
 	st.mu.Unlock()
 	// 同服务新 IP 观察触发每服务上限淘汰（量最小者 = 10.0.0.0）。
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{

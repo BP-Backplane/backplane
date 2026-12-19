@@ -74,6 +74,8 @@ func (s *aiIPStatsStore) ingestGatewayObservations(nodeID, serviceID string, obs
 			continue
 		}
 		fp := aiGatewayFingerprint(nodeID, serviceID, ip, o.RequestID, o.FinishedAtUnix, o.Status)
+		// R3-P1-02：同时计算旧格式（%.0f）指纹，升级后旧收录指纹仍参与去重。
+		fpLegacy := aiGatewayFingerprintV1(nodeID, serviceID, ip, o.RequestID, o.FinishedAtUnix, o.Status)
 		// 缺 request ID 用秒级 best-effort 指纹、完成时间缺失被开始时间顶替：
 		// 均为估算归因，标记 approximate（P1-06）。
 		approx := strings.TrimSpace(o.RequestID) == "" || o.Approximate
@@ -83,7 +85,7 @@ func (s *aiIPStatsStore) ingestGatewayObservations(nodeID, serviceID string, obs
 			PromptTokens:     uint64(max64(int64(o.PromptTokens), 0)),
 			CompletionTokens: uint64(max64(int64(o.CompletionTokens), 0)),
 		}
-		if s.acceptGatewayObsTx(nodeID, serviceID, ip, fp, d, finished, approx, now) {
+		if s.acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy, d, finished, approx, now) {
 			accepted++
 		}
 	}
