@@ -59,6 +59,10 @@ type aiHistSample struct {
 	GatewayValid    bool    `json:"gwv,omitempty"`
 	GatewayRequests float64 `json:"gwr,omitempty"`
 	GatewayErrors   float64 `json:"gwe,omitempty"`
+	// ReqT/ErrT 是网关累计请求/错误计数器（如 vllm-pjh pd_proxy_requests_total）。
+	// S5 诊断据此做 5 分钟窗口错误率骤升评估；非网关服务恒为 0（omitempty 不入盘）。
+	ReqT float64 `json:"rt,omitempty"`
+	ErrT float64 `json:"et,omitempty"`
 }
 
 // aiHistBucket 是分钟/15 分钟聚合桶：保存各指标的和与样本计数，查询时还原均值/最大值。
@@ -325,6 +329,8 @@ func aiSampleFromMetrics(ts int64, m *protocol.AIMetricsSnapshot) aiHistSample {
 		KV:      m.KVCacheUsagePct,
 		Prefix:  m.PrefixCacheHitRatePct,
 		Preempt: m.PreemptionTotal,
+		ReqT:    m.RequestsTotal,
+		ErrT:    m.RequestErrorsTotal,
 	}
 }
 

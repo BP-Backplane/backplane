@@ -66,11 +66,18 @@ const (
 var diagSeverityRank = map[string]int{"critical": 0, "warning": 1, "info": 2}
 
 // DiagnoseInput carries everything the rule engine may look at for one node.
+// S5 扩展：NowUnix 为注入的当前 Unix 秒（纯函数不读时钟）；AIGateways/Accelerators/
+// RecentAlertEvents 为调用方预先准备好的不可变证据（见 diagnose_ai.go），DiagnosePerformance
+// 绝不发起网络调用、访问 store 或读时钟。
 type DiagnoseInput struct {
-	NodeID           string
-	Snapshot         *protocol.PerfSnapshot
-	WebServices      []protocol.WebSvcMetric
-	RecentHeartbeats []HostMetricSample
+	NodeID            string
+	Snapshot          *protocol.PerfSnapshot
+	WebServices       []protocol.WebSvcMetric
+	RecentHeartbeats  []HostMetricSample
+	NowUnix           int64
+	AIGateways        []aiGatewayEvidence
+	Accelerators      []acceleratorEvidence
+	RecentAlertEvents []AlertEvent
 }
 
 // DiagnosePerformance runs all rule groups and returns findings sorted by
@@ -118,6 +125,7 @@ func DiagnosePerformance(input DiagnoseInput) ([]protocol.DiagFinding, string) {
 	}
 	findings = append(findings, diagnoseWebServices(input.WebServices)...)
 	findings = append(findings, diagnoseTrends(input.RecentHeartbeats)...)
+	findings = append(findings, diagnoseAIGatewayCorrelation(input)...)
 
 	sort.SliceStable(findings, func(i, j int) bool {
 		return diagSeverityRank[findings[i].Severity] < diagSeverityRank[findings[j].Severity]

@@ -83,6 +83,8 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
   // S2 IP 统计过滤器（来源 / 窗口 / 精确 IP）；S1 下钻附加 nodeId/serviceId。变化即触发立即重拉。
   const [ipFilter, setIpFilter] = useState<AIIPStatsFilter>(AI_IP_STATS_DEFAULT_FILTER);
+  // S5 网关下钻：点击服务卡片来源 IP 后，IP 统计锁定到该节点与该服务。
+  const [ipFocus, setIpFocus] = useState<{ nodeId: string; serviceId: string } | null>(null);
   // 请求代际计数：过期的响应绝不覆盖更新的选择。
   const ipStatsGenRef = useRef(0);
   // S1：IP 统计面板容器 ref，用于下钻时滚动/聚焦。
@@ -171,7 +173,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
         if (gen === ipStatsGenRef.current) setIpStatsLoading(false);
       }
     },
-    [nodeId, ipFilter]
+    [nodeId, ipFilter, ipFocus]
   );
 
   usePolling((signal) => fetchIPStats(signal), { intervalMs: 30_000, deps: [fetchIPStats] });
@@ -592,6 +594,10 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                       onShowHistory={(svc) => {
                         setHistoryServiceId(aiServiceKey(svc.node_id, svc.id));
                         setAIPanelTab("charts");
+                      }}
+                      onIPClick={(svc, ip) => {
+                        setIpFocus({ nodeId: svc.node_id || nodeId || "", serviceId: svc.id });
+                        setIpFilter((prev) => ({ ...prev, ip }));
                       }}
                     />
                   </div>

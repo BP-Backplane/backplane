@@ -40,6 +40,14 @@ bpctl --json nodes metrics <id> [--since-ts <unix>]   # 指标历史，since_ts 
 bpctl --json nodes dmesg <id>        # 内核日志（可选 --since-idx / --level error）
 ```
 
+性能深度诊断（bpctl 无子命令，直接调 HTTP）：
+
+```
+GET /api/v1/nodes/{id}/perf-analysis[?refresh=1]
+```
+
+规则引擎 findings 含 `cpu/io/memory/network/web_service/ai` 类别；`ai` 类别为 AI 网关 5 分钟窗口错误率骤升 × 同节点加速卡显存（≥90%）/温度（≥85°C）时间关联（仅时间关联，非因果）。受限 PAT：需 `metrics.read`；`ai` findings 额外需 `ai.read`；告警事件佐证行需 `alerts.read`；过滤后重算 `overall_severity`。
+
 ## 巡检
 
 ```bash
