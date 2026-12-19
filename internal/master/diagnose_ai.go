@@ -20,6 +20,7 @@ package master
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
@@ -50,8 +51,10 @@ const (
 	diagAIAccelProximitySec = int64(120)
 	// diagAIAccelMinReadings 确立关联所需的最少异常加速卡读数（不同样本/条件命中数）。
 	diagAIAccelMinReadings = 2
-	// diagAIGatewayPollSec AI 轮询周期，用于窗口覆盖率期望值。
-	diagAIGatewayPollSec = int64(15)
+	// diagAIGatewayDefaultPollSec AI 轮询周期缺省值（秒）。实际期望采样数必须按
+	// 真实配置周期计算（P1-19）：AIPollIntervalSec 可配置 5–300 秒，硬编码 15 秒
+	// 会让非默认周期下的完整采样覆盖率严重偏低（30 秒周期永远达不到 60% 阈值）。
+	diagAIGatewayDefaultPollSec = int64(15)
 )
 
 // aiGatewayEvidence 是一个 AI 网关服务的 5 分钟窗口错误率证据（由 aiHistoryStore
@@ -88,7 +91,10 @@ type acceleratorEvidence struct {
 }
 
 // aiAccelHit 是一条命中的异常加速卡读数（同一观测可同时命中显存与温度）。
+// devKey 为稳定设备身份（与观测环 aiAccelDeviceKey 同口径：vendor|BDF，缺 BDF
+// 回退 vendor|#index），label 仅用于展示（P1-20）。
 type aiAccelHit struct {
+	devKey     string
 	label      string
 	timestamp  int64
 	vramPct    float64 // hasVRAM=false 时忽略
@@ -178,12 +184,12 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 			continue
 		}
 		// 骤升窗口 ±2 分钟内的同节点加速卡观测。
-		// P1-20：同一观测同时命中显存与温度只计一条样本（按设备+时间戳去重）；
-		// 设备标签只收录确有异常命中的设备，健康设备绝不进入 finding。
+		// P1-20：观测去重与设备聚合使用稳定设备身份（与观测环 aiAccelDeviceKey
+		// 同口径：优先 node/vendor/BDF，缺 BDF 回退 node/vendor/index），展示标签
+		// 仅用于呈现；同一观测同时命中显存与温度只计一条样本；设备只收录确有异常
+		// 命中的设备，健康设备绝不进入 finding。
 		var hits []aiAccelHit
 		seenObs := make(map[string]bool)
-		devSeen := make(map[string]bool)
-		var devLabels []string
 		for _, a := range input.Accelerators {
 			if input.NodeID != "" && a.NodeID != input.NodeID {
 				continue
@@ -201,20 +207,17 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 			if !hasVRAMHit && !hot {
 				continue // 健康观测不参与计数与标签
 			}
+			devKey := aiAccelDeviceKey(protocol.GPUDynamicMetric{Vendor: a.Vendor, BDF: a.BDF, Index: a.Index})
 			label := aiAccelLabel(a.Vendor, a.Index, a.Name)
-			obsKey := fmt.Sprintf("%s|%d", label, a.Timestamp)
+			obsKey := devKey + "|" + strconv.FormatInt(a.Timestamp, 10)
 			if seenObs[obsKey] {
 				continue
 			}
 			seenObs[obsKey] = true
 			hits = append(hits, aiAccelHit{
-				label: label, timestamp: a.Timestamp, vramPct: vramPct, hasVRAM: hasVRAMHit,
+				devKey: devKey, label: label, timestamp: a.Timestamp, vramPct: vramPct, hasVRAM: hasVRAMHit,
 				memUsedMB: a.MemUsedMB, memTotalMB: a.MemTotalMB, tempC: a.TempC, hot: hot,
 			})
-			if !devSeen[label] {
-				devSeen[label] = true
-				devLabels = append(devLabels, label)
-			}
 		}
 		if len(hits) < diagAIAccelMinReadings {
 			continue
@@ -222,7 +225,6 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 		sort.SliceStable(hits, func(i, j int) bool { return hits[i].timestamp < hits[j].timestamp })
 
 		hasVRAM, hasTemp := false, false
-		var devEvidence []string
 		for _, h := range hits {
 			if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct {
 				hasVRAM = true
@@ -231,16 +233,31 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 				hasTemp = true
 			}
 		}
-		// 去重后按设备输出证据行（显存 + 温度各一行，最多 4 行）。
+		// 按时间序确定每设备展示标签（取该设备最早命中读数的标签，index 变化不影响
+		// 设备身份），并按设备身份去重输出证据行（显存 + 温度各一行，最多 4 行）。
+		devLabel := make(map[string]string, len(hits))
+		var devLabels []string
+		labelSeen := make(map[string]bool)
+		for _, h := range hits {
+			if _, ok := devLabel[h.devKey]; !ok {
+				devLabel[h.devKey] = h.label
+				if !labelSeen[h.label] {
+					labelSeen[h.label] = true
+					devLabels = append(devLabels, h.label)
+				}
+			}
+		}
+		var devEvidence []string
 		shown := make(map[string]bool)
 		for _, h := range hits {
-			if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct && !shown["v:"+h.label] {
-				shown["v:"+h.label] = true
-				devEvidence = append(devEvidence, fmt.Sprintf("%s 显存 %d/%d MiB（%.1f%%）", h.label, h.memUsedMB, h.memTotalMB, h.vramPct))
+			label := devLabel[h.devKey]
+			if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct && !shown["v:"+h.devKey] {
+				shown["v:"+h.devKey] = true
+				devEvidence = append(devEvidence, fmt.Sprintf("%s 显存 %d/%d MiB（%.1f%%）", label, h.memUsedMB, h.memTotalMB, h.vramPct))
 			}
-			if h.hot && !shown["t:"+h.label] {
-				shown["t:"+h.label] = true
-				devEvidence = append(devEvidence, fmt.Sprintf("%s 温度 %.1f°C", h.label, h.tempC))
+			if h.hot && !shown["t:"+h.devKey] {
+				shown["t:"+h.devKey] = true
+				devEvidence = append(devEvidence, fmt.Sprintf("%s 温度 %.1f°C", label, h.tempC))
 			}
 			if len(devEvidence) >= 4 {
 				break
@@ -333,16 +350,21 @@ func aiGatewayCoveragePct(gwValid int, expected float64) float64 {
 }
 
 // aiGatewayEvidenceForNode 为节点上所有上报过网关累计计数的服务构造当前/基线
-// 5 分钟窗口证据。now 为注入的当前 Unix 秒。窗口增量与网关有效采样数完全复用
-// S1 告警路径的共享聚合（半开区间 [from, to)，边界样本只属于当前窗口，无丢失
-// 无双计；计数器复位/间隔过大/不一致区间在采样归档时已标记为无网关观测）。
-func (s *aiHistoryStore) aiGatewayEvidenceForNode(nodeID string, now int64) []aiGatewayEvidence {
+// 5 分钟窗口证据。now 为注入的当前 Unix 秒；pollSec 为实际生效的 AI 轮询周期
+// （秒，P1-19：期望采样数 = 窗口秒数 / 实际周期，绝不硬编码），用于窗口覆盖率
+// 期望值。窗口增量与网关有效采样数完全复用 S1 告警路径的共享聚合（半开区间
+// [from, to)，边界样本只属于当前窗口，无丢失无双计；计数器复位/间隔过大/不一致
+// 区间在采样归档时已标记为无网关观测）。
+func (s *aiHistoryStore) aiGatewayEvidenceForNode(nodeID string, now int64, pollSec int64) []aiGatewayEvidence {
 	if s == nil || nodeID == "" {
 		return nil
 	}
+	if pollSec <= 0 {
+		pollSec = diagAIGatewayDefaultPollSec
+	}
 	curFrom := now - diagAIGatewayWindowSec
 	baseFrom := now - 2*diagAIGatewayWindowSec
-	expected := float64(diagAIGatewayWindowSec / diagAIGatewayPollSec)
+	expected := float64(diagAIGatewayWindowSec) / float64(pollSec)
 	curAggs := s.gatewayWindowAggs(nodeID, "", curFrom, now)
 	baseAggs := s.gatewayWindowAggs(nodeID, "", baseFrom, curFrom)
 	baseByKey := make(map[string]aiGatewaySvcAgg, len(baseAggs))

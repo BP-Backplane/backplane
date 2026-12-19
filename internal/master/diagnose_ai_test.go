@@ -4,6 +4,7 @@ package master
 // 全部使用注入时钟（固定 now）与预准备证据，无真实 I/O。
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -308,7 +309,7 @@ func TestAIGatewayWindowResetAtIngestion(t *testing.T) {
 		valid, req, errs := aiGatewaySampleDelta(se, snap(float64(5+(i-10)*10), float64(1+(i-10))), tS)
 		se.Fine = append(se.Fine, aiHistSample{T: tS, Valid: true, GatewayValid: valid, GatewayRequests: req, GatewayErrors: errs})
 	}
-	evs := st.aiGatewayEvidenceForNode("n1", now)
+	evs := st.aiGatewayEvidenceForNode("n1", now, diagAIGatewayDefaultPollSec)
 	if len(evs) != 1 {
 		t.Fatalf("expected 1 evidence, got %+v", evs)
 	}
@@ -401,7 +402,7 @@ func TestAIGatewayEvidenceFromHistoryStore(t *testing.T) {
 		NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "DeepSeek Gateway", UpdatedAt: now,
 		Fine: fine,
 	}
-	evs := st.aiGatewayEvidenceForNode("n1", now)
+	evs := st.aiGatewayEvidenceForNode("n1", now, diagAIGatewayDefaultPollSec)
 	if len(evs) != 1 {
 		t.Fatalf("expected 1 evidence, got %+v", evs)
 	}
@@ -469,6 +470,105 @@ func TestDiagnoseAIOnlyCorroboratedDevicesListed(t *testing.T) {
 	}
 	if !contains(f.Summary, "NVIDIA GPU #0") || contains(f.Summary, "#2") {
 		t.Fatalf("summary must list only corroborated devices: %q", f.Summary)
+	}
+}
+
+// 验收（P1-19）：覆盖率期望值按实际配置的 AI 轮询周期计算（注入时钟 + 直接构造
+// 窗口样本）。非默认周期（5s/30s/300s）下完整采样必须得到 100% 覆盖率并能触发
+// 骤升；采样缺失按比例折减并仍然受 60% 阈值约束。
+func TestAIGatewayCoverageFollowsPollInterval(t *testing.T) {
+	now := s5Now
+	cases := []struct {
+		name       string
+		pollSec    int64
+		curSamples int   // 当前窗口实际归档样本数（基线窗口恒为满采样）
+		reqPer     int64 // 当前窗口每样本请求数
+		wantCurPct float64
+		wantSpike  bool
+	}{
+		{"30s 完整采样", 30, 10, 10, 100, true},
+		{"300s 完整采样", 300, 1, 300, 100, true},
+		{"5s 完整采样", 5, 60, 2, 100, true},
+		{"30s 半数缺失", 30, 5, 20, 50, false},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		var fine []aiHistSample
+		perWindow := diagAIGatewayWindowSec / c.pollSec
+		// 基线窗口 [now-600, now-300)：满采样，每样本 30 请求 0 错误（安静基线，
+		// 且满足单窗口最小请求数 20）。
+		for i := int64(0); i < perWindow; i++ {
+			fine = append(fine, aiHistSample{T: now - 600 + i*c.pollSec, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+		}
+		// 当前窗口 [now-300, now)：curSamples 个样本，每样本 reqPer 请求 10% 错误。
+		for i := 0; i < c.curSamples; i++ {
+			fine = append(fine, aiHistSample{T: now - 300 + int64(i)*c.pollSec, Valid: true, GatewayValid: true, GatewayRequests: float64(c.reqPer), GatewayErrors: float64(c.reqPer) / 10})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: fine,
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now, c.pollSec)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		if ev.CoveragePct != c.wantCurPct {
+			t.Fatalf("%s: current coverage = %.1f, want %.1f (%+v)", c.name, ev.CoveragePct, c.wantCurPct, ev)
+		}
+		if ev.BaselineCoveragePct != 100 {
+			t.Fatalf("%s: baseline coverage = %.1f, want 100", c.name, ev.BaselineCoveragePct)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		if spike != c.wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, c.wantSpike, ev)
+		}
+	}
+}
+
+// 验收（P1-20）：展示标签相同但 BDF 身份不同的两台设备不得合并。同一时间戳下
+// 设备 A（显存压力）与设备 B（高温）各计一条命中，凑满两条样本并产出双条件证据。
+func TestDiagnoseAIDistinctDevicesSameLabelNotCollapsed(t *testing.T) {
+	evs := []aiGatewayEvidence{s5SpikeEvidence(20, 200, 2, 200)}
+	ts := s5Now - 30
+	accs := []acceleratorEvidence{
+		{NodeID: "n1", Vendor: "nvidia", Index: 3, BDF: "0000:aa:00.0", Name: "card", Timestamp: ts, MemUsedMB: 63000, MemTotalMB: 64000, TempC: 60},
+		{NodeID: "n1", Vendor: "nvidia", Index: 3, BDF: "0000:ab:00.0", Name: "card", Timestamp: ts, MemUsedMB: 1000, MemTotalMB: 64000, TempC: 92},
+	}
+	fs, sev := s5Run(t, evs, accs, nil)
+	f := s5FindAI(fs)
+	if f == nil {
+		t.Fatalf("distinct devices sharing a display label must each count: %+v", fs)
+	}
+	joined := strings.Join(f.Evidence, "\n")
+	if !contains(joined, "显存") || !contains(joined, "温度") {
+		t.Fatalf("expected VRAM evidence from device A and temp evidence from device B: %v", f.Evidence)
+	}
+	if sev != "warning" {
+		t.Fatalf("expected warning, got %q", sev)
+	}
+}
+
+// 验收（P1-20）：设备身份跨 index 变化保持稳定（拓扑重新枚举场景）。同一 BDF
+// index 3 → 4 视为同一设备：仅一个展示标签（取最早命中读数的标签），绝不拆成
+// 两台设备。
+func TestDiagnoseAIDeviceIdentityStableAcrossIndexChange(t *testing.T) {
+	evs := []aiGatewayEvidence{s5SpikeEvidence(20, 200, 2, 200)}
+	accs := []acceleratorEvidence{
+		{NodeID: "n1", Vendor: "nvidia", Index: 4, BDF: "0000:aa:00.0", Name: "card", Timestamp: s5Now - 10, MemUsedMB: 63000, MemTotalMB: 64000, TempC: 60},
+		{NodeID: "n1", Vendor: "nvidia", Index: 3, BDF: "0000:aa:00.0", Name: "card", Timestamp: s5Now - 30, MemUsedMB: 1000, MemTotalMB: 64000, TempC: 92},
+	}
+	fs, _ := s5Run(t, evs, accs, nil)
+	f := s5FindAI(fs)
+	if f == nil {
+		t.Fatal("expected correlation finding from one device observed twice")
+	}
+	joined := strings.Join(f.Evidence, "\n")
+	if !contains(joined, "NVIDIA GPU #3 温度") || !contains(joined, "NVIDIA GPU #3 显存") {
+		t.Fatalf("same device must render with one stable label: %v", f.Evidence)
+	}
+	if contains(joined, "#4") || contains(f.Summary, "#4") {
+		t.Fatalf("index change must not create a second device identity: evidence=%v summary=%q", f.Evidence, f.Summary)
 	}
 }
 

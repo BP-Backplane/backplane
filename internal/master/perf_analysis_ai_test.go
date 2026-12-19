@@ -242,6 +242,75 @@ func TestPerfAnalysisAtomicFlightRegistration(t *testing.T) {
 	}
 }
 
+// R2-P1-01 回归：节点离线且无缓存时，并发请求必须全部安全完成。首个调用方注册
+// 任务后走 503 退出路径；已拿到该任务的并发等待方必须被完成例程（关闭 done）唤醒，
+// 绝不阻塞到自身请求上下文取消。旧实现只删除任务不关闭 done，等待方会挂死。
+// 客户端 5s 超时 + 同一起跑线放行：任何等待方阻塞都会以客户端超时失败。
+func TestPerfAnalysisOfflineNoCacheConcurrentWaiters(t *testing.T) {
+	srv, ts, exec := s5PerfEnv(t, 0)
+	if err := srv.store.SaveNode(&NodeRecord{ID: "n1", Status: graph.StatusOffline, Host: protocol.HostSummary{Hostname: "h1"}}); err != nil {
+		t.Fatal(err)
+	}
+	admin := patScopeLogin(t, ts)
+	tok := patCreateToken(t, ts, admin, `{"name":"oc","role":"viewer","ttl_days":7,"policy":{"permissions":["metrics.read"],"groups":[],"node_ids":["n1"]}}`)
+	client := &http.Client{Timeout: 5 * time.Second}
+	const n = 12
+	start := make(chan struct{})
+	type res struct {
+		status int
+		err    error
+	}
+	results := make(chan res, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/nodes/n1/perf-analysis", nil)
+			if err != nil {
+				results <- res{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			resp, err := client.Do(req)
+			if err != nil {
+				results <- res{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			results <- res{status: resp.StatusCode}
+		}()
+	}
+	close(start)
+	doneCh := make(chan struct{})
+	go func() { wg.Wait(); close(doneCh) }()
+	select {
+	case <-doneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("offline no-cache concurrent waiters blocked (done channel never closed)")
+	}
+	for i := 0; i < n; i++ {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("requester %d blocked/timed out: %v", i, r.err)
+		}
+		// 采集者退出路径返回 503；已注册任务的等待方拿到 nil 结果返回 502。
+		if r.status != http.StatusServiceUnavailable && r.status != http.StatusBadGateway {
+			t.Fatalf("requester %d: expected 503/502, got %d", i, r.status)
+		}
+	}
+	srv.perfMu.Lock()
+	nFlight := len(srv.perfFlight)
+	srv.perfMu.Unlock()
+	if nFlight != 0 {
+		t.Fatalf("perfFlight not drained after offline no-cache exit: %d", nFlight)
+	}
+	if nSnap := exec.snapCalls(); nSnap != 0 {
+		t.Fatalf("offline node must not dispatch snapshot, got %d", nSnap)
+	}
+}
+
 // perfReportForPAT 单元：alerts.read 缺失剔除告警佐证行；ai.read 缺失剔除 ai finding
 // 并重算 overall_severity；无限制令牌原样返回。
 func TestPerfReportForPATFiltering(t *testing.T) {
