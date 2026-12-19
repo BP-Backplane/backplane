@@ -549,12 +549,13 @@ func TestPATScopeAIRegressionTruncationBeforeFilter(t *testing.T) {
 		}
 	}
 	// 低覆盖序列：N=10 仅 2 有效（覆盖率 20% < 30% → insufficient）。
+	curMinute := minute - 120
 	lowBucket := aiHistBucket{
-		T: minute, N: 10, Valid: 2, SumGen: 200, SumTTFT: 20, SumTPOT: 4,
+		T: curMinute, N: 10, Valid: 2, SumGen: 200, SumTTFT: 20, SumTPOT: 4,
 		SumE2E: 50, SumQTime: 1, SumPrefill: 5, SumKV: 10, SumPrefix: 15, SumPre: 0,
 		RunSum: 1, WaitSum: 0, MaxTTFT: 25,
 	}
-	baseMinute := minute - 3600
+	baseMinute := minute - 4200
 	srv.aiMonitor.history.mu.Lock()
 	for i := 0; i < 70; i++ {
 		node := fmt.Sprintf("node-o-%02d", i)
@@ -562,7 +563,7 @@ func TestPATScopeAIRegressionTruncationBeforeFilter(t *testing.T) {
 		srv.aiMonitor.history.data[key] = &aiHistorySeries{
 			NodeID: node, Key: key, RecordID: "svc", Name: "healthy-" + node,
 			UpdatedAt: now,
-			Minute:    []aiHistBucket{healthyBucket(baseMinute), healthyBucket(minute)},
+			Minute:    []aiHistBucket{healthyBucket(baseMinute), healthyBucket(curMinute)},
 		}
 	}
 	srv.aiMonitor.history.data["node-a|svc-auth"] = &aiHistorySeries{
