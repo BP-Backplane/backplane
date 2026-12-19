@@ -59,7 +59,16 @@ func exportJobCSV(job BatchJob) ([]byte, error) {
 	for _, res := range job.Results {
 		summary := firstLine(res.Output)
 		if res.Data != nil && res.Data.Package != nil && res.Data.Package.Supported {
-			summary = fmt.Sprintf("可升级 %d 个包", res.Data.Package.AvailableCount)
+			// P1-15：计数完整性与列表截断分别呈现（Truncated=计数下界；
+			// ListTruncated=列表裁剪、计数精确）。
+			pkg := res.Data.Package
+			summary = fmt.Sprintf("可升级 %d 个包", pkg.AvailableCount)
+			if pkg.Truncated {
+				summary = "至少可升级 " + fmt.Sprint(pkg.AvailableCount) + " 个包"
+			}
+			if pkg.ListTruncated {
+				summary += "（列表已截断）"
+			}
 		}
 		summaryText, _ := truncateJobText(summary, 512)
 		errText, _ := truncateJobText(res.Error, 512)

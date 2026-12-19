@@ -11,7 +11,9 @@ package master
 // 可见性权威策略（P0-01）：owner-only + 管理员监督。列表/详情/单节点输出/
 // 取消/导出的全部入口共用 jobsResolveAccess，裁决显式绑定四要素——发起者
 // （Actor）、认证方式（AuthMethod）、凭据身份（CredentialID）与管理员监督：
-//   - 管理员（Cookie 会话或令牌角色）：全部可见、可取消（监督语义优先于凭据绑定）；
+//   - 管理员监督仅限 Cookie 会话与无限制令牌（Policy == nil）：全部可见、可取消；
+//   - 受限令牌（Policy != nil）一律 owner-only（即使角色为 admin），与已发布
+//     文档「受限令牌仅本人任务」一致；
 //   - PAT 创建的任务：仅同一凭据 ID 且落盘发起者与令牌创建者一致时可见/可取消；
 //   - Cookie 创建的任务：仅同一账号可见/可取消。
 //
@@ -88,18 +90,26 @@ func jobsAuthDeny(role consoleRole, jobType string, scope tokenPolicyScope, cred
 // 取消权限与查看权限同源：可见即可取消（提交者本人或管理员）。
 // PAT 归属显式校验落盘发起者与令牌创建者一致（P0-01）：同账号的不同凭据、
 // 凭据 ID 相同但发起者不符的伪造元数据均判不可见。
+// 管理员监督语义（P0-01，与已发布文档一致）：仅 Cookie 会话与无限制令牌
+// （Policy == nil）享有跨主体监督；受限令牌（Policy != nil）一律 owner-only，
+// 即使角色为 admin。
 func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsAccessLevel {
-	if user.Role == roleAdmin {
-		return jobsAccessAdmin
-	}
-	if cred != nil {
-		if auth.AuthMethod == "pat" && auth.CredentialID != "" && auth.CredentialID == cred.ID &&
-			auth.Actor != "" && auth.Actor == cred.CreatedBy {
+	if cred == nil {
+		// Cookie 会话：管理员监督 + 发起者本人。
+		if user.Role == roleAdmin {
+			return jobsAccessAdmin
+		}
+		if auth.AuthMethod == "cookie" && auth.Actor != "" && auth.Actor == user.Username {
 			return jobsAccessOwner
 		}
 		return jobsAccessNone
 	}
-	if auth.AuthMethod == "cookie" && auth.Actor != "" && auth.Actor == user.Username {
+	// PAT：无限制令牌的管理员保留监督；受限令牌仅本人任务。
+	if cred.Policy == nil && user.Role == roleAdmin {
+		return jobsAccessAdmin
+	}
+	if auth.AuthMethod == "pat" && auth.CredentialID != "" && auth.CredentialID == cred.ID &&
+		auth.Actor != "" && auth.Actor == cred.CreatedBy {
 		return jobsAccessOwner
 	}
 	return jobsAccessNone

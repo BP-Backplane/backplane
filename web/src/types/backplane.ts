@@ -1968,6 +1968,7 @@ export interface JobNodeResult {
       packages?: { name: string; installed_version?: string; new_version?: string; arch?: string }[];
       cache_age_sec?: number;
       truncated?: boolean;
+      list_truncated?: boolean;
       unavailable_reason?: string;
     };
   };

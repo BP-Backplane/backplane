@@ -1099,7 +1099,7 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"started_at_unix":  oaIntProp("开始时间"),
 				"finished_at_unix": oaIntProp("结束时间"),
 				"duration_ms":      oaIntProp("耗时毫秒"),
-				"output":           oaStringProp("节点级输出（≤64KiB，超出 truncated=true；各节点隔离，不互相污染）"),
+				"output":           oaStringProp("节点级输出（≤64KiB，含截断省略号标记；超出 truncated=true；各节点隔离，不互相污染）"),
 				"error_code":       oaStringProp("机器可读错误码"),
 				"error":            oaStringProp("错误说明"),
 				"truncated":        oaBoolProp("输出是否被截断"),

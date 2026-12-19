@@ -149,6 +149,7 @@ func (st *AuditStore) persistEventsLocked() error {
 // Record 记录一条审计事件：
 // WARNING: 落盘失败时返回的 error 调用方必须忽略（best-effort），绝不因此中断业务。
 //   - 补 ID（"au_" + randomHex(6)）；TimestampUnix 为 0 时取当前时间；
+//   - 携带已存在 ID 的事件视为重复写入，幂等返回 nil（P1-13/P1-16 去重）；
 //   - 校验 Category/Status 合法，非法返回 error（不写入）；
 //   - 写入后统一裁剪（超 auditEventsMax 从最旧删）；
 //   - best-effort 落盘：写盘失败时事件仍保留在内存（与 AlertStore 回滚语义的差异见文件头），
@@ -178,6 +179,14 @@ func (st *AuditStore) Record(ev AuditEvent) error {
 	}
 	if out.TimestampUnix == 0 {
 		out.TimestampUnix = time.Now().Unix()
+	}
+
+	// P1-13/P1-16：按 ID 去重——携带确定性 ID 的重试/重启对账重复写入幂等，
+	// 绝不重复追加同一事件。
+	for i := range st.events {
+		if st.events[i].ID == out.ID {
+			return nil
+		}
 	}
 
 	st.events = append(st.events, out)

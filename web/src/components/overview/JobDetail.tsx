@@ -24,7 +24,9 @@ function NodeRow({ result }: { result: JobNodeResult }) {
       <td className="max-w-[24rem] px-2 py-1.5 text-zinc-400">
         {result.error ? <span className="text-rose-400">{result.error}</span> : (result.output ?? "—")}
         {pkg && pkg.supported && (
-          <span className="ml-1 text-zinc-500">（可升级 {pkg.available_count} 个包）</span>
+          <span className="ml-1 text-zinc-500">
+            （{pkg.truncated ? "至少" : ""}可升级 {pkg.available_count} 个包{pkg.list_truncated ? "，列表已截断" : ""}）
+          </span>
         )}
         {(result.output || result.error || pkg?.packages?.length) && (
           <button type="button" className="ml-2 text-sky-400" onClick={() => setOpen(!open)}>

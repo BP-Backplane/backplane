@@ -5,7 +5,7 @@ package agent
 // 固定白名单命令（绝不 shell 拼接、绝不安装/改仓库/自动刷新元数据）：
 //
 //	apt     apt list --upgradable（使用现有元数据）
-//	dnf/yum dnf -C check-update（仅缓存；退出码 100 = 有更新）
+//	dnf/yum dnf -C check-update（dnf 缺失回退 yum -C check-update；仅缓存；退出码 100 = 有更新）
 //	pacman  pacman -Qu
 //	apk     apk version -l '<'
 //	zypper  zypper --non-interactive --no-refresh list-updates
@@ -35,6 +35,9 @@ const pkgCheckMaxPackages = 200
 
 // pkgCheckTimeout 是单条只读检查命令的执行上限。
 const pkgCheckTimeout = 60 * time.Second
+
+// pkgCheckLookPath 是命令存在性探测注入缝（P1-15：yum-only 主机回退测试用）。
+var pkgCheckLookPath = exec.LookPath
 
 // pkgCheckRunner 执行一条白名单命令并返回 stdout（合并 stderr）、退出码、耗时
 // 与 stdout 溢出标志（P1-15：溢出时保留列表不完整，计数仅是下界）。
@@ -124,9 +127,14 @@ func handlePkgCheckUpdates(ctx context.Context, req protocol.CommandRequest, _ *
 	}
 	res = withCount(res)
 	res.Manager = b.ID()
+	countText := fmt.Sprintf("%d 个可升级", res.AvailableCount)
+	if res.Truncated {
+		// P1-15：命令输出溢出时计数仅是下界，绝不当作精确总数。
+		countText = "至少 " + countText
+	}
 	return protocol.CommandResponse{
 		OK:     true,
-		Output: fmt.Sprintf("%s 可升级包检查完成：%d 个可升级", b.Label(), res.AvailableCount),
+		Output: fmt.Sprintf("%s 可升级包检查完成：%s", b.Label(), countText),
 		Data:   map[string]any{"pkg_check": res},
 	}
 }
@@ -160,13 +168,21 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseAptUpgradable(out), Truncated: overflow}, nil
 	case "dnf":
-		out, exit, _, overflow, err := pkgCheckRunner(ctx, "dnf", []string{"-C", "check-update"})
+		// P1-15：DNF 后端同时覆盖 YUM-only 主机（pkg_dnf Detect 接受 hasYum）；
+		// dnf 缺失时回退 yum -C check-update（退出码 100 同样表示有更新）。
+		binary := "dnf"
+		if _, err := pkgCheckLookPath("dnf"); err != nil {
+			if _, yErr := pkgCheckLookPath("yum"); yErr == nil {
+				binary = "yum"
+			}
+		}
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, binary, []string{"-C", "check-update"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
-		// dnf check-update：退出码 100 = 有可用更新（正常），0 = 无更新，其他 = 错误。
+		// dnf/yum check-update：退出码 100 = 有可用更新（正常），0 = 无更新，其他 = 错误。
 		if exit != 0 && exit != 100 {
-			return protocol.PackageUpdateCheck{}, fmt.Errorf("dnf check-update 退出码 %d", exit)
+			return protocol.PackageUpdateCheck{}, fmt.Errorf("%s check-update 退出码 %d", binary, exit)
 		}
 		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseDnfCheckUpdate(out), Truncated: overflow}, nil
 	case "pacman":
@@ -215,13 +231,14 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 	}
 }
 
-// withCount 统一回填 AvailableCount/Truncated：计数基于完整可用列表（截断前），
-// 仅在确实丢弃记录时标记 truncated（P1-15）。
+// withCount 统一回填 AvailableCount/ListTruncated：计数基于完整可用列表（裁剪
+// 前），仅在确实丢弃记录时标记 ListTruncated（P1-15：列表裁剪与计数不完整是
+// 两种不同条件；Truncated 仅由命令输出溢出置位）。
 func withCount(res protocol.PackageUpdateCheck) protocol.PackageUpdateCheck {
 	total := len(res.Packages)
 	if total > pkgCheckMaxPackages {
 		res.Packages = res.Packages[:pkgCheckMaxPackages]
-		res.Truncated = true
+		res.ListTruncated = true
 	}
 	res.AvailableCount = total
 	return res
