@@ -2,7 +2,9 @@ package master
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 )
 
 // api_docs.go — 供 AI Agent 与开发者使用的机器可读 API 文档。
@@ -57,8 +59,8 @@ func (s *Server) buildOpenAPISpec() map[string]any {
 		"openapi": openAPIVersion,
 		"info": map[string]any{
 			"title":       "Backplane Master API",
-			"version":     "1.0.0",
-			"description": "Backplane Agent 集群管理/观测 API。认证：控制台会话 Cookie（backplane_session）或 Bearer bp_pat_...",
+			"version":     "1.1.0",
+			"description": "Backplane Agent 集群管理/观测 API。认证：控制台会话 Cookie（backplane_session）或 Bearer bp_pat_...。每个受保护操作附 x-required-role（角色 RBAC 最低要求）与 x-pat-permissions（受限 PAT 所需权限；空串=豁免仅角色把关；deny=受限令牌一律 403）。",
 		},
 		"servers": []map[string]any{
 			{"url": "http://srv-backplane.lan:8080", "description": "Backplane Master（内网）"},
@@ -77,287 +79,900 @@ func (s *Server) buildOpenAPISpec() map[string]any {
 					"type":         "http",
 					"scheme":       "bearer",
 					"bearerFormat": "bp_pat_",
-					"description":  "个人访问令牌（PAT）：POST /api/v1/auth/tokens 生成（name/role/ttl_days），以 bp_pat_ 为前缀；Agent 注册口令则走 POST /api/v1/tokens。",
+					"description":  "个人访问令牌（PAT）：POST /api/v1/auth/tokens 生成（name/role/ttl_days[/policy]），以 bp_pat_ 为前缀；Agent 注册口令则走 POST /api/v1/tokens。",
 				},
 			},
-			"schemas": map[string]any{
-				"Error": map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"ok": map[string]any{"type": "boolean", "enum": []any{false}}, "error": map[string]any{"type": "string"}},
-					"required":   []string{"ok", "error"},
-				},
-			},
+			"schemas": s.buildOpenAPIComponents(),
 		},
 		"paths": s.buildOpenAPIPaths(),
 	}
 }
 
+// --- OpenAPI 构建助手 ---
+
+func oaRef(name string) map[string]any { return map[string]any{"$ref": "#/components/schemas/" + name} }
+
+func oaType(typ string) map[string]any { return map[string]any{"type": typ} }
+
+func oaEnum(vals ...string) map[string]any {
+	list := make([]any, 0, len(vals))
+	for _, v := range vals {
+		list = append(list, v)
+	}
+	return map[string]any{"type": "string", "enum": list}
+}
+
+func oaArray(items map[string]any) map[string]any {
+	return map[string]any{"type": "array", "items": items}
+}
+
+func oaStringProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+
+func oaIntProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+
+func oaBoolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+
+func oaQueryParam(name string, schema map[string]any, desc string, required bool) map[string]any {
+	return map[string]any{"name": name, "in": "query", "required": required, "schema": schema, "description": desc}
+}
+
+func oaPathParam(name, desc string) map[string]any {
+	return map[string]any{"name": name, "in": "path", "required": true, "schema": oaType("string"), "description": desc}
+}
+
+func oaRequestBody(schema map[string]any) map[string]any {
+	return map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": schema}}}
+}
+
+func oaErrorResponses(codes ...int) map[string]any {
+	out := make(map[string]any, len(codes))
+	for _, code := range codes {
+		out[fmt.Sprint(code)] = map[string]any{
+			"description": http.StatusText(code),
+			"content":     map[string]any{"application/json": map[string]any{"schema": oaRef("Error")}},
+		}
+	}
+	return out
+}
+
+// oaOpSpec 描述单个操作的文档元数据。
+type oaOpSpec struct {
+	summary       string
+	opID          string
+	params        []map[string]any
+	body          map[string]any
+	success       string // 成功状态码（空串 = 无成功响应文档）
+	successDesc   string
+	successSchema map[string]any // nil = 无 JSON body（如 204）
+	errors        []int
+	noAuth        bool
+	extra         map[string]any
+}
+
+// oaPathEntry 把一个路径下全部方法组装为 OpenAPI path item，并注入
+// x-required-role / x-pat-permissions（与 consoleRequiredRole /
+// patRoutePermissions 实时一致）。
+func (s *Server) oaPathEntry(path string, ops map[string]oaOpSpec) map[string]any {
+	out := make(map[string]any, len(ops))
+	for method, op := range ops {
+		entry := map[string]any{"summary": op.summary, "operationId": op.opID}
+		if len(op.params) > 0 {
+			entry["parameters"] = op.params
+		}
+		if op.body != nil {
+			entry["requestBody"] = op.body
+		}
+		responses := map[string]any{}
+		if op.success != "" {
+			resp := map[string]any{"description": op.successDesc}
+			if op.successSchema != nil {
+				resp["content"] = map[string]any{"application/json": map[string]any{"schema": op.successSchema}}
+			}
+			responses[op.success] = resp
+		}
+		for code, resp := range oaErrorResponses(op.errors...) {
+			responses[code] = resp
+		}
+		entry["responses"] = responses
+		if !op.noAuth {
+			pattern := strings.ToUpper(method) + " " + path
+			entry["x-required-role"] = string(consoleRequiredRole(pattern))
+			perm, mapped := patRoutePermission(pattern)
+			if !mapped {
+				perm = patRouteDenied // 未映射的受保护路由对受限令牌默认拒绝
+			}
+			entry["x-pat-permissions"] = perm
+		}
+		for k, v := range op.extra {
+			entry[k] = v
+		}
+		out[method] = entry
+	}
+	return out
+}
+
 func (s *Server) buildOpenAPIPaths() map[string]any {
+	paths := map[string]any{}
+	add := func(path string, ops map[string]oaOpSpec) { paths[path] = s.oaPathEntry(path, ops) }
+
+	// ---- 免认证 ----
+	add("/api/v1/health", map[string]oaOpSpec{
+		"get": {summary: "Master 存活探测（免认证）", opID: "getHealth", success: "200", successDesc: "OK", successSchema: oaType("object"), noAuth: true},
+	})
+	add("/metrics", map[string]oaOpSpec{
+		"get": {summary: "Prometheus 指标（免认证）", opID: "getMetrics", success: "200", successDesc: "text/plain 指标", noAuth: true},
+	})
+	add("/api/v1/enroll", map[string]oaOpSpec{
+		"post": {summary: "Agent 注册（携带注册口令）", opID: "agentEnroll", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{400, 401, 500}, noAuth: true},
+	})
+	add("/api/v1/agent/connect", map[string]oaOpSpec{
+		"get": {summary: "Agent SSE 连接", opID: "agentConnect", success: "200", successDesc: "SSE 流", noAuth: true},
+	})
+	add("/api/v1/agent/deregister", map[string]oaOpSpec{
+		"post": {summary: "Agent 注销", opID: "agentDeregister", success: "200", successDesc: "OK", successSchema: oaType("object"), noAuth: true},
+	})
+	add("/install-agent.sh", map[string]oaOpSpec{
+		"get": {summary: "Agent 安装脚本（bash）", opID: "getInstallScriptSh", success: "200", successDesc: "shell 脚本", noAuth: true},
+	})
+	add("/install-agent.ps1", map[string]oaOpSpec{
+		"get": {summary: "Agent 安装脚本（PowerShell）", opID: "getInstallScriptPs1", success: "200", successDesc: "PowerShell 脚本", noAuth: true},
+	})
+	add("/downloads/{filename}", map[string]oaOpSpec{
+		"get": {summary: "下载 Agent 二进制/包", opID: "downloadAgentFile", params: []map[string]any{oaPathParam("filename", "文件名")}, success: "200", successDesc: "文件流", errors: []int{404}, noAuth: true},
+	})
+	add("/llms.txt", map[string]oaOpSpec{
+		"get": {summary: "LLM 上下文纯文本索引（免认证）", opID: "getLlmsTxt", success: "200", successDesc: "text/plain", noAuth: true},
+	})
+	add("/docs", map[string]oaOpSpec{
+		"get": {summary: "自包含 HTML API 文档（免认证）", opID: "getDocsHTML", success: "200", successDesc: "text/html", noAuth: true},
+	})
+	add("/api/docs", map[string]oaOpSpec{
+		"get": {summary: "自包含 HTML API 文档（/docs 别名）", opID: "getDocsHTMLAlias", success: "200", successDesc: "text/html", noAuth: true},
+	})
+
+	// ---- 文档目录 ----
+	add("/api/v1/openapi.json", map[string]oaOpSpec{
+		"get": {summary: "本 OpenAPI 3.1 规范", opID: "getOpenAPISpec", success: "200", successDesc: "OpenAPI 文档", successSchema: oaType("object")},
+	})
+	add("/api/v1/commands/schema", map[string]oaOpSpec{
+		"get": {summary: "节点指令动作目录（action/role/read_only/params）", opID: "getCommandsSchema", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+
+	// ---- 认证与账号 ----
+	add("/api/v1/auth/login", map[string]oaOpSpec{
+		"post": {
+			summary: "控制台登录（下发 backplane_session Cookie）", opID: "consoleLogin", noAuth: true,
+			body: oaRequestBody(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"username": oaStringProp("用户名"),
+					"password": oaStringProp("密码"),
+					"remember": oaBoolProp("勾选后签发 30 天长效会话"),
+				},
+				"required": []string{"username", "password"},
+			}),
+			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{400, 401, 429},
+		},
+	})
+	add("/api/v1/auth/session", map[string]oaOpSpec{
+		"get": {summary: "当前会话用户", opID: "getAuthSession", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{401}},
+	})
+	add("/api/v1/auth/logout", map[string]oaOpSpec{
+		"post": {summary: "登出（清除会话 Cookie）", opID: "consoleLogout", success: "204", successDesc: "No Content", errors: []int{401}},
+	})
+	add("/api/v1/auth/password", map[string]oaOpSpec{
+		"post": {
+			summary: "修改当前用户密码", opID: "changeConsolePassword",
+			body: oaRequestBody(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"current_password": oaStringProp("当前密码"),
+					"password":         oaStringProp("新密码（12-256 字节）"),
+				},
+				"required": []string{"current_password", "password"},
+			}),
+			success: "204", successDesc: "No Content", errors: []int{400, 401},
+		},
+	})
+	add("/api/v1/auth/users", map[string]oaOpSpec{
+		"get":  {summary: "控制台账号列表", opID: "listConsoleUsers", success: "200", successDesc: "OK", successSchema: oaType("object")},
+		"post": {summary: "新建控制台账号", opID: "createConsoleUser", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaRef("APITokenCreateRequest")), errors: []int{400}},
+	})
+	add("/api/v1/auth/users/{username}", map[string]oaOpSpec{
+		"put":    {summary: "更新控制台账号（角色/密码）", opID: "updateConsoleUser", params: []map[string]any{oaPathParam("username", "用户名")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{400}},
+		"delete": {summary: "删除控制台账号", opID: "deleteConsoleUser", params: []map[string]any{oaPathParam("username", "用户名")}, success: "204", successDesc: "No Content", errors: []int{400}},
+	})
+
+	// ---- PAT（个人访问令牌）----
+	add("/api/v1/auth/tokens", map[string]oaOpSpec{
+		"get": {
+			summary: "列出 PAT 令牌（admin；受限令牌 403）", opID: "listAPITokens",
+			success: "200", successDesc: "OK", successSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tokens": oaArray(oaRef("APITokenView")),
+				},
+			},
+		},
+		"post": {
+			summary: "创建 PAT 令牌（admin；secret 仅返回一次；policy 省略=无限制，显式=受限）", opID: "createAPIToken",
+			body:    oaRequestBody(oaRef("APITokenCreateRequest")),
+			success: "200", successDesc: "OK", successSchema: oaRef("APITokenCreateResponse"), errors: []int{400},
+		},
+	})
+	add("/api/v1/auth/tokens/{id}", map[string]oaOpSpec{
+		"delete": {
+			summary: "撤销指定 PAT 令牌", opID: "revokeAPIToken",
+			params:  []map[string]any{oaPathParam("id", "令牌 ID")},
+			success: "204", successDesc: "No Content（空响应体）", errors: []int{404},
+		},
+	})
+	add("/api/v1/tokens", map[string]oaOpSpec{
+		"post": {
+			summary: "创建 Agent 注册口令（与 PAT 是两套体系）", opID: "createEnrollmentToken",
+			body: oaRequestBody(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"reusable":    oaBoolProp("是否可重复使用"),
+					"ttl_seconds": oaIntProp("有效期秒数（<=0 永不过期）"),
+				},
+			}),
+			success: "201", successDesc: "Created", successSchema: oaType("object"), errors: []int{400, 500},
+		},
+	})
+
+	// ---- 节点与集群 ----
+	add("/api/v1/nodes", map[string]oaOpSpec{
+		"get": {summary: "节点列表（受限 PAT 按 nodes.read + 节点作用域过滤）", opID: "listNodes", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/nodes/{id}", map[string]oaOpSpec{
+		"get":    {summary: "单节点详情", opID: "getNode", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+		"delete": {summary: "删除节点（在线节点 409）", opID: "deleteNode", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404, 409}},
+	})
+	add("/api/v1/nodes/{id}/meta", map[string]oaOpSpec{
+		"put": {summary: "更新节点元数据（alias/group/tags/notes）", opID: "updateNodeMeta", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 404}},
+	})
+	add("/api/v1/cluster/summary", map[string]oaOpSpec{
+		"get": {summary: "集群聚合摘要（节点数/在线率/告警数等）", opID: "getClusterSummary", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/ws/events", map[string]oaOpSpec{
+		"get": {summary: "控制台事件 WebSocket 流", opID: "wsEvents", success: "101", successDesc: "WebSocket Upgrade"},
+	})
+	add("/api/v1/topology", map[string]oaOpSpec{
+		"get": {summary: "集群拓扑聚合", opID: "getTopology", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/nodes/{id}/topology", map[string]oaOpSpec{
+		"get": {summary: "节点硬件拓扑（主机/传感器/磁盘/网络）", opID: "getNodeTopology", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/nodes/{id}/topology/layout", map[string]oaOpSpec{
+		"put": {summary: "保存节点拓扑布局", opID: "saveNodeLayout", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 404}},
+	})
+	add("/api/v1/nodes/{id}/metrics/history", map[string]oaOpSpec{
+		"get": {
+			summary: "节点历史指标采样（CPU/内存/磁盘/网络/传感器）", opID: "getNodeMetricsHistory",
+			params: []map[string]any{
+				oaPathParam("id", "节点 ID"),
+				oaQueryParam("since_ts", oaIntProp("Unix 秒下限"), "仅返回该时间之后的采样", false),
+			},
+			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404},
+		},
+	})
+	add("/api/v1/nodes/{id}/kernel-logs", map[string]oaOpSpec{
+		"get": {
+			summary: "已持久化的内核日志（dmesg）", opID: "getNodeKernelLogs",
+			params: []map[string]any{
+				oaPathParam("id", "节点 ID"),
+				oaQueryParam("since_idx", oaIntProp("采样索引下限"), "仅返回增量条目", false),
+			},
+			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404},
+		},
+	})
+	add("/api/v1/nodes/{id}/command", map[string]oaOpSpec{
+		"post": {
+			summary: "执行 Agent 指令（action 目录见 /api/v1/commands/schema；动作级角色收敛）", opID: "executeNodeCommand",
+			params: []map[string]any{oaPathParam("id", "节点 ID")},
+			body: oaRequestBody(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": oaStringProp("动作名"),
+					"params": map[string]any{"type": "object", "description": "动作参数"},
+				},
+				"required": []string{"action"},
+			}),
+			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{400, 403, 404, 413, 502},
+		},
+	})
+	add("/api/v1/nodes/{id}/files/download", map[string]oaOpSpec{
+		"get": {summary: "下载节点文件", opID: "downloadNodeFile", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "文件流", errors: []int{400, 404, 502}},
+	})
+	add("/api/v1/nodes/{id}/files/upload", map[string]oaOpSpec{
+		"post": {summary: "上传文件到节点", opID: "uploadNodeFile", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{400, 404, 413, 502}},
+	})
+	add("/api/v1/nodes/{id}/terminal", map[string]oaOpSpec{
+		"get": {summary: "节点终端 WebSocket（经 Agent）", opID: "nodeTerminalWS", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "101", successDesc: "WebSocket Upgrade", errors: []int{404}},
+	})
+	add("/api/v1/nodes/{id}/blueprint", map[string]oaOpSpec{
+		"get": {summary: "节点蓝图（期望配置）", opID: "getNodeBlueprint", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/nodes/{id}/webservices-targets", map[string]oaOpSpec{
+		"get": {summary: "节点 Webservices 采集目标列表", opID: "listWebSvcTargets", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+		"put": {summary: "保存节点 Webservices 采集目标", opID: "upsertWebSvcTarget", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 404}},
+	})
+	add("/api/v1/nodes/{id}/webservices-targets/{targetId}", map[string]oaOpSpec{
+		"delete": {summary: "删除节点 Webservices 采集目标", opID: "deleteWebSvcTarget", params: []map[string]any{oaPathParam("id", "节点 ID"), oaPathParam("targetId", "目标 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/nodes/{id}/webservices-metrics", map[string]oaOpSpec{
+		"get": {summary: "节点 Webservices 指标", opID: "getWebSvcMetrics", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/nodes/{id}/perf-analysis", map[string]oaOpSpec{
+		"get": {summary: "节点性能诊断（perf/PSI）", opID: "getPerfAnalysis", params: []map[string]any{oaPathParam("id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/webservices/overview", map[string]oaOpSpec{
+		"get": {summary: "Webservices 集群总览", opID: "getWebServicesOverview", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/inspections", map[string]oaOpSpec{
+		"post": {
+			summary: "分组巡检（NDJSON：total + 各节点 findings/severity；opt-in 健康类别输出 health[] coverage）", opID: "runGroupInspection",
+			body: oaRequestBody(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"group":  oaStringProp("节点分组"),
+					"checks": map[string]any{"type": "array", "items": oaEnum("services", "disks", "kernel", "raid", "smart", "network", "firmware", "pressure")},
+				},
+				"required": []string{"group"},
+			}),
+			success: "200", successDesc: "NDJSON：首行 {\"total\":N}，随后每节点一行；健康类别 raid/smart/network/firmware/pressure 附 health[] coverage（healthy|degraded|unavailable|unsupported）",
+			errors: []int{400, 403, 502},
+		},
+	})
+
+	// ---- 蓝图目录 ----
+	add("/api/v1/blueprints/catalog", map[string]oaOpSpec{
+		"get": {summary: "蓝图目录", opID: "getBlueprintCatalog", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/blueprints/item/{path...}", map[string]oaOpSpec{
+		"get": {summary: "蓝图条目内容", opID: "getBlueprintItem", params: []map[string]any{oaPathParam("path", "条目路径")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/blueprints/sync", map[string]oaOpSpec{
+		"post": {summary: "同步蓝图到节点", opID: "syncBlueprints", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 502}},
+	})
+
+	// ---- 版本 ----
+	add("/api/v1/versions/inventory", map[string]oaOpSpec{
+		"get": {summary: "固件/驱动版本清单（observations）", opID: "getVersionInventory", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/versions/baseline", map[string]oaOpSpec{
+		"put": {summary: "设置版本基线（key/version）", opID: "setVersionBaseline", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400}},
+	})
+
+	// ---- AI ----
+	add("/api/v1/ai/overview", map[string]oaOpSpec{
+		"get": {summary: "AI 服务总览（本地发现 + 手工维护端点）", opID: "getAIOverview", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/nodes/{id}/ai", map[string]oaOpSpec{
+		"get": {
+			summary: "节点级 AI 服务详情", opID: "getNodeAI",
+			params:  []map[string]any{oaPathParam("id", "节点 ID"), oaQueryParam("refresh", oaStringProp("1"), "传 1 强制刷新", false)},
+			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404},
+		},
+	})
+	add("/api/v1/ai/endpoints", map[string]oaOpSpec{
+		"get":  {summary: "手工维护 AI 端点列表（脱敏）", opID: "listAIEndpoints", success: "200", successDesc: "OK", successSchema: oaType("object")},
+		"post": {summary: "新增/更新手工 AI 端点", opID: "upsertAIEndpoint", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400}},
+	})
+	add("/api/v1/ai/endpoints/{id}", map[string]oaOpSpec{
+		"delete": {summary: "删除指定 AI 端点", opID: "deleteAIEndpoint", params: []map[string]any{oaPathParam("id", "端点 ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/ai/ip-stats", map[string]oaOpSpec{
+		"get": {
+			summary: "AI 服务客户端 IP 统计（代理/网关来源区分 + 滚动窗口；受限 PAT 需 ai.read 且按节点作用域过滤）", opID: "getAIIPStats",
+			params: []map[string]any{
+				oaQueryParam("node_id", oaType("string"), "按节点限定统计键过滤", false),
+				oaQueryParam("service_id", oaType("string"), "精确服务或手工端点身份", false),
+				oaQueryParam("ip", oaType("string"), "精确归一化 IPv4/IPv6 地址", false),
+				oaQueryParam("source", oaEnum("proxy", "gateway"), "来源过滤；缺省双来源", false),
+				oaQueryParam("window", oaEnum("30m", "1h", "24h", "7d", "all"), "滚动窗口，默认 all（lifetime）", false),
+				oaQueryParam("group_by", oaEnum("ip", "ip_source"), "聚合维度，默认 ip", false),
+				oaQueryParam("limit", oaIntProp("结果上限 1-10000"), "默认 10000", false),
+			},
+			success: "200", successDesc: "OK", successSchema: oaRef("AIIPStatsResponse"), errors: []int{400, 403},
+		},
+	})
+	add("/api/v1/ai/history", map[string]oaOpSpec{
+		"get": {
+			summary: "AI 每服务历史时序（受限 PAT 需 ai.read；Master 按最大 2016 点可能上调 step）", opID: "getAIHistory",
+			params: []map[string]any{
+				oaQueryParam("node_id", oaType("string"), "按节点精确过滤", false),
+				oaQueryParam("service_id", oaType("string"), "按服务精确过滤", false),
+				oaQueryParam("range", oaEnum("30m", "1h", "6h", "24h", "7d", "30d"), "查询范围，默认 1h", false),
+				oaQueryParam("step", oaIntProp("步长秒（正整数）"), "缺省按范围自适应（约 180 点）", false),
+			},
+			success: "200", successDesc: "OK", successSchema: oaRef("AIHistoryResponse"), errors: []int{400, 403},
+		},
+	})
+	add("/api/v1/ai/regressions", map[string]oaOpSpec{
+		"get": {
+			summary: "AI 回归检测（当前窗口 vs 前一等长窗口；样本不足返回 insufficient_data，属成功查询）", opID: "getAIRegressions",
+			params: []map[string]any{
+				oaQueryParam("node_id", oaType("string"), "按节点精确过滤", false),
+				oaQueryParam("service_id", oaType("string"), "按服务精确过滤", false),
+				oaQueryParam("window", oaEnum("30m", "1h", "6h", "24h", "7d"), "当前窗口，默认 1h", false),
+				oaQueryParam("baseline", oaEnum("previous"), "基线，仅支持 previous（默认）", false),
+			},
+			success: "200", successDesc: "OK", successSchema: oaRef("AIRegressionsResponse"), errors: []int{400, 403},
+		},
+	})
+	add("/api/v1/ai/proxy/{service_id}/{path...}", map[string]oaOpSpec{
+		"get":    {summary: "AI 服务透明代理（不泄漏控制台会话 Cookie）", opID: "proxyAIService", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"post":   {summary: "AI 服务透明代理（POST）", opID: "proxyAIServicePOST", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"put":    {summary: "AI 服务透明代理（PUT）", opID: "proxyAIServicePUT", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"delete": {summary: "AI 服务透明代理（DELETE）", opID: "proxyAIServiceDELETE", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+	})
+
+	// ---- 告警 ----
+	add("/api/v1/alerts/rules", map[string]oaOpSpec{
+		"get": {summary: "列出已配置告警规则", opID: "listAlertRules", success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"rules": oaArray(oaRef("AlertRule"))}}},
+		"put": {summary: "更新告警规则（字段级合并，body 读 id）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: oaRef("AlertRule"), body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
+	})
+	add("/api/v1/alerts/rules/{id}", map[string]oaOpSpec{
+		"put": {summary: "更新指定告警规则（主路径）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("AlertRule"), body: oaRequestBody(oaRef("AlertRule")), errors: []int{400, 404}},
+	})
+	add("/api/v1/alerts/history", map[string]oaOpSpec{
+		"get": {
+			summary: "告警事件历史", opID: "listAlertEvents",
+			params: []map[string]any{
+				oaQueryParam("status", oaEnum("firing", "resolved", "acked"), "按状态过滤", false),
+				oaQueryParam("limit", oaIntProp("返回条数上限"), "默认 50", false),
+			},
+			success: "200", successDesc: "OK", successSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"events":       oaArray(oaRef("AlertEvent")),
+					"firing_count": oaIntProp("当前 firing 事件数"),
+				},
+			},
+			errors: []int{400},
+		},
+	})
+	add("/api/v1/alerts/history/{id}/ack", map[string]oaOpSpec{
+		"post": {summary: "确认（ack）告警事件", opID: "ackAlertEvent", params: []map[string]any{oaPathParam("id", "事件 ID")}, success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": oaBoolProp("是否成功"), "event": oaRef("AlertEvent")}}, errors: []int{404}},
+	})
+	add("/api/v1/alerts/webhooks", map[string]oaOpSpec{
+		"get":  {summary: "Webhook 目标列表（脱敏视图）", opID: "listAlertWebhooks", success: "200", successDesc: "OK", successSchema: oaType("object")},
+		"put":  {summary: "更新 Webhook 目标（body 带 id）", opID: "upsertAlertWebhook", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 404}},
+		"post": {summary: "新建 Webhook 目标", opID: "createAlertWebhook", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400}},
+	})
+	add("/api/v1/alerts/webhooks/{id}", map[string]oaOpSpec{
+		"put":    {summary: "更新指定 Webhook 目标", opID: "upsertAlertWebhookAtPath", params: []map[string]any{oaPathParam("id", "Webhook ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 404}},
+		"delete": {summary: "删除指定 Webhook 目标", opID: "deleteAlertWebhook", params: []map[string]any{oaPathParam("id", "Webhook ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404}},
+	})
+	add("/api/v1/alerts/webhooks/{id}/test", map[string]oaOpSpec{
+		"post": {summary: "对指定 Webhook 目标发送同步连通性探测", opID: "testAlertWebhook", params: []map[string]any{oaPathParam("id", "Webhook ID")}, success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404, 502}},
+	})
+	add("/api/v1/alerts/silences", map[string]oaOpSpec{
+		"get": {
+			summary: "维护静默窗口列表（受限 PAT 需 alerts.read；全集群窗口对受限令牌不可见）", opID: "listAlertSilences",
+			success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"silences": oaArray(oaRef("AlertSilenceView"))}},
+		},
+		"post": {
+			summary: "创建维护静默窗口（operator；name/reason 必填，至少一个范围维度）", opID: "createAlertSilence",
+			body:    oaRequestBody(oaRef("AlertSilenceWindow")),
+			success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": oaBoolProp("是否成功"), "silence": oaRef("AlertSilenceWindow")}},
+			errors: []int{400},
+		},
+	})
+	add("/api/v1/alerts/silences/preview", map[string]oaOpSpec{
+		"post": {
+			summary: "预览静默窗口命中范围（节点/规则类型/当前 firing 事件；建议创建前先 preview）", opID: "previewAlertSilence",
+			body:    oaRequestBody(oaRef("AlertSilenceWindow")),
+			success: "200", successDesc: "OK", successSchema: oaRef("AlertSilencePreview"),
+			errors: []int{400},
+		},
+	})
+	add("/api/v1/alerts/silences/{id}", map[string]oaOpSpec{
+		"delete": {summary: "删除维护静默窗口", opID: "deleteAlertSilence", params: []map[string]any{oaPathParam("id", "窗口 ID")}, success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": oaBoolProp("是否成功")}}, errors: []int{404}},
+	})
+
+	// ---- BMC ----
+	add("/api/v1/bmc", map[string]oaOpSpec{
+		"get": {summary: "BMC 设备清单（发现 + 手工 + Redfish 缓存 + 凭据状态）", opID: "listBMCs", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/bmc/credentials", map[string]oaOpSpec{
+		"put": {summary: "更新 BMC 凭据（scope=default|host）", opID: "updateBMCCredentials", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 500}},
+	})
+	add("/api/v1/bmc/probe-batch", map[string]oaOpSpec{
+		"post": {summary: "批量探测 BMC（Redfish，最多 64 IP，有界并发）", opID: "batchProbeBMC", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 502}},
+	})
+	add("/api/v1/appliances/probe", map[string]oaOpSpec{
+		"post": {summary: "单目标 BMC 探测（Redfish/SNMP）", opID: "probeAppliance", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 502, 503}},
+	})
+	add("/api/v1/bmc/power", map[string]oaOpSpec{
+		"post": {
+			summary: "BMC 电源控制（on/off/cycle；off/cycle 必须 confirm:true；每目标 IP 同时仅一个验证中操作）", opID: "bmcPowerControl",
+			body:    oaRequestBody(oaRef("BmcPowerRequest")),
+			success: "200", successDesc: "OK（含 operation_id/dispatch_status/verification_status 追踪字段）", successSchema: map[string]any{"allOf": []any{oaType("object"), oaRef("BmcPowerTracking")}},
+			errors: []int{400, 409, 502, 503},
+		},
+	})
+	add("/api/v1/bmc/operations/{id}", map[string]oaOpSpec{
+		"get": {
+			summary: "BMC 电源操作验证进度（cycle 附 agent_recovery: waiting|recovered|unavailable）", opID: "getBmcOperation",
+			params:  []map[string]any{oaPathParam("id", "operation_id")},
+			success: "200", successDesc: "OK", successSchema: oaRef("BmcOperationInspect"), errors: []int{404},
+		},
+	})
+
+	// ---- 审计 / 系统 ----
+	add("/api/v1/audit", map[string]oaOpSpec{
+		"get": {
+			summary: "审计事件六维过滤查询", opID: "listAuditEvents",
+			params: []map[string]any{
+				oaQueryParam("category", oaType("string"), "按分类过滤", false),
+				oaQueryParam("node_id", oaType("string"), "按节点过滤", false),
+				oaQueryParam("status", oaEnum("success", "failed"), "按状态过滤", false),
+				oaQueryParam("q", oaType("string"), "关键词", false),
+				oaQueryParam("limit", oaIntProp("条数上限"), "默认 50", false),
+				oaQueryParam("offset", oaIntProp("偏移"), "默认 0", false),
+			},
+			success: "200", successDesc: "OK", successSchema: oaType("object"),
+		},
+	})
+	add("/api/v1/system/info", map[string]oaOpSpec{
+		"get": {summary: "系统信息", opID: "getSystemInfo", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/system/settings", map[string]oaOpSpec{
+		"get": {summary: "读取系统设置", opID: "getSystemSettings", success: "200", successDesc: "OK", successSchema: oaType("object")},
+		"put": {summary: "更新系统设置", opID: "putSystemSettings", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400}},
+	})
+	add("/api/v1/system/intervals/broadcast", map[string]oaOpSpec{
+		"post": {summary: "广播采样间隔设置到全部 Agent", opID: "broadcastIntervals", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{502}},
+	})
+	add("/api/v1/system/restart", map[string]oaOpSpec{
+		"post": {summary: "重启 Master 进程", opID: "restartMaster", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/system/update/check", map[string]oaOpSpec{
+		"get": {summary: "检查 Master/Agent 更新", opID: "checkUpdates", success: "200", successDesc: "OK", successSchema: oaType("object")},
+	})
+	add("/api/v1/system/update/master", map[string]oaOpSpec{
+		"post": {summary: "升级 Master 二进制并重启", opID: "updateMaster", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{502}},
+	})
+	add("/api/v1/system/update/agents", map[string]oaOpSpec{
+		"post": {summary: "批量升级 Agent", opID: "batchUpdateAgents", success: "200", successDesc: "OK", successSchema: oaType("object"), body: oaRequestBody(oaType("object")), errors: []int{400, 502}},
+	})
+	add("/api/v1/system/db/test", map[string]oaOpSpec{
+		"post": {summary: "测试数据库连接", opID: "testDBConnection", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{502}},
+	})
+	add("/api/v1/system/db/migrate", map[string]oaOpSpec{
+		"post": {summary: "执行数据库迁移", opID: "migrateDB", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{500}},
+	})
+
+	return paths
+}
+
+// --- OpenAPI components ---
+
+func (s *Server) buildOpenAPIComponents() map[string]any {
 	return map[string]any{
-		"/api/v1/health": map[string]any{
-			"get": map[string]any{
-				"summary":     "Master 存活探测（免认证）",
-				"operationId": "getHealth",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK", "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": "object"}}}}},
+		"Error": map[string]any{
+			"type":        "object",
+			"description": "统一错误信封。writeJSONError 仅返回 {\"error\":...}，部分端点（如 BMC 派发失败）额外携带 ok:false，故 ok 不作通用必填。",
+			"properties": map[string]any{
+				"error": oaStringProp("错误消息"),
+				"ok":    oaBoolProp("部分失败响应附带的 ok:false"),
+			},
+			"required": []string{"error"},
+		},
+		"TokenPolicy": map[string]any{
+			"type":        "object",
+			"description": "PAT 显式受限策略。省略/null=角色 RBAC 内无限制；显式（含空结构体）=三维度同时收窄：permissions 空集合不授予任何受保护权限；node_ids 与 groups 命中为 OR，双维度均空匹配 0 个节点；分组成员实时解析。",
+			"properties": map[string]any{
+				"permissions": map[string]any{"type": "array", "items": oaEnum("nodes.read", "topology.read", "metrics.read", "ai.read", "alerts.read", "alerts.ack", "inspections.run"), "maxItems": 7},
+				"groups":      map[string]any{"type": "array", "items": oaType("string"), "maxItems": 64},
+				"node_ids":    map[string]any{"type": "array", "items": oaType("string"), "maxItems": 256},
 			},
 		},
-		"/api/v1/cluster/summary": map[string]any{
-			"get": map[string]any{
-				"summary":     "集群聚合摘要（节点数/在线率/告警数等）",
-				"operationId": "getClusterSummary",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK", "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": "object"}}}}},
+		"APITokenView": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":              oaStringProp("令牌 ID"),
+				"name":            oaStringProp("名称（≤64 字节）"),
+				"prefix":          oaStringProp("明文前缀（bp_pat_ 起 12 字符）"),
+				"role":            oaEnum("viewer", "operator", "admin"),
+				"created_by":      oaStringProp("创建者"),
+				"created_at_unix": oaIntProp("创建时间（Unix 秒）"),
+				"expires_at_unix": oaIntProp("过期时间（0=永不过期）"),
+				"last_used_unix":  oaIntProp("最近使用（Unix 秒）"),
+				"policy":          oaRef("TokenPolicy"),
 			},
+			"required": []string{"id", "name", "prefix", "role", "created_by", "created_at_unix", "expires_at_unix", "last_used_unix"},
 		},
-		"/api/v1/nodes": map[string]any{
-			"get": map[string]any{
-				"summary":     "节点列表",
-				"operationId": "listNodes",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK", "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": "object"}}}}},
-			},
-			"post": map[string]any{
-				"summary":     "创建注册口令（Agent 注册用）",
-				"operationId": "createEnrollmentToken",
-				"responses":   map[string]any{"201": map[string]any{"description": "OK", "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": "object"}}}}},
-			},
-		},
-		"/api/v1/nodes/{id}": map[string]any{
-			"get": map[string]any{
-				"summary":     "单节点详情",
-				"operationId": "getNode",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-				"delete": map[string]any{
-					"summary":     "删除节点",
-					"operationId": "deleteNode",
-					"responses":   map[string]any{"204": map[string]any{"description": "OK"}},
+		"APITokenCreateRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":     map[string]any{"type": "string", "maxLength": 64},
+				"role":     oaEnum("viewer", "operator", "admin"),
+				"ttl_days": map[string]any{"type": "integer", "minimum": 0, "maximum": 3650, "description": "0=永不过期"},
+				"policy": map[string]any{
+					"anyOf":       []any{oaRef("TokenPolicy"), map[string]any{"type": "null"}},
+					"description": "省略/null=无限制；显式对象=受限（三维度空集合即该维度全拒绝）",
 				},
-				"put": map[string]any{
-					"summary":     "更新节点元数据（meta）",
-					"operationId": "updateNodeMeta",
-					"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+			},
+			"required": []string{"name", "role"},
+		},
+		"APITokenCreateResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"token":  oaRef("APITokenView"),
+				"secret": map[string]any{"type": "string", "description": "bp_pat_ 明文密钥，仅本次返回，丢失只能撤销重建"},
+			},
+			"required": []string{"token", "secret"},
+		},
+		"AlertRule": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":           oaStringProp("规则 ID"),
+				"name":         oaStringProp("规则名"),
+				"enabled":      oaBoolProp("是否启用"),
+				"type":         oaStringProp("规则类型（node_offline/cpu_high/...）"),
+				"severity":     oaEnum("info", "warning", "critical"),
+				"threshold":    map[string]any{"type": "number"},
+				"duration_sec": oaIntProp("持续秒数"),
+				"cooldown_sec": oaIntProp("冷却秒数"),
+			},
+			"required": []string{"id", "name", "enabled", "type", "severity"},
+		},
+		"AlertEvent": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":                oaStringProp("事件 ID"),
+				"rule_id":           oaStringProp("规则 ID"),
+				"rule_type":         oaStringProp("规则类型"),
+				"node_id":           oaStringProp("节点 ID"),
+				"hostname":          oaStringProp("主机名"),
+				"severity":          oaEnum("info", "warning", "critical"),
+				"title":             oaStringProp("标题"),
+				"detail":            oaStringProp("详情"),
+				"status":            oaEnum("firing", "resolved", "acked"),
+				"triggered_at_unix": oaIntProp("触发时间"),
+				"resolved_at_unix":  map[string]any{"type": []string{"integer", "null"}},
+				"acked_at_unix":     map[string]any{"type": []string{"integer", "null"}},
+				"silenced":          oaBoolProp("通知是否被维护窗口静默"),
+				"silence_id":        oaStringProp("命中的静默窗口 ID"),
+				"silence_name":      oaStringProp("命中的静默窗口名"),
+				"delivery_state":    oaEnum("pending", "suppressed", "delivered", "failed"),
+			},
+			"required": []string{"id", "rule_id", "rule_type", "node_id", "hostname", "severity", "title", "status", "triggered_at_unix"},
+		},
+		"AlertSilenceWindow": map[string]any{
+			"type":        "object",
+			"description": "维护静默窗口。维度 AND 匹配（未配置维度通配）；weekly 重复按 RecurTimezone 本地日历展开（DST 安全），recur_hour/recur_minute 显式 0 保留。",
+			"properties": map[string]any{
+				"id":              oaStringProp("窗口 ID（创建时可省略，服务端生成）"),
+				"name":            oaStringProp("名称（必填）"),
+				"reason":          oaStringProp("原因（必填）"),
+				"node_ids":        oaArray(oaType("string")),
+				"groups":          oaArray(oaType("string")),
+				"rule_types":      oaArray(oaType("string")),
+				"starts_at_unix":  oaIntProp("开始 Unix 秒（必填，>0）"),
+				"ends_at_unix":    oaIntProp("结束 Unix 秒（必填，>starts）"),
+				"created_by":      oaStringProp("创建者"),
+				"created_at_unix": oaIntProp("创建时间"),
+				"recur":           oaEnum("weekly"),
+				"recur_weekday":   oaEnum("mon", "tue", "wed", "thu", "fri", "sat", "sun"),
+				"recur_hour":      map[string]any{"type": "integer", "minimum": 0, "maximum": 23},
+				"recur_minute":    map[string]any{"type": "integer", "minimum": 0, "maximum": 59},
+				"recur_timezone":  oaStringProp("IANA 时区（weekly 必填）"),
+			},
+			"required": []string{"name", "reason", "starts_at_unix", "ends_at_unix"},
+		},
+		"AlertSilenceView": map[string]any{
+			"allOf": []any{
+				oaRef("AlertSilenceWindow"),
+				map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"state": oaEnum("scheduled", "active", "expired"),
+					},
+					"required": []string{"state"},
 				},
 			},
 		},
-		"/api/v1/nodes/{id}/topology": map[string]any{
-			"get": map[string]any{
-				"summary":     "节点硬件拓扑（主机/传感器/磁盘/网络）",
-				"operationId": "getNodeTopology",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+		"AlertSilencePreview": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"ok":         oaBoolProp("是否成功"),
+				"nodes":      oaArray(map[string]any{"type": "object", "properties": map[string]any{"node_id": oaType("string"), "hostname": oaType("string"), "group": oaType("string")}}),
+				"rule_types": oaArray(oaType("string")),
+				"events":     oaArray(oaRef("AlertEvent")),
+				"counts":     map[string]any{"type": "object", "properties": map[string]any{"nodes": oaIntProp("命中节点数"), "events": oaIntProp("命中 firing 事件数")}},
+			},
+			"required": []string{"ok", "nodes", "rule_types", "events", "counts"},
+		},
+		"BmcPowerRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"target_ip": oaStringProp("BMC 目标 IP（合法 IPv4/IPv6）"),
+				"operation": oaEnum("on", "off", "cycle"),
+				"confirm":   oaBoolProp("off/cycle 必须为 true"),
+				"username":  oaStringProp("显式 BMC 用户名（缺省用 Master 已存凭据）"),
+				"password":  oaStringProp("显式 BMC 密码（建议经代理注入，勿留 shell 历史）"),
+			},
+			"required": []string{"target_ip", "operation"},
+		},
+		"BmcPowerTracking": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"operation_id":        oaStringProp("操作 ID（用于 GET /api/v1/bmc/operations/{id} 轮询）"),
+				"dispatch_status":     oaEnum("pending", "dispatched", "failed"),
+				"verification_status": oaEnum("requested", "dispatched", "verifying", "verified", "waiting_agent", "timed_out", "indeterminate"),
+			},
+			"required": []string{"operation_id", "dispatch_status", "verification_status"},
+		},
+		"BmcOperationInspect": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"operation_id":          oaStringProp("操作 ID"),
+				"target_ip":             oaStringProp("目标 IP"),
+				"operation":             oaEnum("on", "off", "cycle"),
+				"reset_type":            oaStringProp("实际下发的 ResetType"),
+				"dispatch_status":       oaEnum("pending", "dispatched", "failed"),
+				"dispatch_error":        oaStringProp("派发错误"),
+				"verification_status":   oaEnum("requested", "dispatched", "verifying", "verified", "waiting_agent", "timed_out", "indeterminate"),
+				"verified_at_unix":      oaIntProp("物理验证完成时间"),
+				"elapsed_ms":            oaIntProp("已耗时毫秒"),
+				"via_node":              oaStringProp("代理节点 ID"),
+				"last_power_state":      oaStringProp("最近一次新鲜 PowerState 观测（On/Off/Unknown）"),
+				"last_observed_at_unix": oaIntProp("最近观测时间"),
+				"agent_recovery":        oaEnum("waiting", "recovered", "unavailable"),
+			},
+			"required": []string{"operation_id", "target_ip", "operation", "dispatch_status", "verification_status", "elapsed_ms"},
+		},
+		"AIRegressionFinding": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"service_id":            oaStringProp("服务身份"),
+				"service_name":          oaStringProp("服务名"),
+				"node_id":               oaStringProp("节点 ID"),
+				"metric":                oaEnum("ttft", "tpot", "throughput", "queue", "preemption", "cache_hit", "telemetry"),
+				"severity":              oaEnum("info", "warn", "critical"),
+				"current":               map[string]any{"type": "number"},
+				"baseline":              map[string]any{"type": "number"},
+				"change_pct":            map[string]any{"type": "number"},
+				"message":               oaStringProp("人类可读结论"),
+				"current_coverage_pct":  map[string]any{"type": "number"},
+				"baseline_coverage_pct": map[string]any{"type": "number"},
+			},
+			"required": []string{"service_id", "metric", "severity", "current", "baseline", "change_pct", "message"},
+		},
+		"AIRegressionsResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"window":            oaStringProp("当前窗口"),
+				"baseline":          oaEnum("previous"),
+				"generated_unix":    oaIntProp("生成时间"),
+				"insufficient_data": oaBoolProp("样本覆盖/流量不足（信息性结果，仍是成功查询）"),
+				"message":           oaStringProp("insufficient_data 时的说明"),
+				"findings":          oaArray(oaRef("AIRegressionFinding")),
+			},
+			"required": []string{"window", "baseline", "generated_unix", "findings"},
+		},
+		"AIHistoryPoint": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"timestamp_unix":            oaIntProp("采样时间"),
+				"sample_count":              oaIntProp("采样数"),
+				"valid_samples":             oaIntProp("有效采样数"),
+				"coverage_pct":              map[string]any{"type": "number"},
+				"gap":                       oaBoolProp("该桶为遥测缺口"),
+				"avg_ttft_ms":               map[string]any{"type": "number"},
+				"max_ttft_ms":               map[string]any{"type": "number"},
+				"avg_tpot_ms":               map[string]any{"type": "number"},
+				"avg_e2e_ms":                map[string]any{"type": "number"},
+				"avg_prefill_ms":            map[string]any{"type": "number"},
+				"avg_queue_time_ms":         map[string]any{"type": "number"},
+				"gen_toks_per_sec":          map[string]any{"type": "number"},
+				"prompt_toks_per_sec":       map[string]any{"type": "number"},
+				"requests_running":          map[string]any{"type": "number"},
+				"requests_waiting":          map[string]any{"type": "number"},
+				"kv_cache_usage_pct":        map[string]any{"type": "number"},
+				"prefix_cache_hit_rate_pct": map[string]any{"type": "number"},
+				"preemption_total":          map[string]any{"type": "number"},
+			},
+			"required": []string{"timestamp_unix", "sample_count", "valid_samples", "coverage_pct"},
+		},
+		"AIHistoryResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"node_id":        oaStringProp("节点过滤（回显）"),
+				"service_id":     oaStringProp("服务过滤（回显）"),
+				"range":          oaEnum("30m", "1h", "6h", "24h", "7d", "30d"),
+				"step_sec":       oaIntProp("生效步长秒（Master 可能上调以限制最大 2016 点）"),
+				"generated_unix": oaIntProp("生成时间"),
+				"points":         oaArray(oaRef("AIHistoryPoint")),
+			},
+			"required": []string{"range", "step_sec", "generated_unix", "points"},
+		},
+		"AIIPStat": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"ip":                oaStringProp("客户端 IP"),
+				"requests":          oaIntProp("请求数（合并计数为观察数）"),
+				"last_seen_unix":    oaIntProp("最近出现时间"),
+				"source":            oaEnum("proxy", "gateway"),
+				"errors":            oaIntProp("失败请求数"),
+				"prompt_tokens":     oaIntProp("prompt token 数"),
+				"completion_tokens": oaIntProp("completion token 数"),
+				"approximate":       oaBoolProp("估算值（旧版网关高水位/旧持久化导入）"),
+			},
+			"required": []string{"ip", "requests", "last_seen_unix"},
+		},
+		"AIIPStatsResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"service_id":     oaStringProp("服务过滤（回显）"),
+				"node_id":        oaStringProp("节点过滤（回显）"),
+				"proxy_base":     oaStringProp("代理入口（proxy 关闭时省略）"),
+				"proxy_enabled":  oaBoolProp("AI 代理是否启用"),
+				"generated_unix": oaIntProp("生成时间"),
+				"total_ips":      oaIntProp("去重 IP 总数"),
+				"total_reqs":     oaIntProp("请求总数"),
+				"truncated":      oaBoolProp("结果是否被 limit 截断"),
+				"stats":          oaArray(oaRef("AIIPStat")),
+				"window":         oaStringProp("生效窗口（all=lifetime）"),
+				"source":         oaStringProp("生效来源过滤"),
+				"from_unix":      oaIntProp("窗口起点"),
+				"to_unix":        oaIntProp("窗口终点"),
+				"total_rows":     oaIntProp("聚合前行数"),
+				"partial":        oaBoolProp("窗口历史不完整（旧版导入/桶被逐出）"),
+			},
+			"required": []string{"proxy_enabled", "generated_unix", "total_ips", "total_reqs", "truncated", "stats"},
+		},
+		"JobCreateRequest": map[string]any{
+			"type":        "object",
+			"description": "S3 作业中心创建请求（Job Center API 落地后启用完整契约）。",
+			"properties": map[string]any{
+				"type":     oaStringProp("作业类型"),
+				"node_ids": oaArray(oaType("string")),
+				"params":   map[string]any{"type": "object"},
 			},
 		},
-		"/api/v1/nodes/{id}/metrics/history": map[string]any{
-			"get": map[string]any{
-				"summary":     "节点历史指标采样（CPU/内存/磁盘/网络/传感器）",
-				"operationId": "getNodeMetricsHistory",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+		"JobSummary": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":              oaStringProp("作业 ID"),
+				"type":            oaStringProp("作业类型"),
+				"status":          oaEnum("pending", "running", "succeeded", "failed", "cancelled"),
+				"created_by":      oaStringProp("创建者"),
+				"created_at_unix": oaIntProp("创建时间"),
+				"updated_at_unix": oaIntProp("最近更新时间"),
 			},
+			"required": []string{"id", "type", "status"},
 		},
-		"/api/v1/nodes/{id}/kernel-logs": map[string]any{
-			"get": map[string]any{
-				"summary":     "已持久化的内核日志（dmesg）",
-				"operationId": "getNodeKernelLogs",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+		"JobNodeResult": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"node_id": oaStringProp("节点 ID"),
+				"status":  oaEnum("pending", "running", "succeeded", "failed", "skipped"),
+				"message": oaStringProp("结果说明"),
+				"output":  map[string]any{"description": "节点级输出（隔离失败，不互相污染）"},
 			},
-			"post": map[string]any{
-				"summary":     "触发 Agent 拉取内核日志增量并合并入库",
-				"operationId": "syncKernelLogs",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
+			"required": []string{"node_id", "status"},
 		},
-		"/api/v1/nodes/{id}/command": map[string]any{
-			"post": map[string]any{
-				"summary":     "执行 Agent 指令（action 见 /api/v1/commands/schema）",
-				"operationId": "executeNodeCommand",
-				"requestBody": map[string]any{
-					"required": true,
-					"content": map[string]any{"application/json": map[string]any{
-						"schema": map[string]any{
-							"type":       "object",
-							"properties": map[string]any{"action": map[string]any{"type": "string"}, "params": map[string]any{"type": "object"}},
-							"required":   []string{"action"},
-						},
-					}},
-				},
-				"responses": map[string]any{"200": map[string]any{"description": "OK"}},
+		"JobProgress": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"job_id": oaStringProp("作业 ID"),
+				"done":   oaIntProp("已完成节点数"),
+				"total":  oaIntProp("总节点数"),
+				"failed": oaIntProp("失败节点数"),
 			},
-		},
-		"/api/v1/nodes/{id}/files/download": map[string]any{
-			"get": map[string]any{
-				"summary":     "下载节点文件",
-				"operationId": "downloadNodeFile",
-				"responses":   map[string]any{"200": map[string]any{"description": "文件流"}},
-			},
-		},
-		"/api/v1/nodes/{id}/files/upload": map[string]any{
-			"post": map[string]any{
-				"summary":     "上传文件到节点",
-				"operationId": "uploadNodeFile",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/inspections": map[string]any{
-			"post": map[string]any{
-				"summary":     "分组巡检（NDJSON：total + 各节点 findings/severity；opt-in 健康类别输出 health[] coverage）",
-				"operationId": "runGroupInspection",
-				"requestBody": map[string]any{
-					"content": map[string]any{"application/json": map[string]any{
-						"schema": map[string]any{
-							"type":       "object",
-							"properties": map[string]any{"group": map[string]any{"type": "string"}, "checks": map[string]any{"type": "array", "items": map[string]any{"enum": []any{"services", "disks", "kernel", "raid", "smart", "network", "firmware", "pressure"}}}},
-							"required":   []string{"group"},
-						},
-					}},
-				},
-				"responses": map[string]any{"200": map[string]any{"description": "NDJSON：首行 {\"total\":N}，随后每节点一行；健康类别 raid/smart/network/firmware/pressure 附 health[] coverage（healthy|degraded|unavailable|unsupported）"}},
-			},
-		},
-		"/api/v1/ai/overview": map[string]any{
-			"get": map[string]any{
-				"summary":     "AI 服务总览（本地发现 + 手工维护端点）",
-				"operationId": "getAIOverview",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/ai/endpoints": map[string]any{
-			"get": map[string]any{
-				"summary":     "手工维护 AI 端点列表",
-				"operationId": "listAIEndpoints",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"post": map[string]any{
-				"summary":     "新增/更新手工 AI 端点",
-				"operationId": "upsertAIEndpoint",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"delete": map[string]any{
-				"summary":     "删除指定 AI 端点",
-				"operationId": "deleteAIEndpoint",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/ai/ip-stats": map[string]any{
-			"get": map[string]any{
-				"summary":     "AI 服务 IP 统计（代理/网关来源区分 + 滚动窗口）",
-				"operationId": "getAIIPStats",
-				"parameters": []any{
-					map[string]any{"name": "node_id", "in": "query", "schema": map[string]any{"type": "string"}, "description": "按节点限定统计键过滤"},
-					map[string]any{"name": "service_id", "in": "query", "schema": map[string]any{"type": "string"}, "description": "精确服务或手工端点身份"},
-					map[string]any{"name": "ip", "in": "query", "schema": map[string]any{"type": "string"}, "description": "精确归一化 IPv4/IPv6 地址"},
-					map[string]any{"name": "source", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"proxy", "gateway"}}, "description": "来源过滤；缺省双来源"},
-					map[string]any{"name": "window", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"30m", "1h", "24h", "7d", "all"}}, "description": "滚动窗口，默认 all（lifetime）"},
-					map[string]any{"name": "group_by", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"ip", "ip_source"}}, "description": "聚合维度，默认 ip"},
-					map[string]any{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer", "maximum": 10000}, "description": "结果上限，默认 10000"},
-				},
-				"responses": map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/ai/proxy/{service_id}/{path...}": map[string]any{
-			"get": map[string]any{
-				"summary":     "AI 服务透明代理（不泄漏控制台会话 Cookie）",
-				"operationId": "proxyAIService",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"post": map[string]any{
-				"summary":     "AI 服务透明代理（POST）",
-				"operationId": "proxyAIServicePOST",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/bmc": map[string]any{
-			"get": map[string]any{
-				"summary":     "BMC 列表（含发现与手工维护）",
-				"operationId": "listBMCs",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"put": map[string]any{
-				"summary":     "批量更新 BMC 凭据",
-				"operationId": "updateBMCCredentials",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/bmc/probe-batch": map[string]any{
-			"post": map[string]any{
-				"summary":     "批量探测 BMC（Redfish/IPMI/SNMP）",
-				"operationId": "batchProbeBMC",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/bmc/power": map[string]any{
-			"post": map[string]any{
-				"summary":     "BMC 电源控制（on/off/cycle）",
-				"operationId": "bmcPowerControl",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/audit": map[string]any{
-			"get": map[string]any{
-				"summary":     "审计事件六维过滤查询（category/node_id/status/q/limit/offset）",
-				"operationId": "listAuditEvents",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/tokens": map[string]any{
-			"post": map[string]any{
-				"summary":     "创建 Agent 注册口令（reusable/ttl_seconds）",
-				"operationId": "createEnrollmentToken",
-				"responses":   map[string]any{"201": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/auth/tokens": map[string]any{
-			"get": map[string]any{
-				"summary":     "列出 PAT 令牌",
-				"operationId": "listAPITokens",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"post": map[string]any{
-				"summary":     "创建 PAT 令牌（name/role/ttl_days，返回 bp_pat_ 密钥）",
-				"operationId": "createAPIToken",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"delete": map[string]any{
-				"summary":     "撤销指定 PAT 令牌",
-				"operationId": "revokeAPIToken",
-				"responses":   map[string]any{"204": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/alerts/rules": map[string]any{
-			"get": map[string]any{
-				"summary":     "列出已配置告警规则",
-				"operationId": "listAlertRules",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-			"put": map[string]any{
-				"summary":     "更新告警规则（body 读 id）",
-				"operationId": "upsertAlertRule",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/alerts/rules/{id}": map[string]any{
-			"put": map[string]any{
-				"summary":     "更新指定告警规则",
-				"operationId": "upsertAlertRuleAtPath",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/versions/inventory": map[string]any{
-			"get": map[string]any{
-				"summary":     "固件/驱动版本清单（observations）",
-				"operationId": "getVersionInventory",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/versions/baseline": map[string]any{
-			"put": map[string]any{
-				"summary":     "设置版本基线（key/version）",
-				"operationId": "setVersionBaseline",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
-		},
-		"/api/v1/nodes/{id}/ai": map[string]any{
-			"get": map[string]any{
-				"summary":     "节点级 AI 服务详情（可选 ?refresh=1）",
-				"operationId": "getNodeAI",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
-			},
+			"required": []string{"job_id", "done", "total", "failed"},
 		},
 	}
 }
@@ -427,7 +1042,7 @@ func (s *Server) buildCommandSchemaEntries() []commandSchemaEntry {
 		{action: "net_probe", desc: "网络连通性探测（tcp/http/dns/ping）", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "port": map[string]any{"type": "integer"}, "mode": map[string]any{"type": "string"}}, "required": []string{"host"}}},
 		{action: "probe_redfish", desc: "Redfish BMC 探测", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "user": map[string]any{"type": "string"}, "password": map[string]any{"type": "string"}}, "required": []string{"host"}}},
 		{action: "probe_snmp", desc: "SNMP 探测 BMC", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}, "community": map[string]any{"type": "string"}}, "required": []string{"host"}}},
-		{action: "bmc_power", desc: "BMC 电源控制（on/off/cycle）", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"target_ip": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []any{"on", "off", "cycle"}}, "username": map[string]any{"type": "string"}, "password": map[string]any{"type": "string"}, "confirm": map[string]any{"type": "boolean"}}, "required": []string{"target_ip", "operation"}}},
+		{action: "bmc_power", desc: "BMC 电源控制（on/off/cycle；off/cycle 必须 confirm:true；专用轮询端点 GET /api/v1/bmc/operations/{id}）", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"target_ip": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []any{"on", "off", "cycle"}}, "username": map[string]any{"type": "string"}, "password": map[string]any{"type": "string"}, "confirm": map[string]any{"type": "boolean"}}, "required": []string{"target_ip", "operation"}}},
 		{action: "chassis_identify", desc: "点亮机箱定位灯", role: "admin", readOnly: false, params: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}}, "required": []string{"host"}}},
 		{action: "config_update", desc: "更新 Agent 配置（自升级相关）", role: "admin", readOnly: false, params: map[string]any{"type": "object"}},
 		{action: "agent_self_update", desc: "Agent 自升级（下载并替换二进制）", role: "admin", readOnly: false, params: map[string]any{"type": "object"}},
@@ -449,41 +1064,41 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 - http://srv-backplane.lan:8080 （内网直连）
 - 认证二选一：
   1. 控制台会话 Cookie: Cookie: backplane_session=<token>（登录后下发，HttpOnly）
-  2. Bearer PAT: Authorization: Bearer bp_pat_...（POST /api/v1/auth/tokens 生成，name/role/ttl_days）
+  2. Bearer PAT: Authorization: Bearer bp_pat_...（POST /api/v1/auth/tokens 生成，name/role/ttl_days[/policy]）
 - Agent 注册口令走 POST /api/v1/tokens（reusable/ttl_seconds），与 PAT 是两套体系。
+- PAT policy 省略=角色 RBAC 内无限制；显式（含空对象）=受限：permissions/groups/node_ids 空集合即该维度全拒绝。
 - 免认证端点：GET /api/v1/health、GET /llms.txt、GET /docs
 
 ## 只读排障工作流（推荐顺序）
-1. GET /api/v1/nodes 拿节点列表（id/hostname/状态/在线率）
-2. GET /api/v1/nodes/{id}/metrics/history 查历史指标（CPU/内存/磁盘/网络/传感器）
-3. GET /api/v1/nodes/{id}/kernel-logs（或 POST 触发增量拉取）查内核错误
-4. GET /api/v1/nodes/{id}/topology 查硬件拓扑；GET /api/v1/nodes/{id} 查详情
-5. POST /api/v1/inspections {"group":"<分组>","checks":["services","disks","kernel"]} 分组巡检（NDJSON）；opt-in 健康类别 raid/smart/network/firmware/pressure 复用 Master 观测，每节点附 health[] coverage（healthy|degraded|unavailable|unsupported）
-6. GET /api/v1/alerts/rules 查规则；GET /api/v1/alerts/history 查告警；POST /api/v1/alerts/history/{id}/ack 确认
-7. GET /api/v1/versions/inventory 查固件/驱动版本；PUT /api/v1/versions/baseline 设基线
+1. GET /api/v1/nodes 拿节点列表；GET /api/v1/nodes/{id}、/topology、/metrics/history、/kernel-logs
+2. POST /api/v1/inspections {"group":"<分组>","checks":[...]} 分组巡检（NDJSON）
+3. GET /api/v1/alerts/rules、/alerts/history；POST /api/v1/alerts/history/{id}/ack 确认
+4. 维护窗口：GET /api/v1/alerts/silences；POST /alerts/silences/preview 预览后 POST /alerts/silences 创建；DELETE /alerts/silences/{id}
+5. GET /api/v1/versions/inventory；PUT /api/v1/versions/baseline 设基线
+
+## AI 观测
+- GET /api/v1/ai/overview、/ai/endpoints、/nodes/{id}/ai
+- GET /api/v1/ai/ip-stats?source=proxy|gateway&window=30m|1h|24h|7d|all&group_by=ip|ip_source
+- GET /api/v1/ai/history?range=30m|1h|6h|24h|7d|30d&step=<秒>（返回生效 step_sec，最大 2016 点）
+- GET /api/v1/ai/regressions?window=30m|1h|6h|24h|7d&baseline=previous（insufficient_data 为信息性成功）
+
+## BMC 电源
+- POST /api/v1/bmc/power {"target_ip","operation":"on|off|cycle","confirm":true(off/cycle 必须)}
+- GET /api/v1/bmc/operations/{id} 轮询验证：verified(on/off)=成功；cycle 看 agent_recovery waiting/recovered/unavailable；waiting_agent/timed_out/indeterminate=终态失败
+- 失败派发响应保留 operation_id，可续查，勿盲目重发
 
 ## 机器可读目录
-- OpenAPI 3.1 规范: GET /api/v1/openapi.json
-- 命令动作目录（action/role/params）: GET /api/v1/commands/schema
-- HTML 文档: GET /docs
+- OpenAPI 3.1: GET /api/v1/openapi.json；命令目录: GET /api/v1/commands/schema；HTML: GET /docs
 
-## CLI
-- bpctl --json 输出机器可读结果（节点/告警/巡检/版本等子命令同 REST 语义）。
-
-## 常用动作速查
-- services_snapshot / service_logs / disk_smart / dmesg_errors / perf_deep_snapshot：只读诊断
-- service_control {unit, operation} / runtime_control {engine, op, instance}：控制类
-- net_probe {host, mode} / probe_redfish / probe_snmp / bmc_power {target_ip, operation}：网络与 BMC
-- fs_list / fs_read / fs_write {path, content} / fs_delete {path}：文件系统
-- webservices_discover / exec_targets_list / runtime_list：服务与容器枚举
+## CLI（bpctl，零依赖，--json 单文档 stdout）
+- bpctl --json tokens list/create/revoke <id>（PAT 管理，admin）
+- bpctl --json alerts silence list|preview|create|delete <id>（预览 POST /api/v1/alerts/silences/preview）
+- bpctl --json bmc power --target-ip <ip> --operation cycle --confirm --wait [--timeout 180s --interval 5s]；bmc operation <id> 续查
+- bpctl --json ai regressions|history；health/summary/nodes/inspect/cmd/files/audit/versions 同 REST 语义
+- 退出码：0 成功/验证通过；1 传输/服务端错误；2 参数无效；3 终态未验证或 fail-on 命中；4 等待超时/取消
 
 ## 响应格式
-- 成功 JSON：HTTP 2xx，结构依端点而定（节点列表为数组，详情为对象）
-- 失败 JSON：{"ok": false, "error": "..."}，审计端点降级回 503
-- 巡检为 NDJSON：首行 {"total":N}，随后每节点一行 {node_id,name,status,severity,findings,message,health?}
-
-## 节点与告警示例
-- POST /api/v1/auth/tokens {"name":"ci","role":"admin","ttl_days":30} → {"token":{...},"secret":"bp_pat_..."}
-- POST /api/v1/nodes/{id}/command {"action":"dmesg_errors"} → CommandResponse {ok,output,data}
-- GET /api/v1/alerts/history?limit=50 → 事件列表（rule/node/severity/状态）
+- 成功 JSON：HTTP 2xx；失败 JSON：{"error":"..."}（部分端点附 ok:false）；巡检为 NDJSON
+- PAT 撤销 DELETE /api/v1/auth/tokens/{id} 返回 204 空响应
+- POST /api/v1/auth/tokens {"name":"ci","role":"admin","ttl_days":30} → {"token":{...},"secret":"bp_pat_..."}（secret 仅一次）
 `

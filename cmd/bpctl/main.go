@@ -116,6 +116,13 @@ func printUsage(w io.Writer) {
   alerts list            告警事件历史
   alerts rules           已配置告警规则
   alerts ack <id>        确认告警事件
+  alerts silence list    维护静默窗口列表
+  alerts silence preview 维护静默预览（命中节点/规则/事件）
+  alerts silence create  创建维护静默窗口
+  alerts silence delete  删除维护静默窗口
+  tokens list            PAT（个人访问令牌）列表
+  tokens create          创建 PAT（--name --role --ttl-days [--permissions --groups --node-ids | --unrestricted]）
+  tokens revoke <id>     撤销 PAT
   cmd schema             可用指令动作清单
   cmd run <node> <action> [--param k=v ...] [--params-json '<json>'] 执行节点指令
   files ls <node> <path>        列目录 (fs_list)
@@ -124,9 +131,13 @@ func printUsage(w io.Writer) {
   ai overview            AI 服务总览
   ai endpoints           手工 AI 端点清单
   ai node <id>           节点级 AI 信息
+  ai regressions         AI 回归检测（--window --baseline previous [--node-id --service-id --fail-on]）
+  ai history             AI 每服务历史（--range --step [--node-id --service-id]）
   versions inventory     固件/驱动版本清单
   versions drift [--group <g>] 版本基线漂移统计
   bmc list               BMC 设备清单
+  bmc power              BMC 电源控制（--target-ip --operation on|off|cycle [--confirm] [--wait]）
+  bmc operation <id>     BMC 电源操作验证进度查询（可恢复中断的 --wait 巡检）
   audit list             审计事件查询
   docs                   打印本文档
   version                版本信息
@@ -138,6 +149,13 @@ func printUsage(w io.Writer) {
 
 环境变量:
   BPCTL_URL, BPCTL_TOKEN
+
+退出码:
+  0 请求成功 / 操作完全验证通过
+  1 HTTP、网络、解析或服务端执行错误
+  2 CLI 参数无效
+  3 操作完成但结果未通过验证（未确认/终态失败/CI fail-on 命中）
+  4 客户端等待超时（--wait 预算耗尽或 Ctrl+C 取消）
 `)
 }
 
@@ -154,10 +172,17 @@ func (c *cli) dispatch(args []string) int {
 	if len(args) > 1 {
 		sub = args[1]
 	}
-	pos := args[1:]
+	// 命令族必须先有子命令再切片 args[2:]：len(args)==1 时 args[2:] 会 panic。
+	var pos []string
 	switch cmd {
-	case "nodes", "alerts", "cmd", "files", "ai", "bmc", "audit", "versions":
+	case "nodes", "alerts", "cmd", "files", "ai", "bmc", "audit", "versions", "tokens":
+		if len(args) < 2 {
+			_, _ = fmt.Fprintf(c.stderr, "error: %s 需要子命令\n", cmd)
+			return 2
+		}
 		pos = args[2:]
+	default:
+		pos = args[1:]
 	}
 
 	switch cmd {
@@ -188,6 +213,8 @@ func (c *cli) dispatch(args []string) int {
 		return c.cmdAudit(sub, pos)
 	case "versions":
 		return c.cmdVersions(sub, pos)
+	case "tokens":
+		return c.cmdTokens(sub, pos)
 	default:
 		_, _ = fmt.Fprintf(c.stderr, "error: 未知命令 %q\n", cmd)
 		printUsage(c.stderr)
