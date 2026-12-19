@@ -189,9 +189,10 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		if exit == 100 && len(pkgs) == 0 {
 			truncated = true
 		}
-		// P1-15：存在无法解析的包形态残行（畸形记录与有效记录混杂）时列表
-		// 不完整，计数绝不发布为精确值。
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: pkgs, Truncated: truncated, ListTruncated: incomplete}, nil
+		// P1-15：存在无法解析的包形态残行（畸形记录与有效记录混杂）时总数
+		// 不完整——Truncated（计数下界）与 ListTruncated（列表裁剪、总数精确）
+		// 同时置位：混杂残行时可用总数只是下界。
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: pkgs, Truncated: truncated || incomplete, ListTruncated: incomplete}, nil
 	case "pacman":
 		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
 		if err != nil {
@@ -251,11 +252,24 @@ func withCount(res protocol.PackageUpdateCheck) protocol.PackageUpdateCheck {
 	return res
 }
 
-// pkgCheckArchTokens 是 APT 输出中可能出现的架构列取值（用于跳过取版本列）。
+// pkgCheckArchTokens 是包记录架构列/后缀的取值全集（APT 与 RPM 形态，P1-15：
+// 用于跳过 APT 版本列与校验 DNF/YUM 的 .arch 后缀）。
 var pkgCheckArchTokens = map[string]bool{
 	"amd64": true, "i386": true, "arm64": true, "armhf": true, "armel": true,
 	"all": true, "riscv64": true, "s390x": true, "ppc64el": true, "powerpc": true,
 	"mips": true, "mipsel": true, "loong64": true, "x86_64": true,
+	// RPM 架构后缀（P1-15：tzdata.noarch 等标准 RPM 记录必须接受）。
+	"noarch": true, "aarch64": true, "i686": true, "ppc64le": true, "armv7hl": true,
+}
+
+// dnfProseNames 是可能占据 DNF/YUM 输出首列的信息散文词（P1-15：
+// "Notice 1.2 packages" 之类散文行绝不接受为包记录）。
+var dnfProseNames = map[string]bool{
+	"notice": true, "last": true, "loaded": true, "obsoleting": true,
+	"extras": true, "loading": true, "dependencies": true, "resolved": true,
+	"summary": true, "total": true, "nothing": true, "to": true, "do": true,
+	"updated": true, "package": true, "packages": true, "available": true,
+	"updates": true, "upgrade": true, "check": true, "update": true, "installing": true,
 }
 
 // parseAptUpgradable 解析 `apt list --upgradable` 输出：
@@ -358,14 +372,24 @@ func parseDnfCheckUpdate(out string) ([]protocol.PackageUpdateItem, bool) {
 			incomplete = true
 			continue
 		}
-		// 名称列形态校验：带有效 arch 后缀，或纯包名字符集（排除散文词行）。
+		// 名称列形态校验（独立于 arch 提取，P1-15）：先拒绝已知散文词
+		// （"Notice 1.2 packages" 之类），再校验包名字符集；带点时点号
+		// 后缀必须是有效架构。
 		name := fields[0]
+		if dnfProseNames[strings.ToLower(name)] {
+			incomplete = true
+			continue
+		}
 		if dot := strings.LastIndex(name, "."); dot >= 0 {
 			if !pkgCheckArchTokens[name[dot+1:]] {
 				incomplete = true
 				continue
 			}
 			name = name[:dot]
+		}
+		if !isDnfRepoField(name) {
+			incomplete = true
+			continue
 		}
 		name, _ = splitPkgNameVersion(name)
 		items = append(items, protocol.PackageUpdateItem{Name: name, New: fields[1]})

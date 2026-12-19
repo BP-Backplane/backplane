@@ -304,9 +304,11 @@ func handleServiceControlDarwin(ctx context.Context, req protocol.CommandRequest
 			if err := launchdKickstartAsync(ctx, label, plistDomain); err != nil {
 				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %v", label, err)}
 			}
+			// P1-14：显式过渡态供 Master 分类为异步接受（仅异步接受，绝非确认）。
 			return protocol.CommandResponse{
 				OK:     true,
 				Output: fmt.Sprintf("已触发 %s 重启，连接将在数秒内恢复", label),
+				Data:   map[string]any{"state": "activating"},
 			}
 		}
 		// kickstart -k force-kills and restarts a loaded job.

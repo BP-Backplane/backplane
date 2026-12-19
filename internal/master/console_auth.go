@@ -617,6 +617,19 @@ func (a *ConsoleAuth) userAccountID(username string) (string, bool) {
 	return account.AccountID, true
 }
 
+// userRoleAndAccountID 在单一临界区内返回用户的当前角色与稳定账号生成身份
+// （P0-02：任务派发复核必须观察到一致的角色/账号快照——分两次锁获取时，两次
+// 读取之间的降级/删除重建会拼出「旧角色 + 新账号」的混合快照）。
+func (a *ConsoleAuth) userRoleAndAccountID(username string) (consoleRole, string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	account, ok := a.accounts[username]
+	if !ok {
+		return "", "", false
+	}
+	return account.Role, account.AccountID, true
+}
+
 // authenticateToken 校验明文令牌：前缀 + 哈希查找 + 过期检查，
 // 命中后安全更新 last_used_unix（仅内存，不阻塞磁盘 IO）。
 // 返回命中的令牌记录（含策略与创建者），未命中/过期返回 nil。

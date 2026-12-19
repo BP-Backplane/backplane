@@ -383,6 +383,13 @@ func (m *AIMonitor) PollNode(ctx context.Context, nodeID string) {
 // ai_snapshot 用）。复用手工端点注入、节点所有权、超时语义；不改动监控缓存/趋势。
 // 同节点并发去重：后台监控与该采集不同时对同一节点重复下发（in-flight 守卫）。
 func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AIServicesSnapshot, error) {
+	return m.CollectNodeWithRevalidate(ctx, nodeID, nil)
+}
+
+// CollectNodeWithRevalidate 是带派发终界复核钩子的 CollectNode：beforeExec 在
+// 全部阻塞准备（采集锁、节点查找、会话查找、手工端点注入）完成后、Agent 执行
+// 器调用之前运行（P0-02：类型专属准备期间的凭据/分组变更在派发前生效）。
+func (m *AIMonitor) CollectNodeWithRevalidate(ctx context.Context, nodeID string, beforeExec func() error) (protocol.AIServicesSnapshot, error) {
 	m.mu.RLock()
 	exec := m.executor
 	m.mu.RUnlock()
@@ -420,6 +427,11 @@ func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AI
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, perNodeAIPollTimeout)
 	defer cancel()
+	if beforeExec != nil {
+		if err := beforeExec(); err != nil {
+			return protocol.AIServicesSnapshot{}, err
+		}
+	}
 	resp, err := exec.ExecuteCommand(cmdCtx, node.ID, protocol.CommandRequest{
 		Action: "ai_services_list",
 		Params: params,

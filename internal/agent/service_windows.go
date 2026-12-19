@@ -204,9 +204,11 @@ func handleServiceControlWindows(ctx context.Context, req protocol.CommandReques
 		if err := triggerAsyncWindowsRestart(name); err != nil {
 			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %s", name, err)}
 		}
+		// P1-14：显式过渡态供 Master 分类为异步接受（仅异步接受，绝非确认）。
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("已触发 %s 重启，连接将在数秒内恢复", name),
+			Data:   map[string]any{"state": "activating"},
 		}
 	}
 
@@ -219,10 +221,50 @@ func handleServiceControlWindows(ctx context.Context, req protocol.CommandReques
 		}
 		return resp
 	}
+	// P1-14：普通同步 SCM 成功必须携带操作后状态查询结果（绝不发布无观测的
+	// 接受）；查询失败时缺省 state，Master 按 unknown 分类。
+	data := map[string]any{}
+	if state := winScmStateAfterOp(ctx, name); state != "" {
+		data["state"] = state
+	}
 	return protocol.CommandResponse{
 		OK:     true,
 		Output: fmt.Sprintf("%s：已%s", name, serviceOpLabel(op)),
+		Data:   data,
 	}
+}
+
+// winScmStateAfterOp 查询操作后的 SCM 状态并映射为 Master 确认词汇
+// （P1-14）：RUNNING→running、STOPPED→inactive、START_PENDING→activating、
+// STOP_PENDING→deactivating；其他/查询失败返回空串（Master 按 unknown 处理）。
+func winScmStateAfterOp(ctx context.Context, name string) string {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "sc", "query", name).CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, val, ok := strings.Cut(line, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "STATE") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimSpace(val))
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "1":
+			return "inactive"
+		case "2":
+			return "activating"
+		case "3":
+			return "deactivating"
+		case "4":
+			return "running"
+		}
+	}
+	return ""
 }
 
 // errWinRestartPartial 标记 restart 的部分执行：sc stop 成功、sc start 失败

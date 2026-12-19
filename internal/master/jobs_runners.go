@@ -29,6 +29,10 @@ import (
 
 var serviceUnitPattern = regexp.MustCompile(`^[A-Za-z0-9@._:/-]{1,256}$`)
 
+// errJobsDispatchRevalidate 标记类型专属准备完成后终界授权复核拒绝派发
+// （P0-02）；runner 将其分类为 credential_revoked。
+var errJobsDispatchRevalidate = errors.New("派发终界授权复核失败")
+
 var jobServiceOperations = map[string]bool{"start": true, "stop": true, "restart": true}
 
 // jobPkgManagers 与 Agent 端实际执行路径对齐（P1-15：Agent 无独立 yum 后端，
@@ -66,12 +70,13 @@ func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeRes
 		return JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeOffline, Error: "节点不存在", ErrorCode: "node_missing"}
 	}
 	sessionOK := s.executor != nil && s.executor.HasSession(node.ID)
-	return s.runJobNodeWith(ctx, job, target, *node, sessionOK)
+	return s.runJobNodeWith(ctx, job, target, *node, sessionOK, nil)
 }
 
 // runJobNodeWith 是派发终界已解析节点/会话后的执行入口（P0-02：绝不重复
-// store.GetNode / executor.HasSession 阻塞查找）。
-func (s *Server) runJobNodeWith(ctx context.Context, job BatchJob, target JobNodeResult, node NodeRecord, sessionOK bool) JobNodeResult {
+// store.GetNode / executor.HasSession 阻塞查找）。revalidate 在类型专属阻塞
+// 准备完成后、Agent 执行器调用前重跑完整终界授权复核（AI 采集用，可为 nil）。
+func (s *Server) runJobNodeWith(ctx context.Context, job BatchJob, target JobNodeResult, node NodeRecord, sessionOK bool, revalidate func() error) JobNodeResult {
 	res := JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeRunning, StartedAtUnix: time.Now().Unix()}
 	start := time.Now()
 	res.Hostname = node.Host.Hostname
@@ -89,9 +94,9 @@ func (s *Server) runJobNodeWith(ctx context.Context, job BatchJob, target JobNod
 	case JobServiceControl:
 		err = s.runJobServiceControl(nodeCtx, job, &res)
 	case JobHardwareSnapshot:
-		err = s.runJobHardwareSnapshot(nodeCtx, node, &res)
+		err = s.runJobHardwareSnapshot(nodeCtx, node, sessionOK, &res)
 	case JobAISnapshot:
-		err = s.runJobAISnapshot(nodeCtx, job, node, &res)
+		err = s.runJobAISnapshot(nodeCtx, job, node, revalidate, &res)
 	case JobPackageCheck:
 		err = s.runJobPackageCheck(nodeCtx, job, &res)
 	}
@@ -115,8 +120,12 @@ func (s *Server) runJobNodeWith(ctx context.Context, job BatchJob, target JobNod
 			res.ErrorCode = "cancelled"
 		default:
 			res.Status = JobNodeFailed
-			// P1-16：service_control 派发后的传输/断连失败属歧义变更结果。
-			if job.Type == JobServiceControl {
+			switch {
+			case errors.Is(err, errJobsDispatchRevalidate):
+				// P0-02：类型专属准备完成后的终界授权复核拒绝派发。
+				res.ErrorCode = "credential_revoked"
+			case job.Type == JobServiceControl:
+				// P1-16：service_control 派发后的传输/断连失败属歧义变更结果。
 				res.ErrorCode = "mutation_outcome_unknown"
 				res.Output = "执行结果未知（派发后连接中断或执行失败，不自动重试）"
 			}
@@ -247,11 +256,13 @@ func confirmServiceState(op, state string) (bool, string) {
 	return false, "unknown"
 }
 
-func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, res *JobNodeResult) error {
+// runJobHardwareSnapshot 执行硬件快照采集。P0-02：会话有效性由派发终界已解析
+// 的 sessionOK 决定，绝不重复 executor.HasSession 阻塞查找。
+func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, sessionOK bool, res *JobNodeResult) error {
 	categories := []string{"raid", "smart", "network", "firmware", "pressure"}
 	var smartReport *topology.DiskManagementReport
 	var smartErr error
-	if s.executor != nil && s.executor.HasSession(node.ID) {
+	if sessionOK {
 		resp, err := s.executor.ExecuteCommand(ctx, node.ID, protocol.CommandRequest{Action: "disk_smart"})
 		switch {
 		case err != nil:
@@ -308,11 +319,14 @@ func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, re
 	return nil
 }
 
-func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRecord, res *JobNodeResult) error {
+// runJobAISnapshot 执行 AI 快照采集。P0-02：CollectNode 的全部阻塞准备
+// （采集锁/节点查找/会话查找/手工端点注入）完成后、Agent 执行器调用前，通过
+// revalidate 回调重跑完整终界授权复核。
+func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRecord, revalidate func() error, res *JobNodeResult) error {
 	if s.aiMonitor == nil {
 		return errors.New("AI 监控未初始化")
 	}
-	snap, err := s.aiMonitor.CollectNode(ctx, node.ID)
+	snap, err := s.aiMonitor.CollectNodeWithRevalidate(ctx, node.ID, revalidate)
 	if err != nil {
 		return err
 	}

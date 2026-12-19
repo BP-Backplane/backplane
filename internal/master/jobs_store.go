@@ -98,6 +98,12 @@ func (st *JobStore) loadExisting() error {
 		if doc.Revision <= 0 {
 			doc.Revision = 1
 		}
+		// P1-16（R7）：升级前存量终态服务任务没有 mutation_audited 字段——
+		// 终态审计已完成（FinalAudited）即视为变更审计义务在升级时点完成，
+		// 绝不每次启动重放已过期/已交付的历史变更审计事件。
+		if doc.Job.Type == JobServiceControl && isJobTerminalStatus(doc.Job.Status) && doc.FinalAudited && !doc.MutationAudited {
+			doc.MutationAudited = true
+		}
 		if !isJobTerminalStatus(doc.Job.Status) {
 			markJobInterrupted(&doc.Job, "Master 重启，执行结果未知")
 			// P1-13：恢复状态先尝试落盘；瞬时落盘失败（含一次重试）绝不隔离
@@ -129,7 +135,15 @@ func (st *JobStore) RetryPendingRecovery() int {
 	defer st.mu.Unlock()
 	n := 0
 	for id, doc := range st.pendingRecovery {
-		if cur, ok := st.jobs[id]; ok && cur.Revision > doc.Revision {
+		cur, live := st.jobs[id]
+		if !live {
+			// R7-P2-01：任务已被保留清理/更新修订取代退役——绝不把已删除
+			// 的任务文档复活到磁盘（下次重启幽灵重现）。
+			delete(st.pendingRecovery, id)
+			n++
+			continue
+		}
+		if cur.Revision > doc.Revision {
 			// 更新修订已提交：陈旧恢复义务被取代，干净退役。
 			delete(st.pendingRecovery, id)
 			n++
@@ -248,6 +262,8 @@ func (st *JobStore) Save(job BatchJob, rev int64) error {
 	}
 	st.jobs[job.ID] = nextDoc
 	st.revs[job.ID] = rev
+	// R7-P2-01：更新修订已提交，陈旧启动恢复义务干净退役。
+	delete(st.pendingRecovery, job.ID)
 	if isJobTerminalStatus(job.Status) {
 		st.enforceRetentionLocked()
 	}
@@ -328,6 +344,8 @@ func (st *JobStore) MarkInterruptedActive(reason string) error {
 		}
 		st.jobs[doc.Job.ID] = nextDoc
 		st.revs[doc.Job.ID] = nextDoc.Revision
+		// R7-P2-01：更新修订已提交，陈旧启动恢复义务干净退役。
+		delete(st.pendingRecovery, doc.Job.ID)
 	}
 	return firstErr
 }
@@ -347,6 +365,7 @@ func (st *JobStore) MarkFinalAudited(id string) error {
 	}
 	st.jobs[id] = &next
 	st.revs[id] = next.Revision
+	delete(st.pendingRecovery, id)
 	return nil
 }
 
@@ -394,6 +413,7 @@ func (st *JobStore) MarkMutationAudited(id string) error {
 	}
 	st.jobs[id] = &next
 	st.revs[id] = next.Revision
+	delete(st.pendingRecovery, id)
 	return nil
 }
 
@@ -426,6 +446,9 @@ func (st *JobStore) enforceRetentionLocked() {
 	drop := func(id string) {
 		delete(st.jobs, id)
 		delete(st.revs, id)
+		// R7-P2-01：任务退役时同步摘除启动恢复义务——RetryPendingRecovery
+		// 绝不把已删除的任务文档复活到磁盘。
+		delete(st.pendingRecovery, id)
 		_ = os.Remove(st.pathFor(id))
 	}
 	collect := func() []terminalDoc {
@@ -437,6 +460,11 @@ func (st *JobStore) enforceRetentionLocked() {
 			// P1-13：终态审计对账未完成（FinalAudited=false，含待恢复队列中
 			// 尚未落盘终态的任务）绝不删除——恢复义务独立于保留策略。
 			if !doc.FinalAudited {
+				continue
+			}
+			// P1-16（R7）：变更审计义务未完成的服务任务同样受保护——周期
+			// 对账依赖该文档作为唯一重建来源。
+			if doc.Job.Type == JobServiceControl && !doc.MutationAudited {
 				continue
 			}
 			when := doc.Job.FinishedAtUnix

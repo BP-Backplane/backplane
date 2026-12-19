@@ -159,7 +159,9 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 	if s.cfg.ConsoleAuth == nil {
 		return nil, nil
 	}
-	role, ok := s.cfg.ConsoleAuth.userRole(auth.Actor)
+	// P0-02：角色与账号生成身份在单一临界区内读取——分次锁获取会拼出
+	// 「旧角色 + 新账号」的混合快照（两次读取之间的降级/删除重建）。
+	role, accountID, ok := s.cfg.ConsoleAuth.userRoleAndAccountID(auth.Actor)
 	if !ok {
 		return nil, errors.New("创建任务的账号已不存在")
 	}
@@ -169,11 +171,8 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 		// fail-closed 拒绝执行授权（与归属裁决同一契约）。
 		return nil, errors.New("历史任务缺少账号生成身份，账号连续性无法建立")
 	}
-	if auth.AccountID != "" {
-		accountID, ok := s.cfg.ConsoleAuth.userAccountID(auth.Actor)
-		if !ok || accountID != auth.AccountID {
-			return nil, errors.New("创建任务的账号已不存在或已被删除重建")
-		}
+	if auth.AccountID != "" && accountID != auth.AccountID {
+		return nil, errors.New("创建任务的账号已不存在或已被删除重建")
 	}
 	if !roleAllows(role, jobsTypeMinRole(jobType)) {
 		return nil, errors.New("创建任务的账号角色已变更")

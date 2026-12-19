@@ -222,9 +222,9 @@ func TestRunPkgUpdateCheckDnfExit100NoRecords(t *testing.T) {
 
 // TestRunPkgUpdateCheckStderrNotMerged 验证 P1-15：stderr 诊断（Loaded plugins
 // 等）经 runner 独立通道返回，绝不与 stdout 包记录混合解析。
-// TestRunPkgUpdateCheckDnfMixedMalformedListTruncated 验证 P1-15（R6）：有效
-// 记录与畸形包形态残行混杂时 ListTruncated=true（计数绝不发布为精确值），
-// Truncated 仍仅由输出溢出/退出码矛盾置位。
+// TestRunPkgUpdateCheckDnfMixedMalformedListTruncated 验证 P1-15（R6/R7）：有效
+// 记录与畸形包形态残行混杂时总数不完整——Truncated（计数下界）与
+// ListTruncated（列表裁剪、总数精确）同时置位。
 func TestRunPkgUpdateCheckDnfMixedMalformedListTruncated(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
@@ -239,11 +239,43 @@ func TestRunPkgUpdateCheckDnfMixedMalformedListTruncated(t *testing.T) {
 	if len(res.Packages) != 1 || res.Packages[0].Name != "kernel" {
 		t.Fatalf("bad packages: %+v", res.Packages)
 	}
-	if !res.ListTruncated || res.Truncated {
-		t.Fatalf("mixed malformed records must mark ListTruncated only: %+v", res)
+	if !res.Truncated || !res.ListTruncated {
+		t.Fatalf("mixed malformed records must mark count incomplete (Truncated) and list clipped: %+v", res)
 	}
 	if res.AvailableCount != 1 {
 		t.Fatalf("count must reflect parsed records: %+v", res)
+	}
+}
+
+// TestRunPkgUpdateCheckDnfRpmArchitectures 验证 P1-15（R7）：标准 RPM 架构
+// 后缀（noarch/aarch64/i686/ppc64le 等）全部接受，tzdata.noarch 不再被当作
+// 畸形残行。
+func TestRunPkgUpdateCheckDnfRpmArchitectures(t *testing.T) {
+	out := "tzdata.noarch 2026a-1 updates\nkernel.aarch64 6.8.0 updates\n" +
+		"oldpkg.i686 1.0-1 updates\nppcbin.ppc64le 2.0-1 updates\nfirmware.s390x 3.0-1 updates\n"
+	items, incomplete := parseDnfCheckUpdate(out)
+	if incomplete {
+		t.Fatalf("standard RPM architectures must be accepted: %+v", items)
+	}
+	if len(items) != 5 || items[0].Name != "tzdata" || items[0].New != "2026a-1" {
+		t.Fatalf("bad items: %+v", items)
+	}
+}
+
+// TestParseDnfCheckUpdateProseRejected 验证 P1-15（R7）：散文行（Notice 1.2
+// packages）绝不接受为包记录，标记 incomplete。
+func TestParseDnfCheckUpdateProseRejected(t *testing.T) {
+	items, incomplete := parseDnfCheckUpdate("Notice 1.2 packages\nkernel.x86_64 6.8.0 updates\n")
+	if !incomplete {
+		t.Fatal("prose line must mark output incomplete")
+	}
+	if len(items) != 1 || items[0].Name != "kernel" {
+		t.Fatalf("bad items: %+v", items)
+	}
+	// 无点号散文词同样拒绝。
+	items, incomplete = parseDnfCheckUpdate("Dependencies resolved\nfoo 1.0-1 updates\n")
+	if !incomplete || len(items) != 1 || items[0].Name != "foo" {
+		t.Fatalf("prose without dot must be rejected: %+v %v", items, incomplete)
 	}
 }
 

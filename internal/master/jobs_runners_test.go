@@ -29,8 +29,9 @@ func TestRunJobNodeServiceControlSuccess(t *testing.T) {
 }
 
 func TestRunJobNodeServiceControlAsyncAccepted(t *testing.T) {
-	// 异步接受（--no-block 重启）：明确过渡态 activating → Confirmed=false，
-	// 仅异步接受（P1-14：无状态观测的接受响应是 unknown，绝非异步接受）。
+	// 异步接受（--no-block 重启）：Agent 实际返回显式过渡态 activating
+	// （P1-14：Linux/OpenRC/launchd/Windows 异步路径统一携带）→ Confirmed=false，
+	// 仅异步接受（无状态观测的接受响应是 unknown，绝非异步接受）。
 	exec := newJobTestExecutor()
 	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "已触发 vllm.service 重启，连接将在数秒内恢复",
 		Data: map[string]any{"state": "activating"}}
