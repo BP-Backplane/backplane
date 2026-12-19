@@ -156,6 +156,8 @@ var patProtectedPatterns = []string{
 	"GET /api/v1/nodes/{id}/kernel-logs", "GET /api/v1/nodes/{id}/ai", "GET /api/v1/nodes/{id}/terminal",
 	"GET /api/v1/nodes/{id}/files/download", "POST /api/v1/nodes/{id}/files/upload", "PUT /api/v1/nodes/{id}/topology/layout",
 	"POST /api/v1/nodes/{id}/command", "POST /api/v1/inspections",
+	"POST /api/v1/jobs", "GET /api/v1/jobs", "GET /api/v1/jobs/{id}",
+	"GET /api/v1/jobs/{id}/nodes/{node_id}", "POST /api/v1/jobs/{id}/cancel", "GET /api/v1/jobs/{id}/export",
 	"GET /api/v1/ai/overview", "GET /api/v1/ai/endpoints", "GET /api/v1/ai/ip-stats",
 	"GET /api/v1/ai/history", "GET /api/v1/ai/regressions", "/api/v1/ai/proxy/{service_id}/{path...}",
 	"POST /api/v1/ai/endpoints", "DELETE /api/v1/ai/endpoints/{id}",

@@ -114,6 +114,12 @@ type Server struct {
 	// aiProxyEnabled 镜像 settings.AI.ProxyEnabled，供代理热路径无锁读取（applySettingsToRuntime 更新）。
 	aiProxyEnabled atomic.Bool
 
+	// jobManager 为 S3 任务中心调度器（持久化任务存储 + 有界 worker 池）；
+	// jobsIdempotency 绑定 Idempotency-Key 到发起主体与规范化请求体。
+	jobManager      *JobManager
+	jobsIdemMu      sync.Mutex
+	jobsIdempotency map[string]jobsIdempotencyEntry
+
 	// migrationMu 保护 closing/migrationGen/migrationCancels 的读写；migrationWG
 	// 跟踪在途存储迁移（MigrateToSQLDatabase / MigrateActiveStoresToLocal，
 	// R6-C P1-03）：Close 先置 closing 拒绝新迁移，再取消全部在途迁移 ctx 并
@@ -193,6 +199,13 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	s.aiIPStats = newAIIPStatsStore(cfg.DataDir)
 	s.aiMonitor.SetIPStatsStore(s.aiIPStats)
 	s.bmcVerifier = newBMCPowerVerificationManager(s)
+	// S3 任务中心：持久化存储 + 调度器。存储初始化失败不阻断启动（任务 API 降级）。
+	if jobStore, err := newJobStore(cfg.DataDir, logger); err != nil {
+		logger.Printf("warning: 任务中心存储初始化失败，任务 API 将不可用: %v", err)
+	} else {
+		s.jobManager = newJobManager(s, jobStore)
+	}
+	s.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
 	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)
@@ -312,6 +325,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/topology/layout", s.handleSaveNodeLayout)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/command", s.handleNodeCommand)
 	s.mux.HandleFunc("POST /api/v1/inspections", s.handleGroupInspection)
+	s.registerJobRoutes()
 	s.mux.HandleFunc("GET /api/v1/ai/overview", s.handleAIOverviewAttributed)
 	s.mux.HandleFunc("GET /api/v1/ai/endpoints", s.handleListManualAIEndpointsScoped)
 	s.mux.HandleFunc("GET /api/v1/ai/ip-stats", s.handleAIIPStats)
@@ -494,6 +508,11 @@ func (s *Server) Close() error {
 	s.migrationMu.Unlock()
 	s.cancelMigrationContexts()
 	s.migrationWG.Wait()
+	// S3 任务中心关停序列（规格 3.7）：拒绝新任务 → 取消调度器与节点上下文 →
+	// join worker → 落盘 interrupted 终态。必须先于审计指针摘除与 AI 监控关闭。
+	if s.jobManager != nil {
+		s.jobManager.Shutdown()
+	}
 	s.alertCloseMu.Lock()
 	if s.alertClosed {
 		s.alertCloseMu.Unlock()
@@ -1566,6 +1585,11 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 	case "ai_service_benchmark":
 		var cancel context.CancelFunc
 		cmdCtx, cancel = context.WithTimeout(r.Context(), 50*time.Second)
+		defer cancel()
+	case protocol.ActionPkgCheckUpdates:
+		// 只读升级检查（apt list --upgradable 等）收敛为 60s。
+		var cancel context.CancelFunc
+		cmdCtx, cancel = context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
 	case protocol.ActionNetProbe, protocol.ActionNetFirewallStatus:
 		// 网络诊断类指令收敛为 20s（原先落默认 130s 等待过长）。

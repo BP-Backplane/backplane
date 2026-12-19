@@ -242,6 +242,7 @@ For AI coding agents, see the ready-to-use skill guide at [`docs/skills/backplan
 ## Roadmap
 
 ### Completed Milestones
+- [x] **Job Center (Group Batch Tasks)**: Persistent asynchronous batch jobs per group in Cluster Overview (service start/stop/restart, hardware health snapshot, AI service snapshot, upgradable-package check) with per-node results, cancel, JSON/CSV export, 30-day/500-job terminal retention, and running jobs marked `interrupted` after Master restart (no auto-replay). API: `POST/GET /api/v1/jobs`, `GET /api/v1/jobs/{id}[/nodes/{id}][/export]`, `POST /api/v1/jobs/{id}/cancel`; Agent action `pkg_check_updates` (read-only, apt/dnf/pacman/apk/zypper/brew).
 - [x] **AI-Friendly API Docs, PAT & `bpctl` CLI**: Added Personal Access Tokens (`bp_pat_` Bearer auth) with UI & API management, OpenAPI 3.1 (`/api/v1/openapi.json`), `/api/v1/commands/schema`, `/llms.txt`, self-contained `/docs`, zero-dependency `bpctl` CLI, and [`docs/skills/backplane/SKILL.md`](docs/skills/backplane/SKILL.md).
 - [x] **Observability & Diagnostics Enhancements**: Added time-bucket aggregation with avg/max dual series, chart pause/linked zoom/previous-period overlay, S.M.A.R.T. disk local baselines & degradation tracking, alert incident ±15m timeline drawer, multi-dimensional group inspections with CSV export, and 2–6 node AI inference service comparison.
 - [x] **Extended Hardware Alert Rules & Notification Channels**: Supports S.M.A.R.T. bad sectors, drive over-temperature, dedicated MCE / PCIe AER rules, and WeCom & email notifications.
