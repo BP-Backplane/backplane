@@ -106,7 +106,7 @@ type WebSvcMetric struct {
 // DiagFinding is one diagnosed issue with evidence and suggestions.
 type DiagFinding struct {
 	ID          string   `json:"id"`
-	Category    string   `json:"category"` // "cpu" | "io" | "memory" | "network" | "web_service"
+	Category    string   `json:"category"` // "cpu" | "io" | "memory" | "network" | "web_service" | "ai"
 	Severity    string   `json:"severity"` // "critical" | "warning" | "info"
 	Title       string   `json:"title"`
 	Summary     string   `json:"summary"`

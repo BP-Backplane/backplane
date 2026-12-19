@@ -346,11 +346,20 @@ func applyHasCredentials(discoveries []protocol.WebSvcDiscovery, targets []proto
 
 // handlePerfAnalysis 聚合深度快照 + Web 服务指标 + 心跳趋势，走真实 DiagnosePerformance 规则引擎。
 // 不带 refresh=1 且存在新鲜缓存时直接返回缓存；refresh=1 强制重采（防重入：并发时等待并复用进行中的结果）。
+// S5 PAT 隔离：缓存始终保存完整内部报告；每条返回路径（新鲜缓存命中 / 等待在途采集 /
+// 新完成采集 / 离线降级回退）都经 perfReportForPAT 生成授权特定副本（ai.read 缺失剔除
+// AI findings，alerts.read 缺失剔除告警佐证行，重算 overall_severity）；节点作用域经
+// scopeNodeAllowed 强制。
 func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	nodeRec, ok := s.store.GetNode(id)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "未找到指定节点")
+		return
+	}
+	scope := requestPATScope(r)
+	if scope.active() && !scopeNodeAllowed(s, id, scope) {
+		writeJSONError(w, http.StatusForbidden, "令牌权限策略不包含该节点")
 		return
 	}
 
@@ -363,17 +372,19 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 	}
 	if cacheFresh {
 		s.perfMu.Unlock()
-		writeJSON(w, http.StatusOK, cached)
+		writeJSON(w, http.StatusOK, perfReportForPAT(cached, scope))
 		return
 	}
 	// 防重入：已有采集在进行时，新请求等待其完成后直接复用结果（避免并发重复下发 30s 指令）。
+	// done 为完成即关闭通道 + 不可变 result：多个并发等待方都能收到结果。
 	inFlight := s.perfFlight[id]
 	s.perfMu.Unlock()
 	if inFlight != nil {
 		select {
-		case rep := <-inFlight.done:
+		case <-inFlight.done:
+			rep := inFlight.result
 			if rep != nil {
-				writeJSON(w, http.StatusOK, rep)
+				writeJSON(w, http.StatusOK, perfReportForPAT(rep, scope))
 			} else {
 				writeJSONError(w, http.StatusBadGateway, "性能深度采集失败，请确认节点在线且 agent 支持 perf_deep_snapshot 动作")
 			}
@@ -389,7 +400,7 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	task := &perfAnalysisTask{done: make(chan *protocol.PerfAnalysisReport, 1)}
+	task := &perfAnalysisTask{done: make(chan struct{})}
 	s.perfMu.Lock()
 	s.perfFlight[id] = task
 	s.perfMu.Unlock()
@@ -405,7 +416,8 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 		// 离线降级报告附加离线提示后原样返回，但不写入缓存。
 		rep.Warnings = append(rep.Warnings, "节点当前离线，本报告为离线降级输出，未覆盖已有诊断缓存")
 	}
-	task.done <- rep
+	task.result = rep
+	close(task.done)
 	s.perfMu.Lock()
 	delete(s.perfFlight, id)
 	s.perfMu.Unlock()
@@ -414,5 +426,5 @@ func (s *Server) handlePerfAnalysis(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, "性能深度采集失败：节点未返回有效 PerfSnapshot，请确认节点在线且 agent 支持 perf_deep_snapshot 动作")
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	writeJSON(w, http.StatusOK, perfReportForPAT(rep, scope))
 }

@@ -122,6 +122,7 @@ export function AIServiceCard({
   onSelectNode,
   onShowHistory,
   onShowIPStats,
+  onIPClick,
 }: {
   svc: AIServiceRecord;
   showNodeLink: boolean;
@@ -138,7 +139,9 @@ export function AIServiceCard({
   onShowHistory?: (svc: AIServiceRecord) => void;
   /** S1：点击客户端 IP 下钻到 IP 统计面板（携带节点/服务/精确 IP）。 */
   onShowIPStats?: (service: AIServiceRecord, ip: string) => void;
+  onIPClick?: (svc: AIServiceRecord, ip: string) => void;
 }) {
+  const handleIPDrill = onShowIPStats ?? onIPClick;
   const eng = ENGINE_META[svc.engine] ?? ENGINE_META.custom;
   const role = ROLE_META[svc.role] ?? ROLE_META.inference;
   const st = statusPill(svc.status);
@@ -612,7 +615,27 @@ export function AIServiceCard({
               ))}
             {svc.gateway.client_ips && svc.gateway.client_ips.length > 0 && (
               <span className="tabular-nums text-zinc-400">
-                来源 IP {svc.gateway.client_ips.length} 个
+                来源 IP {svc.gateway.client_ips.length} 个（Top:{" "}
+                {svc.gateway.client_ips.slice(0, 3).map((cip, idx) => (
+                  <span key={`${cip.ip}-${idx}`}>
+                    {idx > 0 && " · "}
+                    {handleIPDrill ? (
+                      <button
+                        type="button"
+                        onClick={() => handleIPDrill(svc, cip.ip)}
+                        title={`按该 IP 过滤客户端请求统计`}
+                        className="font-mono text-sky-300 underline decoration-dotted underline-offset-2 hover:text-sky-200"
+                      >
+                        {cip.ip}
+                      </button>
+                    ) : (
+                      <span className="font-mono">{cip.ip}</span>
+                    )}
+                    {" "}
+                    {cip.requests} 次{cip.errors ? `（错 ${cip.errors}）` : ""}
+                  </span>
+                ))}
+                ）
               </span>
             )}
           </div>
@@ -634,10 +657,10 @@ export function AIServiceCard({
             </div>
           )}
           {svc.gateway.recent_requests && svc.gateway.recent_requests.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-1.5 tabular-nums">
-              {svc.gateway.recent_requests.slice(0, 5).map((req) => (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 tabular-nums">
+              {svc.gateway.recent_requests.slice(0, 5).map((req, idx) => (
                 <span
-                  key={req.request_id}
+                  key={`${req.request_id || "req"}-${idx}`}
                   title={`${req.api || "/chat/completions"} · status=${req.status} · IP=${req.client_ip || "-"}`}
                   className={clsx(
                     "inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[11px]",
@@ -647,22 +670,36 @@ export function AIServiceCard({
                   )}
                 >
                   <span>{req.status}</span>
-                  {req.client_ip && onShowIPStats ? (
+                  {req.error_code && <span className="text-rose-300/90">{req.error_code}</span>}
+                  {req.client_ip && handleIPDrill ? (
                     <button
                       type="button"
-                      onClick={() => onShowIPStats(svc, req.client_ip!)}
+                      onClick={() => handleIPDrill(svc, req.client_ip!)}
                       className="text-zinc-400 underline decoration-zinc-700 underline-offset-2 hover:text-sky-300"
                       title={`查看 ${req.client_ip} 的请求统计`}
                     >
                       {req.client_ip}
                     </button>
                   ) : (
-                    <span className="text-zinc-400">{req.client_ip}</span>
+                    req.client_ip && <span className="text-zinc-400">{req.client_ip}</span>
                   )}
                   {req.ttft_ms ? <span>TTFT {req.ttft_ms.toFixed(0)}ms</span> : null}
                   {req.elapsed_ms ? <span className="text-zinc-400">{(req.elapsed_ms / 1000).toFixed(2)}s</span> : null}
                 </span>
               ))}
+              {(() => {
+                // 展示上限（5 条）之外的失败请求仍需可见：汇总剩余失败数，避免
+                // 「最近请求」截断把故障藏起来。
+                const failedTotal = svc.gateway.recent_requests.filter((r) => r.status >= 400).length;
+                const shownFailed = Math.min(failedTotal, 5);
+                const hidden = failedTotal - shownFailed;
+                if (hidden <= 0) return null;
+                return (
+                  <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] text-rose-300">
+                    另有 {hidden} 条失败请求未展示
+                  </span>
+                );
+              })()}
             </div>
           )}
           {svc.gateway.recent_requests && svc.gateway.recent_requests.length > 0 && (
