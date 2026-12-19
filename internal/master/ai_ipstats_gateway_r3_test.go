@@ -35,8 +35,13 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	st1 := newAIIPStatsStore(dir)
 	st1.ingestGatewayService("n1", "svc", gw, now)
 	st1.mu.Lock()
-	b := st1.gwAggBoundary["n1|svc|gw|10.0.0.1"]
+	bs := st1.gwAggBoundary["n1|svc|gw|10.0.0.1"]
 	st1.mu.Unlock()
+	if len(bs) != 1 {
+		st1.Close()
+		t.Fatalf("boundary must be a single bucket entry: %+v", bs)
+	}
+	b := bs[0]
 	if b.Count != 8 || b.Errors != 1 || b.PromptTokens != 50 || b.CompletionTokens != 35 || b.CreatedAt != now.Unix() {
 		st1.Close()
 		t.Fatalf("boundary must carry all aggregate-only dimensions: %+v", b)
@@ -52,8 +57,13 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	// 升级重启：边界全维度从盘恢复。
 	st2 := newAIIPStatsStore(dir)
 	st2.mu.Lock()
-	b2 := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"]
+	bs2 := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"]
 	st2.mu.Unlock()
+	if len(bs2) != 1 {
+		st2.Close()
+		t.Fatalf("boundary must persist as single entry: %+v", bs2)
+	}
+	b2 := bs2[0]
 	if b2.Count != 8 || b2.Errors != 1 || b2.PromptTokens != 50 || b2.CompletionTokens != 35 {
 		st2.Close()
 		t.Fatalf("boundary must persist all dimensions across restart: %+v", b2)
@@ -94,9 +104,9 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 		mkObs("n1x", 200, 0, 0, now.Unix()+30),
 	}}, now.Add(2*time.Minute))
 	st3.mu.Lock()
-	_, boundaryLeft := st3.gwAggBoundary["n1|svc|gw|10.0.0.1"]
+	leftQ := st3.gwAggBoundary["n1|svc|gw|10.0.0.1"]
 	st3.mu.Unlock()
-	if boundaryLeft {
+	if len(leftQ) != 0 {
 		t.Fatal("boundary must be exhausted after full reconcile")
 	}
 	res = st3.query(nil, aiIPQueryFilter{Window: "all"}, 0)
@@ -109,6 +119,92 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	res = st3.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
 	if res.TotalReqs != 11 {
 		t.Fatalf("final rolling window must equal lifetime here: %+v", res.Rows)
+	}
+	// Case A（P1-04/R4）：实际 f194b78 升级文档——边界只有 {k,c}，无桶元数据/
+	// 记录时间。count-only 边界消费时聚合贡献已覆盖滚动窗口，观察自身桶贡献
+	// 不得重复计入：lifetime 与滚动窗口均保持 10（旧实现滚动窗口变 18）。
+	dirA := t.TempDir()
+	mA := now.Unix() - 120
+	legacyDoc := fmt.Sprintf(`{"version":2,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.9","requests":10,"last_seen_unix":%d,"approximate":true,"min":{"%d":{"r":10}},"hour":{"%d":{"r":10}}}],"gw_high_water":[{"k":"n1|svc|gw|10.0.0.9","r":10,"u":%d}],"gw_agg_boundary":[{"k":"n1|svc|gw|10.0.0.9","c":8}]}`,
+		mA, mA, mA, now.Unix())
+	if err := os.WriteFile(filepath.Join(dirA, "ai-ip-stats.json"), []byte(legacyDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stA := newAIIPStatsStore(dirA)
+	stA.mu.Lock()
+	qA := stA.gwAggBoundary["n1|svc|gw|10.0.0.9"]
+	stA.mu.Unlock()
+	if len(qA) != 1 || !qA[0].LegacyCountOnly || qA[0].Count != 8 {
+		stA.Close()
+		t.Fatalf("f194b78 count-only boundary must load as legacy: %+v", qA)
+	}
+	var obsA []protocol.AIGatewayIPObservation
+	for i := 3; i <= 10; i++ {
+		obsA = append(obsA, protocol.AIGatewayIPObservation{
+			RequestID: fmt.Sprintf("a%d", i), ClientIP: "10.0.0.9", Status: 200,
+			PromptTokens: 10, CompletionTokens: 5, FinishedAtUnix: float64(now.Unix() - 60 + int64(i-3)),
+		})
+	}
+	stA.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obsA}, now)
+	res = stA.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 10 {
+		stA.Close()
+		t.Fatalf("count-only reconcile lifetime must stay 10: %+v", res.Rows)
+	}
+	res = stA.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
+	if res.TotalReqs != 10 {
+		stA.Close()
+		t.Fatalf("count-only reconcile must not inflate rolling window (18 = double-count): %+v", res.Rows)
+	}
+	if err := stA.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// Case B（P1-04/R4）：多聚合桶（分钟 A=5、分钟 B=1）按桶分条记录；对账后
+	// 滚动总数 6（旧实现单边界只指向分钟 B，滚动总数变 10）。
+	dirB := t.TempDir()
+	minA := minuteKey(now.Unix()) - 180
+	minB := minuteKey(now.Unix()) - 60
+	stB := newAIIPStatsStore(dirB)
+	stB.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.2", Requests: 5}},
+	}, time.Unix(minA+59, 0))
+	stB.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.2", Requests: 6}},
+	}, time.Unix(minB+59, 0))
+	stB.mu.Lock()
+	qB := stB.gwAggBoundary["n1|svc|gw|10.0.0.2"]
+	stB.mu.Unlock()
+	if len(qB) != 2 || qB[0].Count != 5 || qB[0].MinuteAt != minA || qB[1].Count != 1 || qB[1].MinuteAt != minB {
+		stB.Close()
+		t.Fatalf("aggregate buckets must be tracked per minute: %+v", qB)
+	}
+	var obsB []protocol.AIGatewayIPObservation
+	for i := 0; i < 5; i++ {
+		obsB = append(obsB, protocol.AIGatewayIPObservation{
+			RequestID: fmt.Sprintf("b%d", i), ClientIP: "10.0.0.2", Status: 200,
+			FinishedAtUnix: float64(minA + 10 + int64(i)),
+		})
+	}
+	obsB = append(obsB, protocol.AIGatewayIPObservation{
+		RequestID: "b5", ClientIP: "10.0.0.2", Status: 200, FinishedAtUnix: float64(minB + 10),
+	})
+	stB.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obsB}, now)
+	stB.mu.Lock()
+	leftB := len(stB.gwAggBoundary["n1|svc|gw|10.0.0.2"])
+	stB.mu.Unlock()
+	if leftB != 0 {
+		stB.Close()
+		t.Fatalf("both bucket entries must be exhausted: %d", leftB)
+	}
+	res = stB.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 6 {
+		stB.Close()
+		t.Fatalf("multi-bucket lifetime must be 6: %+v", res.Rows)
+	}
+	res = stB.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
+	if res.TotalReqs != 6 {
+		stB.Close()
+		t.Fatalf("multi-bucket rolling total must be 6 (not 10): %+v", res.Rows)
 	}
 }
 
@@ -126,7 +222,7 @@ func TestAIGatewayEstimatorRetentionR3(t *testing.T) {
 			&aiIPSeries{Requests: uint64(i + 1), UpdatedAt: now.Unix()}
 	}
 	st.gwHighWater["n1|svc|gw|10.0.0.0"] = aiGatewayHWEntry{Counts: aiIPBucketCounts{Requests: 5}, UpdatedAt: now.Unix()}
-	st.gwAggBoundary["n1|svc|gw|10.0.0.0"] = aiGatewayAggBoundary{Count: 3, CreatedAt: now.Unix()}
+	st.gwAggBoundary["n1|svc|gw|10.0.0.0"] = []aiGatewayAggBoundaryEntry{{Count: 3, CreatedAt: now.Unix(), MinuteAt: minuteKey(now.Unix()), HourAt: hourKey(now.Unix())}}
 	// 过期高水位：对应存活网关序列须标记估算不完整。
 	st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.5"}] = &aiIPSeries{
 		Requests: 3, UpdatedAt: now.Unix(),
@@ -197,54 +293,133 @@ func TestAIGatewayFingerprintV1UpgradeCompat(t *testing.T) {
 		t.Fatalf("legacy fingerprints must load into V1 compat set: %+v", st1.gatewaySeenV1)
 	}
 	st1.mu.Unlock()
-	// 重放同一批观察（V2 %g 指纹与旧格式不同）：V1 兼容去重，不得重计。
+	// 重放同一批观察（V2 %g 指纹与旧格式不同）：V1 兼容去重，不得重计；
+	// 历史 V1 条目命中即消费删除。
 	st1.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{o1, o2}}, now)
 	res := st1.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
 		st1.Close()
 		t.Fatalf("legacy fingerprints must dedup after format change: %+v", res.Rows)
 	}
+	st1.mu.Lock()
+	v1Left := len(st1.gatewaySeenV1)
+	st1.mu.Unlock()
+	if v1Left != 0 {
+		st1.Close()
+		t.Fatalf("historical V1 entries must be consumed on match: %d", v1Left)
+	}
 	// 亚秒区分不丢失：同 request ID 不同亚秒完成时间是两条观察。
 	st1.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "r3", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 2.25},
 		{RequestID: "r3", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 2.75},
 	}}, now)
+	// R3-P1-02/R4：两条 V2 完成时间不同（T+0.10 / T+0.20，%.0f 同取整为 T）
+	// 的观察必须都作为独立 V2 观察接受：新观察不写入 V1 集合，同秒取整不得
+	// 误判重复。
+	st1.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r4", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.10},
+		{RequestID: "r4", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.20},
+	}}, now)
 	res = st1.query(nil, aiIPQueryFilter{Window: "all"}, 0)
-	if res.TotalReqs != 4 {
+	if res.TotalReqs != 6 {
 		st1.Close()
-		t.Fatalf("sub-second distinction must survive: %+v", res.Rows)
+		t.Fatalf("same-second-rounded V2 observations must both be accepted: %+v", res.Rows)
 	}
 	if err := st1.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	// 再次重启：V1 条目以 "|1" 标记持久化，兼容去重跨重启保持。
+	// 再次重启：V1 兼容集合只保留升级前的历史条目（两条 fixture 条目已命中
+	// 消费，新接受观察不写入）。
 	st2 := newAIIPStatsStore(dir)
 	defer st2.Close()
 	st2.mu.Lock()
-	// 2 条 fixture 旧格式条目 + 2 条新接受的 r3 观察的 V1 指纹（同次收录）。
-	if len(st2.gatewaySeenV1) != 4 {
+	if len(st2.gatewaySeenV1) != 0 {
 		st2.mu.Unlock()
-		t.Fatalf("V1 compat entries must persist with format marker: %+v", st2.gatewaySeenV1)
+		t.Fatalf("V1 compat set must only retain unconsumed historical entries: %+v", st2.gatewaySeenV1)
 	}
 	st2.mu.Unlock()
-	// 兼容期内重放全部观察：o1/o2 经 V1 集合去重，o3/o4 经 V2 集合去重。
+	// 兼容期内重放全部观察：全部经 V2 集合去重。
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{o1, o2,
 		{RequestID: "r3", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 2.25},
 		{RequestID: "r3", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 2.75},
+		{RequestID: "r4", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.10},
+		{RequestID: "r4", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.20},
 	}}, now.Add(time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
-	if res.TotalReqs != 4 {
+	if res.TotalReqs != 6 {
 		t.Fatalf("V1/V2 fingerprints must dedup across restart: %+v", res.Rows)
 	}
 	// V1 兼容集合有界：过期条目随保留期淘汰（过渡期结束后旧观察可重新接受）。
 	st2.mu.Lock()
-	for fp := range st2.gatewaySeenV1 {
-		st2.gatewaySeenV1[fp] = now.Unix() - aiGatewaySeenRetentionSec - 10
-	}
+	st2.gatewaySeenV1["deadbeefdeadbeef"] = now.Unix() - aiGatewaySeenRetentionSec - 10
 	st2.trimExpiredLocked(now)
 	v1Len := len(st2.gatewaySeenV1)
 	st2.mu.Unlock()
 	if v1Len != 0 {
 		t.Fatalf("V1 compat set must expire within retention: %d", v1Len)
+	}
+}
+
+// TestAIGatewayEvictedBaselinePreventsReplay 验收 R2-P1-02（R4）：存活高水位
+// 条目被全局上限裁剪（序列存活）后，未变化的后续聚合（100 -> 100）以最后观测
+// 总量为基线，增量 0，lifetime 保持 100 而非 200；基线随文档持久化并由存活
+// 条目接管；真正的计数器归零重置基线，其后聚合整体计为新流量。
+func TestAIGatewayEvictedBaselinePreventsReplay(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
+	}, now)
+	// 上限裁剪：10.0.0.1 为最旧条目，填满上限后触发裁剪。
+	st.mu.Lock()
+	e1 := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	e1.UpdatedAt = now.Unix() - 10000
+	st.gwHighWater["n1|svc|gw|10.0.0.1"] = e1
+	for i := 2; i <= maxAIGatewayHighWater+1; i++ {
+		st.gwHighWater[aiHWTestKey(i)] = aiGatewayHWEntry{
+			Counts:    aiIPBucketCounts{Requests: uint64(i + 1)},
+			UpdatedAt: now.Unix() - 9000 + int64(i),
+		}
+	}
+	st.trimExpiredLocked(now)
+	_, hwOK := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
+	st.mu.Unlock()
+	if hwOK {
+		t.Fatal("oldest high-watermark must be trimmed by cap")
+	}
+	if !blOK || bl.Counts.Requests != 100 {
+		t.Fatalf("evicted estimator must retain baseline: %+v", bl)
+	}
+	if se == nil || !se.Approximate {
+		t.Fatalf("surviving series must be marked approximate: %+v", se)
+	}
+	// 未变化聚合轮询：100 -> 100 增量 0，lifetime 保持 100（不是 200）。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
+	}, now.Add(time.Minute))
+	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 100 {
+		t.Fatalf("unchanged aggregate after eviction must not replay: %+v", res.Rows)
+	}
+	st.mu.Lock()
+	_, blGone := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	st.mu.Unlock()
+	if blGone {
+		t.Fatal("live high-water entry must take over the baseline")
+	}
+	// 真正的计数器归零：基线与高水位归零，其后聚合整体计为新流量。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 0}},
+	}, now.Add(2*time.Minute))
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 5}},
+	}, now.Add(3*time.Minute))
+	res = st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 105 {
+		t.Fatalf("counter reset must recount: %+v", res.Rows)
 	}
 }
