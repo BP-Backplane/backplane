@@ -58,11 +58,11 @@ func TestWithCountPreservesFullCount(t *testing.T) {
 func TestRunPkgUpdateCheckAptExitFailure(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, name string, _ []string, _ ...string) (string, int, int64, error) {
+	pkgCheckRunner = func(_ context.Context, name string, _ []string, _ ...string) (string, int, int64, bool, error) {
 		if name != "apt" {
 			t.Fatalf("unexpected command %q", name)
 		}
-		return "", 100, 5, nil
+		return "", 100, 5, false, nil
 	}
 	if _, err := runPkgUpdateCheck(context.Background(), "apt"); err == nil {
 		t.Fatal("expected error for apt exit 100")
@@ -121,20 +121,27 @@ func TestParseZypperListUpdates(t *testing.T) {
 
 func TestParseBrewOutdated(t *testing.T) {
 	out := `{"formulae":[{"name":"wget","installed_versions":["1.21.3"],"current_version":"1.22.0"}],"casks":[{"name":"firefox","installed_versions":["120.0"],"current_version":"121.0"}]}`
-	items := parseBrewOutdated(out)
+	items, err := parseBrewOutdated(out)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(items) != 2 || items[0].Name != "wget" || items[0].New != "1.22.0" || items[1].Name != "firefox" {
 		t.Fatalf("bad items: %+v", items)
+	}
+	// P1-15：畸形/截断 JSON 显式报错，绝不当作零更新。
+	if _, err := parseBrewOutdated(`{"formulae":[{"name":"wp`); err == nil {
+		t.Fatal("malformed brew JSON must error")
 	}
 }
 
 func TestRunPkgUpdateCheckDnfExit100IsUpdates(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, int, int64, error) {
+	pkgCheckRunner = func(_ context.Context, name string, args []string, _ ...string) (string, int, int64, bool, error) {
 		if name != "dnf" {
 			t.Fatalf("unexpected command %q", name)
 		}
-		return "Last metadata expiration check: now.\n\nnginx 1.24.0-1 bookworm\n", 100, 12, nil
+		return "Last metadata expiration check: now.\n\nnginx 1.24.0-1 bookworm\n", 100, 12, false, nil
 	}
 	res, err := runPkgUpdateCheck(context.Background(), "dnf")
 	if err != nil {
@@ -148,8 +155,8 @@ func TestRunPkgUpdateCheckDnfExit100IsUpdates(t *testing.T) {
 func TestRunPkgUpdateCheckDnfOtherExitIsError(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })
-	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, error) {
-		return "boom\n", 1, 3, nil
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
+		return "boom\n", 1, 3, false, nil
 	}
 	if _, err := runPkgUpdateCheck(context.Background(), "dnf"); err == nil {
 		t.Fatal("expected error for dnf exit 1")
@@ -170,5 +177,82 @@ func TestHandlePkgCheckUpdatesUnsupportedManager(t *testing.T) {
 	}
 	if raw.Supported || !strings.Contains(raw.UnavailableReason, "不支持") {
 		t.Fatalf("bad unsupported result: %+v", raw)
+	}
+}
+
+// TestBoundedBufferOverflowRecorded 验证 P1-15：超出上限的输出显式记录溢出
+// 状态，绝不静默丢弃。
+func TestBoundedBufferOverflowRecorded(t *testing.T) {
+	var b boundedBuffer = boundedBuffer{max: 8}
+	if _, err := b.Write([]byte("12345678")); err != nil {
+		t.Fatal(err)
+	}
+	if b.overflowed {
+		t.Fatal("exact fit must not overflow")
+	}
+	if _, err := b.Write([]byte("9")); err != nil {
+		t.Fatal(err)
+	}
+	if !b.overflowed {
+		t.Fatal("overflow not recorded")
+	}
+	if b.String() != "12345678" {
+		t.Fatalf("buffer corrupted: %q", b.String())
+	}
+	// 满缓冲后继续写入同样记溢出。
+	var c boundedBuffer = boundedBuffer{max: 4}
+	_, _ = c.Write([]byte("abcd"))
+	_, _ = c.Write([]byte("efgh"))
+	if !c.overflowed {
+		t.Fatal("full-buffer overflow not recorded")
+	}
+}
+
+// TestRunPkgUpdateCheckOverflowMarksTruncated 验证 P1-15：命令输出溢出时
+// Truncated 显式置位（计数仅是下界）。
+func TestRunPkgUpdateCheckOverflowMarksTruncated(t *testing.T) {
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
+		return strings.Repeat("curl/noble 8.5.0 [upgradable from: 8.4.0]\n", 5000), 0, 9, true, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "apt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated {
+		t.Fatalf("overflow must mark truncated: %+v", res)
+	}
+}
+
+// TestHandlePkgCheckUpdatesExecFailureDistinct 验证 P1-15/P1-16：执行失败与
+// 后端不可用显式区分——执行失败回 OK=false + Code=pkg_check_failed。
+func TestHandlePkgCheckUpdatesExecFailureDistinct(t *testing.T) {
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	// apt 可解析（ResolvePkgManager 走 getPkgManager 白名单，不依赖探测）。
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
+		return "", -1, 1, false, context.DeadlineExceeded
+	}
+	resp := handlePkgCheckUpdates(context.Background(), protocol.CommandRequest{
+		Action: protocol.ActionPkgCheckUpdates,
+		Params: map[string]any{"manager": "apt"},
+	}, nil)
+	if resp.OK {
+		t.Fatalf("exec failure must not be OK: %+v", resp)
+	}
+	if resp.Code != "pkg_check_failed" {
+		t.Fatalf("bad code: %+v", resp)
+	}
+	// brew 畸形 JSON → 执行失败语义（绝非零更新 unsupported）。
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, int, int64, bool, error) {
+		return `{"formulae":[{"name":"wp`, 0, 2, false, nil
+	}
+	resp = handlePkgCheckUpdates(context.Background(), protocol.CommandRequest{
+		Action: protocol.ActionPkgCheckUpdates,
+		Params: map[string]any{"manager": "brew"},
+	}, nil)
+	if resp.OK || resp.Code != "pkg_check_failed" || !strings.Contains(resp.Error, "解析失败") {
+		t.Fatalf("malformed brew must be exec failure: %+v", resp)
 	}
 }

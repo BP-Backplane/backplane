@@ -142,14 +142,15 @@ func TestRunJobNodeHardwareSnapshotAccelerators(t *testing.T) {
 }
 
 func TestRunJobNodeHardwareSnapshotSmartAgentError(t *testing.T) {
-	// disk_smart 返回 agent 错误：采集失败显式记 finding，节点仍成功（健康独立维度）。
+	// P1-14：disk_smart 采集失败（agent 错误）→ 节点失败并显式记 finding，
+	// 绝不再产出成功目标。
 	exec := newJobTestExecutor()
 	exec.resp["n1"] = &protocol.CommandResponse{OK: false, Error: "smartctl 不存在"}
 	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
 	job := BatchJob{Type: JobHardwareSnapshot, TimeoutSec: 10}
 	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
-	if res.Status != JobNodeSucceeded {
-		t.Fatalf("expected succeeded, got %+v", res)
+	if res.Status != JobNodeFailed || res.ErrorCode != "smart_collect_failed" {
+		t.Fatalf("smart collect failure must fail node: %+v", res)
 	}
 	var found bool
 	for _, f := range res.Data.Hardware.Findings {
@@ -162,29 +163,43 @@ func TestRunJobNodeHardwareSnapshotSmartAgentError(t *testing.T) {
 	}
 }
 
+// TestRunJobNodeHardwareSnapshotSmartDeadline 验证 P1-14：SMART 采集超时
+// 传播为 timed_out（绝非成功目标）。
+func TestRunJobNodeHardwareSnapshotSmartDeadline(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.block = make(chan struct{})
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobHardwareSnapshot, TimeoutSec: 5}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeTimedOut || res.ErrorCode != "timeout" {
+		t.Fatalf("smart deadline must time out: %+v", res)
+	}
+}
+
 func TestRunJobNodeAISnapshotGatewayAndRegressions(t *testing.T) {
-	// 网关窗口摘要 + 既有回归发现（历史足够时）。
+	// 网关窗口摘要（共享历史 1h 窗口增量，P1-14）+ 既有回归发现（历史足够时）。
 	exec := newJobTestExecutor()
 	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
 		CollectedAtUnix: 12345,
 		Services: []protocol.AIServiceRecord{{
-			Name: "vllm", Engine: "vllm-pjh", Status: "healthy",
+			ID: "svc1", Name: "vllm", Engine: "vllm-pjh", Status: "healthy",
 			Metrics: &protocol.AIMetricsSnapshot{
-				RequestsRunning: 1, RequestsTotal: 100, RequestErrorsTotal: 7, ErrorRatePct: 7.0,
+				RequestsRunning: 1, RequestsTotal: 100000, RequestErrorsTotal: 70000, ErrorRatePct: 70.0,
 			},
 			Gateway: &protocol.AIGatewayMonitor{Mode: "pjh", ActiveCount: 3},
 		}},
 	}}}
 	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
-	// 注入历史序列制造回归：TTFT 当前窗口显著恶化。
+	// 注入历史序列制造回归：TTFT 当前窗口显著恶化；网关窗口增量独立于累计计数
+	// （累计 100000/70000 绝不冒充窗口摘要）。
 	now := time.Now().Unix()
 	minute := now - (now % 60)
 	srv.aiMonitor.history.mu.Lock()
 	srv.aiMonitor.history.data["n1|svc1"] = &aiHistorySeries{
 		NodeID: "n1", Key: "n1|svc1", RecordID: "svc1", Name: "vllm", UpdatedAt: now,
 		Minute: []aiHistBucket{
-			{T: minute - 4200, N: 10, Valid: 10, SumGen: 1000, SumTTFT: 40, SumTPOT: 8, SumE2E: 100, SumQTime: 2, SumPrefill: 10, SumKV: 20, SumPrefix: 30, SumPre: 0, RunSum: 2, WaitSum: 1, MaxTTFT: 50},
-			{T: minute - 120, N: 10, Valid: 10, SumGen: 400, SumTTFT: 400, SumTPOT: 80, SumE2E: 900, SumQTime: 20, SumPrefill: 90, SumKV: 90, SumPrefix: 5, SumPre: 0, RunSum: 8, WaitSum: 7, MaxTTFT: 900},
+			{T: minute - 4200, N: 10, Valid: 10, SumGen: 1000, SumTTFT: 40, SumTPOT: 8, SumE2E: 100, SumQTime: 2, SumPrefill: 10, SumKV: 20, SumPrefix: 30, SumPre: 0, RunSum: 2, WaitSum: 1, MaxTTFT: 50, GwValid: 10, SumGwReq: 40, SumGwErr: 2},
+			{T: minute - 120, N: 10, Valid: 10, SumGen: 400, SumTTFT: 400, SumTPOT: 80, SumE2E: 900, SumQTime: 20, SumPrefill: 90, SumKV: 90, SumPrefix: 5, SumPre: 0, RunSum: 8, WaitSum: 7, MaxTTFT: 900, GwValid: 10, SumGwReq: 60, SumGwErr: 5},
 		},
 	}
 	srv.aiMonitor.history.mu.Unlock()
@@ -194,11 +209,65 @@ func TestRunJobNodeAISnapshotGatewayAndRegressions(t *testing.T) {
 		t.Fatalf("status %s err %s", res.Status, res.Error)
 	}
 	svc := res.Data.AI.Services[0]
-	if svc.GatewayActive != 3 || svc.GatewayMode != "pjh" || svc.GatewayRequests != 100 || svc.GatewayErrors != 7 || svc.GatewayErrorRatePct != 7.0 {
+	if svc.GatewayActive != 3 || svc.GatewayMode != "pjh" {
 		t.Fatalf("bad gateway summary: %+v", svc)
+	}
+	// 窗口增量：当前窗口（minute-120 桶）60 请求/5 错误；基线桶在窗口外不计。
+	if svc.GatewayRequests != 60 || svc.GatewayErrors != 5 || svc.GatewayErrorRatePct != 5*100.0/60 {
+		t.Fatalf("gateway window delta wrong (must exclude lifetime counters): %+v", svc)
+	}
+	if svc.GatewayWindowSec != 3600 {
+		t.Fatalf("missing gateway window metadata: %+v", svc)
 	}
 	if len(res.Data.AI.Regressions) == 0 {
 		t.Fatalf("expected regression findings, got %+v", res.Data.AI)
+	}
+}
+
+// TestRunJobNodeAISnapshotMissingPayload 验证 P1-14：ai_snapshot 缺失绝不是
+// 空成功快照。
+func TestRunJobNodeAISnapshotMissingPayload(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "ok"}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobAISnapshot, TimeoutSec: 10}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeFailed {
+		t.Fatalf("missing ai_snapshot must fail: %+v", res)
+	}
+	if !strings.Contains(res.Error, "ai_snapshot") {
+		t.Fatalf("bad error: %+v", res)
+	}
+}
+
+// TestRunJobNodeAISnapshotInfoFindingsExcluded 验证 P1-14：覆盖不足的
+// informational（info）发现绝不混入回归结果。
+func TestRunJobNodeAISnapshotInfoFindingsExcluded(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{
+		CollectedAtUnix: time.Now().Unix(),
+		Services: []protocol.AIServiceRecord{{
+			ID: "svc-low", Name: "low", Engine: "vllm", Status: "healthy",
+			Gateway: &protocol.AIGatewayMonitor{Mode: "pjh"},
+		}},
+	}}}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	// 低覆盖序列：只产生 info 覆盖不足提示。
+	now := time.Now().Unix()
+	minute := now - (now % 60)
+	srv.aiMonitor.history.mu.Lock()
+	srv.aiMonitor.history.data["n1|svc-low"] = &aiHistorySeries{
+		NodeID: "n1", Key: "n1|svc-low", RecordID: "svc-low", Name: "low", UpdatedAt: now,
+		Minute: []aiHistBucket{{T: minute - 120, N: 10, Valid: 2, SumGen: 200, SumTTFT: 20, SumTPOT: 4, SumE2E: 50, SumQTime: 1, SumPrefill: 5, SumKV: 10, SumPrefix: 15, SumPre: 0, RunSum: 1, WaitSum: 0, MaxTTFT: 25}},
+	}
+	srv.aiMonitor.history.mu.Unlock()
+	job := BatchJob{Type: JobAISnapshot, TimeoutSec: 10}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeSucceeded {
+		t.Fatalf("status %s err %s", res.Status, res.Error)
+	}
+	if len(res.Data.AI.Regressions) != 0 {
+		t.Fatalf("info findings must be excluded: %+v", res.Data.AI.Regressions)
 	}
 }
 
@@ -282,10 +351,48 @@ func TestValidateJobParams(t *testing.T) {
 	if err := validateJobParams(JobPackageCheck, JobParams{Manager: "APT"}); err != nil {
 		t.Fatal(err)
 	}
+	// P1-15：Master 接受的管理器与 Agent 执行路径对齐（无 yum 后端）。
+	if err := validateJobParams(JobPackageCheck, JobParams{Manager: "yum"}); err == nil {
+		t.Fatal("yum accepted without agent execution path")
+	}
 	if err := validateJobParams(JobPackageCheck, JobParams{Manager: "npm"}); err == nil {
 		t.Fatal("unknown manager accepted")
 	}
 	if err := validateJobParams("bogus", JobParams{}); err == nil {
 		t.Fatal("unknown type accepted")
+	}
+}
+
+// TestRunJobNodeOutputTruncationFlag 验证 P1-14：输出截断时 Truncated 标志
+// 真实赋值（文档化元数据绝不缺失）。
+func TestRunJobNodeOutputTruncationFlag(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: strings.Repeat("x", jobsMaxNodeOutput+100)}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "x.service", Operation: "start"}}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if !res.Truncated {
+		t.Fatalf("truncation flag missing: %+v", res)
+	}
+	// 未超限时不误标。
+	exec2 := newJobTestExecutor()
+	exec2.resp["n2"] = &protocol.CommandResponse{OK: true, Output: "short"}
+	srv2 := jobTestServerWithNodes(t, exec2, NodeRecord{ID: "n2", Status: graph.StatusOnline})
+	res2 := srv2.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n2"})
+	if res2.Truncated {
+		t.Fatalf("false truncation flag: %+v", res2)
+	}
+}
+
+// TestRunJobNodePackageCheckExecFailureDistinct 验证 P1-15：Agent 报告的执行
+// 失败（pkg_check_failed）记节点失败，与旧版本 unsupported 显式区分。
+func TestRunJobNodePackageCheckExecFailureDistinct(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["n1"] = &protocol.CommandResponse{OK: false, Code: "pkg_check_failed", Error: "dnf check-update 退出码 1"}
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
+	job := BatchJob{Type: JobPackageCheck, TimeoutSec: 10}
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
+	if res.Status != JobNodeFailed || res.ErrorCode != "check_failed" {
+		t.Fatalf("exec failure must be node failure: %+v", res)
 	}
 }

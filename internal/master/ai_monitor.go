@@ -448,6 +448,8 @@ func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AI
 		return protocol.AIServicesSnapshot{}, errors.New(msg)
 	}
 	var snap protocol.AIServicesSnapshot
+	// P1-14：ai_snapshot 载荷必须存在且可解析；缺失绝不是空成功快照。
+	var hasSnap bool
 	if resp.Data != nil {
 		if raw, ok := resp.Data["ai_snapshot"]; ok && raw != nil {
 			b, mErr := json.Marshal(raw)
@@ -457,7 +459,11 @@ func (m *AIMonitor) CollectNode(ctx context.Context, nodeID string) (protocol.AI
 			if uErr := json.Unmarshal(b, &snap); uErr != nil {
 				return protocol.AIServicesSnapshot{}, fmt.Errorf("AI 快照解析失败: %w", uErr)
 			}
+			hasSnap = true
 		}
+	}
+	if !hasSnap {
+		return protocol.AIServicesSnapshot{}, errors.New("Agent 未返回 AI 快照载荷（ai_snapshot 缺失）")
 	}
 	if snap.CollectedAtUnix == 0 {
 		snap.CollectedAtUnix = time.Now().Unix()

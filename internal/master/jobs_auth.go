@@ -9,15 +9,18 @@ package master
 // inspections.run+ai.read+nodes.read。
 //
 // 可见性权威策略（P0-01）：owner-only + 管理员监督。列表/详情/单节点输出/
-// 取消/导出的全部入口共用 jobsResolveAccess：
-//   - 管理员：全部可见、可取消；
-//   - PAT 创建的任务绑定凭据 ID（含无限制旧令牌）：仅同一凭据可见/可取消；
-//   - Cookie 创建的任务绑定账号：仅同一账号可见/可取消。
+// 取消/导出的全部入口共用 jobsResolveAccess，裁决显式绑定四要素——发起者
+// （Actor）、认证方式（AuthMethod）、凭据身份（CredentialID）与管理员监督：
+//   - 管理员（Cookie 会话或令牌角色）：全部可见、可取消（监督语义优先于凭据绑定）；
+//   - PAT 创建的任务：仅同一凭据 ID 且落盘发起者与令牌创建者一致时可见/可取消；
+//   - Cookie 创建的任务：仅同一账号可见/可取消。
 //
-// 执行期集中复核（P0-02）：jobsRevalidateCredential（凭据存续/过期/撤销、
-// 账号存续、角色仍满足类型最低要求）+ jobsRevalidateTarget（节点存在、
-// 仍在目标分组的实时成员、受限令牌作用域仍覆盖）。任务启动与每次派发前
-// 都执行；新加入分组的成员绝不追加进既有任务（目标列表创建时固化）。
+// 执行期集中复核（P0-02）：jobsRevalidateCredential 在任务启动与每次节点派发前
+// 复核完整当前授权契约——凭据存续/过期/撤销、令牌角色仍满足类型最低要求、受限
+// 令牌实时权限集仍覆盖、Cookie 账号存续且角色未降级；jobsRevalidateTarget 复核
+// 节点存在、仍在目标分组的实时成员、受限令牌实时作用域（无实时令牌时回退创建时
+// 快照）仍覆盖节点。任务启动与每次派发前都执行；新加入分组的成员绝不追加进
+// 既有任务（目标列表创建时固化）。
 
 import (
 	"errors"
@@ -83,12 +86,15 @@ func jobsAuthDeny(role consoleRole, jobType string, scope tokenPolicyScope, cred
 
 // jobsResolveAccess 是唯一的任务归属裁决（规格 3.8：owner 自查 + 管理员监督）。
 // 取消权限与查看权限同源：可见即可取消（提交者本人或管理员）。
+// PAT 归属显式校验落盘发起者与令牌创建者一致（P0-01）：同账号的不同凭据、
+// 凭据 ID 相同但发起者不符的伪造元数据均判不可见。
 func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsAccessLevel {
 	if user.Role == roleAdmin {
 		return jobsAccessAdmin
 	}
 	if cred != nil {
-		if auth.AuthMethod == "pat" && auth.CredentialID != "" && auth.CredentialID == cred.ID {
+		if auth.AuthMethod == "pat" && auth.CredentialID != "" && auth.CredentialID == cred.ID &&
+			auth.Actor != "" && auth.Actor == cred.CreatedBy {
 			return jobsAccessOwner
 		}
 		return jobsAccessNone
@@ -99,31 +105,52 @@ func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsA
 	return jobsAccessNone
 }
 
-// jobsRevalidateCredential 在任务启动与每次节点派发前复核归属凭据仍然有效：
-// PAT 未过期未撤销；Cookie 账号仍存在且角色仍满足任务类型最低要求。
-func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) error {
+// jobsRevalidateCredential 在任务启动与每次节点派发前复核完整当前授权契约
+// （P0-02）：PAT 未过期未撤销、令牌角色仍满足任务类型最低要求、受限令牌实时
+// 权限集仍覆盖该类型；Cookie 账号仍存在且角色未降级。返回存活令牌记录
+// （Cookie 路径为 nil）供目标复核复用实时作用域。
+func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*apiToken, error) {
 	if auth.CredentialID != "" {
-		if s.cfg.ConsoleAuth == nil || !s.cfg.ConsoleAuth.tokenByIDValid(auth.CredentialID) {
-			return errors.New("创建任务的令牌已过期或被撤销")
+		if s.cfg.ConsoleAuth == nil {
+			return nil, nil
 		}
-		return nil
+		tok := s.cfg.ConsoleAuth.tokenByID(auth.CredentialID)
+		if tok == nil {
+			return nil, errors.New("创建任务的令牌已过期或被撤销")
+		}
+		if !roleAllows(tok.Role, jobsTypeMinRole(jobType)) {
+			return nil, fmt.Errorf("创建任务的令牌角色已变更（最低 %s）", jobsTypeMinRole(jobType))
+		}
+		if tok.Policy != nil {
+			if jobsPATDenied(jobType) {
+				return nil, errors.New("令牌权限策略未开放该任务类型")
+			}
+			for _, perm := range jobsPATRequiredPerms(jobType) {
+				if !tok.Policy.allowsPermission(perm) {
+					return nil, errors.New("令牌权限策略已变更，不再包含该任务所需权限 " + perm)
+				}
+			}
+		}
+		return tok, nil
 	}
 	if s.cfg.ConsoleAuth == nil {
-		return nil
+		return nil, nil
 	}
 	role, ok := s.cfg.ConsoleAuth.userRole(auth.Actor)
 	if !ok {
-		return errors.New("创建任务的账号已不存在")
+		return nil, errors.New("创建任务的账号已不存在")
 	}
 	if !roleAllows(role, jobsTypeMinRole(jobType)) {
-		return errors.New("创建任务的账号角色已变更")
+		return nil, errors.New("创建任务的账号角色已变更")
 	}
-	return nil
+	return nil, nil
 }
 
 // jobsRevalidateTarget 在每次节点派发前复核目标资格（规格 3.8）：
 // 节点仍存在、仍在任务分组的实时成员、受限令牌作用域仍覆盖该节点。
-func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult) error {
+// tok 为 jobsRevalidateCredential 返回的存活令牌（可能为 nil）：受限时优先用
+// 实时策略判定作用域，无实时策略时回退创建时快照。
+func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult, tok *apiToken) error {
 	node, ok := s.store.GetNode(target.NodeID)
 	if !ok {
 		return fmt.Errorf("目标节点已不存在")
@@ -132,22 +159,28 @@ func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target Job
 		return fmt.Errorf("节点已离开目标分组 %s", job.Group)
 	}
 	if auth.Restricted {
-		if !jobsScopeCoversNode(auth, *node) {
+		scopeNodeIDs := auth.ScopeNodeIDs
+		scopeGroups := auth.ScopeGroups
+		if tok != nil && tok.Policy != nil {
+			scopeNodeIDs = tok.Policy.NodeIDs
+			scopeGroups = tok.Policy.Groups
+		}
+		if !jobsScopeCoversNode(*node, scopeNodeIDs, scopeGroups) {
 			return fmt.Errorf("节点已不在令牌作用域内")
 		}
 	}
 	return nil
 }
 
-// jobsScopeCoversNode 判断受限令牌落盘作用域（创建时快照）是否仍覆盖节点。
-func jobsScopeCoversNode(auth jobAuthMeta, node NodeRecord) bool {
-	for _, id := range auth.ScopeNodeIDs {
+// jobsScopeCoversNode 判断令牌作用域是否覆盖节点。
+func jobsScopeCoversNode(node NodeRecord, scopeNodeIDs, scopeGroups []string) bool {
+	for _, id := range scopeNodeIDs {
 		if id == node.ID {
 			return true
 		}
 	}
 	group := strings.TrimSpace(node.Meta.Group)
-	for _, g := range auth.ScopeGroups {
+	for _, g := range scopeGroups {
 		if g == group {
 			return true
 		}

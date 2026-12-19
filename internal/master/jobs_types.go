@@ -6,6 +6,8 @@ package master
 // 公共 API 对象（BatchJob）与私有授权元数据（jobAuthMeta）分字段存放。
 
 import (
+	"time"
+
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
@@ -61,6 +63,12 @@ const (
 	jobsRetentionDays      = 30
 	jobsRetentionTerminal  = 500
 	jobsDocVersion         = 1
+	// jobsSaveRetries 是状态落盘的有界重试次数（P1-09：持久化失败不静默）。
+	jobsSaveRetries = 3
+	// jobsIdemWaitTimeout 是并发同键请求等待既有预留完成的上限（P1-11）。
+	jobsIdemWaitTimeout = 5 * time.Second
+	// jobsAuditedMapLimit 是终态审计去重表的有界上限（P1-13：进程本地表绝不无界增长）。
+	jobsAuditedMapLimit = 4096
 )
 
 // JobProgress 是任务进度计数（completed = 已结束节点数）。
@@ -121,11 +129,12 @@ type JobAIServiceData struct {
 	Throughput   float64 `json:"throughput_tps,omitempty"`
 	KVCachePct   float64 `json:"kv_cache_pct,omitempty"`
 	GatewayMode  string  `json:"gateway_mode,omitempty"`
-	// 网关请求/错误窗口摘要（累计计数 + 错误率，白名单字段）。
+	// 网关请求/错误窗口摘要（P1-14：共享历史窗口增量，绝非网关生命周期累计计数）。
 	GatewayActive       int     `json:"gateway_active,omitempty"`
-	GatewayRequests     float64 `json:"gateway_requests_total,omitempty"`
-	GatewayErrors       float64 `json:"gateway_errors_total,omitempty"`
+	GatewayRequests     float64 `json:"gateway_requests,omitempty"`
+	GatewayErrors       float64 `json:"gateway_errors,omitempty"`
 	GatewayErrorRatePct float64 `json:"gateway_error_rate_pct,omitempty"`
+	GatewayWindowSec    int64   `json:"gateway_window_sec,omitempty"`
 }
 
 // JobAIRegressionData 是 ai_snapshot 附带的既有回归发现摘要（历史足够时才出现）。
@@ -213,11 +222,14 @@ type jobAuthMeta struct {
 
 // jobStoreDoc 是 <DataDir>/jobs/job_<id>.json 的落盘文档。
 // Revision 是单调修订号：存储拒绝旧修订覆盖新修订（P1-09 串行化状态迁移）。
+// FinalAudited 是终态审计补记的持久化幂等标记（P1-13/P1-16：重启后不重复补记，
+// 审计写入失败时不落标记，下次启动可重放）。
 type jobStoreDoc struct {
-	Version  int         `json:"version"`
-	Revision int64       `json:"revision,omitempty"`
-	Job      BatchJob    `json:"job"`
-	Auth     jobAuthMeta `json:"auth"`
+	Version      int         `json:"version"`
+	Revision     int64       `json:"revision,omitempty"`
+	Job          BatchJob    `json:"job"`
+	Auth         jobAuthMeta `json:"auth"`
+	FinalAudited bool        `json:"final_audited,omitempty"`
 }
 
 // BatchJobCreateRequest 是 POST /api/v1/jobs 的请求体。

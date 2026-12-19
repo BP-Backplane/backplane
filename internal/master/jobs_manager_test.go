@@ -85,6 +85,19 @@ func jobTestServerWithNodes(t *testing.T, exec CommandExecutor, nodes ...NodeRec
 	return srv
 }
 
+// waitForNodeStart 等待执行器累计启动至少 n 个节点执行（阻塞执行器下任务
+// 保持 running，供取消/终态断言使用）。
+func waitForNodeStart(t *testing.T, exec *jobTestExecutor, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for exec.countAll.Load() < int64(n) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if exec.countAll.Load() < int64(n) {
+		t.Fatalf("only %d node executions started, want %d", exec.countAll.Load(), n)
+	}
+}
+
 func waitForJobTerminal(t *testing.T, srv *Server, jobID string) BatchJob {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
