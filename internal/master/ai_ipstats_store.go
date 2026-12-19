@@ -57,20 +57,26 @@ const (
 	// 为 V1 兼容条目（有界过渡：随 24h 保留期过期）。V1 兼容集合只收录升级前
 	// 以旧格式持久化的历史条目：命中即消费删除，新接受的 V2 观察不再写入。
 	aiGatewaySeenFmtV1 = 1
-	// R3-P1-02（R5/R6）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1/9215ad9 文档：
+	// R3-P1-02（R5/R6/R7）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1/9215ad9 文档：
 	// 无标记条目为 V2；"|1" 条目存在来源歧义——既可能是 8c7dac1 对每条 V2 观察
-	// 双写的合成 V1 指纹（%.0f 同秒取整，与其 V2 条目收录时间同秒），也可能是自
-	// f194b78（#177 之前）文档经 Round-5 携带而来的真正历史 V1 条目。指纹为不透明
-	// 哈希、V1 取整丢失亚秒精度，无法从 fpV1 反推 fpV2，故采用显式迁移策略：
-	// "|1" 条目若存在收录时间同秒的 V2 条目则判定为合成双写并丢弃（真实去重由其
-	// V2 条目承担）；无同秒 V2 对应者的 "|1" 条目判定为真正历史 V1，载入兼容去重
-	// 集合（命中即消费、随 24h 保留期有界淘汰），使升级后重放的 #177 前观察仍被
-	// 去重而非整体重计。残余歧义（同秒碰撞致真正 V1 被误判合成而丢弃）以保守方式
-	// 接受：最多损失同秒一条 #177 前观察的重放去重，远优于丢弃全部真正 V1。
-	// 3 = 当前文档：无标记条目为 V2，"|1" 条目为真正的历史 V1 条目（自 #177 之前
+	// 双写的合成 V1 指纹（H_v1|T 与 H_v2|T：不同哈希、收录时间同秒 T），也可能是
+	// 自 f194b78（#177 之前）文档经 Round-5 携带而来的真正历史 V1 条目（H1）。
+	// 9215ad9 的加载把无标记历史 V1 同时写入 gatewaySeenV1 与 gatewaySeen，其
+	// 写盘序列化两个 map，故文档同时含 H1|T（无标记）与 H1|T|1（标记）。迁移按
+	// 哈希判定：同一哈希亦以无标记形式出现在 gateway_seen 者为 9215ad9 携带的
+	// 真正历史 V1，保留进兼容集合；否则存在收录时间同秒 V2 条目者判定为 8c7dac1
+	// 合成双写并丢弃（真实去重由其 V2 条目承担）；其余视为真正历史 V1（无同秒
+	// V2 孪生）。残余歧义（无同哈希无标记孪生的真正 V1 收录秒恰与无关 V2 条目
+	// 碰撞）保守接受丢弃：最多损失该条 #177 前观察的重放去重。兼容集合命中即
+	// 消费、随 24h 保留期有界淘汰，使升级后重放的 #177 前观察仍被去重而非整体
+	// 重计。
+	// 3 = 8c7dac1..b2aab1d 文档："|1" 条目为真正的历史 V1 条目（自 #177 之前
 	// 文档加载，保留期内参与兼容去重），无歧义。
+	// 4 = 当前文档：同 3；另 gw_seen_fmt >= 4 的文档已知随序列持久化
+	// GwBaselineLost（R2-P1-02），fmt < 4 的升级前文档加载时执行保守估算器丢失
+	// 标记（见 loadDoc）。
 	aiGatewaySeenFmtDualWrite = 2
-	aiGatewaySeenFmtCurrent   = 3
+	aiGatewaySeenFmtCurrent   = 4
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
 	// FIFO 丢弃最旧桶贡献并标记序列近似）。
 	aiGatewayAggBoundaryMaxEntries = 64
@@ -131,11 +137,13 @@ type aiIPStatEntry struct {
 type aiIPStatsFileDoc struct {
 	Version   int   `json:"version,omitempty"`
 	Generated int64 `json:"generated_unix,omitempty"`
-	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：3 = 当前（无标记
-	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1）；2 = 8c7dac1/9215ad9 文档（"|1"
-	// 条目来源歧义：同秒存在 V2 条目者判定为合成双写并丢弃，否则判定为真正历史
-	// V1 载入兼容集合，见 aiGatewaySeenFmtDualWrite 注释）；缺省/1 = 旧文档（无标记
-	// 条目为 V1 %.0f 格式指纹，加载进兼容去重集合）。
+	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：4 = 当前（无标记
+	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1；且已知随序列持久化
+	// GwBaselineLost）；3 = 同上但无 GwBaselineLost 持久化保证；2 = 8c7dac1/
+	// 9215ad9 文档（"|1" 条目来源歧义：同哈希无标记孪生者判定为 9215ad9 携带的
+	// 真正历史 V1 保留，否则同秒存在 V2 条目者判定为合成双写并丢弃，见
+	// aiGatewaySeenFmtDualWrite 注释）；缺省/1 = 旧文档（无标记条目为 V1 %.0f
+	// 格式指纹，加载进兼容去重集合）。
 	GatewaySeenFmt    int                                 `json:"gw_seen_fmt,omitempty"`
 	Services          map[string]map[string]aiIPStatEntry `json:"services,omitempty"`
 	Series            []aiIPSeriesPersist                 `json:"series,omitempty"`
@@ -348,6 +356,11 @@ func (s *aiIPStatsStore) loadDoc() {
 	}
 	var v1Candidates []seenCandidate
 	v2Seconds := make(map[int64]struct{})
+	// R3-P1-02（R7）：无标记 V2 条目的哈希集合。9215ad9 加载无标记历史 V1 时
+	// 同时写入 gatewaySeenV1 与 gatewaySeen，写盘后文档同时含 H1|T 与 H1|T|1；
+	// 同哈希孪生即携带 provenance，优先于同秒合成判定（否则 H1|T 收录秒会经
+	// v2Seconds 把真正的历史 H1|T|1 误判为 8c7dac1 合成双写而丢弃）。
+	v2Hashes := make(map[string]struct{})
 	for _, entry := range doc.GatewaySeen {
 		if entry == "" {
 			continue
@@ -380,15 +393,22 @@ func (s *aiIPStatsStore) loadDoc() {
 		}
 		s.gatewaySeen[fp] = ts
 		v2Seconds[ts] = struct{}{}
+		v2Hashes[fp] = struct{}{}
 	}
 	for _, c := range v1Candidates {
 		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite {
-			// fmt==2 歧义迁移策略：8c7dac1 合成双写 V1 条目与其 V2 条目收录时间
-			// 同秒（同一 nowUnix 写入），据此判定并丢弃；无同秒 V2 对应者判定为
-			// 自 #177 之前文档经 Round-5 携带的真正历史 V1，载入兼容去重集合，
-			// 升级后重放的旧观察仍被去重而非整体重计（R3-P1-02/R6）。
-			if _, synth := v2Seconds[c.ts]; synth {
-				continue
+			// fmt==2 歧义迁移策略（R3-P1-02/R7，按哈希判定）：
+			// 1) 同一哈希亦以无标记形式存在于 gateway_seen：9215ad9 把 #177 之前
+			//    携带的真正历史 V1 同时写入两个 map 并双双序列化（H1|T + H1|T|1），
+			//    判定为携带 provenance 的真正历史 V1，保留进兼容去重集合；
+			// 2) 否则存在收录时间同秒的 V2 条目：8c7dac1 合成双写（H_v1|T 与
+			//    H_v2|T 不同哈希、同秒），判定为合成并丢弃（真实去重由其 V2 条目
+			//    承担）；
+			// 3) 其余（无同哈希孪生、无同秒 V2）：自旧文档携带的真正历史 V1，保留。
+			if _, carried := v2Hashes[c.fp]; !carried {
+				if _, synth := v2Seconds[c.ts]; synth {
+					continue
+				}
 			}
 		}
 		s.gatewaySeenV1[c.fp] = c.ts
@@ -461,6 +481,29 @@ func (s *aiIPStatsStore) loadDoc() {
 				se.Hour = map[int64]aiIPBucketCounts{}
 			}
 			s.data[key] = se
+		}
+		// R2-P1-02（R7-A）：升级前文档（gw_seen_fmt < 4，无 gw_baseline_lost 字段）
+		// 由 ccb64c0 及更早版本写盘：容量/过期裁剪删除高水位与迁移边界时不标记
+		// 幸存序列。加载时对既有 lifetime 计数、又无活动高水位亦无淘汰基线的网关
+		// 序列保守标记估算器丢失（GwBaselineLost + Approximate）：安装若在升级前
+		// 已发生基线淘汰，首次未变化聚合轮询（100 -> 100）以增量 0 保守重建基线，
+		// 不得整体重放为新流量（100 -> 200）。fmt >= 4 的文档已知正确持久化
+		// GwBaselineLost，无需补标。
+		if doc.GatewaySeenFmt < aiGatewaySeenFmtCurrent {
+			for key, se := range s.data {
+				if key.Source != protocol.AIIPSourceGateway || se.Requests == 0 || se.GwBaselineLost {
+					continue
+				}
+				hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
+				if _, ok := s.gwHighWater[hwKey]; ok {
+					continue
+				}
+				if _, ok := s.gwEvictedBaseline[hwKey]; ok {
+					continue
+				}
+				se.GwBaselineLost = true
+				se.Approximate = true
+			}
 		}
 		if len(doc.Series) == 0 {
 			// 版本号为 2 但无序列：空库。
@@ -617,7 +660,7 @@ func (s *aiIPStatsStore) trimExpiredLocked(now time.Time) {
 	for key, e := range s.gwHighWater {
 		if e.UpdatedAt < hwCutoff {
 			delete(s.gwHighWater, key)
-			delete(s.gwAggBoundary, key)
+			s.retainAggBoundaryOnEstimatorLossLocked(key)
 			s.markSeriesApproximateLocked(key)
 			s.retainEvictedBaselineLocked(key, e)
 		}
@@ -703,9 +746,28 @@ func (s *aiIPStatsStore) trimGatewayHighWaterLocked() {
 		}
 		hw := s.gwHighWater[e.key]
 		delete(s.gwHighWater, e.key)
-		delete(s.gwAggBoundary, e.key)
+		s.retainAggBoundaryOnEstimatorLossLocked(e.key)
 		s.markSeriesApproximateLocked(e.key)
 		s.retainEvictedBaselineLocked(e.key, hw)
+	}
+}
+
+// retainAggBoundaryOnEstimatorLossLocked 处理高水位条目被过期/上限裁剪时的聚合-only
+// 迁移边界（R2-P1-02/R7-B）：对应序列仍存活且已标估算不完整（生产中含边界的序列
+// 必然 approximate：边界创建与标记同事务）时保留边界，直至被精确对账耗尽或序列
+// 淘汰（dropGatewayEstimatorLocked）；否则删除。此前无条件随估计器删除边界，使
+// 容量淘汰后切换精确归因的首批观察把历史聚合-only 流量整体重放进 lifetime
+// （100 -> 200）。序列不存活或从未标记估算不完整（如人工构造的干净序列）时
+// 维持原删除语义。
+func (s *aiIPStatsStore) retainAggBoundaryOnEstimatorLossLocked(hwKey string) {
+	nodeID, serviceID, ip, ok := parseAIGatewayHWKey(hwKey)
+	if !ok {
+		delete(s.gwAggBoundary, hwKey)
+		return
+	}
+	se, exist := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: ip}]
+	if !exist || !se.Approximate {
+		delete(s.gwAggBoundary, hwKey)
 	}
 }
 
