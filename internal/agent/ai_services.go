@@ -872,9 +872,10 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 	}
 
 	if rBody, rCode, rErr := aiHTTPGet(ctx, base+"/monitor/requests?limit=100", apiKey, 2500*time.Millisecond); rErr == nil && rCode == http.StatusOK {
-		if recent, ips, ok := ParseVLLMPJHMonitorRequests(rBody, 10, 32); ok {
+		if recent, ips, observations, ok := ParseVLLMPJHMonitorRequests(rBody, 10, 32); ok {
 			gwMon.RecentRequests = recent
 			gwMon.ClientIPs = ips
+			gwMon.IPObservations = observations
 		}
 	}
 
@@ -886,7 +887,7 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 			}
 		}
 	}
-	if gwMon.Mode != "" || gwMon.ActiveCount > 0 || len(gwMon.BackendsReady) > 0 || len(gwMon.RecentRequests) > 0 || len(gwMon.ClientIPs) > 0 {
+	if gwMon.Mode != "" || gwMon.ActiveCount > 0 || len(gwMon.BackendsReady) > 0 || len(gwMon.RecentRequests) > 0 || len(gwMon.ClientIPs) > 0 || len(gwMon.IPObservations) > 0 {
 		svc.Gateway = gwMon
 	}
 

@@ -191,6 +191,7 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	s.aiMonitor = NewAIMonitor(store, s.executor, logger)
 	s.aiMonitor.SetHistoryStore(newAIHistoryStore(cfg.DataDir))
 	s.aiIPStats = newAIIPStatsStore(cfg.DataDir)
+	s.aiMonitor.SetIPStatsStore(s.aiIPStats)
 	s.bmcVerifier = newBMCPowerVerificationManager(s)
 	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
 	s.initAlertSubsystem(logger)
@@ -536,6 +537,14 @@ func (s *Server) Close() error {
 		// （Close 内部保证：closed 置位 → 取消 ctx → pollWG.Wait → history.Flush，
 		// 最终 flush 之后绝无任何采样或异步写盘活动）。
 		s.aiMonitor.Close()
+	}
+	if s.aiIPStats != nil {
+		// S2 关停时序：aiMonitor.Close 已 join 全部网关摄取生产者（pollSingleNode），
+		// 此处停 IP 统计 ticker、join 在途写盘并做最终同步落盘；失败仅记日志
+		// （与其他 Master store 的关闭语义一致）。
+		if err := s.aiIPStats.Close(); err != nil {
+			s.logger.Printf("warning: AI IP 统计关闭落盘失败: %v", err)
+		}
 	}
 	return firstErr
 }

@@ -108,6 +108,9 @@ type AIMonitor struct {
 	maxTrendPoints int
 	// history 为 F-05 每服务持久化历史存储（由 Server 注入 DataDir 落盘实现；nil 时静默跳过）。
 	history *aiHistoryStore
+	// ipStats 为 S2 per-IP 统计存储：pollSingleNode 成功后摄取网关客户端归因
+	// （source=gateway），nil 时静默跳过。
+	ipStats *aiIPStatsStore
 
 	pollMu     sync.Mutex
 	lastPollAt time.Time
@@ -175,6 +178,13 @@ func (m *AIMonitor) SetExecutor(exec CommandExecutor) {
 func (m *AIMonitor) SetHistoryStore(st *aiHistoryStore) {
 	m.mu.Lock()
 	m.history = st
+	m.mu.Unlock()
+}
+
+// SetIPStatsStore attaches the S2 per-IP stats store for gateway client attribution.
+func (m *AIMonitor) SetIPStatsStore(st *aiIPStatsStore) {
+	m.mu.Lock()
+	m.ipStats = st
 	m.mu.Unlock()
 }
 
@@ -445,6 +455,14 @@ func (m *AIMonitor) pollSingleNode(ctx context.Context, exec CommandExecutor, no
 	m.mu.Unlock()
 
 	m.history.recordSnapshot(node.ID, snap.Services, time.Unix(nowUnix, 0))
+
+	// S2：网关客户端归因摄取（观测去重 + 高水位回退），在快照落库后进行。
+	m.mu.RLock()
+	ipStats := m.ipStats
+	m.mu.RUnlock()
+	if ipStats != nil {
+		ipStats.ingestGatewaySnapshots(node.ID, snap.Services, time.Unix(nowUnix, 0))
+	}
 }
 
 func (m *AIMonitor) recordSingleNodeTrend(node NodeRecord) {

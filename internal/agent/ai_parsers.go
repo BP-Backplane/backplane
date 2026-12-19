@@ -490,8 +490,10 @@ func ParseVLLMPJHMonitorActive(body []byte) (mode string, count int, byAPI map[s
 }
 
 // ParseVLLMPJHMonitorRequests parses GET /monitor/requests JSON responses, returning
-// recent completed/active samples (capped to recentCap) and aggregated per-client-IP stats (capped to ipCap).
-func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []protocol.AIGatewayRequestSample, ips []protocol.AIGatewayClientIPStat, ok bool) {
+// recent completed/active samples (capped to recentCap), aggregated per-client-IP stats
+// (capped to ipCap), and S2 attribution observations produced from the full bounded
+// response before RecentRequests is truncated to UI samples (capped to 128).
+func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []protocol.AIGatewayRequestSample, ips []protocol.AIGatewayClientIPStat, observations []protocol.AIGatewayIPObservation, ok bool) {
 	var doc struct {
 		Requests []struct {
 			RequestID        string   `json:"request_id"`
@@ -513,7 +515,7 @@ func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []pr
 		} `json:"requests"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	if recentCap <= 0 {
 		recentCap = 10
@@ -558,6 +560,19 @@ func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []pr
 			sample.FinishedAtUnix = r.StartedAt
 		}
 		recent = append(recent, sample)
+
+		// S2 归因观察：从完整有界响应生成（早于 recentCap 截断），Master 按
+		// (request ID, 完成时间) 指纹去重；无客户端 IP 的记录对 IP 归因无意义，跳过。
+		if sample.ClientIP != "" && len(observations) < 128 {
+			observations = append(observations, protocol.AIGatewayIPObservation{
+				RequestID:        r.RequestID,
+				ClientIP:         sample.ClientIP,
+				FinishedAtUnix:   sample.FinishedAtUnix,
+				Status:           r.Status,
+				PromptTokens:     r.PromptTokens,
+				CompletionTokens: r.CompletionTokens,
+			})
+		}
 
 		if sample.ClientIP != "" {
 			st, exists := byIP[sample.ClientIP]
@@ -604,7 +619,7 @@ func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []pr
 			ips = ips[:ipCap]
 		}
 	}
-	return recent, ips, true
+	return recent, ips, observations, true
 }
 
 // ParseOpenAIModelsJSON parses OpenAI-compatible `GET /v1/models` responses (vLLM, SGLang, llama.cpp, Xinference, routers).
