@@ -126,15 +126,49 @@ type AIGatewayMonitor struct {
 	BackendsReady  map[string]bool          `json:"backends_ready,omitempty"`
 	RecentRequests []AIGatewayRequestSample `json:"recent_requests,omitempty"`
 	ClientIPs      []AIGatewayClientIPStat  `json:"client_ips,omitempty"`
+	// IPObservations is the S2 lightweight attribution feed: one record per recently
+	// completed request, produced from the bounded gateway response before
+	// RecentRequests is truncated to UI samples. Master ingests these once per poll
+	// and deduplicates by (node, service, request ID, completion timestamp) to build
+	// persistent per-IP gateway counters. Old Agents omit it; Master then falls back
+	// to deduplicated recent_requests + client_ips high-watermark estimation.
+	IPObservations []AIGatewayIPObservation `json:"ip_observations,omitempty"`
 }
 
-// AIIPStat is one client-IP request counter observed by Master's AI reverse proxy
-// (GET /api/v1/ai/proxy/{service_id}/{path...}); users point a client's base_url at the
-// proxy to get per-IP request attribution that the inference engines themselves don't expose.
+// AIGatewayIPObservation attributes one recently completed gateway request to a client IP.
+type AIGatewayIPObservation struct {
+	RequestID        string  `json:"request_id,omitempty"`
+	ClientIP         string  `json:"client_ip,omitempty"`
+	FinishedAtUnix   float64 `json:"finished_at_unix,omitempty"`
+	Status           int     `json:"status,omitempty"`
+	PromptTokens     int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens int     `json:"completion_tokens,omitempty"`
+}
+
+// AI IP stat source constants (S2).
+const (
+	// AIIPSourceProxy marks counters observed by Master's AI reverse proxy.
+	AIIPSourceProxy = "proxy"
+	// AIIPSourceGateway marks counters ingested from gateway-reported observations.
+	AIIPSourceGateway = "gateway"
+)
+
+// AIIPStat is one client-IP request counter row served by GET /api/v1/ai/ip-stats.
+// Source distinguishes Master proxy observations (AIIPSourceProxy) from gateway
+// reports (AIIPSourceGateway); the same address observed by both sources produces
+// two rows and combined counts are observations, not guaranteed unique inference
+// requests.
 type AIIPStat struct {
-	IP           string `json:"ip"`
-	Requests     uint64 `json:"requests"`
-	LastSeenUnix int64  `json:"last_seen_unix"`
+	IP               string `json:"ip"`
+	Requests         uint64 `json:"requests"`
+	LastSeenUnix     int64  `json:"last_seen_unix"`
+	Source           string `json:"source,omitempty"`
+	Errors           uint64 `json:"errors,omitempty"`
+	PromptTokens     uint64 `json:"prompt_tokens,omitempty"`
+	CompletionTokens uint64 `json:"completion_tokens,omitempty"`
+	// Approximate marks rows whose accounting is estimated (legacy Agent gateway
+	// high-watermark snapshots, or imported legacy counters without window history).
+	Approximate bool `json:"approximate,omitempty"`
 }
 
 // AIIPStatsResponse is served by GET /api/v1/ai/ip-stats.
@@ -150,6 +184,17 @@ type AIIPStatsResponse struct {
 	TotalReqs    uint64     `json:"total_requests"`
 	Truncated    bool       `json:"truncated,omitempty"`
 	Stats        []AIIPStat `json:"stats"`
+	// Window is the requested aggregation window ("" / "all" = lifetime counters).
+	Window string `json:"window,omitempty"`
+	// Source echoes the source filter ("" = both sources combined).
+	Source string `json:"source,omitempty"`
+	// FromUnix/ToUnix delimit the effective window ([from, now]); omitted for lifetime.
+	FromUnix  int64 `json:"from_unix,omitempty"`
+	ToUnix    int64 `json:"to_unix,omitempty"`
+	TotalRows int   `json:"total_rows,omitempty"`
+	// Partial marks windowed results whose history is incomplete (legacy import
+	// without bucket coverage, or evicted/truncated history).
+	Partial bool `json:"partial,omitempty"`
 }
 
 // AIServiceCapabilities tells the UI which remote actions are supported for a given AI service.

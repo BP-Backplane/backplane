@@ -305,12 +305,22 @@ pd_proxy_backend_ready{backend="single"} 1
 		{"request_id":"r2","api":"/chat/completions","status":503,"client_ip":"10.0.0.1","elapsed_ms":50,"prompt_tokens":10,"completion_tokens":0,"finished_at":1005},
 		{"request_id":"r3","api":"/chat/completions","status":200,"client_ip":"10.0.0.2","elapsed_ms":800,"ttft_ms":200,"prompt_tokens":50,"completion_tokens":10,"finished_at":1002}
 	]}`)
-	recent, ips, ok := ParseVLLMPJHMonitorRequests(reqBody, 2, 10)
+	recent, ips, observations, ok := ParseVLLMPJHMonitorRequests(reqBody, 2, 10)
 	if !ok || len(recent) != 2 || recent[0].RequestID != "r2" || recent[1].RequestID != "r3" {
 		t.Fatalf("unexpected recent: %+v (ok=%v)", recent, ok)
 	}
 	if len(ips) != 2 || ips[0].IP != "10.0.0.1" || ips[0].Requests != 2 || ips[0].Errors != 1 || ips[0].PromptTokens != 110 {
 		t.Fatalf("unexpected ips: %+v", ips)
+	}
+	// S2：观察记录从完整响应生成（recentCap=2 截断前共 3 条）。
+	if len(observations) != 3 {
+		t.Fatalf("unexpected observations: %+v", observations)
+	}
+	if observations[0].RequestID != "r1" || observations[0].ClientIP != "10.0.0.1" || observations[0].FinishedAtUnix != 1000 || observations[0].Status != 200 || observations[0].PromptTokens != 100 || observations[0].CompletionTokens != 20 {
+		t.Fatalf("observations[0] = %+v", observations[0])
+	}
+	if observations[1].RequestID != "r2" || observations[1].Status != 503 {
+		t.Fatalf("observations[1] = %+v", observations[1])
 	}
 }
 
@@ -373,5 +383,9 @@ func TestProbeManualEndpointsVLLMPJH_RichGatewayAndDegraded(t *testing.T) {
 	}
 	if rec.Gateway.ClientIPs[0].IP != "10.72.46.12" {
 		t.Fatalf("ClientIPs[0] = %+v", rec.Gateway.ClientIPs[0])
+	}
+	// S2：ip_observations 随快照上报（1 条完成请求）。
+	if len(rec.Gateway.IPObservations) != 1 || rec.Gateway.IPObservations[0].RequestID != "req-1" || rec.Gateway.IPObservations[0].ClientIP != "10.72.46.12" || rec.Gateway.IPObservations[0].FinishedAtUnix != 1700000001 {
+		t.Fatalf("IPObservations = %+v", rec.Gateway.IPObservations)
 	}
 }

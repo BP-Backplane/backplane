@@ -807,6 +807,15 @@ export interface AIGatewayClientIPStat {
   last_seen_unix: number;
 }
 
+export interface AIGatewayIPObservation {
+  request_id?: string;
+  client_ip?: string;
+  finished_at_unix?: number;
+  status?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+}
+
 export interface AIGatewayMonitor {
   mode?: string;
   active_count?: number;
@@ -814,12 +823,25 @@ export interface AIGatewayMonitor {
   backends_ready?: Record<string, boolean>;
   recent_requests?: AIGatewayRequestSample[];
   client_ips?: AIGatewayClientIPStat[];
+  /** S2：网关逐请求客户端归因记录（Master 去重后持久化为 per-IP 网关计数）。 */
+  ip_observations?: AIGatewayIPObservation[];
 }
+
+export type AIIPStatSource = "proxy" | "gateway";
+export type AIIPStatsWindow = "30m" | "1h" | "24h" | "7d" | "all";
+export type AIIPStatsGroupBy = "ip" | "ip_source";
 
 export interface AIIPStat {
   ip: string;
   requests: number;
   last_seen_unix: number;
+  /** 计数来源：反向代理观察 / 网关上报；合并行（group_by=ip 且双来源）缺省。 */
+  source?: AIIPStatSource;
+  errors?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  /** 估算计数（旧 Agent 网关高水位快照 / 无窗口历史的导入序列）。 */
+  approximate?: boolean;
 }
 
 export interface AIIPStatsResponse {
@@ -833,6 +855,15 @@ export interface AIIPStatsResponse {
   total_requests: number;
   truncated?: boolean;
   stats: AIIPStat[];
+  /** 回显查询窗口（缺省/all = lifetime 累计）。旧版 Master 不下发。 */
+  window?: AIIPStatsWindow;
+  /** 回显来源过滤（空 = 双来源合并）。 */
+  source?: AIIPStatSource;
+  from_unix?: number;
+  to_unix?: number;
+  total_rows?: number;
+  /** 窗口历史不完整（旧文件导入无桶覆盖 / 历史被裁剪）。 */
+  partial?: boolean;
 }
 
 export interface AIServiceCapabilities {

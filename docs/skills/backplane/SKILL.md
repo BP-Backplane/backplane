@@ -82,6 +82,17 @@ bpctl --json files mkdir <node-id> /opt/backplane/logs
 bpctl --json ai overview      # AI 服务总览
 bpctl --json ai endpoints     # 手工 AI 端点清单（脱敏）
 bpctl --json ai node <id>     # 节点级 AI 服务详情（GET /api/v1/nodes/{id}/ai）
+```
+
+AI 客户端 IP 归因（bpctl 无子命令，直接调 HTTP）：
+
+```
+GET /api/v1/ai/ip-stats?node_id=&service_id=&ip=&source=proxy|gateway&window=30m|1h|24h|7d|all&group_by=ip|ip_source&limit=<=10000
+```
+
+`source=proxy` 为 Master 反向代理观察，`gateway` 为网关上报（按请求 ID+完成时间去重）。窗口默认 `all`（lifetime）；分钟桶保留 24h、小时桶保留 7d、去重指纹保留 24h。旧版 Agent 网关数据为近似高水位估算（行内 `approximate=true`），导入旧版持久化文件的窗口结果 `partial=true`。受限 PAT 需 `ai.read` 并按节点作用域过滤；合并计数为观察数。
+
+```bash
 bpctl --json bmc list         # BMC 设备清单（含 Redfish 缓存与凭据状态）
 bpctl --json audit list [--node-id <id>] [--category <cat>] [--status success|failed] [--limit 50] [--offset 0] [--q <kw>]
 bpctl --json versions inventory          # 固件/驱动版本清单 observations[]
