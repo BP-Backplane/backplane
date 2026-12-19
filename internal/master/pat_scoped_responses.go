@@ -339,6 +339,11 @@ func (s *Server) handleAIRegressionsScoped(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusBadRequest, "不支持的 window，可选 30m/1h/6h/24h/7d")
 		return
 	}
+	// 与无限制路径共享 baseline 校验（仅 previous）。
+	if !validateAIRegressionsBaseline(r.URL.Query()) {
+		writeJSONError(w, http.StatusBadRequest, "不支持的 baseline，仅支持 previous")
+		return
+	}
 	serviceID := strings.TrimSpace(r.URL.Query().Get("service_id"))
 	writeJSON(w, http.StatusOK, s.evaluateAIRegressions(windowStr, windowSec, "", serviceID, func(nodeID string) bool {
 		return scopeNodeAllowed(s, nodeID, scope)

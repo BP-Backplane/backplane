@@ -28,33 +28,73 @@ a { color: #0969da; }
 <table>
 <tr><th>方法</th><th>路径</th><th>说明</th></tr>
 <tr><td class="method">GET</td><td>/api/v1/health</td><td>Master 存活探测（免认证）</td></tr>
+<tr><td class="method">GET</td><td>/metrics</td><td>Prometheus 指标（免认证）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/enroll</td><td>Agent 注册（免认证）</td></tr>
+<tr><td class="method">GET/POST</td><td>/api/v1/agent/connect、/api/v1/agent/deregister</td><td>Agent SSE 连接 / 注销（免认证）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/openapi.json</td><td>OpenAPI 3.1 规范（含 x-required-role / x-pat-permissions）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/commands/schema</td><td>命令动作目录</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/auth/login</td><td>控制台登录（429 限流）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/auth/session</td><td>当前会话用户</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/auth/logout</td><td>登出</td></tr>
+<tr><td class="method">GET/POST</td><td>/api/v1/auth/users</td><td>账号列表 / 新建（PUT/DELETE /api/v1/auth/users/{username}）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/auth/tokens</td><td>PAT 令牌列表（admin；受限令牌 403）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/auth/tokens</td><td>创建 PAT（name/role/ttl_days[/policy]；secret 仅返回一次）</td></tr>
+<tr><td class="method">DELETE</td><td>/api/v1/auth/tokens/{id}</td><td>撤销 PAT（204 空响应）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/tokens</td><td>创建 Agent 注册口令（与 PAT 两套体系）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/cluster/summary</td><td>集群聚合摘要</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes</td><td>节点列表</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/nodes/{id}</td><td>单节点详情</td></tr>
+<tr><td class="method">GET/DELETE</td><td>/api/v1/nodes/{id}</td><td>单节点详情 / 删除（在线节点 409）</td></tr>
+<tr><td class="method">PUT</td><td>/api/v1/nodes/{id}/meta</td><td>更新节点元数据</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/topology</td><td>硬件拓扑</td></tr>
+<tr><td class="method">PUT</td><td>/api/v1/nodes/{id}/topology/layout</td><td>保存拓扑布局</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/metrics/history</td><td>历史指标采样</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/kernel-logs</td><td>已持久化内核日志</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/nodes/{id}/command</td><td>执行 Agent 指令（action 见命令目录）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/nodes/{id}/command</td><td>执行 Agent 指令（action 见命令目录；413 请求体超限）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/files/download</td><td>下载节点文件</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/nodes/{id}/files/upload</td><td>上传文件到节点</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/terminal</td><td>节点终端 WebSocket</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/blueprint</td><td>节点蓝图</td></tr>
+<tr><td class="method">GET/PUT</td><td>/api/v1/nodes/{id}/webservices-targets</td><td>采集目标列表 / 保存（DELETE .../{targetId}）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/webservices-metrics</td><td>采集指标</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/perf-analysis</td><td>性能诊断</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/webservices/overview</td><td>Webservices 总览</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/inspections</td><td>分组巡检（NDJSON，findings/severity；opt-in 健康类别 raid/smart/network/firmware/pressure 输出 health[] coverage：healthy|degraded|unavailable|unsupported）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/ai/overview</td><td>AI 服务总览</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/ai/endpoints</td><td>手工 AI 端点列表</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/ai/ip-stats</td><td>AI IP 统计（source/window/group_by/limit，代理与网关来源区分）</td></tr>
-<tr><td class="method">ANY</td><td>/api/v1/ai/proxy/{service_id}/{path...}</td><td>AI 透明代理（不泄漏会话 Cookie）</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/bmc</td><td>BMC 列表</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/bmc/probe-batch</td><td>批量 BMC 探测</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/bmc/power</td><td>BMC 电源控制</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/audit</td><td>审计事件查询</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/tokens</td><td>创建 Agent 注册口令</td></tr>
-<tr><td class="method">GET/POST</td><td>/api/v1/auth/tokens</td><td>PAT 令牌列表 / 创建（DELETE /api/v1/auth/tokens/{id} 撤销）</td></tr>
-<tr><td class="method">GET/PUT</td><td>/api/v1/alerts/rules</td><td>告警规则列表 / 更新（PUT /api/v1/alerts/rules/{id}）</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/versions/inventory</td><td>固件/驱动版本清单</td></tr>
-<tr><td class="method">PUT</td><td>/api/v1/versions/baseline</td><td>设置版本基线</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/ai</td><td>节点级 AI 服务详情</td></tr>
+<tr><td class="method">GET/POST</td><td>/api/v1/ai/endpoints</td><td>手工 AI 端点列表 / upsert（DELETE /api/v1/ai/endpoints/{id}）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/ai/ip-stats</td><td>AI IP 统计（source/window/group_by/limit，代理与网关来源区分）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/ai/history</td><td>AI 每服务历史（range/step；返回生效 step_sec，最大 2016 点）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/ai/regressions</td><td>AI 回归检测（window/baseline=previous；insufficient_data 为信息性成功）</td></tr>
+<tr><td class="method">ANY</td><td>/api/v1/ai/proxy/{service_id}/{path...}</td><td>AI 透明代理（不泄漏会话 Cookie）</td></tr>
+<tr><td class="method">GET/PUT</td><td>/api/v1/alerts/rules</td><td>告警规则列表 / 更新（PUT /api/v1/alerts/rules/{id}）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/alerts/history</td><td>告警事件历史（status/limit）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/alerts/history/{id}/ack</td><td>确认告警事件</td></tr>
+<tr><td class="method">GET/PUT/POST</td><td>/api/v1/alerts/webhooks</td><td>Webhook 目标（PUT/DELETE /{id}；POST /{id}/test 连通性探测）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/alerts/silences</td><td>维护静默窗口列表（受限 PAT 需 alerts.read）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/alerts/silences/preview</td><td>静默预览（命中节点/规则/事件；建议创建前先 preview）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/alerts/silences</td><td>创建静默窗口（weekly 重复按 IANA 时区本地日历展开）</td></tr>
+<tr><td class="method">DELETE</td><td>/api/v1/alerts/silences/{id}</td><td>删除静默窗口</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/bmc</td><td>BMC 列表</td></tr>
+<tr><td class="method">PUT</td><td>/api/v1/bmc/credentials</td><td>更新 BMC 凭据（scope=default|host）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/bmc/probe-batch</td><td>批量 BMC 探测</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/appliances/probe</td><td>单目标 BMC 探测</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/bmc/power</td><td>BMC 电源控制（off/cycle 必须 confirm:true；409 同目标已有验证中操作）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/bmc/operations/{id}</td><td>电源操作验证进度（cycle 附 agent_recovery: waiting|recovered|unavailable）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/audit</td><td>审计事件查询</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/topology</td><td>集群拓扑聚合</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/ws/events</td><td>控制台事件 WebSocket</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/blueprints/catalog</td><td>蓝图目录（GET /item/{path}；POST /sync）</td></tr>
+<tr><td class="method">GET/PUT</td><td>/api/v1/versions/inventory、/api/v1/versions/baseline</td><td>版本清单 / 基线</td></tr>
+<tr><td class="method">GET/PUT</td><td>/api/v1/system/settings</td><td>系统设置（GET /api/v1/system/info）</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/system/restart</td><td>重启 Master</td></tr>
+<tr><td class="method">GET/POST</td><td>/api/v1/system/update/check、/update/master、/update/agents</td><td>更新检查与升级</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/system/db/test、/db/migrate</td><td>数据库测试 / 迁移</td></tr>
+<tr><td class="method">GET</td><td>/install-agent.sh、/install-agent.ps1、/downloads/{filename}</td><td>Agent 安装与下载（免认证）</td></tr>
 </table>
 <h2>标准错误</h2>
-<p><code>{"ok": false, "error": "..."}</code>。审计端点降级时回 503。</p>
+<p><code>{"error": "..."}</code>（writeJSONError 统一信封；部分端点如 BMC 派发失败额外携带 <code>ok:false</code>，故 <code>ok:false</code> 不作通用必填）。审计端点降级时回 503。</p>
+<h2>bpctl CLI</h2>
+<p><code>bpctl --json</code> 每命令向 stdout 输出单个 JSON 文档。新增命令族：<code>tokens list/create/revoke</code>（PAT，admin）、<code>alerts silence list/preview/create/delete</code>、<code>bmc power --wait</code>（轮询验证状态机，cycle 追踪 agent_recovery；<code>bmc operation &lt;id&gt;</code> 续查）、<code>ai regressions</code>、<code>ai history</code>。退出码：0 成功/完全验证，1 传输/服务端错误，2 参数无效，3 未验证终态或 CI fail-on 命中，4 客户端等待超时/取消。</p>
 <script>
 // 渐进增强：拉取命令目录并渲染速查表（渐进增强，失败静默）。
 fetch('/api/v1/commands/schema').then(function(r){return r.json();}).then(function(d){
