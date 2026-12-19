@@ -126,13 +126,28 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 	data := &JobServiceData{Unit: unit, Operation: op}
 	if resp.OK {
 		res.Status = JobNodeSucceeded
+		// Linux Agent 返回嵌套 service 数据（systemctl show 解析结果）；
+		// 旧版/其他平台的扁平 confirmed/state 形态继续兼容。
+		if raw, ok := resp.Data["service"]; ok && raw != nil {
+			b, mErr := json.Marshal(raw)
+			if mErr == nil {
+				var svc struct {
+					ActiveState string `json:"active_state"`
+					SubState    string `json:"sub_state"`
+				}
+				if json.Unmarshal(b, &svc) == nil {
+					data.Confirmed = true
+					data.State = svc.ActiveState
+					if data.State == "" {
+						data.State = svc.SubState
+					}
+				}
+			}
+		}
 		if raw, ok := resp.Data["confirmed"].(bool); ok {
 			data.Confirmed = raw
 		}
-		if state, ok := resp.Data["state"].(string); ok {
-			data.State = state
-		}
-		if state, ok := resp.Data["service_state"].(string); ok {
+		if state, ok := resp.Data["state"].(string); ok && state != "" {
 			data.State = state
 		}
 	} else {
@@ -150,16 +165,37 @@ func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, re
 	var smartErr error
 	if s.executor != nil && s.executor.HasSession(node.ID) {
 		resp, err := s.executor.ExecuteCommand(ctx, node.ID, protocol.CommandRequest{Action: "disk_smart"})
-		if err == nil {
-			smartReport = decodeSmartReport(resp)
-		} else {
+		switch {
+		case err != nil:
 			smartErr = err
+		case resp == nil || !resp.OK:
+			msg := "disk_smart 采集失败"
+			if resp != nil && strings.TrimSpace(resp.Error) != "" {
+				msg = resp.Error
+			}
+			smartErr = errors.New(msg)
+		default:
+			smartReport = decodeSmartReport(resp)
+			if smartReport == nil {
+				smartErr = errors.New("disk_smart 结果解析失败")
+			}
 		}
 	}
 	covs := s.computeInspectionHealth(node, categories, smartReport)
 	hw := &JobHardwareData{Health: covs, Findings: healthCoverageFindings(covs)}
 	if rep, ok := s.store.GetTopologyReport(node.ID); ok {
 		hw.TopologyCollectedAtUnix = rep.CollectedAt
+		// 加速卡显式输出：温度/显存/ECC（规格 3.5B）。
+		for _, g := range rep.GPUMetrics {
+			hw.GPUs = append(hw.GPUs, JobAIGPUData{
+				Name:       g.Name,
+				UtilPct:    g.UtilGPU,
+				MemUsedMB:  g.MemUsedMB,
+				MemTotalMB: g.MemTotalMB,
+				ECCErr:     g.ECCCorrected + g.ECCUncorrected,
+				TempC:      g.TempC,
+			})
+		}
 	}
 	if smartErr != nil {
 		hw.Findings = append(hw.Findings, nodeInspectionFinding{Check: "smart", Severity: "warning", Summary: "disk_smart 采集失败：" + smartErr.Error()})
@@ -194,8 +230,13 @@ func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRe
 			item.TPOTMs = svc.Metrics.AvgTPOTMs
 			item.Throughput = svc.Metrics.GenToksPerSec
 			item.KVCachePct = svc.Metrics.KVCacheUsagePct
+			// 网关请求/错误窗口摘要（规格 3.5C）。
+			item.GatewayRequests = svc.Metrics.RequestsTotal
+			item.GatewayErrors = svc.Metrics.RequestErrorsTotal
+			item.GatewayErrorRatePct = svc.Metrics.ErrorRatePct
 		}
 		if svc.Gateway != nil {
+			item.GatewayMode = svc.Gateway.Mode
 			item.GatewayActive = svc.Gateway.ActiveCount
 		}
 		data.Services = append(data.Services, item)
@@ -208,6 +249,20 @@ func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRe
 			MemTotalMB: gpu.MemTotalMB,
 			ECCErr:     gpu.ECCCorrected + gpu.ECCUncorrected,
 			TempC:      gpu.TempC,
+		})
+	}
+	// 既有回归发现（历史足够时才出现；1h 窗口，节点级）。
+	reg := s.evaluateAIRegressions("1h", 3600, node.ID, "", nil, time.Now().Unix())
+	for _, f := range reg.Findings {
+		data.Regressions = append(data.Regressions, JobAIRegressionData{
+			ServiceID:   f.ServiceID,
+			ServiceName: f.ServiceName,
+			Metric:      f.Metric,
+			Severity:    f.Severity,
+			Current:     f.Current,
+			Baseline:    f.Baseline,
+			ChangePct:   f.ChangePct,
+			Message:     f.Message,
 		})
 	}
 	res.Data = &JobNodeData{AI: data}

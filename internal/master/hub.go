@@ -253,6 +253,8 @@ func (h *Hub) OpenStream(nodeID string) (*yamux.Stream, error) {
 }
 
 // ExecuteCommand opens a dedicated Yamux stream to an online agent node and runs a control command.
+// 流打开阶段尊重 ctx 取消（P1-12）：OpenStream 在 goroutine 中执行，取消时立即
+// 返回并回收迟到的流；deadline 与取消钩子在写入前安装。
 func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -264,9 +266,29 @@ func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.Co
 		return nil, errors.New("节点 Agent 离线或连接已断开")
 	}
 
-	stream, err := session.OpenStream()
-	if err != nil {
-		return nil, fmt.Errorf("打开与节点 Agent 的指令通道失败: %w", err)
+	type openOutcome struct {
+		stream *yamux.Stream
+		err    error
+	}
+	opened := make(chan openOutcome, 1)
+	go func() {
+		stream, err := session.OpenStream()
+		opened <- openOutcome{stream, err}
+	}()
+	var stream *yamux.Stream
+	select {
+	case out := <-opened:
+		if out.err != nil {
+			return nil, fmt.Errorf("打开与节点 Agent 的指令通道失败: %w", out.err)
+		}
+		stream = out.stream
+	case <-ctx.Done():
+		go func() {
+			if out := <-opened; out.stream != nil {
+				_ = out.stream.Close()
+			}
+		}()
+		return nil, ctx.Err()
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -278,6 +300,9 @@ func (h *Hub) ExecuteCommand(ctx context.Context, nodeID string, req protocol.Co
 	stop := context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Now()) })
 	defer stop()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	reqFrame, err := protocol.NewFrame(protocol.FrameCommandReq, uint64(time.Now().UnixNano()), req)
 	if err != nil {
 		return nil, fmt.Errorf("构造远程指令请求失败: %w", err)

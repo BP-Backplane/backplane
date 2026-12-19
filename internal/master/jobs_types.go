@@ -103,22 +103,41 @@ type JobHardwareData struct {
 	TopologyCollectedAtUnix int64                      `json:"topology_collected_at_unix,omitempty"`
 	Health                  []inspectionHealthCoverage `json:"health,omitempty"`
 	Findings                []nodeInspectionFinding    `json:"findings,omitempty"`
+	// GPUs 是加速卡显式摘要（温度/显存/ECC，来自拓扑报告 GPUMetrics）。
+	GPUs []JobAIGPUData `json:"gpus,omitempty"`
 }
 
 // JobAIServiceData 是 ai_snapshot 的单个服务摘要（不含凭据/头部/命令行/客户端 IP）。
 type JobAIServiceData struct {
-	Name          string  `json:"name,omitempty"`
-	Engine        string  `json:"engine,omitempty"`
-	Health        string  `json:"health,omitempty"`
-	Ready         bool    `json:"ready,omitempty"`
-	ModelCount    int     `json:"model_count,omitempty"`
-	RequestsRun   int     `json:"requests_running,omitempty"`
-	RequestsWait  int     `json:"requests_waiting,omitempty"`
-	TTFTMs        float64 `json:"ttft_ms,omitempty"`
-	TPOTMs        float64 `json:"tpot_ms,omitempty"`
-	Throughput    float64 `json:"throughput_tps,omitempty"`
-	KVCachePct    float64 `json:"kv_cache_pct,omitempty"`
-	GatewayActive int     `json:"gateway_active,omitempty"`
+	Name         string  `json:"name,omitempty"`
+	Engine       string  `json:"engine,omitempty"`
+	Health       string  `json:"health,omitempty"`
+	Ready        bool    `json:"ready,omitempty"`
+	ModelCount   int     `json:"model_count,omitempty"`
+	RequestsRun  int     `json:"requests_running,omitempty"`
+	RequestsWait int     `json:"requests_waiting,omitempty"`
+	TTFTMs       float64 `json:"ttft_ms,omitempty"`
+	TPOTMs       float64 `json:"tpot_ms,omitempty"`
+	Throughput   float64 `json:"throughput_tps,omitempty"`
+	KVCachePct   float64 `json:"kv_cache_pct,omitempty"`
+	GatewayMode  string  `json:"gateway_mode,omitempty"`
+	// 网关请求/错误窗口摘要（累计计数 + 错误率，白名单字段）。
+	GatewayActive       int     `json:"gateway_active,omitempty"`
+	GatewayRequests     float64 `json:"gateway_requests_total,omitempty"`
+	GatewayErrors       float64 `json:"gateway_errors_total,omitempty"`
+	GatewayErrorRatePct float64 `json:"gateway_error_rate_pct,omitempty"`
+}
+
+// JobAIRegressionData 是 ai_snapshot 附带的既有回归发现摘要（历史足够时才出现）。
+type JobAIRegressionData struct {
+	ServiceID   string  `json:"service_id,omitempty"`
+	ServiceName string  `json:"service_name,omitempty"`
+	Metric      string  `json:"metric"`
+	Severity    string  `json:"severity"`
+	Current     float64 `json:"current"`
+	Baseline    float64 `json:"baseline"`
+	ChangePct   float64 `json:"change_pct"`
+	Message     string  `json:"message,omitempty"`
 }
 
 // JobAIGPUData 是 ai_snapshot 的单卡摘要。
@@ -133,9 +152,10 @@ type JobAIGPUData struct {
 
 // JobAISnapshotData 是 ai_snapshot 节点结果。
 type JobAISnapshotData struct {
-	CollectedAtUnix int64              `json:"collected_at_unix"`
-	Services        []JobAIServiceData `json:"services,omitempty"`
-	GPUs            []JobAIGPUData     `json:"gpus,omitempty"`
+	CollectedAtUnix int64                 `json:"collected_at_unix"`
+	Services        []JobAIServiceData    `json:"services,omitempty"`
+	GPUs            []JobAIGPUData        `json:"gpus,omitempty"`
+	Regressions     []JobAIRegressionData `json:"regressions,omitempty"`
 }
 
 // JobNodeResult 是单节点执行结果。
@@ -192,10 +212,12 @@ type jobAuthMeta struct {
 }
 
 // jobStoreDoc 是 <DataDir>/jobs/job_<id>.json 的落盘文档。
+// Revision 是单调修订号：存储拒绝旧修订覆盖新修订（P1-09 串行化状态迁移）。
 type jobStoreDoc struct {
-	Version int         `json:"version"`
-	Job     BatchJob    `json:"job"`
-	Auth    jobAuthMeta `json:"auth"`
+	Version  int         `json:"version"`
+	Revision int64       `json:"revision,omitempty"`
+	Job      BatchJob    `json:"job"`
+	Auth     jobAuthMeta `json:"auth"`
 }
 
 // BatchJobCreateRequest 是 POST /api/v1/jobs 的请求体。

@@ -8,9 +8,16 @@ package master
 // inspections.run+nodes.read+topology.read+metrics.read；ai_snapshot 需
 // inspections.run+ai.read+nodes.read。
 //
-// 派发前复核：PAT 未过期未撤销、Cookie 用户仍存在且角色未变。
-// 读可见性：管理员/无限制令牌看全部；受限 PAT 只看自己创建的任务，且结果
-// 按当前作用域重新过滤、进度重算。取消：提交者本人或管理员。
+// 可见性权威策略（P0-01）：owner-only + 管理员监督。列表/详情/单节点输出/
+// 取消/导出的全部入口共用 jobsResolveAccess：
+//   - 管理员：全部可见、可取消；
+//   - PAT 创建的任务绑定凭据 ID（含无限制旧令牌）：仅同一凭据可见/可取消；
+//   - Cookie 创建的任务绑定账号：仅同一账号可见/可取消。
+//
+// 执行期集中复核（P0-02）：jobsRevalidateCredential（凭据存续/过期/撤销、
+// 账号存续、角色仍满足类型最低要求）+ jobsRevalidateTarget（节点存在、
+// 仍在目标分组的实时成员、受限令牌作用域仍覆盖）。任务启动与每次派发前
+// 都执行；新加入分组的成员绝不追加进既有任务（目标列表创建时固化）。
 
 import (
 	"errors"
@@ -20,6 +27,15 @@ import (
 
 var jobsHardwarePATPerms = []string{PermInspectionsRun, PermNodesRead, PermTopologyRead, PermMetricsRead}
 var jobsAIPATPerms = []string{PermInspectionsRun, PermAIRead, PermNodesRead}
+
+// jobsAccessLevel 是任务可见性权威策略的裁决结果。
+type jobsAccessLevel int
+
+const (
+	jobsAccessNone  jobsAccessLevel = iota // 不可见（列表剔除、详情/节点/取消/导出 403）
+	jobsAccessOwner                        // 提交者本人：可见 + 可取消
+	jobsAccessAdmin                        // 管理员监督：可见 + 可取消
+)
 
 // jobsTypeMinRole 返回任务类型要求的最低控制台角色。
 func jobsTypeMinRole(jobType string) consoleRole {
@@ -65,8 +81,27 @@ func jobsAuthDeny(role consoleRole, jobType string, scope tokenPolicyScope, cred
 	return false, ""
 }
 
-// jobsRevalidateAuth 在派发前复核任务归属凭据仍然有效（规格 3.8）。
-func (s *Server) jobsRevalidateAuth(auth jobAuthMeta, jobType string) error {
+// jobsResolveAccess 是唯一的任务归属裁决（规格 3.8：owner 自查 + 管理员监督）。
+// 取消权限与查看权限同源：可见即可取消（提交者本人或管理员）。
+func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsAccessLevel {
+	if user.Role == roleAdmin {
+		return jobsAccessAdmin
+	}
+	if cred != nil {
+		if auth.AuthMethod == "pat" && auth.CredentialID != "" && auth.CredentialID == cred.ID {
+			return jobsAccessOwner
+		}
+		return jobsAccessNone
+	}
+	if auth.AuthMethod == "cookie" && auth.Actor != "" && auth.Actor == user.Username {
+		return jobsAccessOwner
+	}
+	return jobsAccessNone
+}
+
+// jobsRevalidateCredential 在任务启动与每次节点派发前复核归属凭据仍然有效：
+// PAT 未过期未撤销；Cookie 账号仍存在且角色仍满足任务类型最低要求。
+func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) error {
 	if auth.CredentialID != "" {
 		if s.cfg.ConsoleAuth == nil || !s.cfg.ConsoleAuth.tokenByIDValid(auth.CredentialID) {
 			return errors.New("创建任务的令牌已过期或被撤销")
@@ -86,27 +121,38 @@ func (s *Server) jobsRevalidateAuth(auth jobAuthMeta, jobType string) error {
 	return nil
 }
 
-// jobsCanViewJob 判断请求者能否看到该任务（管理员/无限制令牌全部；受限 PAT 仅
-// 凭据匹配的自己任务；Cookie 用户按账号匹配）。
-func jobsCanViewJob(auth jobAuthMeta, user consoleUser, cred *apiToken) bool {
-	if cred == nil || cred.Policy == nil || user.Role == roleAdmin {
-		return true
+// jobsRevalidateTarget 在每次节点派发前复核目标资格（规格 3.8）：
+// 节点仍存在、仍在任务分组的实时成员、受限令牌作用域仍覆盖该节点。
+func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult) error {
+	node, ok := s.store.GetNode(target.NodeID)
+	if !ok {
+		return fmt.Errorf("目标节点已不存在")
 	}
-	if auth.AuthMethod == "pat" {
-		return auth.CredentialID == cred.ID
+	if strings.TrimSpace(node.Meta.Group) != strings.TrimSpace(job.Group) {
+		return fmt.Errorf("节点已离开目标分组 %s", job.Group)
 	}
-	return auth.Actor == user.Username
+	if auth.Restricted {
+		if !jobsScopeCoversNode(auth, *node) {
+			return fmt.Errorf("节点已不在令牌作用域内")
+		}
+	}
+	return nil
 }
 
-// jobsCanCancelJob 取消权限：提交者本人（PAT 按凭据、Cookie 按账号）或管理员。
-func jobsCanCancelJob(auth jobAuthMeta, user consoleUser, cred *apiToken) bool {
-	if user.Role == roleAdmin {
-		return true
+// jobsScopeCoversNode 判断受限令牌落盘作用域（创建时快照）是否仍覆盖节点。
+func jobsScopeCoversNode(auth jobAuthMeta, node NodeRecord) bool {
+	for _, id := range auth.ScopeNodeIDs {
+		if id == node.ID {
+			return true
+		}
 	}
-	if cred != nil {
-		return auth.AuthMethod == "pat" && auth.CredentialID == cred.ID
+	group := strings.TrimSpace(node.Meta.Group)
+	for _, g := range auth.ScopeGroups {
+		if g == group {
+			return true
+		}
 	}
-	return auth.AuthMethod == "cookie" && auth.Actor == user.Username
+	return false
 }
 
 // jobsFilterResultsByScope 按当前 PAT 作用域重过滤节点结果并重算进度。
