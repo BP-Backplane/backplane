@@ -151,6 +151,11 @@ type aiHistorySeries struct {
 	// 不能单独作为恢复证据新鲜度基准；恢复判定用这两个时间戳。
 	LastValidTS   int64 `json:"last_valid_unix,omitempty"`
 	LastGwValidTS int64 `json:"last_gw_valid_unix,omitempty"`
+	// LastSnapGen（P1-01 R4）：最近一次出现在节点快照时的快照代号
+	// （store.snapGen[nodeID] 单调递增）。在场判定 = LastSnapGen ==
+	// store.snapGen[nodeID]：同一 Unix 秒内的两次快照代号不同，第一次快照
+	// 出现、第二次快照消失的服务不会被误判为在场（秒级 UpdatedAt 相等判定做不到）。
+	LastSnapGen uint64 `json:"last_snap_gen,omitempty"`
 
 	Fine   []aiHistSample `json:"fine,omitempty"`
 	Minute []aiHistBucket `json:"min,omitempty"`
@@ -186,10 +191,10 @@ type aiHistoryStore struct {
 	path     string
 	data     map[string]*aiHistorySeries
 	lastSeen map[string]map[string]int64 // nodeID -> historyKey -> 最近一次出现时间
-	// snapTS 记录每个节点最近一次 recordSnapshot 的采样时间（P1-01 R3）：
-	// 服务「当前在场」判定 = se.UpdatedAt == snapTS[nodeID]（最近一次快照中出现）。
-	// 重启后为空：首个快照落地前所有服务视为不在场（保守）。
-	snapTS   map[string]int64
+	// snapGen 记录每个节点 recordSnapshot 的单调递增快照代号（P1-01 R3/R4）：
+	// 服务「当前在场」判定 = se.LastSnapGen == snapGen[nodeID]（最近一次快照中
+	// 出现）。重启后为空：首个快照落地前所有服务视为不在场（保守）。
+	snapGen  map[string]uint64
 	dirty    bool
 	lastSave time.Time
 	// gen 每次采样递增；落盘成功后仅当 gen 未变才清 dirty（写盘期间有新采样则保留）。
@@ -201,7 +206,7 @@ func newAIHistoryStore(dataDir string) *aiHistoryStore {
 	st := &aiHistoryStore{
 		data:     make(map[string]*aiHistorySeries),
 		lastSeen: make(map[string]map[string]int64),
-		snapTS:   make(map[string]int64),
+		snapGen:  make(map[string]uint64),
 	}
 	if dataDir != "" {
 		st.path = filepath.Join(dataDir, aiHistFile)
@@ -234,6 +239,12 @@ func (s *aiHistoryStore) load() {
 		se.Key = k
 		normalizeLoadedSeries(se)
 		s.data[k] = se
+		// P1-01（R4）：以持久化的 LastSnapGen 最大值播种节点快照代号，重启后
+		// 新快照代号严格大于所有已落盘序列的代号，避免与重启前同代号序列
+		// 碰撞造成在场误判。
+		if se.NodeID != "" && se.LastSnapGen > s.snapGen[se.NodeID] {
+			s.snapGen[se.NodeID] = se.LastSnapGen
+		}
 		if se.NodeID != "" && se.UpdatedAt > now-aiHistCoarseRetentionSec {
 			if s.lastSeen[se.NodeID] == nil {
 				s.lastSeen[se.NodeID] = make(map[string]int64)
@@ -353,10 +364,11 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gen++
-	if s.snapTS == nil {
-		s.snapTS = make(map[string]int64)
+	if s.snapGen == nil {
+		s.snapGen = make(map[string]uint64)
 	}
-	s.snapTS[nodeID] = nowUnix
+	s.snapGen[nodeID]++
+	snapGen := s.snapGen[nodeID]
 
 	seen := make(map[string]struct{}, len(svcs))
 	for _, svc := range svcs {
@@ -373,17 +385,21 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 		se.Source = svc.Source
 		se.RecordID = svc.ID
 		se.UpdatedAt = nowUnix
+		se.LastSnapGen = snapGen
 		samp := aiSampleFromMetrics(nowUnix, svc.Metrics)
 		if svc.Metrics != nil {
-			// P1-01（R3）：有效指标观测时间戳独立于 UpdatedAt（后者随记录出现
-			// 即推进，含无指标载荷轮次），恢复证据新鲜度判定用。
-			se.LastValidTS = nowUnix
-			// 抢占按窗口增量归档：常量计数器 -> 0，复位 -> 取新值，绝不为负。
+			// P1-01（R3/R4）：有效指标观测时间戳独立于 UpdatedAt（后者随记录出现
+			// 即推进，含无指标载荷轮次），恢复证据新鲜度判定用。SampleValid=false
+			// 的载荷不推进 LastValidTS；LastGwValidTS 仅在网关计数器有效
+			// （GatewayCountersValid）且归档出有效网关观测时推进。
 			samp.Preempt = aiPreemptSampleDelta(se, svc.Metrics)
 			// S1 网关请求/错误同样按窗口增量归档（复位/间隔过大/不一致区间
 			// 标记为无网关观测，绝不把累计总量归入首个区间）。
 			samp.GatewayValid, samp.GatewayRequests, samp.GatewayErrors = aiGatewaySampleDelta(se, svc.Metrics, nowUnix)
-			if samp.GatewayValid {
+			if svc.Metrics.SampleValid {
+				se.LastValidTS = nowUnix
+			}
+			if samp.GatewayValid && svc.Metrics.GatewayCountersValid {
 				se.LastGwValidTS = nowUnix
 			}
 		}
@@ -1167,12 +1183,12 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 	updated := make(map[string]int64, len(s.data))
 	present := make(map[string]bool, len(s.data))
 	gwValid := make(map[string]int64, len(s.data))
-	lastSnap := s.snapTS[nodeID]
+	lastGen := s.snapGen[nodeID]
 	for k, se := range s.data {
 		if se.NodeID == nodeID {
 			names[k] = se.Name
 			updated[k] = se.UpdatedAt
-			present[k] = lastSnap != 0 && se.UpdatedAt == lastSnap
+			present[k] = lastGen != 0 && se.LastSnapGen == lastGen
 			gwValid[k] = se.LastGwValidTS
 		}
 	}
@@ -1195,7 +1211,7 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string, minUpdatedAt int64) []aiRegressionTarget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lastSnap := s.snapTS[nodeID]
+	lastGen := s.snapGen[nodeID]
 	var out []aiRegressionTarget
 	for _, se := range s.data {
 		if se.NodeID != nodeID {
@@ -1207,17 +1223,18 @@ func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string, minUpda
 		if !aiServiceMatchesFilter(se, serviceID) {
 			continue
 		}
-		out = append(out, nodeRegressionTargetsFrom(se, lastSnap))
+		out = append(out, nodeRegressionTargetsFrom(se, lastGen))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
 	return out
 }
 
-// seriesPresent 报告序列是否出现在该节点最近一次快照中（P1-01 R3 在场判定）。
+// seriesPresent 报告序列是否出现在该节点最近一次快照中（P1-01 R3/R4 在场判定：
+// 快照代号相等，秒级时间戳相等判定无法区分同一秒内的两次快照）。
 // 调用方持有 s.mu。
 func (s *aiHistoryStore) seriesPresent(se *aiHistorySeries) bool {
-	lastSnap := s.snapTS[se.NodeID]
-	return lastSnap != 0 && se.UpdatedAt == lastSnap
+	gen := s.snapGen[se.NodeID]
+	return gen != 0 && se.LastSnapGen == gen
 }
 
 // seriesKeysByName 返回节点上显示名恰好为 name 的全部序列 history key（确定性

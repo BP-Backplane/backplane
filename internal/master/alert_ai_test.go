@@ -881,9 +881,11 @@ func TestAIAlertRecoveryRequiresPresentService(t *testing.T) {
 	}
 }
 
-// TestAIAlertRecoveryWithoutValidGatewayMetrics P1-01（R3）：UpdatedAt 随服务
+// TestAIAlertRecoveryWithoutValidGatewayMetrics P1-01（R3/R4）：UpdatedAt 随服务
 // 记录出现即推进（含无指标载荷轮次），不得单独作为恢复新鲜度证据。受影响网关
-// 持续出现但超过 90s 无有效网关观测时事件保持 firing；给出有效健康观测后恢复。
+// 持续出现但超过 90s 无有效网关观测时事件保持 firing；非 nil 但 SampleValid=
+// false / GatewayCountersValid=false 的载荷同样不得推进有效观测时间；同一 Unix
+// 秒内两次快照中消失的服务不得凭上一份快照充当在场证据。给出有效健康观测后恢复。
 func TestAIAlertRecoveryWithoutValidGatewayMetrics(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	ev, _, rec, mon, _ := newAIAlertTestEnv(t, base)
@@ -908,13 +910,21 @@ func TestAIAlertRecoveryWithoutValidGatewayMetrics(t *testing.T) {
 	seedAISnapshotCustom(t, mon, "n1", base.Add(40*time.Second), []string{"svc-a", "svc-b"}, map[string][2]float64{
 		"svc-a": {1150, 72}, "svc-b": {1250, 16},
 	})
-	// t0+100s 起：svc-a 持续出现但无指标载荷（UpdatedAt 推进，无有效网关观测）；
-	// svc-b 持续健康推进计数。
+	// t0+100s 起：svc-a 持续出现，载荷非 nil 但 SampleValid=false 且
+	// GatewayCountersValid=false（累计计数器缓慢爬升）：不得推进 LastValidTS /
+	// LastGwValidTS；svc-b 持续健康推进计数。
 	bCounter := map[float64]float64{100: 6200, 150: 6250, 200: 6300, 250: 6350, 300: 6400}
 	bErr := map[float64]float64{100: 25, 150: 26, 200: 27, 250: 28, 300: 29}
-	for _, off := range []float64{100, 150, 200, 250, 300} {
+	aCounter := map[float64]float64{100: 1155, 150: 1160, 200: 1165, 250: 1170}
+	for _, off := range []float64{100, 150, 200, 250} {
 		seedRawSnapshot(t, mon, "n1", base.Add(time.Duration(off)*time.Second), []protocol.AIServiceRecord{
-			{ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csvc-a"}, // Metrics=nil
+			{
+				ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csvc-a",
+				Metrics: &protocol.AIMetricsSnapshot{
+					SampleValid: false, GatewayCountersValid: false,
+					RequestsTotal: aCounter[off], RequestErrorsTotal: 72,
+				},
+			},
 			{
 				ID: "svc-b", NodeID: "n1", Name: "svc-b", ContainerID: "csvc-b",
 				Metrics: &protocol.AIMetricsSnapshot{
@@ -924,28 +934,57 @@ func TestAIAlertRecoveryWithoutValidGatewayMetrics(t *testing.T) {
 			},
 		})
 	}
-	// t0+330s：svc-a 仍在 5m 窗口内 eligible（t0+40s 有效采样 50 请求），present
-	// （最近快照 t0+300s 出现），但最后有效网关观测在 290s 前（>90s）→ 不构成
-	// 恢复证据；svc-b 健康。事件保持 firing。
+	// t0+300s 同一 Unix 秒内两份快照：快照 A 含 svc-a（有效健康观测 60 请求
+	// 1 错误），快照 B 仅 svc-b（svc-a 本轮消失）。在场判定按快照代号：svc-a
+	// 停在快照 A 的代号，不得凭 UpdatedAt==snapTS 的秒级相等充当在场证据。
+	seedRawSnapshot(t, mon, "n1", base.Add(300*time.Second), []protocol.AIServiceRecord{
+		{
+			ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csvc-a",
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid: true, GatewayCountersValid: true,
+				RequestsTotal: 1230, RequestErrorsTotal: 73,
+			},
+		},
+		{
+			ID: "svc-b", NodeID: "n1", Name: "svc-b", ContainerID: "csvc-b",
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid: true, GatewayCountersValid: true,
+				RequestsTotal: 6400, RequestErrorsTotal: 29,
+			},
+		},
+	})
+	seedRawSnapshot(t, mon, "n1", base.Add(300*time.Second), []protocol.AIServiceRecord{
+		{
+			ID: "svc-b", NodeID: "n1", Name: "svc-b", ContainerID: "csvc-b",
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid: true, GatewayCountersValid: true,
+				RequestsTotal: 6400, RequestErrorsTotal: 29,
+			},
+		},
+	})
+	// t0+330s：svc-a 在 5m 窗口内 eligible（130 请求 3 错误，4.6% 健康），但
+	// 最近一次快照（同秒快照 B）中消失 → 不在场；且最后有效网关观测在 290s 前
+	// （>90s，SampleValid=false 载荷未推进）→ 不构成恢复证据；svc-b 健康。
+	// 事件保持 firing。
 	ev.nowFn = func() time.Time { return base.Add(330 * time.Second) }
 	evalOnce(ev)
 	if rec.count("alert_resolved") != 0 {
-		t.Fatalf("无有效网关观测不得作为恢复证据: resolved = %d", rec.count("alert_resolved"))
+		t.Fatalf("无有效网关观测/同秒消失不得作为恢复证据: resolved = %d", rec.count("alert_resolved"))
 	}
 	events, _ := st.ListEvents("")
 	if len(events) != 1 || events[0].Status != AlertStatusFiring {
 		t.Fatalf("无有效网关观测时事件应保持 firing: %+v", events)
 	}
 
-	// t0+340s：svc-a 给出有效健康观测（50 请求 1 错误）→ 恢复。
+	// t0+340s：svc-a 重新出现并给出有效健康观测（10 请求 1 错误）→ 恢复。
 	seedRawSnapshot(t, mon, "n1", base.Add(340*time.Second), []protocol.AIServiceRecord{
 		{
 			ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csvc-a",
-			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 1200, RequestErrorsTotal: 73},
+			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 1240, RequestErrorsTotal: 74},
 		},
 		{
 			ID: "svc-b", NodeID: "n1", Name: "svc-b", ContainerID: "csvc-b",
-			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 6450, RequestErrorsTotal: 30},
+			Metrics: &protocol.AIMetricsSnapshot{SampleValid: true, GatewayCountersValid: true, RequestsTotal: 6410, RequestErrorsTotal: 29},
 		},
 	})
 	ev.nowFn = func() time.Time { return base.Add(350 * time.Second) }
@@ -1046,7 +1085,10 @@ func TestAIAlertRegressionPartialRecoveryPersists(t *testing.T) {
 // TestAIAlertLegacyDisplayNameRestartMigration R3-P1-01：跨版本重启 fixture。
 // Round-2 持久化的受影响身份是显示名（AIServicesVer=0）；重启 rehydrate 经
 // aiKeyResolver 把无歧义显示名迁移为稳定 history key 后，服务恢复健康即正常
-// resolve（旧实现显示名与 history key 永不匹配，事件永久悬挂）。
+// resolve（旧实现显示名与 history key 永不匹配，事件永久悬挂）。重启使用完全
+// 独立的 AlertStore / AIMonitor / history（启动时 history 为空）：首个 tick 无
+// 法解析显示名时必须保留 affectedLegacy 待后续 tick 重试（R4），延迟的首个服务
+// 观测落地后完成迁移并恢复。
 func TestAIAlertLegacyDisplayNameRestartMigration(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	dir := t.TempDir()
@@ -1088,7 +1130,8 @@ func TestAIAlertLegacyDisplayNameRestartMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 重启：新 AlertStore 从盘加载遗留事件，新评估器 rehydrate 并迁移身份。
+	// 重启：全新 AlertStore 从盘加载遗留事件，全新评估器 rehydrate；AIMonitor /
+	// history 同样独立重建（启动时为空）。
 	st2, err := newAlertStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -1096,21 +1139,40 @@ func TestAIAlertLegacyDisplayNameRestartMigration(t *testing.T) {
 	ms2 := newMockStore()
 	rec2 := &recorder{}
 	ev2 := newAlertEvaluator(ms2, st2, rec2, rec2)
-	aip2 := newAIAlertEvaluator(mon, st2)
+	mon2 := NewAIMonitor(nil, nil, nil)
+	hist2 := newAIHistoryStore("")
+	mon2.history = hist2
+	aip2 := newAIAlertEvaluator(mon2, st2)
 	ev2.aiProvider = aip2
 	ev2.aiKeyResolver = aip2
 	node2 := onlineNode("n1")
 	node2.LastSeen = base.Add(5 * time.Minute)
 	ms2.addNode(node2)
-	// t0+300s：svc-a 给出健康观测（50 请求 2 错误；与 t0+15s 观测间隔 285s，
-	// 未超网关计数器最大间隔 300s），触发流量（t0+15s）已滑出 5m 窗口。
-	seedAISnapshotCustom(t, mon, "n1", base.Add(300*time.Second), []string{"a"}, map[string][2]float64{"a": {1250, 132}})
-	ev2.nowFn = func() time.Time { return base.Add(317 * time.Second) }
+
+	// 重启后首个 tick（t0+30s）：history 为空，显示名 "a" 无匹配序列 → 身份未
+	// 解析，affectedLegacy 保留；无快照数据不构成恢复。事件保持 firing。
+	ev2.nowFn = func() time.Time { return base.Add(30 * time.Second) }
 	evalOnce(ev2)
-	if rec2.count("alert_resolved") != 1 {
-		t.Fatalf("遗留显示名迁移后应 resolve: resolved = %d", rec2.count("alert_resolved"))
+	if rec2.count("alert_resolved") != 0 {
+		t.Fatalf("history 为空时不得 resolve: resolved = %d", rec2.count("alert_resolved"))
 	}
 	events2, _ := st2.ListEvents("")
+	if len(events2) != 1 || events2[0].Status != AlertStatusFiring {
+		t.Fatalf("首个 tick 后事件应保持 firing: %+v", events2)
+	}
+
+	// t0+315s：延迟的首个服务观测落地（建立网关计数器基线）；t0+330s 第二条
+	// 观测给出健康流量（50 请求 2 错误，4% < 5%），t0+15s 触发流量已滑出 5m
+	// 窗口。后续 tick 重试解析：显示名 "a" 唯一匹配 n1|docker:ca → 迁移完成，
+	// 恢复证据齐备 → resolve。
+	seedAISnapshotCustom(t, mon2, "n1", base.Add(315*time.Second), []string{"a"}, map[string][2]float64{"a": {1200, 130}})
+	seedAISnapshotCustom(t, mon2, "n1", base.Add(330*time.Second), []string{"a"}, map[string][2]float64{"a": {1250, 132}})
+	ev2.nowFn = func() time.Time { return base.Add(340 * time.Second) }
+	evalOnce(ev2)
+	if rec2.count("alert_resolved") != 1 {
+		t.Fatalf("遗留显示名延迟解析后应 resolve: resolved = %d", rec2.count("alert_resolved"))
+	}
+	events2, _ = st2.ListEvents("")
 	if len(events2) != 1 || events2[0].Status != AlertStatusResolved {
 		t.Fatalf("事件应 resolved: %+v", events2)
 	}
