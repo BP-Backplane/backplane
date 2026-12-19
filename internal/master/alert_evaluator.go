@@ -525,23 +525,29 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 		// 不能替代其恢复证据：保持活跃事件，直到该服务重新出现并健康，或
 		// 人工 ack。非 AI 规则与无受影响身份记录（旧事件）不受影响。
 		if isAIAlertRule(rule.Type) {
-			// P1-01（R3/R4）：增量恢复持久化——本轮无超阈时，把已有新鲜健康证据
+			// P1-01（R3/R4/R5）：增量恢复持久化——本轮无超阈时，把已有新鲜健康证据
 			// 的身份逐个从受影响集移除并同步落盘（事件 AIServices），否则部分
-			// 恢复必须等待全部先前受影响服务同时健康才能推进。全部恢复（pruned
-			// 为空）时同 tick 直接 resolve，不再额外清空落盘身份。内存态仅在
-			// 持久化成功后前移（R4）：写盘失败时保留原受影响集合，下一轮 tick
-			// 重试，避免重启后增量恢复进度丢失。
+			// 恢复必须等待全部先前受影响服务同时健康才能推进。内存态仅在持久化
+			// 成功后前移（R4）：写盘失败时保留原受影响集合，下一轮 tick 重试，
+			// 避免重启后增量恢复进度丢失。
 			pruned := aiMergeAffectedServices(st.affectedServices, nil, res.healthy)
-			if len(pruned) != len(st.affectedServices) {
-				persisted := true
-				if len(pruned) > 0 {
-					persisted = ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, nowTS)
-				}
-				if persisted {
+			if len(pruned) != len(st.affectedServices) && len(pruned) > 0 {
+				if ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, nowTS) {
 					st.affectedServices = pruned
 				}
 			}
 			if !aiRecoveryEvidenceComplete(st.affectedServices, res.healthy) {
+				return
+			}
+			// P1-01（R5）：空集终态恢复先提交终态 resolve，持久化成功后才清空内存
+			// 受影响身份。写盘失败时保留先前的受影响集合（aiRecoveryEvidenceComplete
+			// 对空集恒为 true，若提前清空，后续 A 消失时 B 的健康证据即可在无 A 新
+			// 证据的情况下 resolve）：下一轮 tick 必须 A 重新出现并给出新鲜健康
+			// 证据才能再次 resolve。
+			if len(pruned) == 0 {
+				if ev.resolveActiveLocked(rule, node, st, nowTS) {
+					st.affectedServices = nil
+				}
 				return
 			}
 		}
@@ -1019,6 +1025,9 @@ func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, h
 
 // resolveActiveLocked 自动恢复：ResolveRuleNodeEvent → Publish("alert_resolved") → DispatchAlert。
 // 失败（含无匹配 firing）仅记日志并清除活跃标记，防止状态卡死。
+// 返回值报告终态 resolve 是否持久化成功（P1-01 R5）：AI 空集终态恢复据此决定
+// 是否清空内存 affectedServices——失败时调用方保留先前受影响集合，下一轮 tick
+// 以重新出现的恢复证据重试。
 //
 // resolved 补投递待办（P1-02）：resolve 落盘后 DispatchAlert 未确认 resolved
 // 投递凭据落盘（Ensure 失败且全部当前目标未建齐 resolved 记录）时，事件入
@@ -1026,16 +1035,16 @@ func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, h
 // 忽略 DispatchAlert 返回值且 resolve 后无任何待办承载，resolved 通知随之
 // 永久丢失。firing 待办（needsOutboxReconcile）在 resolve 时作废：firing 阶段
 // 投递凭据已无意义（事件不再是 firing），resolved 阶段凭据由独立待办跟踪。
-func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, st *alertRuleState, nowTS int64) {
+func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, st *alertRuleState, nowTS int64) bool {
 	event, found, err := ev.alerts.ResolveRuleNodeEvent(rule.ID, node.ID)
 	if err != nil {
 		fmt.Printf("alert evaluator: 恢复事件持久化失败 rule=%s node=%s: %v\n", rule.ID, node.ID, err)
-		return
+		return false
 	}
 	st.activeEvent = false
 	st.needsOutboxReconcile = false // 事件已 resolve：firing 补投递待办作废
 	if !found {
-		return // 事件已被人工 ack/删除：无广播与投递必要
+		return true // 事件已被人工 ack/删除：无广播与投递必要
 	}
 	if ev.bc != nil {
 		ev.bc.Publish("alert_resolved", node.ID, event)
@@ -1047,6 +1056,7 @@ func (ev *AlertEvaluator) resolveActiveLocked(rule AlertRule, node NodeRecord, s
 			ev.enqueueResolvedReconcileLocked(event, nowTS)
 		}
 	}
+	return true
 }
 
 // reconcileOutboxLocked 重启后发件箱补投递（P1-05/P1-02）：消费两类待办——

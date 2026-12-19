@@ -451,9 +451,12 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 			e.TriggeredAtUnix = now
 			// P1-01（R2）：调用方（评估器活跃刷新）传入跨刷新合并后的完整受影响
 			// 身份集合（未恢复旧身份 + 新超阈身份）；store 直接整体替换（含清空：
-			// 恢复路径增量移除后可能全部恢复）。R3-P1-01：同步写入身份格式版本。
+			// 恢复路径增量移除后可能全部恢复）。R3-P1-01：同步写入身份格式版本，
+			// 且仅在全部身份均为稳定 key 时标记当前版本（R5）：混合集合中仍有
+			// 未解析遗留显示名时保持版本 0，再次重启 rehydrate 仍标记 affectedLegacy
+			// 并继续重试解析尚未出现的身份，防止部分迁移被误判为已完成。
 			e.AIServices = append([]string(nil), services...)
-			if len(services) > 0 {
+			if len(services) > 0 && aiAllStableIdentities(nodeID, services) {
 				e.AIServicesVer = aiAIServicesIdentityVer
 			} else {
 				e.AIServicesVer = 0
@@ -490,7 +493,11 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 	}
 	if len(services) > 0 {
 		ev.AIServices = append([]string(nil), services...)
-		ev.AIServicesVer = aiAIServicesIdentityVer
+		// R3-P1-01（R5）：与去重刷新路径同口径，仅全部身份为稳定 key 时标记
+		// 当前版本；混有遗留显示名时保持版本 0 待后续迁移。
+		if aiAllStableIdentities(nodeID, services) {
+			ev.AIServicesVer = aiAIServicesIdentityVer
+		}
 	}
 	if silence != nil {
 		ev.Silenced = true
