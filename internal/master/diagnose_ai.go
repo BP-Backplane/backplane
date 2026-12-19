@@ -352,15 +352,20 @@ func aiGatewayCoveragePct(gwValid int, expected float64) float64 {
 const diagAIGatewayDefaultCadenceSec = float64(15)
 
 // aiWindowExpectedSamples 从窗口 [from, to) 自身的归档采样估算期望采样数
-// （P1-19 R4：分段/时间加权，取代单一全局中位间隔）。当前窗口与基线窗口的
-// 期望值各自由本窗口历史节奏推算，绝不用当前 pollInterval 套两个窗口。
+// （P1-19 R4：分段/时间加权，取代单一全局中位间隔；R5：节奏段须有重复证据，
+// 孤立中断间隔绝不重定义局部节奏）。当前窗口与基线窗口的期望值各自由本窗口
+// 历史节奏推算，绝不用当前 pollInterval 套两个窗口。
 //
-//   - 每个相邻采样间隔按 g/c 折算期望采样数，c 为该间隔的局部节奏（本间隔与
-//     相邻间隔的中位数，边界单侧）：混合节奏满采样窗口（如 60s→15s 过渡）
-//     各段按自身节奏计，覆盖率 ~100%，不再被全局中位数错误压低；
-//   - 缺失轮询（轮询丢失产生的合并间隔）使 g 超出局部节奏 c，超出部分按比例
+//   - 相邻比值 ≤2 的连续间隔构成节奏段（独立重复证据），段节奏 c 为段内间隔的
+//     中位数；每个间隔按 g/c 折算。混合节奏满采样窗口（如 60s→15s 过渡）各段
+//     按自身节奏计，覆盖率 ~100%，不再被全局中位数错误压低；
+//   - 缺失轮询（轮询丢失产生的合并间隔）使 g 超出本段节奏 c，超出部分按比例
 //     抬高期望采样数，覆盖率随之下降；
-//   - 窗口首尾未被采样覆盖的时间按最近的局部节奏折算进期望；
+//   - 孤立间隔（前后相邻间隔比值 >2，无重复证据，如 15s 节奏中的一次 225s
+//     监控中断）回退为相邻间隔中位数（窗口边界单侧邻居即该邻居）；窗口内仅
+//     一个间隔时无任何邻居，回退 diagAIGatewayDefaultCadenceSec。孤立大间隔
+//     因此按既定节奏折算为多个缺失轮询，而不是自成一档节奏；
+//   - 窗口首尾未被采样覆盖的时间按边界间隔的节奏折算进期望；
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -383,34 +388,57 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	for i := 0; i < n-1; i++ {
 		gaps[i] = float64(ts[i+1] - ts[i])
 	}
-	// 间隔 i 的局部节奏：本间隔与相邻间隔的中位数（边界只有单侧邻居）。
-	localCad := func(i int) float64 {
-		lo, hi := i, i
-		if i > 0 {
-			lo = i - 1
+	// 每个间隔的局部节奏：相邻比值 ≤2 的连续间隔构成节奏段（重复证据），段节奏
+	// 为段内间隔中位数；孤立间隔回退相邻间隔中位数（无邻居时回退默认节奏）。
+	gapCad := make([]float64, n-1)
+	for i := 0; i < n-1; {
+		j := i
+		for j+1 < n-1 && gaps[j+1] <= 2*gaps[j] && gaps[j] <= 2*gaps[j+1] {
+			j++
 		}
-		if i < len(gaps)-1 {
-			hi = i + 1
+		if i == j {
+			// 孤立间隔：无重复节奏证据。
+			nb := make([]float64, 0, 2)
+			if i > 0 {
+				nb = append(nb, gaps[i-1])
+			}
+			if i < n-2 {
+				nb = append(nb, gaps[i+1])
+			}
+			if len(nb) == 0 {
+				gapCad[i] = diagAIGatewayDefaultCadenceSec
+				i++
+				continue
+			}
+			sort.Float64s(nb)
+			if c := nb[len(nb)/2]; c > 0 {
+				gapCad[i] = c
+			} else {
+				gapCad[i] = 1
+			}
+			i++
+			continue
 		}
-		nb := make([]float64, 0, hi-lo+1)
-		for j := lo; j <= hi; j++ {
-			nb = append(nb, gaps[j])
-		}
+		nb := append([]float64(nil), gaps[i:j+1]...)
 		sort.Float64s(nb)
-		if c := nb[len(nb)/2]; c > 0 {
-			return c
+		c := nb[len(nb)/2]
+		if c <= 0 {
+			c = 1
 		}
-		return 1
+		for k := i; k <= j; k++ {
+			gapCad[k] = c
+		}
+		i = j + 1
 	}
 	expected := 0.0
 	for i := range gaps {
-		expected += gaps[i] / localCad(i)
+		expected += gaps[i] / gapCad[i]
 	}
 	if lead := float64(ts[0] - from); lead > 0 {
-		expected += lead / localCad(0)
+		expected += lead / gapCad[0]
 	}
 	if trail := float64(to - ts[n-1]); trail > 0 {
-		expected += trail / localCad(n-2)
+		expected += trail / gapCad[n-2]
 	}
 	return expected
 }
