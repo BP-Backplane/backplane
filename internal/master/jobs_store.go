@@ -33,6 +33,11 @@ type JobStore struct {
 	revs   map[string]int64 // 每任务当前修订号
 	nowFn  func() time.Time
 	closed bool
+	// saveErrFn / persistErrFn / preCreateFn 是测试注入的故障/延迟钩子
+	// （P1-09/P1-11/P1-13 回归用）。
+	saveErrFn    func(job BatchJob, rev int64) error
+	persistErrFn func(doc *jobStoreDoc) error
+	preCreateFn  func(doc *jobStoreDoc)
 }
 
 func newJobStore(dir string, logger *log.Logger) (*JobStore, error) {
@@ -86,9 +91,14 @@ func (st *JobStore) loadExisting() error {
 		}
 		if !isJobTerminalStatus(doc.Job.Status) {
 			markJobInterrupted(&doc.Job, "Master 重启，执行结果未知")
-			// P1-13：恢复状态立即落盘，先于存储暴露。
+			// P1-13：恢复状态必须先落盘成功才发布 recovered 文档；落盘失败
+			// （含一次重试）则隔离该文档，绝不发布未提交的恢复状态。
 			if err := st.persistDoc(&doc); err != nil {
-				st.logger.Printf("warning: 任务 %s 恢复状态落盘失败: %v", doc.Job.ID, err)
+				if err2 := st.persistDoc(&doc); err2 != nil {
+					st.logger.Printf("warning: 任务 %s 恢复状态落盘失败，文档已隔离: %v", doc.Job.ID, err2)
+					st.quarantineCorrupt(name)
+					continue
+				}
 			}
 		}
 		st.jobs[doc.Job.ID] = &doc
@@ -127,6 +137,11 @@ func (st *JobStore) pathFor(id string) string {
 }
 
 func (st *JobStore) persistDoc(doc *jobStoreDoc) error {
+	if st.persistErrFn != nil {
+		if err := st.persistErrFn(doc); err != nil {
+			return err
+		}
+	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
@@ -148,6 +163,10 @@ func (st *JobStore) Create(doc *jobStoreDoc) error {
 	if doc.Revision <= 0 {
 		doc.Revision = 1
 	}
+	// preCreateFn 是测试注入的持久化前钩子（P1-11 并发同键回归用）。
+	if st.preCreateFn != nil {
+		st.preCreateFn(doc)
+	}
 	if err := st.persistDoc(doc); err != nil {
 		return err
 	}
@@ -158,7 +177,8 @@ func (st *JobStore) Create(doc *jobStoreDoc) error {
 }
 
 // Save 以单调修订号持久化任务状态：先原子落盘，成功后才替换已发布的内存文档；
-// 修订号不高于当前值的陈旧快照被拒绝（P1-09）。
+// 修订号不高于当前值的陈旧快照被拒绝（P1-09）。任务进入终态时同步执行保留
+// 清理（P1-13：终态迁移即触发保留，不等创建/关闭）。
 func (st *JobStore) Save(job BatchJob, rev int64) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -172,13 +192,21 @@ func (st *JobStore) Save(job BatchJob, rev int64) error {
 	if rev <= st.revs[job.ID] {
 		return fmt.Errorf("任务 %s 修订号过期（%d ≤ %d）", job.ID, rev, st.revs[job.ID])
 	}
+	if st.saveErrFn != nil {
+		if err := st.saveErrFn(job, rev); err != nil {
+			return err
+		}
+	}
 	next := cloneBatchJob(job)
-	nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: rev, Job: next, Auth: doc.Auth}
+	nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: rev, Job: next, Auth: doc.Auth, FinalAudited: doc.FinalAudited}
 	if err := st.persistDoc(nextDoc); err != nil {
 		return err
 	}
 	st.jobs[job.ID] = nextDoc
 	st.revs[job.ID] = rev
+	if isJobTerminalStatus(job.Status) {
+		st.enforceRetentionLocked()
+	}
 	return nil
 }
 
@@ -235,18 +263,74 @@ func (st *JobStore) ActiveCount() int {
 }
 
 // MarkInterruptedActive 把全部非终态任务标为 interrupted 并落盘（关停/恢复共用）。
-func (st *JobStore) MarkInterruptedActive(reason string) {
+// 先克隆文档标记并落盘，成功后才替换已发布内存文档（P1-12：绝不就地改动已
+// 发布文档）；返回首个落盘失败。
+func (st *JobStore) MarkInterruptedActive(reason string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	var firstErr error
 	for _, doc := range st.jobs {
 		if isJobTerminalStatus(doc.Job.Status) {
 			continue
 		}
-		markJobInterrupted(&doc.Job, reason)
-		doc.Revision++
-		st.revs[doc.Job.ID] = doc.Revision
-		_ = st.persistDoc(doc)
+		next := cloneBatchJob(doc.Job)
+		markJobInterrupted(&next, reason)
+		nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: doc.Revision + 1, Job: next, Auth: doc.Auth, FinalAudited: doc.FinalAudited}
+		if err := st.persistDoc(nextDoc); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		st.jobs[doc.Job.ID] = nextDoc
+		st.revs[doc.Job.ID] = nextDoc.Revision
 	}
+	return firstErr
+}
+
+// MarkFinalAudited 持久化终态审计补记标记（P1-13/P1-16：重启后幂等，不重复补记）。
+func (st *JobStore) MarkFinalAudited(id string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	doc, ok := st.jobs[id]
+	if !ok || doc.FinalAudited {
+		return nil
+	}
+	doc.FinalAudited = true
+	doc.Revision++
+	st.revs[id] = doc.Revision
+	return st.persistDoc(doc)
+}
+
+// PendingFinalAudit 返回尚未补记终态审计的终态任务（启动对账用，P1-13）。
+func (st *JobStore) PendingFinalAudit() []BatchJob {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var out []BatchJob
+	for _, doc := range st.jobs {
+		if doc.FinalAudited || !isJobTerminalStatus(doc.Job.Status) {
+			continue
+		}
+		out = append(out, cloneBatchJob(doc.Job))
+	}
+	return out
+}
+
+// EnforceRetention 执行保留清理（周期任务入口，P1-13）。
+func (st *JobStore) EnforceRetention() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
+		return
+	}
+	st.enforceRetentionLocked()
+}
+
+// IsClosedForTest 报告存储是否已关闭（P1-12 关停屏障断言用）。
+func (st *JobStore) IsClosedForTest() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.closed
 }
 
 // enforceRetentionLocked 清理终态任务：超过 30 天或超出 500 条的最旧终态任务；

@@ -210,6 +210,11 @@ func NewServer(cfg Config, store Store, hub *Hub, logger *log.Logger, events ...
 	s.aiProxyEnabled.Store(true) // 无 settingsStore 时（单测）保持代理可用；有则由 applySettingsToRuntime 覆盖
 	s.initAlertSubsystem(logger)
 	s.initAuditStore(logger)
+	// P1-13：审计存储就绪后对账终态审计（持久化幂等：恢复的 interrupted
+	// 任务与崩溃前审计失败的任务补记一次）。
+	if s.jobManager != nil {
+		s.jobManager.reconcileFinalAudits()
+	}
 	s.loadBMCState()
 	if s.settingsStore != nil {
 		s.applySettingsToRuntime(s.settingsStore.Get())

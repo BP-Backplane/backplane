@@ -31,7 +31,9 @@ var serviceUnitPattern = regexp.MustCompile(`^[A-Za-z0-9@._:/-]{1,256}$`)
 
 var jobServiceOperations = map[string]bool{"start": true, "stop": true, "restart": true}
 
-var jobPkgManagers = map[string]bool{"apt": true, "dnf": true, "yum": true, "pacman": true, "apk": true, "zypper": true, "brew": true}
+// jobPkgManagers 与 Agent 端实际执行路径对齐（P1-15：Agent 无独立 yum 后端，
+// yum 主机由 dnf 后端覆盖；Master 绝不接受无执行路径的管理器）。
+var jobPkgManagers = map[string]bool{"apt": true, "dnf": true, "pacman": true, "apk": true, "zypper": true, "brew": true}
 
 // validateJobParams 在创建时校验参数组合（规格 3.4）。
 func validateJobParams(jobType string, params JobParams) error {
@@ -92,7 +94,9 @@ func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeRes
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.FinishedAtUnix = time.Now().Unix()
 	if err != nil {
-		res.Error, res.Truncated = truncateJobText(err.Error(), jobsMaxNodeOutput)
+		var trunc bool
+		res.Error, trunc = truncateJobText(err.Error(), jobsMaxNodeOutput)
+		res.Truncated = res.Truncated || trunc
 		switch {
 		case errors.Is(nodeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
 			res.Status = JobNodeTimedOut
@@ -105,6 +109,11 @@ func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeRes
 			res.ErrorCode = "cancelled"
 		default:
 			res.Status = JobNodeFailed
+			// P1-16：service_control 派发后的传输/断连失败属歧义变更结果。
+			if job.Type == JobServiceControl {
+				res.ErrorCode = "mutation_outcome_unknown"
+				res.Output = "执行结果未知（派发后连接中断或执行失败，不自动重试）"
+			}
 		}
 	}
 	return res
@@ -123,12 +132,16 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 	if resp == nil {
 		return errors.New("节点未返回执行结果")
 	}
-	res.Output, res.Truncated = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	var trunc bool
+	res.Output, trunc = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	res.Truncated = res.Truncated || trunc
 	data := &JobServiceData{Unit: unit, Operation: op}
 	if resp.OK {
 		res.Status = JobNodeSucceeded
 		// Linux Agent 返回嵌套 service 数据（systemctl show 解析结果）；
 		// 旧版/其他平台的扁平 confirmed/state 形态继续兼容。
+		// P1-14：仅 JSON 解码成功不足以确认——必须有实际返回状态
+		// （active_state/sub_state 非空）才记 Confirmed。
 		if raw, ok := resp.Data["service"]; ok && raw != nil {
 			b, mErr := json.Marshal(raw)
 			if mErr == nil {
@@ -136,7 +149,7 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 					ActiveState string `json:"active_state"`
 					SubState    string `json:"sub_state"`
 				}
-				if json.Unmarshal(b, &svc) == nil {
+				if json.Unmarshal(b, &svc) == nil && (svc.ActiveState != "" || svc.SubState != "") {
 					data.Confirmed = true
 					data.State = svc.ActiveState
 					if data.State == "" {
@@ -202,6 +215,16 @@ func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, re
 		hw.Findings = append(hw.Findings, nodeInspectionFinding{Check: "smart", Severity: "warning", Summary: "disk_smart 采集失败：" + smartErr.Error()})
 	}
 	res.Data = &JobNodeData{Hardware: hw}
+	// P1-14：SMART 采集失败（含超时/取消传播）不再产出成功目标。
+	if nodeCtxErr := ctx.Err(); nodeCtxErr != nil {
+		return nodeCtxErr
+	}
+	if smartErr != nil {
+		res.Status = JobNodeFailed
+		res.ErrorCode = "smart_collect_failed"
+		res.Error = "disk_smart 采集失败：" + smartErr.Error()
+		return nil
+	}
 	res.Status = JobNodeSucceeded
 	res.Output = fmt.Sprintf("硬件快照完成（%d 项健康类别）", len(covs))
 	return nil
@@ -216,6 +239,9 @@ func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRe
 		return err
 	}
 	data := &JobAISnapshotData{CollectedAtUnix: snap.CollectedAtUnix}
+	now := time.Now().Unix()
+	const gatewayWindowSec = 3600
+	gwFrom := now - gatewayWindowSec
 	for _, svc := range snap.Services {
 		item := JobAIServiceData{
 			Name:       svc.Name,
@@ -231,14 +257,29 @@ func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRe
 			item.TPOTMs = svc.Metrics.AvgTPOTMs
 			item.Throughput = svc.Metrics.GenToksPerSec
 			item.KVCachePct = svc.Metrics.KVCacheUsagePct
-			// 网关请求/错误窗口摘要（规格 3.5C）。
-			item.GatewayRequests = svc.Metrics.RequestsTotal
-			item.GatewayErrors = svc.Metrics.RequestErrorsTotal
-			item.GatewayErrorRatePct = svc.Metrics.ErrorRatePct
 		}
 		if svc.Gateway != nil {
 			item.GatewayMode = svc.Gateway.Mode
 			item.GatewayActive = svc.Gateway.ActiveCount
+		}
+		// P1-14：网关窗口摘要用共享历史的 1h 窗口增量（绝非生命周期累计计数）。
+		if svc.Gateway != nil {
+			aggs := s.aiMonitor.history.gatewayWindowAggs(node.ID, svc.ID, gwFrom, now)
+			var req, errs float64
+			var valid bool
+			for _, a := range aggs {
+				req += a.req
+				errs += a.errs
+				valid = valid || a.valid > 0
+			}
+			if valid {
+				item.GatewayRequests = req
+				item.GatewayErrors = errs
+				item.GatewayWindowSec = gatewayWindowSec
+				if req > 0 {
+					item.GatewayErrorRatePct = errs * 100 / req
+				}
+			}
 		}
 		data.Services = append(data.Services, item)
 	}
@@ -252,9 +293,13 @@ func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRe
 			TempC:      gpu.TempC,
 		})
 	}
-	// 既有回归发现（历史足够时才出现；1h 窗口，节点级）。
-	reg := s.evaluateAIRegressions("1h", 3600, node.ID, "", nil, time.Now().Unix())
+	// 既有回归发现（历史足够时才出现；1h 窗口，节点级）。P1-14：排除
+	// informational 的覆盖不足提示，只附实际回归/告警发现。
+	reg := s.evaluateAIRegressions("1h", 3600, node.ID, "", nil, now)
 	for _, f := range reg.Findings {
+		if f.Severity == "info" {
+			continue
+		}
 		data.Regressions = append(data.Regressions, JobAIRegressionData{
 			ServiceID:   f.ServiceID,
 			ServiceName: f.ServiceName,
@@ -284,7 +329,17 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 	if resp == nil {
 		return errors.New("节点未返回检查结果")
 	}
-	res.Output, res.Truncated = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	var trunc bool
+	res.Output, trunc = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	res.Truncated = res.Truncated || trunc
+	// P1-15/P1-16：Agent 显式报告的执行失败（pkg_check_failed）记节点失败，
+	// 绝不混入 unsupported（后端不可用）语义。
+	if !resp.OK && resp.Code == "pkg_check_failed" {
+		res.Status = JobNodeFailed
+		res.ErrorCode = "check_failed"
+		res.Error = resp.Error
+		return nil
+	}
 	var check protocol.PackageUpdateCheck
 	if resp.OK && resp.Data != nil {
 		if raw, ok := resp.Data["pkg_check"]; ok && raw != nil {

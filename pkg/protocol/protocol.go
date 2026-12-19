@@ -350,6 +350,9 @@ type CommandResponse struct {
 	Output string         `json:"output,omitempty"`
 	Data   map[string]any `json:"data,omitempty"`
 	Error  string         `json:"error,omitempty"`
+	// Code 是可选的结构化结果分类（omitempty，向后兼容）：Master 据此区分
+	// 「后端不可用/旧版本不支持」与「检查执行失败」等语义（P1-15）。
+	Code string `json:"code,omitempty"`
 }
 
 // Frame is the length-prefixed JSON envelope exchanged on the Yamux control stream.

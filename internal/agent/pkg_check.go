@@ -36,9 +36,10 @@ const pkgCheckMaxPackages = 200
 // pkgCheckTimeout 是单条只读检查命令的执行上限。
 const pkgCheckTimeout = 60 * time.Second
 
-// pkgCheckRunner 执行一条白名单命令并返回 stdout（合并 stderr）、退出码与耗时。
+// pkgCheckRunner 执行一条白名单命令并返回 stdout（合并 stderr）、退出码、耗时
+// 与 stdout 溢出标志（P1-15：溢出时保留列表不完整，计数仅是下界）。
 // 测试可替换；默认实现走 exec.CommandContext + 有界缓冲 + 确定性 locale。
-var pkgCheckRunner = func(ctx context.Context, name string, args []string, extraEnv ...string) (string, int, int64, error) {
+var pkgCheckRunner = func(ctx context.Context, name string, args []string, extraEnv ...string) (string, int, int64, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, pkgCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -62,27 +63,36 @@ var pkgCheckRunner = func(ctx context.Context, name string, args []string, extra
 		exit = exitErr.ExitCode()
 		err = nil
 	} else if err != nil {
-		return out, -1, durationMs, err
+		return out, -1, durationMs, stdout.overflowed, err
 	}
-	return out, exit, durationMs, nil
+	return out, exit, durationMs, stdout.overflowed, nil
 }
 
-// boundedBuffer 是有上限的 io.Writer（超出部分丢弃，配合 truncated 语义由调用方判断）。
+// boundedBuffer 是有上限的 io.Writer：超出上限的部分丢弃并记录溢出状态
+// （P1-15：绝不静默丢弃而无溢出记录）。
 type boundedBuffer struct {
-	buf bytes.Buffer
-	max int
+	buf        bytes.Buffer
+	max        int
+	overflowed bool
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	// 始终消费全部输入（返回原始长度），超出上限的部分丢弃；短写会让
+	// 始终消费全部输入（返回原始长度），超出上限的部分丢弃并记溢出；短写会让
 	// os/exec 以 io.ErrShortWrite 终止命令。
 	n := len(p)
+	kept := n
 	room := b.max - b.buf.Len()
 	if room > 0 {
-		if len(p) > room {
+		if n > room {
+			kept = room
 			p = p[:room]
 		}
 		_, _ = b.buf.Write(p)
+	} else {
+		kept = 0
+	}
+	if kept < n {
+		b.overflowed = true
 	}
 	return n, nil
 }
@@ -104,7 +114,13 @@ func handlePkgCheckUpdates(ctx context.Context, req protocol.CommandRequest, _ *
 	}
 	res, runErr := runPkgUpdateCheck(ctx, b.ID())
 	if runErr != nil {
-		return unsupportedPkgCheck(b.ID(), runErr.Error())
+		// P1-15：执行/解析失败与「后端不可用」显式区分（Code 供 Master 判别）。
+		return protocol.CommandResponse{
+			OK:     false,
+			Output: "包升级检查执行失败：" + runErr.Error(),
+			Error:  runErr.Error(),
+			Code:   "pkg_check_failed",
+		}
 	}
 	res = withCount(res)
 	res.Manager = b.ID()
@@ -131,18 +147,20 @@ func unsupportedPkgCheck(manager, reason string) protocol.CommandResponse {
 
 func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageUpdateCheck, error) {
 	now := time.Now().Unix()
+	// overflow 为 true 时命令输出被上限截断：保留列表不完整，AvailableCount
+	// 仅是下界（Truncated 显式标记，P1-15）。
 	switch managerID {
 	case "apt":
-		out, exit, _, err := pkgCheckRunner(ctx, "apt", []string{"list", "--upgradable"})
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, "apt", []string{"list", "--upgradable"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
 		if exit != 0 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("apt list --upgradable 退出码 %d", exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseAptUpgradable(out)}, nil
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseAptUpgradable(out), Truncated: overflow}, nil
 	case "dnf":
-		out, exit, _, err := pkgCheckRunner(ctx, "dnf", []string{"-C", "check-update"})
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, "dnf", []string{"-C", "check-update"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
@@ -150,43 +168,48 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		if exit != 0 && exit != 100 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("dnf check-update 退出码 %d", exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseDnfCheckUpdate(out)}, nil
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseDnfCheckUpdate(out), Truncated: overflow}, nil
 	case "pacman":
-		out, exit, _, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
 		if exit != 0 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("pacman -Qu 退出码 %d", exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parsePacmanQu(out)}, nil
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parsePacmanQu(out), Truncated: overflow}, nil
 	case "apk":
-		out, exit, _, err := pkgCheckRunner(ctx, "apk", []string{"version", "-l", "<"})
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, "apk", []string{"version", "-l", "<"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
 		if exit != 0 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("apk version 退出码 %d", exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseApkOlder(out)}, nil
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseApkOlder(out), Truncated: overflow}, nil
 	case "zypper":
-		out, exit, _, err := pkgCheckRunner(ctx, "zypper", []string{"--non-interactive", "--no-refresh", "list-updates"})
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, "zypper", []string{"--non-interactive", "--no-refresh", "list-updates"})
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
 		if exit != 0 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("zypper list-updates 退出码 %d", exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseZypperListUpdates(out)}, nil
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseZypperListUpdates(out), Truncated: overflow}, nil
 	case "brew":
-		out, exit, _, err := pkgCheckRunner(ctx, "brew", []string{"outdated", "--json=v2"}, "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1")
+		out, exit, _, overflow, err := pkgCheckRunner(ctx, "brew", []string{"outdated", "--json=v2"}, "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1")
 		if err != nil {
 			return protocol.PackageUpdateCheck{}, err
 		}
 		if exit != 0 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("brew outdated 退出码 %d", exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseBrewOutdated(out)}, nil
+		// P1-15：截断/畸形 JSON 显式报错，绝不当作零个可升级。
+		items, pErr := parseBrewOutdated(out)
+		if pErr != nil {
+			return protocol.PackageUpdateCheck{}, fmt.Errorf("brew outdated 输出解析失败: %w", pErr)
+		}
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: items, Truncated: overflow}, nil
 	default:
 		return protocol.PackageUpdateCheck{}, fmt.Errorf("不支持的包管理器: %s", managerID)
 	}
@@ -342,7 +365,8 @@ func parseZypperListUpdates(out string) []protocol.PackageUpdateItem {
 
 // parseBrewOutdated 解析 `brew outdated --json=v2`：
 // {"formulae":[{"name":"x","installed_versions":["1.0"],"current_version":"1.1"}],"casks":[...]}
-func parseBrewOutdated(out string) []protocol.PackageUpdateItem {
+// 截断/畸形 JSON 返回错误（P1-15：绝不当作空列表零更新）。
+func parseBrewOutdated(out string) ([]protocol.PackageUpdateItem, error) {
 	var payload struct {
 		Formulae []struct {
 			Name              string   `json:"name"`
@@ -356,7 +380,7 @@ func parseBrewOutdated(out string) []protocol.PackageUpdateItem {
 		} `json:"casks"`
 	}
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
-		return nil
+		return nil, err
 	}
 	var items []protocol.PackageUpdateItem
 	for _, f := range payload.Formulae {
@@ -373,7 +397,7 @@ func parseBrewOutdated(out string) []protocol.PackageUpdateItem {
 		}
 		items = append(items, protocol.PackageUpdateItem{Name: c.Name, Version: version, New: c.CurrentVersion})
 	}
-	return items
+	return items, nil
 }
 
 // splitPkgNameVersion 从 "name/version" 或 "name=1.2" 形态拆出包名与版本。

@@ -68,6 +68,8 @@ func (s *Server) jobsIdemPath() string {
 }
 
 // jobsIdemLoad 启动时加载持久化的 Idempotency 映射（缺失/损坏静默忽略）。
+// 崩溃残留的在途预留（JobID 为空）无法恢复对应任务，启动时直接丢弃
+// （P1-11：预留-提交-映射作为同一逻辑操作可对账）。
 func (s *Server) jobsIdemLoad() {
 	raw, err := os.ReadFile(s.jobsIdemPath())
 	if err != nil {
@@ -81,11 +83,15 @@ func (s *Server) jobsIdemLoad() {
 		s.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
 	}
 	for k, v := range entries {
+		if v.JobID == "" {
+			continue
+		}
 		s.jobsIdempotency[k] = v
 	}
 }
 
-// jobsIdemEvictLocked 有界保留：超出上限时淘汰 CreatedAtUnix 最旧条目。
+// jobsIdemEvictLocked 有界保留：超出上限时淘汰 CreatedAtUnix 最旧条目；
+// 在途预留（JobID 为空）绝不淘汰（P1-11）。调用方持有 jobsIdemMu。
 func (s *Server) jobsIdemEvictLocked() {
 	if len(s.jobsIdempotency) <= jobsIdempotencyMaxEntries {
 		return
@@ -96,6 +102,9 @@ func (s *Server) jobsIdemEvictLocked() {
 	}
 	all := make([]kv, 0, len(s.jobsIdempotency))
 	for k, v := range s.jobsIdempotency {
+		if v.JobID == "" {
+			continue
+		}
 		all = append(all, kv{k, v.CreatedAtUnix})
 	}
 	sort.Slice(all, func(i, j int) bool {
@@ -104,20 +113,23 @@ func (s *Server) jobsIdemEvictLocked() {
 		}
 		return all[i].key < all[j].key
 	})
-	for _, item := range all[:len(s.jobsIdempotency)-jobsIdempotencyMaxEntries] {
+	for _, item := range all[:max(0, len(all)-(jobsIdempotencyMaxEntries))] {
 		delete(s.jobsIdempotency, item.key)
 	}
 }
 
-// jobsIdemPersistLocked 持久化映射（best-effort；调用方持有 jobsIdemMu）。
-func (s *Server) jobsIdemPersistLocked() {
+// jobsIdemPersistLocked 持久化映射，返回持久化错误（P1-11：绝不丢弃）。
+// 调用方持有 jobsIdemMu。
+func (s *Server) jobsIdemPersistLocked() error {
 	raw, err := json.Marshal(s.jobsIdempotency)
 	if err != nil {
-		return
+		return err
 	}
 	path := s.jobsIdemPath()
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	_ = writeFileAtomic(path, raw)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw)
 }
 
 func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +224,10 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Idempotency-Key：原子预留（先占位后提交），绑定发起主体与规范化请求体。
+	// Idempotency-Key（P1-11）：原子预留（先占位后提交），绑定发起主体与规范化
+	// 请求体。锁所有权单一：整个预留/等待/重建流程只在一对 Lock/Unlock 内完成
+	// 分支切换；在途预留（JobID 为空）等待其完成并返回既有受理操作；保留键
+	// 对应的任务已被淘汰时同键重建。
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	idemMapKey := user.Username
 	if cred != nil {
@@ -230,30 +245,51 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		bodyHash = hex.EncodeToString(sum[:])
 		s.jobsIdemMu.Lock()
 		entry, existing := s.jobsIdempotency[idemMapKey]
-		if existing {
-			if entry.BodyHash != bodyHash {
+		if existing && entry.BodyHash != bodyHash {
+			s.jobsIdemMu.Unlock()
+			writeJSONError(w, http.StatusConflict, "Idempotency-Key 已绑定不同请求体")
+			return
+		}
+		if existing && entry.JobID == "" {
+			// 在途预留：等待其完成（有界），一致返回既有受理操作（P1-11）。
+			deadline := time.Now().Add(jobsIdemWaitTimeout)
+			for entry.JobID == "" && time.Now().Before(deadline) {
 				s.jobsIdemMu.Unlock()
-				writeJSONError(w, http.StatusConflict, "Idempotency-Key 已绑定不同请求体")
-				return
-			}
-			if entry.JobID != "" {
-				job, ok := s.jobManager.store.Get(entry.JobID)
-				s.jobsIdemMu.Unlock()
-				if ok {
-					writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
-					return
+				time.Sleep(10 * time.Millisecond)
+				s.jobsIdemMu.Lock()
+				e2, ok := s.jobsIdempotency[idemMapKey]
+				if !ok {
+					// 预留被淘汰：重新占位。
+					entry = jobsIdempotencyEntry{BodyHash: bodyHash, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
+					break
 				}
-				// 既有任务已被保留清理淘汰：同键重建。
-				delete(s.jobsIdempotency, idemMapKey)
-			} else {
+				entry = e2
+			}
+			if entry.JobID == "" {
 				s.jobsIdemMu.Unlock()
 				writeJSONError(w, http.StatusConflict, "Idempotency-Key 请求处理中，请稍后重试")
 				return
 			}
 		}
+		if existing && entry.JobID != "" {
+			job, ok := s.jobManager.store.Get(entry.JobID)
+			if ok {
+				s.jobsIdemMu.Unlock()
+				// P0-03：幂等重放响应同样走授权感知投影（作用域过滤 + 进度重算）。
+				projectJobResponse(&job, scope, s)
+				writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+				return
+			}
+			// 既有任务已被保留清理淘汰：同键重建。
+			delete(s.jobsIdempotency, idemMapKey)
+		}
 		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix()}
 		s.jobsIdemEvictLocked()
-		s.jobsIdemPersistLocked()
+		if err := s.jobsIdemPersistLocked(); err != nil {
+			s.jobsIdemMu.Unlock()
+			writeJSONError(w, http.StatusServiceUnavailable, "Idempotency-Key 预留持久化失败，请稍后重试")
+			return
+		}
 		s.jobsIdemMu.Unlock()
 	}
 
@@ -284,7 +320,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			// 提交失败：释放预留，允许同键重试。
 			s.jobsIdemMu.Lock()
 			delete(s.jobsIdempotency, idemMapKey)
-			s.jobsIdemPersistLocked()
+			_ = s.jobsIdemPersistLocked()
 			s.jobsIdemMu.Unlock()
 		}
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
@@ -296,14 +332,24 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			e.JobID = job.ID
 			s.jobsIdempotency[idemMapKey] = e
 		}
-		s.jobsIdemPersistLocked()
+		if err := s.jobsIdemPersistLocked(); err != nil {
+			s.logger.Printf("warning: Idempotency-Key 完成映射落盘失败: %v", err)
+		}
 		s.jobsIdemMu.Unlock()
 	}
 	s.auditRecord(r, AuditCategoryOperations, "job_create", "", job.ID, AuditStatusSuccess,
 		fmt.Sprintf("创建任务 %s：%s @ %s（%d 台）", job.ID, job.Type, job.Group, len(results)), map[string]string{
 			"job_type": job.Type, "group": job.Group, "targets": fmt.Sprint(len(results)),
 		})
+	// P0-03：创建响应与其余出口共用同一授权感知投影（作用域过滤 + 进度重算）。
+	projectJobResponse(&job, scope, s)
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+}
+
+// projectJobResponse 是所有成功响应的统一投影入口（P0-03）：当前作用域结果
+// 过滤 + 进度重算。列表/详情/节点/取消/导出经 loadVisibleJob 同样使用。
+func projectJobResponse(job *BatchJob, scope tokenPolicyScope, s *Server) {
+	jobsFilterResultsByScope(job, scope, s)
 }
 
 func (s *Server) handleJobList(w http.ResponseWriter, r *http.Request) {

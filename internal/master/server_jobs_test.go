@@ -1,11 +1,17 @@
 package master
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -237,4 +243,353 @@ func TestJobIdempotencyKey(t *testing.T) {
 	// 同键不同体 409。
 	conflictResp, _ := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"ai_snapshot","group":"prod"}`, admin, "Idempotency-Key", "idem-1")
 	patRequireCode(t, conflictResp.StatusCode, http.StatusConflict)
+}
+
+// ---------------- P0-01 · 归属与凭据绑定可见性权威矩阵 ----------------
+
+// TestJobOwnershipMatrix 验证 P0-01：全部 Job Center 表示（列表/详情/节点/
+// 取消/导出）× 全部凭据组合的归属裁决：owner-only + 管理员监督；PAT 任务
+// 绑定凭据身份与落盘发起者。
+func TestJobOwnershipMatrix(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.block = make(chan struct{})
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	// admin（Cookie）创建任务。
+	resp, raw := patDoJSONBody(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod"}`, admin)
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var created struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw), &created); err != nil {
+		t.Fatal(err)
+	}
+	jobID := created.Job.ID
+	// 等首节点开始执行（exec.block 阻塞），任务保持 running 供取消断言。
+	waitForNodeStart(t, exec, 1)
+	// 另一 operator（Cookie）：全部表示不可见/403。
+	other := patCreateUser(t, ts, admin, "jobother", "operator", "job-other-password-1")
+	listResp, listRaw := patDoJSONBody(t, ts, http.MethodGet, "/api/v1/jobs", "", other)
+	patRequireCode(t, listResp.StatusCode, http.StatusOK)
+	if strings.Contains(listRaw, jobID) {
+		t.Fatalf("other user sees admin job in list: %s", listRaw)
+	}
+	patRequireCode(t, jobStatus(t, ts, http.MethodGet, "/api/v1/jobs/"+jobID, "", other), http.StatusForbidden)
+	patRequireCode(t, jobStatus(t, ts, http.MethodGet, "/api/v1/jobs/"+jobID+"/nodes/j1", "", other), http.StatusForbidden)
+	patRequireCode(t, jobStatus(t, ts, http.MethodPost, "/api/v1/jobs/"+jobID+"/cancel", "", other), http.StatusForbidden)
+	patRequireCode(t, jobStatus(t, ts, http.MethodGet, "/api/v1/jobs/"+jobID+"/export?format=json", "", other), http.StatusForbidden)
+	// 管理员监督：全部可见可取消（即使任务属 PAT/他人）。
+	patRequireCode(t, jobStatus(t, ts, http.MethodGet, "/api/v1/jobs/"+jobID, "", admin), http.StatusOK)
+	patRequireCode(t, jobStatus(t, ts, http.MethodPost, "/api/v1/jobs/"+jobID+"/cancel", "", admin), http.StatusAccepted)
+	// PAT 绑定：tokenA 创建，tokenB（同创建者、不同凭据）不可见，tokenA 可见。
+	secretA := patCreateToken(t, ts, admin, `{"name":"ownA","role":"operator","ttl_days":1,"policy":{"permissions":["inspections.run","nodes.read","topology.read","metrics.read"],"groups":["prod"],"node_ids":["j1"]}}`)
+	secretB := patCreateToken(t, ts, admin, `{"name":"ownB","role":"operator","ttl_days":1,"policy":{"permissions":["inspections.run","nodes.read","topology.read","metrics.read"],"groups":["prod"],"node_ids":["j1"]}}`)
+	resp, raw = patDoJSONBody(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod"}`, nil, secretA)
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	if err := json.Unmarshal([]byte(raw), &created); err != nil {
+		t.Fatal(err)
+	}
+	patJobID := created.Job.ID
+	waitForNodeStart(t, exec, 2)
+	resp, raw = patDoJSONBody(t, ts, http.MethodGet, "/api/v1/jobs", "", nil, secretB)
+	patRequireCode(t, resp.StatusCode, http.StatusOK)
+	if strings.Contains(raw, patJobID) {
+		t.Fatalf("other credential sees PAT job: %s", raw)
+	}
+	patRequireCode(t, jobStatusBearer(t, ts, http.MethodGet, "/api/v1/jobs/"+patJobID, "", secretB), http.StatusForbidden)
+	patRequireCode(t, jobStatusBearer(t, ts, http.MethodPost, "/api/v1/jobs/"+patJobID+"/cancel", "", secretB), http.StatusForbidden)
+	patRequireCode(t, jobStatusBearer(t, ts, http.MethodGet, "/api/v1/jobs/"+patJobID, "", secretA), http.StatusOK)
+	patRequireCode(t, jobStatusBearer(t, ts, http.MethodPost, "/api/v1/jobs/"+patJobID+"/cancel", "", secretA), http.StatusAccepted)
+	_ = srv
+}
+
+// ---------------- P0-02 · 派发执行期授权生命周期 ----------------
+
+// TestJobDispatchRoleChangeBlocks 验证 P0-02：运行期间账号角色降级 → 后续
+// 派发复核失败（credential_revoked），已派发节点不受影响。
+func TestJobDispatchRoleChangeBlocks(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.block = make(chan struct{})
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	op := patCreateUser(t, ts, admin, "jobrole", "operator", "job-role-password-1")
+	resp, raw := patDoJSONBody(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod","concurrency":1}`, op)
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var created struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw), &created); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for exec.countAll.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 首节点已派发；降级账号角色。
+	upResp, upRaw := patDoJSONBody(t, ts, http.MethodPut, "/api/v1/auth/users/jobrole", `{"role":"viewer"}`, admin)
+	patRequireCode(t, upResp.StatusCode, http.StatusOK)
+	_ = upRaw
+	close(exec.block)
+	final := waitForJobTerminal(t, srv, created.Job.ID)
+	if final.Status != JobStatusPartial {
+		t.Fatalf("expected partial after role change, got %s", final.Status)
+	}
+	var revoked bool
+	for _, r := range final.Results {
+		if r.Status == JobNodeFailed && r.ErrorCode == "credential_revoked" && strings.Contains(r.Error, "角色") {
+			revoked = true
+		}
+	}
+	if !revoked {
+		t.Fatalf("role change not enforced at dispatch: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchGroupMembershipChange 验证 P0-02：节点移出目标分组 → 后续
+// 派发复核失败（target_ineligible）。
+func TestJobDispatchGroupMembershipChange(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.block = make(chan struct{})
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	resp, raw := patDoJSONBody(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod","concurrency":1}`, admin)
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var created struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw), &created); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for exec.countAll.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// j2 移出 prod（prod 目标列表创建时固化为 j1+j2；j2 实时已离开）。
+	nodePtr, ok := srv.store.GetNode("j2")
+	if !ok {
+		t.Fatal("j2 missing")
+	}
+	nodePtr.Meta.Group = "elsewhere"
+	if err := srv.store.SaveNode(nodePtr); err != nil {
+		t.Fatal(err)
+	}
+	close(exec.block)
+	final := waitForJobTerminal(t, srv, created.Job.ID)
+	if final.Status != JobStatusPartial {
+		t.Fatalf("expected partial after group change, got %s", final.Status)
+	}
+	var ineligible bool
+	for _, r := range final.Results {
+		if r.Status == JobNodeFailed && r.ErrorCode == "target_ineligible" {
+			ineligible = true
+		}
+	}
+	if !ineligible {
+		t.Fatalf("group membership not enforced at dispatch: %+v", final.Results)
+	}
+}
+
+// ---------------- P0-03 · 统一授权感知响应投影 ----------------
+
+// TestJobCreateAndIdempotentResponseProjection 验证 P0-03：创建响应、幂等
+// 重放响应、取消响应全部走同一授权感知投影（作用域过滤 + 进度重算）。
+func TestJobCreateAndIdempotentResponseProjection(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.block = make(chan struct{})
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	_ = srv
+	secret := patCreateToken(t, ts, admin, `{"name":"proj","role":"operator","ttl_days":1,"policy":{"permissions":["inspections.run","nodes.read","topology.read","metrics.read"],"groups":["prod"],"node_ids":["j1"]}}`)
+	body := `{"type":"hardware_snapshot","group":"prod"}`
+	// 用 Bearer 发起（带 idem key）。
+	resp1, raw1 := patDoJSONBodyBearerHeader(t, ts, http.MethodPost, "/api/v1/jobs", body, secret, "Idempotency-Key", "proj-1")
+	patRequireCode(t, resp1.StatusCode, http.StatusAccepted)
+	var j1 struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw1), &j1); err != nil {
+		t.Fatal(err)
+	}
+	if j1.Job.Progress.Total != 2 || strings.Contains(raw1, `"j3"`) {
+		t.Fatalf("create response not projected: %+v", j1.Job)
+	}
+	// 幂等重放：同一投影（进度重算 + 作用域过滤）。
+	resp2, raw2 := patDoJSONBodyBearerHeader(t, ts, http.MethodPost, "/api/v1/jobs", body, secret, "Idempotency-Key", "proj-1")
+	patRequireCode(t, resp2.StatusCode, http.StatusAccepted)
+	var j2 struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw2), &j2); err != nil {
+		t.Fatal(err)
+	}
+	if j2.Job.ID != j1.Job.ID || j2.Job.Progress.Total != 2 || strings.Contains(raw2, `"j3"`) {
+		t.Fatalf("idempotent replay not projected: %+v", j2.Job)
+	}
+	// 等节点开始执行（exec.block 阻塞），任务保持 running 供取消断言。
+	waitForNodeStart(t, exec, 1)
+	// 取消响应同样投影。
+	resp3, raw3 := patDoJSONBodyBearerHeader(t, ts, http.MethodPost, "/api/v1/jobs/"+j1.Job.ID+"/cancel", "", secret, "Idempotency-Key", "")
+	patRequireCode(t, resp3.StatusCode, http.StatusAccepted)
+	var j3 struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw3), &j3); err != nil {
+		t.Fatal(err)
+	}
+	if j3.Job.Progress.Total != 2 || strings.Contains(raw3, `"j3"`) {
+		t.Fatalf("cancel response not projected: %+v", j3.Job)
+	}
+}
+
+// patDoJSONBodyBearerHeader 以 Bearer PAT 发起请求并附加自定义请求头。
+func patDoJSONBodyBearerHeader(t *testing.T, ts *httptestServerAlias, method, path, body, bearer, headerKey, headerVal string) (*http.Response, string) {
+	t.Helper()
+	var rdr io.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, ts.URL+path, rdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set(headerKey, headerVal)
+	res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	return res, string(raw)
+}
+
+// ---------------- P1-11 · 幂等：互斥锁所有权/并发同键/启动对账/淘汰保护 ----------------
+
+// jobsCanonHash 复刻 handler 的规范化请求哈希（测试注入用）。
+func jobsCanonHash(t *testing.T, req map[string]any) string {
+	t.Helper()
+	canon, err := json.Marshal(jobsCanonicalRequest{
+		Type: req["type"].(string), Group: req["group"].(string), Concurrency: 6, TimeoutSec: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
+}
+
+// TestJobIdempotencyRetainedKeyRebuild 验证 P1-11：保留键对应任务被淘汰后
+// 同键重建——锁所有权单一，绝不 double-unlock 崩溃。
+func TestJobIdempotencyRetainedKeyRebuild(t *testing.T) {
+	srv, ts, admin := jobHTTPTestServer(t, newJobTestExecutor())
+	_ = admin
+	body := `{"type":"hardware_snapshot","group":"prod"}`
+	hash := jobsCanonHash(t, map[string]any{"type": "hardware_snapshot", "group": "prod"})
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency["admin|idem-rebuild"] = jobsIdempotencyEntry{
+		BodyHash: hash, JobID: "job_gone", Principal: "admin|idem-rebuild", CreatedAtUnix: time.Now().Unix(),
+	}
+	srv.jobsIdemMu.Unlock()
+	resp, raw := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", body, admin, "Idempotency-Key", "idem-rebuild")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var out struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Job.ID == "" || out.Job.ID == "job_gone" {
+		t.Fatalf("retained-key rebuild must create new job: %s", raw)
+	}
+	// 映射已更新为新任务。
+	srv.jobsIdemMu.Lock()
+	e := srv.jobsIdempotency["admin|idem-rebuild"]
+	srv.jobsIdemMu.Unlock()
+	if e.JobID != out.Job.ID {
+		t.Fatalf("mapping not completed: %+v", e)
+	}
+}
+
+// TestJobIdempotencyConcurrentSameKey 验证 P1-11：并发同键请求一致返回既有
+// 受理操作（同一任务 ID），绝不各自建任务。
+func TestJobIdempotencyConcurrentSameKey(t *testing.T) {
+	srv, ts, admin := jobHTTPTestServer(t, newJobTestExecutor())
+	// 拉宽 Create 窗口：持久化前延迟，确保第二请求命中在途预留。
+	srv.jobManager.store.preCreateFn = func(doc *jobStoreDoc) { time.Sleep(300 * time.Millisecond) }
+	body := `{"type":"hardware_snapshot","group":"prod"}`
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	ids := make([]string, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, raw := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", body, admin, "Idempotency-Key", "conc-1")
+			codes[i] = resp.StatusCode
+			var out struct {
+				Job BatchJob `json:"job"`
+			}
+			_ = json.Unmarshal([]byte(raw), &out)
+			ids[i] = out.Job.ID
+		}(i)
+	}
+	wg.Wait()
+	for i := range 2 {
+		if codes[i] != http.StatusAccepted {
+			t.Fatalf("request %d: %d", i, codes[i])
+		}
+	}
+	if ids[0] == "" || ids[0] != ids[1] {
+		t.Fatalf("concurrent same-key requests must share job: %q vs %q", ids[0], ids[1])
+	}
+}
+
+// TestJobIdempotencyStartupReconcile 验证 P1-11：崩溃残留的在途预留
+// （JobID 为空）启动时对账丢弃；完成映射保留。
+func TestJobIdempotencyStartupReconcile(t *testing.T) {
+	srv, _, _ := jobHTTPTestServer(t, newJobTestExecutor())
+	dir := filepath.Join(srv.cfg.DataDir, "jobs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := `{"admin|k1":{"body_hash":"x","principal":"admin|k1","created_at_unix":1},"admin|k2":{"body_hash":"y","job_id":"job_1","principal":"admin|k2","created_at_unix":2}}`
+	if err := os.WriteFile(srv.jobsIdemPath(), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	srv.jobsIdemMu.Unlock()
+	srv.jobsIdemLoad()
+	srv.jobsIdemMu.Lock()
+	defer srv.jobsIdemMu.Unlock()
+	if _, ok := srv.jobsIdempotency["admin|k1"]; ok {
+		t.Fatal("incomplete reservation must be reconciled away on startup")
+	}
+	if e, ok := srv.jobsIdempotency["admin|k2"]; !ok || e.JobID != "job_1" {
+		t.Fatalf("complete mapping lost: %+v", e)
+	}
+}
+
+// TestJobIdempotencyEvictProtectsInflight 验证 P1-11：有界淘汰绝不淘汰
+// 在途预留（JobID 为空）。
+func TestJobIdempotencyEvictProtectsInflight(t *testing.T) {
+	srv, _, _ := jobHTTPTestServer(t, newJobTestExecutor())
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	base := time.Now().Unix()
+	for i := 0; i < jobsIdempotencyMaxEntries+50; i++ {
+		srv.jobsIdempotency[fmt.Sprintf("admin|done%d", i)] = jobsIdempotencyEntry{
+			BodyHash: "h", JobID: fmt.Sprintf("job_%d", i), Principal: "admin", CreatedAtUnix: base + int64(i),
+		}
+	}
+	srv.jobsIdempotency["admin|inflight"] = jobsIdempotencyEntry{BodyHash: "h", Principal: "admin", CreatedAtUnix: base - 1000}
+	srv.jobsIdemEvictLocked()
+	n := len(srv.jobsIdempotency)
+	_, inflight := srv.jobsIdempotency["admin|inflight"]
+	srv.jobsIdemMu.Unlock()
+	if !inflight {
+		t.Fatal("in-flight reservation evicted")
+	}
+	if n != jobsIdempotencyMaxEntries+1 {
+		t.Fatalf("expected %d entries, got %d", jobsIdempotencyMaxEntries+1, n)
+	}
 }

@@ -1042,7 +1042,7 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 					"properties": map[string]any{
 						"unit":      oaStringProp("服务单元（service_control 必填，≤256 字节）"),
 						"operation": oaEnum("start", "stop", "restart"),
-						"manager":   oaStringProp("包管理器（package_check 可选：apt/dnf/yum/pacman/apk/zypper/brew）"),
+						"manager":   oaStringProp("包管理器（package_check 可选：apt/dnf/pacman/apk/zypper/brew）"),
 					},
 				},
 				"confirm": oaBoolProp("stop/restart 必须显式 true"),
