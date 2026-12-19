@@ -1260,6 +1260,8 @@ func TestOpenAPIDocStructureFullyValid(t *testing.T) {
 		t.Fatal("no paths")
 	}
 	httpMethods := map[string]bool{"get": true, "post": true, "put": true, "delete": true, "patch": true, "head": true, "options": true, "trace": true}
+	// operationId 全局唯一（P1-17）：跨全部路径收集，重复即报错。
+	seenOpIDs := map[string]string{}
 	for path, item := range paths {
 		ops, ok := item.(map[string]any)
 		if !ok {
@@ -1289,6 +1291,10 @@ func TestOpenAPIDocStructureFullyValid(t *testing.T) {
 			}
 			if s, _ := entry["operationId"].(string); s == "" {
 				t.Errorf("%s: operationId 缺失", where)
+			} else if prev, dup := seenOpIDs[s]; dup {
+				t.Errorf("%s: operationId %q 重复（首次出现于 %s）", where, s, prev)
+			} else {
+				seenOpIDs[s] = where
 			}
 			// 参数：name/in/schema 必备；path 参数必须 required 且覆盖模板。
 			declared := map[string]bool{}
@@ -1372,6 +1378,36 @@ func TestOpenAPIDocStructureFullyValid(t *testing.T) {
 						continue
 					}
 					oaValidateSchemaNode(t, fmt.Sprintf("%s response %s %s", where, code, mt), schemas, schema, 0)
+				}
+			}
+		}
+	}
+	// P1-17：POST /api/v1/jobs 的类型级授权矩阵与 jobs_auth.go 实现一致。
+	if jobsItem, ok := paths["/api/v1/jobs"].(map[string]any); ok {
+		createOp, _ := jobsItem["post"].(map[string]any)
+		if createOp == nil {
+			t.Error("missing POST /api/v1/jobs operation")
+		} else {
+			byType, _ := createOp["x-pat-permissions-by-type"].(map[string]any)
+			if byType == nil {
+				t.Error("POST /api/v1/jobs missing x-pat-permissions-by-type")
+			}
+			roles, _ := createOp["x-roles-by-type"].(map[string]any)
+			if roles == nil {
+				t.Error("POST /api/v1/jobs missing x-roles-by-type")
+			}
+			if byType != nil && roles != nil {
+				for _, typ := range []string{JobServiceControl, JobHardwareSnapshot, JobAISnapshot, JobPackageCheck} {
+					wantPerm := patRouteDenied
+					if perms := jobsPATRequiredPerms(typ); len(perms) > 0 {
+						wantPerm = strings.Join(perms, "+")
+					}
+					if got, _ := byType[typ].(string); got != wantPerm {
+						t.Errorf("x-pat-permissions-by-type[%s] = %q, want %q", typ, got, wantPerm)
+					}
+					if got, _ := roles[typ].(string); got != string(jobsTypeMinRole(typ)) {
+						t.Errorf("x-roles-by-type[%s] = %q, want %q", typ, got, jobsTypeMinRole(typ))
+					}
 				}
 			}
 		}
