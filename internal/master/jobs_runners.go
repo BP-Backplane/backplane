@@ -1,0 +1,271 @@
+package master
+
+// jobs_runners.go — 四类任务的节点执行实现（规格 3.5）。
+//
+// A service_control：复用 Agent service_control 处理器，仅 start/stop/restart；
+//   Master 侧校验单元名，Agent 保留平台校验；记录确认状态 vs 异步接受；超时后
+//   绝不自动重试歧义变更。
+// B hardware_snapshot：复用 GetTopologyReport / disk_smart / decodeSmartReport /
+//   computeInspectionHealth / healthCoverageFindings；保留拓扑原始采集时间；
+//   采集成功但硬件退化仍是成功节点（健康是独立维度）。
+// C ai_snapshot：AIMonitor.CollectNode（复用 ai_services_list/手工端点注入/所有权/
+//   超时/监控生命周期），只存白名单字段。
+// D package_check：pkg_check_updates 只读检查；老 Agent / 不支持平台记 unsupported。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"git.itouc.cn/Backplane/backplane/internal/topology"
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
+	"git.itouc.cn/Backplane/backplane/pkg/protocol"
+)
+
+var serviceUnitPattern = regexp.MustCompile(`^[A-Za-z0-9@._:/-]{1,256}$`)
+
+var jobServiceOperations = map[string]bool{"start": true, "stop": true, "restart": true}
+
+var jobPkgManagers = map[string]bool{"apt": true, "dnf": true, "yum": true, "pacman": true, "apk": true, "zypper": true, "brew": true}
+
+// validateJobParams 在创建时校验参数组合（规格 3.4）。
+func validateJobParams(jobType string, params JobParams) error {
+	switch jobType {
+	case JobServiceControl:
+		unit := strings.TrimSpace(params.Unit)
+		if unit == "" || len(unit) > jobsMaxUnitLen || !serviceUnitPattern.MatchString(unit) {
+			return errors.New("服务单元名无效（最长 256 字节，仅字母数字与 ._-/@:/）")
+		}
+		op := strings.TrimSpace(params.Operation)
+		if !jobServiceOperations[op] {
+			return errors.New("服务操作仅支持 start/stop/restart")
+		}
+	case JobHardwareSnapshot:
+	case JobAISnapshot:
+	case JobPackageCheck:
+		if mgr := strings.TrimSpace(params.Manager); mgr != "" && !jobPkgManagers[strings.ToLower(mgr)] {
+			return fmt.Errorf("不支持的包管理器 %q", mgr)
+		}
+	default:
+		return fmt.Errorf("未知任务类型 %q", jobType)
+	}
+	return nil
+}
+
+// runJobNode 执行单节点任务并返回终态结果。
+func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeResult) JobNodeResult {
+	res := JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeRunning, StartedAtUnix: time.Now().Unix()}
+	start := time.Now()
+	node, ok := s.store.GetNode(target.NodeID)
+	if !ok {
+		res.Status = JobNodeOffline
+		res.Error = "节点不存在"
+		res.ErrorCode = "node_missing"
+		return res
+	}
+	res.Hostname = node.Host.Hostname
+	if node.Status != graph.StatusOnline || s.executor == nil || !s.executor.HasSession(node.ID) {
+		res.Status = JobNodeOffline
+		res.Error = "Agent 未连接"
+		res.ErrorCode = "offline"
+		return res
+	}
+	nodeCtx, cancel := context.WithTimeout(ctx, time.Duration(job.TimeoutSec)*time.Second)
+	defer cancel()
+
+	var err error
+	switch job.Type {
+	case JobServiceControl:
+		err = s.runJobServiceControl(nodeCtx, job, &res)
+	case JobHardwareSnapshot:
+		err = s.runJobHardwareSnapshot(nodeCtx, *node, &res)
+	case JobAISnapshot:
+		err = s.runJobAISnapshot(nodeCtx, job, *node, &res)
+	case JobPackageCheck:
+		err = s.runJobPackageCheck(nodeCtx, job, &res)
+	}
+	res.DurationMs = time.Since(start).Milliseconds()
+	res.FinishedAtUnix = time.Now().Unix()
+	if err != nil {
+		res.Error = truncateJobText(err.Error(), jobsMaxNodeOutput)
+		switch {
+		case errors.Is(nodeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+			res.Status = JobNodeTimedOut
+			res.ErrorCode = "timeout"
+			if job.Type == JobServiceControl {
+				res.Output = "执行结果未知（超时后不自动重试）"
+			}
+		case errors.Is(err, context.Canceled):
+			res.Status = JobNodeCancelled
+			res.ErrorCode = "cancelled"
+		default:
+			res.Status = JobNodeFailed
+		}
+	}
+	return res
+}
+
+func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *JobNodeResult) error {
+	unit := strings.TrimSpace(job.Params.Unit)
+	op := strings.TrimSpace(job.Params.Operation)
+	resp, err := s.executor.ExecuteCommand(ctx, res.NodeID, protocol.CommandRequest{
+		Action: "service_control",
+		Params: map[string]any{"unit": unit, "operation": op},
+	})
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("节点未返回执行结果")
+	}
+	res.Output = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	data := &JobServiceData{Unit: unit, Operation: op}
+	if resp.OK {
+		res.Status = JobNodeSucceeded
+		if raw, ok := resp.Data["confirmed"].(bool); ok {
+			data.Confirmed = raw
+		}
+		if state, ok := resp.Data["state"].(string); ok {
+			data.State = state
+		}
+		if state, ok := resp.Data["service_state"].(string); ok {
+			data.State = state
+		}
+	} else {
+		res.Status = JobNodeFailed
+		res.ErrorCode = "agent_error"
+		res.Error = resp.Error
+	}
+	res.Data = &JobNodeData{Service: data}
+	return nil
+}
+
+func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, res *JobNodeResult) error {
+	categories := []string{"raid", "smart", "network", "firmware", "pressure"}
+	var smartReport *topology.DiskManagementReport
+	var smartErr error
+	if s.executor != nil && s.executor.HasSession(node.ID) {
+		resp, err := s.executor.ExecuteCommand(ctx, node.ID, protocol.CommandRequest{Action: "disk_smart"})
+		if err == nil {
+			smartReport = decodeSmartReport(resp)
+		} else {
+			smartErr = err
+		}
+	}
+	covs := s.computeInspectionHealth(node, categories, smartReport)
+	hw := &JobHardwareData{Health: covs, Findings: healthCoverageFindings(covs)}
+	if rep, ok := s.store.GetTopologyReport(node.ID); ok {
+		hw.TopologyCollectedAtUnix = rep.CollectedAt
+	}
+	if smartErr != nil {
+		hw.Findings = append(hw.Findings, nodeInspectionFinding{Check: "smart", Severity: "warning", Summary: "disk_smart 采集失败：" + smartErr.Error()})
+	}
+	res.Data = &JobNodeData{Hardware: hw}
+	res.Status = JobNodeSucceeded
+	res.Output = fmt.Sprintf("硬件快照完成（%d 项健康类别）", len(covs))
+	return nil
+}
+
+func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRecord, res *JobNodeResult) error {
+	if s.aiMonitor == nil {
+		return errors.New("AI 监控未初始化")
+	}
+	snap, err := s.aiMonitor.CollectNode(ctx, node.ID)
+	if err != nil {
+		return err
+	}
+	data := &JobAISnapshotData{CollectedAtUnix: snap.CollectedAtUnix}
+	for _, svc := range snap.Services {
+		item := JobAIServiceData{
+			Name:       svc.Name,
+			Engine:     svc.Engine,
+			Health:     svc.Status,
+			Ready:      svc.Status == "healthy" || svc.Status == "running",
+			ModelCount: len(svc.Models),
+		}
+		if svc.Metrics != nil {
+			item.RequestsRun = svc.Metrics.RequestsRunning
+			item.RequestsWait = svc.Metrics.RequestsWaiting
+			item.TTFTMs = svc.Metrics.AvgTTFTMs
+			item.TPOTMs = svc.Metrics.AvgTPOTMs
+			item.Throughput = svc.Metrics.GenToksPerSec
+			item.KVCachePct = svc.Metrics.KVCacheUsagePct
+		}
+		if svc.Gateway != nil {
+			item.GatewayActive = svc.Gateway.ActiveCount
+		}
+		data.Services = append(data.Services, item)
+	}
+	for _, gpu := range snap.GPUs {
+		data.GPUs = append(data.GPUs, JobAIGPUData{
+			Name:       gpu.Name,
+			UtilPct:    gpu.UtilGPU,
+			MemUsedMB:  gpu.MemUsedMB,
+			MemTotalMB: gpu.MemTotalMB,
+			ECCErr:     gpu.ECCCorrected + gpu.ECCUncorrected,
+			TempC:      gpu.TempC,
+		})
+	}
+	res.Data = &JobNodeData{AI: data}
+	res.Status = JobNodeSucceeded
+	res.Output = fmt.Sprintf("AI 快照完成（%d 个服务）", len(data.Services))
+	return nil
+}
+
+func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobNodeResult) error {
+	params := map[string]any{}
+	if mgr := strings.TrimSpace(job.Params.Manager); mgr != "" {
+		params["manager"] = strings.ToLower(mgr)
+	}
+	resp, err := s.executor.ExecuteCommand(ctx, res.NodeID, protocol.CommandRequest{Action: protocol.ActionPkgCheckUpdates, Params: params})
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("节点未返回检查结果")
+	}
+	res.Output = truncateJobText(resp.Output, jobsMaxNodeOutput)
+	var check protocol.PackageUpdateCheck
+	if resp.OK && resp.Data != nil {
+		if raw, ok := resp.Data["pkg_check"]; ok && raw != nil {
+			b, mErr := json.Marshal(raw)
+			if mErr == nil && json.Unmarshal(b, &check) == nil {
+				res.Data = &JobNodeData{Package: &check}
+			}
+		}
+	}
+	if res.Data == nil {
+		// 老 Agent 不识别动作 / 无结构化结果：per-node unsupported，不中断其他目标。
+		reason := resp.Error
+		if reason == "" {
+			reason = "Agent 未返回包检查结果（可能为旧版本）"
+		}
+		res.Status = JobNodeUnsupported
+		res.ErrorCode = "unsupported"
+		res.Output = reason
+		return nil
+	}
+	if !check.Supported {
+		res.Status = JobNodeUnsupported
+		res.ErrorCode = "unsupported"
+		if check.UnavailableReason != "" {
+			res.Output = check.UnavailableReason
+		}
+		return nil
+	}
+	res.Status = JobNodeSucceeded
+	return nil
+}
+
+// truncateJobText 按字节上限截断节点文本输出（rune 边界安全）。
+func truncateJobText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	runes := []rune(s[:max])
+	return string(runes) + "…"
+}

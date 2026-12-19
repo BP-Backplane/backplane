@@ -83,8 +83,11 @@ func consoleRequiredRole(pattern string) consoleRole {
 		return roleViewer
 	case "POST /api/v1/inspections", "PUT /api/v1/nodes/{id}/meta", "PUT /api/v1/nodes/{id}/topology/layout",
 		"POST /api/v1/alerts/history/{id}/ack",
-		"POST /api/v1/alerts/silences", "POST /api/v1/alerts/silences/preview", "DELETE /api/v1/alerts/silences/{id}":
+		"POST /api/v1/alerts/silences", "POST /api/v1/alerts/silences/preview", "DELETE /api/v1/alerts/silences/{id}",
+		"POST /api/v1/jobs", "POST /api/v1/jobs/{id}/cancel":
 		return roleOperator
+	case "GET /api/v1/jobs", "GET /api/v1/jobs/{id}", "GET /api/v1/jobs/{id}/nodes/{node_id}", "GET /api/v1/jobs/{id}/export":
+		return roleViewer
 	default:
 		return roleAdmin
 	}
@@ -98,7 +101,7 @@ func consoleCommandRole(command protocol.CommandRequest) consoleRole {
 	switch command.Action {
 	case "services_snapshot", "service_logs", "disk_smart", "dmesg_logs", "dmesg_errors",
 		"pkg_sources_list", "apt_sources_list", "ai_services_list", "ai_service_logs",
-		"exec_targets_list",
+		"exec_targets_list", protocol.ActionPkgCheckUpdates,
 		protocol.ActionNetFirewallStatus, protocol.ActionPerfDeepSnapshot, protocol.ActionRuntimeList, protocol.ActionRuntimeLogs,
 		protocol.ActionWebSvcDiscover:
 		return roleViewer

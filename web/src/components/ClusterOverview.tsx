@@ -21,6 +21,7 @@ import { useConsoleRole } from "./ConsoleAuth";
 import { ResourceGauge } from "./overview/ResourceGauge";
 import { InventoryTable } from "./overview/InventoryTable";
 import { GroupInspectionModal } from "./overview/GroupInspectionModal";
+import { JobCenter } from "./overview/JobCenter";
 
 const UNGROUPED = "__ungrouped__";
 
@@ -36,6 +37,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
   const [groupFilter, setGroupFilter] = useState<string>(""); // "" 全部；__ungrouped__ 未分组；其余为具体分组名
   const [tagFilters, setTagFilters] = useState<Set<string>>(() => new Set());
   const [inspectionOpen, setInspectionOpen] = useState(false);
+  const [jobCenterOpen, setJobCenterOpen] = useState(false);
 
   const fetchSummary = useCallback(async () => {
     try {
@@ -255,6 +257,9 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
                 分组巡检
               </button>
             )}
+            <button type="button" onClick={() => setJobCenterOpen(true)} className="bp-btn rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-sky-500">
+              任务中心
+            </button>
             <CustomSelect
               value={groupFilter}
               onChange={(v: string) => setGroupFilter(v)}
@@ -316,6 +321,7 @@ export function ClusterOverview({ nodes, onSelectNode }: ClusterOverviewProps) {
       </div>
 
       {inspectionOpen && <GroupInspectionModal groups={allGroups} initialGroup={groupFilter} onClose={() => setInspectionOpen(false)} />}
+      {jobCenterOpen && <JobCenter groups={allGroups} initialGroup={groupFilter} nodes={nodes} onClose={() => setJobCenterOpen(false)} />}
     </div>
   );
 }
