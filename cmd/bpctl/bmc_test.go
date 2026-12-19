@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // bmcDispatchOK 是 POST /api/v1/bmc/power 的成功派发响应。
@@ -301,5 +302,112 @@ func TestBmcOperationMissingID(t *testing.T) {
 	code, _, _ := runBpctl(t, srv, "--json bmc operation")
 	if code != 2 {
 		t.Fatalf("exit=%d", code)
+	}
+}
+
+// TestBmcPowerWaitPerRequestBoundedByBudget 验证临近总预算发起的轮询请求
+// 被剩余预算截断：总等待不超过 --timeout（历史缺陷：每次 GET 固定 30s 超时，
+// 可在 deadline 后继续拖 ~30s）。
+func TestBmcPowerWaitPerRequestBoundedByBudget(t *testing.T) {
+	var polls int32
+	_, srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(bmcDispatchOK))
+			return
+		}
+		n := atomic.AddInt32(&polls, 1)
+		if n == 1 {
+			_, _ = w.Write([]byte(bmcPollJSON("verifying", "", "op1")))
+			return
+		}
+		// 第二次轮询故意挂起远超剩余预算（~200ms）：客户端必须在预算内放弃。
+		time.Sleep(800 * time.Millisecond)
+		_, _ = w.Write([]byte(bmcPollJSON("verifying", "", "op1")))
+	})
+	start := time.Now()
+	code, out, _ := runBpctl(t, srv, "--json bmc power --target-ip 10.0.0.50 --operation cycle --confirm --wait --timeout 300ms --interval 100ms")
+	elapsed := time.Since(start)
+	if code != 4 {
+		t.Fatalf("exit=%d elapsed=%v want 4", code, elapsed)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("elapsed=%v: per-request timeout not bounded by remaining budget (timeout=300ms)", elapsed)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc["verification_status"] != "verifying" {
+		t.Fatalf("timeout doc=%q err=%v", out, err)
+	}
+}
+
+// TestBmcPowerWaitUnknownAgentRecoveryExit1 验证 verified/cycle 携带未知非空
+// agent_recovery 是协议错误（退出 1），不得落入旧服务器仅物理验证成功分支。
+func TestBmcPowerWaitUnknownAgentRecoveryExit1(t *testing.T) {
+	_, srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(bmcDispatchOK))
+			return
+		}
+		_, _ = w.Write([]byte(bmcPollJSON("verified", "banana", "op1")))
+	})
+	code, _, errOut := runBpctl(t, srv, "--json bmc power --target-ip 10.0.0.50 --operation cycle --confirm --wait --timeout 5s --interval 20ms")
+	if code != 1 {
+		t.Fatalf("exit=%d want 1; stderr=%q", code, errOut)
+	}
+	if !strings.Contains(errOut, "agent_recovery") {
+		t.Errorf("stderr must mention agent_recovery: %q", errOut)
+	}
+}
+
+// TestBmcPowerWaitTransientStatusRetries 验证 5xx（及 408/429）瞬时失败在预算内重试。
+func TestBmcPowerWaitTransientStatusRetries(t *testing.T) {
+	var polls int32
+	_, srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(bmcDispatchOK))
+			return
+		}
+		n := atomic.AddInt32(&polls, 1)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"busy"}`))
+			return
+		}
+		_, _ = w.Write([]byte(bmcPollJSON("verified", "recovered", "op1")))
+	})
+	code, out, _ := runBpctl(t, srv, "--json bmc power --target-ip 10.0.0.50 --operation cycle --confirm --wait --timeout 5s --interval 20ms")
+	if code != 0 {
+		t.Fatalf("exit=%d want 0", code)
+	}
+	if atomic.LoadInt32(&polls) != 2 {
+		t.Errorf("polls=%d want 2 (503 retried once)", polls)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc["agent_recovery"] != "recovered" {
+		t.Fatalf("doc=%q err=%v", out, err)
+	}
+}
+
+// TestBmcPowerWaitNonTransientStatusExit1 验证非瞬时 4xx（如 400）立即停止，
+// 不进入预算内重试。
+func TestBmcPowerWaitNonTransientStatusExit1(t *testing.T) {
+	var polls int32
+	_, srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(bmcDispatchOK))
+			return
+		}
+		atomic.AddInt32(&polls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"bad operation id"}`))
+	})
+	code, _, _ := runBpctl(t, srv, "--json bmc power --target-ip 10.0.0.50 --operation cycle --confirm --wait --timeout 5s --interval 20ms")
+	if code != 1 {
+		t.Fatalf("exit=%d want 1", code)
+	}
+	if atomic.LoadInt32(&polls) != 1 {
+		t.Errorf("polls=%d want exactly 1 (non-transient 4xx must not retry)", polls)
 	}
 }
