@@ -323,12 +323,17 @@ func (m *JobManager) recoverPending() {
 // 或在其临界区外调用后自行加锁）。
 func (m *JobManager) requeuePendingSaveLocked(id string, p jobPendingSave) {
 	m.mu.Lock()
+	m.requeuePendingSave(id, p)
+	m.mu.Unlock()
+}
+
+// requeuePendingSave 是无锁核心的待恢复迁移登记（调用方持有 m.mu）：不覆盖
+// 更新的修订。
+func (m *JobManager) requeuePendingSave(id string, p jobPendingSave) {
 	if cur, ok := m.pendingSaves[id]; ok && cur.rev > p.rev {
-		m.mu.Unlock()
 		return
 	}
 	m.pendingSaves[id] = p
-	m.mu.Unlock()
 }
 
 // dispatchLoop 是有界活动任务调度器：活动任务数未达上限时按 FIFO 启动排队任务。
@@ -526,8 +531,10 @@ func (m *JobManager) saveRunLocked(run *jobRunState, job BatchJob, rev int64, au
 			return nil
 		}
 	}
-	m.requeuePendingSaveLocked(job.ID, jobPendingSave{job: cloneBatchJob(job), rev: rev, auth: auth, finalAudit: finalAudit})
+	// P1-09（R7）：登记待恢复迁移与挂起准入在同一 m.mu 临界区内完成——
+	// 分离临界区时，并发 worker 可在登记后、置位前通过最终准入复查。
 	m.mu.Lock()
+	m.requeuePendingSave(job.ID, jobPendingSave{job: cloneBatchJob(job), rev: rev, auth: auth, finalAudit: finalAudit})
 	m.admissionHeld = true
 	m.mu.Unlock()
 	m.server.logger.Printf("warning: 任务 %s 状态落盘失败（rev %d，重试 %d 次）: %v", job.ID, rev, jobsSaveRetries, err)
@@ -600,12 +607,20 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 		workers = 1
 	}
 	var nodeWG sync.WaitGroup
+	// P1-16：任何节点的变更审计未持久化交付时，任务绝不标记完成标记——
+	// 周期对账重建未交付义务（Record 按确定性 ID 去重）。
+	var auditMu sync.Mutex
+	auditDurable := true
 	for w := 0; w < workers; w++ {
 		nodeWG.Add(1)
 		go func() {
 			defer nodeWG.Done()
 			for idx := range idxCh {
-				m.runNodeWorker(ctx, run, auth, running, idx)
+				if !m.runNodeWorker(ctx, run, auth, running, idx) {
+					auditMu.Lock()
+					auditDurable = false
+					auditMu.Unlock()
+				}
 			}
 		}()
 	}
@@ -651,10 +666,13 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 	run.mu.Unlock()
 	if saveErr == nil {
 		m.auditJobFinal(auth, final, "")
-		// P1-16：全部 worker 完成且终态落盘成功后，逐目标变更审计义务完成；
-		// 持久化完成标记，周期对账绝不重放本任务（Record 去重兜底）。
+		// P1-16：全部 worker 完成且终态落盘成功后，仅当每个节点的变更审计
+		// 都已持久化交付时才标记完成标记；未交付义务留在待恢复审计队列，
+		// 周期对账重建（Record 去重兜底）。
 		if final.Type == JobServiceControl {
-			if err := m.store.MarkMutationAudited(final.ID); err != nil {
+			if !auditDurable {
+				m.server.logger.Printf("warning: 任务 %s 变更审计未全部持久化，完成标记延后到周期对账", final.ID)
+			} else if err := m.store.MarkMutationAudited(final.ID); err != nil {
 				m.server.logger.Printf("warning: 任务 %s 变更审计完成标记落盘失败: %v", final.ID, err)
 			}
 		}
@@ -663,41 +681,41 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 
 // runNodeWorker 执行单节点派发全流程：全局信号量 → 取消感知单元锁 → 取消与
 // admission 复查 → admission 持久化（阻塞准备）→ 可变状态获取（snapshot +
-// 节点/会话查找）→ 派发终界授权复核 → 执行 → 结果落盘。
+// 节点/会话查找 + 阻塞会话查找后节点记录重读）→ 派发终界授权复核 → 执行 →
+// 结果落盘 + 逐目标变更审计。
 // P0-02：全部阻塞的锁/IO 获取（单元锁等待、admission 持久化、snapshot、节点
 // 查找、会话查找）都在终界授权复核之前完成；复核与进入执行器之间无任何阻塞
 // 操作，已解析的节点直接传入执行器（执行器绝不重复 GetNode/HasSession）。
-func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth jobAuthMeta, running BatchJob, idx int) {
+// 类型专属准备（AI 采集锁/节点/会话/手工端点）中的阻塞查找之后、Agent 执行
+// 器调用之前，通过 revalidate 回调重跑完整终界授权复核。
+// 返回本节点的变更审计义务是否已持久化（非服务任务恒为 true；P1-16：任何
+// 节点审计未持久化时任务绝不标记 MutationAudited）。
+func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth jobAuthMeta, running BatchJob, idx int) bool {
 	select {
 	case m.idle <- struct{}{}:
 		defer func() { <-m.idle }()
 	case <-ctx.Done():
-		m.markNodeIdle(run, auth, idx)
-		return
+		return m.idleNodeWorker(run, auth, running, idx)
 	}
 	if ctx.Err() != nil {
-		m.markNodeIdle(run, auth, idx)
-		return
+		return m.idleNodeWorker(run, auth, running, idx)
 	}
 	if running.Type == JobServiceControl {
 		m.mu.Lock()
 		held := m.admissionHeld
 		m.mu.Unlock()
 		if held {
-			m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
-			return
+			return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
 		}
 		key := running.Results[idx].NodeID + "|" + jobsNormalizeUnit(running.Params.Unit)
 		release, err := m.units.acquire(key, ctx)
 		if err != nil {
-			m.markNodeIdle(run, auth, idx)
-			return
+			return m.idleNodeWorker(run, auth, running, idx)
 		}
 		defer release()
 		// P1-12：锁获取后立即复查取消，再进入 admission 与派发。
 		if ctx.Err() != nil {
-			m.markNodeIdle(run, auth, idx)
-			return
+			return m.idleNodeWorker(run, auth, running, idx)
 		}
 		// P1-09：服务锁获取后复查 admission——等锁期间其他 worker 挂起准入的
 		// worker 绝不继续派发。
@@ -705,21 +723,18 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		held = m.admissionHeld
 		m.mu.Unlock()
 		if held {
-			m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
-			return
+			return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
 		}
 	}
 	// 变更派发前持久化 admission（P1-09）：落盘失败绝不派发；持久化降级
 	// （admissionHeld）由 saveRunLocked 集中挂起。
 	if !m.admitNode(run, auth, idx) {
-		m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化失败，变更未派发", "persist_failed")
-		return
+		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "任务状态持久化失败，变更未派发", "persist_failed")
 	}
 	// P0-02：可变状态获取（snapshot）先于终界授权复核完成。
 	job := run.snapshot()
 	if idx >= len(job.Results) {
-		m.markNodeResult(run, auth, idx, JobNodeFailed, "节点索引越界", "node_missing")
-		return
+		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "节点索引越界", "node_missing")
 	}
 	target := job.Results[idx]
 	// P0-02：阻塞的节点/会话查找在终界授权复核之前完成，解析结果直接传入
@@ -730,21 +745,26 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		nodeRec = *node
 	}
 	sessionOK := m.server.executor != nil && m.server.executor.HasSession(target.NodeID)
+	// P0-02：阻塞会话查找完成后重读节点记录——等待期间分组归属可能已变更
+	// （prod → dev），终界复核必须看到当前成员资格。
+	if fresh, ok := m.server.store.GetNode(target.NodeID); ok {
+		node, nodeOK, nodeRec = fresh, true, *fresh
+	} else {
+		node, nodeOK = nil, false
+	}
 	// P0-02：派发终界集中复核置于全部阻塞准备之后、执行之前：凭据完整契约 +
 	// 目标实时资格 + 取消 + admission。复核后到 runNode 执行器之间无任何
-	// 阻塞锁/IO。
+	// 阻塞锁/IO。revalidate 供类型专属准备（AI 采集）完成后、Agent 执行器
+	// 调用前重跑同一完整复核。
 	tok, err := m.server.jobsRevalidateCredential(auth, running.Type)
 	if err != nil {
-		m.markNodeResult(run, auth, idx, JobNodeFailed, err.Error(), "credential_revoked")
-		return
+		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), "credential_revoked")
 	}
 	if err := m.server.jobsRevalidateTarget(auth, job, target, nodeRec, nodeOK, tok); err != nil {
-		m.markNodeResult(run, auth, idx, JobNodeFailed, err.Error(), "target_ineligible")
-		return
+		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), "target_ineligible")
 	}
 	if ctx.Err() != nil {
-		m.markNodeIdle(run, auth, idx)
-		return
+		return m.idleNodeWorker(run, auth, running, idx)
 	}
 	// P1-09：最终变更边界复查——admission 持久化/快照获取/节点会话查找/终界
 	// 复核期间其他 worker 可能已挂起准入；服务变更在真正进入执行器前最后
@@ -754,15 +774,39 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		held := m.admissionHeld
 		m.mu.Unlock()
 		if held {
-			m.markNodeResult(run, auth, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
-			return
+			return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
 		}
 	}
 	if !nodeOK || node.Status != graph.StatusOnline || !sessionOK {
-		m.markNodeResult(run, auth, idx, JobNodeOffline, "Agent 未连接", "offline")
-		return
+		return m.failNodeWorker(run, auth, running, idx, JobNodeOffline, "Agent 未连接", "offline")
 	}
-	res := m.runNode(ctx, job, target, nodeRec, sessionOK)
+	revalidate := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tok, err := m.server.jobsRevalidateCredential(auth, running.Type)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
+		}
+		// P0-02：类型专属准备完成后重读节点当前记录（分组可能已变更）。
+		fresh, freshOK := m.server.store.GetNode(target.NodeID)
+		if !freshOK {
+			return fmt.Errorf("%w: 目标节点已不存在", errJobsDispatchRevalidate)
+		}
+		if err := m.server.jobsRevalidateTarget(auth, job, target, *fresh, true, tok); err != nil {
+			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
+		}
+		if running.Type == JobServiceControl {
+			m.mu.Lock()
+			held := m.admissionHeld
+			m.mu.Unlock()
+			if held {
+				return fmt.Errorf("%w: 任务状态持久化降级，服务变更准入已挂起", errJobsDispatchRevalidate)
+			}
+		}
+		return nil
+	}
+	res := m.runNode(ctx, job, target, nodeRec, sessionOK, revalidate)
 	// P1-12：关停驱动的取消一律记 interrupted（执行结果未知）。
 	if res.Status == JobNodeCancelled && m.isShutdown() {
 		res.Status = JobNodeInterrupted
@@ -771,10 +815,37 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 	}
 	// P1-09：结果落盘失败的准入挂起由 saveRunLocked 集中处理。
 	m.applyNodeResult(run, auth, idx, res)
-	// 逐目标服务变更审计（P1-16，含歧义结果）。
+	// 逐目标服务变更审计（P1-16，含歧义结果）；返回值决定任务完成标记。
 	if running.Type == JobServiceControl {
-		m.auditJobNodeMutation(auth, running, res)
+		return m.auditJobNodeMutation(auth, running, res)
 	}
+	return true
+}
+
+// idleNodeWorker 结束未派发节点（取消/关停中断路径）并记变更审计。
+func (m *JobManager) idleNodeWorker(run *jobRunState, auth jobAuthMeta, running BatchJob, idx int) bool {
+	status, msg := m.markNodeIdle(run, auth, idx)
+	return m.auditNodeWorkerMutation(auth, running, idx, status, msg, "not_dispatched")
+}
+
+// failNodeWorker 记录节点终态结果（派发前失败路径）并记变更审计。
+func (m *JobManager) failNodeWorker(run *jobRunState, auth jobAuthMeta, running BatchJob, idx int, status, msg, code string) bool {
+	m.markNodeResult(run, auth, idx, status, msg, code)
+	return m.auditNodeWorkerMutation(auth, running, idx, status, msg, code)
+}
+
+// auditNodeWorkerMutation 为未派发/派发前结束的节点结果记逐目标变更审计
+// （P1-16：派发前失败/取消/离线路径同样计入审计义务，绝不静默跳过）。
+func (m *JobManager) auditNodeWorkerMutation(auth jobAuthMeta, running BatchJob, idx int, status, msg, code string) bool {
+	if running.Type != JobServiceControl {
+		return true
+	}
+	res := JobNodeResult{Status: status, Error: msg, ErrorCode: code}
+	if idx < len(running.Results) {
+		res.NodeID = running.Results[idx].NodeID
+		res.Hostname = running.Results[idx].Hostname
+	}
+	return m.auditJobNodeMutation(auth, running, res)
 }
 
 // finishJobAuthFailure 处理任务启动复核失败：全部未结束节点标失败并落盘终态。
@@ -823,15 +894,17 @@ func (r *jobRunState) snapshot() BatchJob {
 }
 
 // markNodeIdle 标记未启动节点因 ctx 取消而结束：任务取消 → cancelled；
-// Master 关停 → interrupted（P1-12：区分操作者取消与关停中断）。
-func (m *JobManager) markNodeIdle(run *jobRunState, auth jobAuthMeta, idx int) {
+// Master 关停 → interrupted（P1-12：区分操作者取消与关停中断）。返回记录的
+// 状态与消息（调用方据此记变更审计，P1-16）。
+func (m *JobManager) markNodeIdle(run *jobRunState, auth jobAuthMeta, idx int) (string, string) {
 	status, msg := JobNodeCancelled, "任务取消，节点未启动"
 	run.mu.Lock()
 	if run.job.Status != JobStatusCancelling && !isJobTerminalStatus(run.job.Status) {
 		status, msg = JobNodeInterrupted, "Master 关停，节点未启动"
 	}
 	run.mu.Unlock()
-	m.markNodeResult(run, auth, idx, status, msg, "")
+	m.markNodeResult(run, auth, idx, status, msg, "not_dispatched")
+	return status, msg
 }
 
 func (m *JobManager) markNodeResult(run *jobRunState, auth jobAuthMeta, idx int, status, msg, code string) {
@@ -988,7 +1061,7 @@ func (m *JobManager) auditJobNodeMutation(auth jobAuthMeta, job BatchJob, res Jo
 	if res.Data != nil {
 		svc = res.Data.Service
 	}
-	// P1-16：变更结果分类——确定拒绝 / 部分执行 / 派发前失败 / 异步接受 /
+	// P1-16（R7）：变更结果分类——确定拒绝 / 部分执行 / 派发前失败 / 异步接受 /
 	// 状态矛盾 / 取消 / 关停中断未知 / 派发后未知。
 	outcome := "confirmed"
 	switch {
@@ -1002,6 +1075,10 @@ func (m *JobManager) auditJobNodeMutation(auth jobAuthMeta, job BatchJob, res Jo
 	case svc != nil && res.Status == JobNodeSucceeded && !svc.Confirmed && svc.Outcome == "":
 		// P1-14：接受响应但状态观测缺失（历史文档兼容）：绝不当作异步接受。
 		outcome = "unknown（状态观测缺失，执行结果未知，不自动重试）"
+	case res.ErrorCode == "not_dispatched" || res.ErrorCode == "offline" || res.ErrorCode == "node_missing":
+		// P1-16（R7）：派发前结束（取消/关停未启动、离线、索引越界）——变更
+		// 从未执行，绝非歧义结果。
+		outcome = "pre_dispatch_failed（派发前结束，变更未执行）"
 	case res.Status == JobNodeCancelled:
 		outcome = "cancelled（任务取消，变更结果未知，不自动重试）"
 	case res.ErrorCode == "service_partial":
@@ -1033,10 +1110,15 @@ func (m *JobManager) auditJobNodeMutation(auth jobAuthMeta, job BatchJob, res Jo
 	if actor == "" {
 		actor = job.CreatedBy
 	}
+	// P1-16（R7）：历史重建保留原始节点完成时间戳（绝不冒充重建时刻）。
+	ts := res.FinishedAtUnix
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
 	ev := AuditEvent{
 		// P1-13/P1-16：确定性 ID + Record 去重，重试幂等。
 		ID:            "jsm_" + job.ID + "_" + res.NodeID,
-		TimestampUnix: time.Now().Unix(),
+		TimestampUnix: ts,
 		Category:      AuditCategoryOperations,
 		Action:        "job_service_mutation",
 		NodeID:        res.NodeID,
@@ -1071,8 +1153,10 @@ func (m *JobManager) auditJobNodeMutation(auth jobAuthMeta, job BatchJob, res Jo
 
 // runNode 执行单节点任务（含 panic 恢复与逐类型实现，见 jobs_runners.go）。
 // P0-02：可变状态（run/job/target/node/session）由调用方在终界授权复核前
-// 解析并传入，本函数到执行器之间无任何锁获取/阻塞 IO。
-func (m *JobManager) runNode(ctx context.Context, job BatchJob, target JobNodeResult, node NodeRecord, sessionOK bool) (res JobNodeResult) {
+// 解析并传入，本函数到执行器之间无任何锁获取/阻塞 IO；revalidate 在类型
+// 专属阻塞准备完成后、Agent 执行器调用前重跑完整终界授权复核（AI 采集用，
+// 可为 nil）。
+func (m *JobManager) runNode(ctx context.Context, job BatchJob, target JobNodeResult, node NodeRecord, sessionOK bool, revalidate func() error) (res JobNodeResult) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			res = JobNodeResult{
@@ -1084,7 +1168,7 @@ func (m *JobManager) runNode(ctx context.Context, job BatchJob, target JobNodeRe
 			}
 		}
 	}()
-	return m.server.runJobNodeWith(ctx, job, target, node, sessionOK)
+	return m.server.runJobNodeWith(ctx, job, target, node, sessionOK, revalidate)
 }
 
 // Shutdown 执行关停序列：拒绝新任务 → 取消调度器与节点上下文 → 排空队列 →

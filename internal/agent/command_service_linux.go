@@ -270,13 +270,15 @@ func serviceControlOpenRC(ctx context.Context, req protocol.CommandRequest) prot
 		if asyncRestart {
 			// Queue the restart asynchronously (the OpenRC counterpart of
 			// systemctl --no-block restart) so the command response returns
-			// before rc-service finishes.
+			// before rc-service finishes. P1-14：显式过渡态供 Master 分类为
+			// 异步接受（仅异步接受，绝非确认）。
 			if err := openrcAsyncRestart(ctx, name); err != nil {
 				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %v", name, err)}
 			}
 			return protocol.CommandResponse{
 				OK:     true,
 				Output: fmt.Sprintf("已触发 %s 重启，连接将在数秒内恢复", name),
+				Data:   map[string]any{"state": "activating"},
 			}
 		}
 		out, err := exec.CommandContext(ctx, "rc-service", name, op).CombinedOutput()
@@ -405,9 +407,11 @@ func serviceControlSystemd(ctx context.Context, req protocol.CommandRequest) pro
 			}
 			return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %s", unit, detail)}
 		}
+		// P1-14：显式过渡态供 Master 分类为异步接受（仅异步接受，绝非确认）。
 		return protocol.CommandResponse{
 			OK:     true,
 			Output: fmt.Sprintf("已触发 %s 重启，连接将在数秒内恢复", unit),
+			Data:   map[string]any{"state": "activating"},
 		}
 	}
 	out, err := exec.CommandContext(ctx, "systemctl", op, unit).CombinedOutput()

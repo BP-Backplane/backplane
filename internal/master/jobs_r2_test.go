@@ -4,6 +4,7 @@ package master
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -236,6 +237,18 @@ func TestJobStoreRecoveryPersistFailurePublishes(t *testing.T) {
 	if n := st2.RetryPendingRecovery(); n != 1 {
 		t.Fatalf("recovery retry must converge disk state, retried %d", n)
 	}
+	// Section 7（R7）：重开存储之前检查原始已提交文档（rev 1 + interrupted）。
+	rawDoc, err := os.ReadFile(filepath.Join(dir, "jobs", "job_job_rec.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed jobStoreDoc
+	if err := json.Unmarshal(rawDoc, &committed); err != nil {
+		t.Fatal(err)
+	}
+	if committed.Revision != 1 || committed.Job.Status != JobStatusInterrupted {
+		t.Fatalf("raw committed doc must carry interrupted recovery state at rev 1: %+v", committed)
+	}
 	st3, err := newJobStore(dir, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -280,32 +293,38 @@ func TestJobStoreRecoveryRetryRevisionAware(t *testing.T) {
 	if st2.PendingRecoveryCount() != 1 {
 		t.Fatalf("failed recovery persist must register a retry obligation, got %d", st2.PendingRecoveryCount())
 	}
-	// 存储恢复后提交更新修订（rev 2，模拟 MarkFinalAudited 类克隆-交换）。
+	// 存储恢复后提交更新修订（rev 2，真实 MarkFinalAudited 克隆-交换）。
 	st2.persistErrFn = nil
-	job, ok := st2.Get("job_rrev")
-	if !ok {
-		t.Fatal("recovered doc not published")
-	}
-	job.Status = JobStatusSucceeded
-	recomputeJobProgress(&job)
-	if err := st2.Save(job, 2); err != nil {
+	if err := st2.MarkFinalAudited("job_rrev"); err != nil {
 		t.Fatal(err)
 	}
-	// 重试：陈旧 rev 1 恢复义务被 rev 2 取代，干净退役（不落盘陈旧文档）。
-	if n := st2.RetryPendingRecovery(); n != 1 {
-		t.Fatalf("stale recovery obligation must retire, retried %d", n)
-	}
+	// R7-P2-01：更新修订提交即显式退役陈旧恢复义务（无需等待 Retry）。
 	if st2.PendingRecoveryCount() != 0 {
-		t.Fatal("stale recovery obligation must be removed")
+		t.Fatalf("newer commit must retire stale recovery obligation, got %d", st2.PendingRecoveryCount())
 	}
-	// 磁盘保持 rev 2 状态：新开存储读到 succeeded，绝不被陈旧 interrupted 覆盖。
+	if n := st2.RetryPendingRecovery(); n != 0 {
+		t.Fatalf("retired recovery obligation must not retry, retried %d", n)
+	}
+	// Section 7（R7）：重开存储之前检查原始已提交文档（rev 2 + final_audited）。
+	rawDoc, err := os.ReadFile(filepath.Join(dir, "jobs", "job_job_rrev.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed jobStoreDoc
+	if err := json.Unmarshal(rawDoc, &committed); err != nil {
+		t.Fatal(err)
+	}
+	if committed.Revision != 2 || !committed.FinalAudited || committed.Job.Status != JobStatusInterrupted {
+		t.Fatalf("raw committed doc must carry rev 2 final-audited interrupted state: %+v", committed)
+	}
+	// 磁盘保持 rev 2 状态：新开存储读到 interrupted，绝不被陈旧 rev 1 覆盖。
 	st3, err := newJobStore(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st3.Close()
 	job3, ok := st3.Get("job_rrev")
-	if !ok || job3.Status != JobStatusSucceeded {
+	if !ok || job3.Status != JobStatusInterrupted {
 		t.Fatalf("newer revision must survive stale recovery retire: ok=%v status=%q", ok, job3.Status)
 	}
 }
