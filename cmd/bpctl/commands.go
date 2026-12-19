@@ -31,28 +31,26 @@ func (c *cli) cmdCmdSchema(pos []string) int {
 		return 1
 	}
 	if status == 404 {
-		// Fallback static action catalog harvested from agent registerCommand calls.
+		// Fallback static action catalog，与 Master buildCommandSchemaEntries 的动作集合保持同步。
 		actions := []string{
-			"chassis_identify", "self_refresh", "probe_redfish", "probe_snmp", "disk_smart",
+			"services_snapshot", "service_logs", "disk_smart", "dmesg_logs", "dmesg_errors",
 			"exec_targets_list",
-			"services_snapshot", "service_control", "service_logs",
+			"runtime_list", "runtime_logs", "runtime_control",
+			"webservices_discover",
+			"self_refresh", "service_control",
 			"service_unit_read", "service_unit_save", "service_unit_verify",
 			"apt_sources_list", "apt_sources_save", "apt_sources_delete",
 			"apt_mirror_preview", "apt_mirror_apply", "apt_update",
 			"pkg_sources_list", "pkg_sources_save", "pkg_sources_delete",
 			"pkg_mirror_preview", "pkg_mirror_apply", "pkg_update",
-			"dmesg_logs", "dmesg_errors",
 			"fs_list", "fs_read", "fs_write", "fs_create", "fs_mkdir",
 			"fs_rename", "fs_delete", "fs_chmod", "fs_get_perms", "fs_set_perms", "fs_identities",
-			"bmc_power",
+			"bmc_power", "chassis_identify",
 			"ai_services_list", "ai_service_control", "ai_service_logs",
 			"ai_service_benchmark", "ai_ollama_action",
-			"runtime_list", "runtime_logs", "runtime_control",
 			"config_update", "agent_self_update", "agent_self_uninstall",
-			"net_probe", "net_firewall_status",
-			"perf_deep_snapshot", "perf_diagnose",
-			"webservices_discover", "webservices_metrics",
-			"webservices_targets_save", "webservices_targets_list",
+			"net_probe", "net_firewall_status", "perf_deep_snapshot",
+			"probe_redfish", "probe_snmp",
 		}
 		return c.emit(map[string]any{"fallback": true, "actions": actions})
 	}

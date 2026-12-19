@@ -8,7 +8,7 @@ import (
 
 func (c *cli) cmdAlerts(sub string, pos []string) int {
 	if sub == "" {
-		_, _ = fmt.Fprintf(c.stderr, "error: alerts 需要子命令 (list/rules/ack)\n")
+		_, _ = fmt.Fprintf(c.stderr, "error: alerts 需要子命令 (list/rules/ack/silence)\n")
 		return 2
 	}
 	switch sub {
@@ -18,6 +18,8 @@ func (c *cli) cmdAlerts(sub string, pos []string) int {
 		return c.cmdAlertsRules(pos)
 	case "ack":
 		return c.cmdAlertsAck(pos)
+	case "silence":
+		return c.cmdAlertSilence(pos)
 	default:
 		_, _ = fmt.Fprintf(c.stderr, "error: 未知 alerts 子命令 %q\n", sub)
 		return 2
