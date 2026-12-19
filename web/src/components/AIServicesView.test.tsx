@@ -771,7 +771,7 @@ describe("AIServicesView S5 网关监控与 IP 下钻", () => {
     act(() => root.unmount());
   });
 
-  it("ip-stats 403/500：面板静默隐藏，不影响服务卡片", async () => {
+  it("ip-stats 403/500：面板与过滤控件保持挂载，错误单独显示，服务卡片不受影响", async () => {
     ipStatsPending = true;
     const container = document.createElement("div");
     const root: Root = createRoot(container);
@@ -787,8 +787,49 @@ describe("AIServicesView S5 网关监控与 IP 下钻", () => {
       call.resolve(ipStatsRes({}, false));
     });
     await flushMicrotasks();
-    expect(container.querySelector('[data-testid="ip-stats-panel"]')).toBeNull();
+    expect(container.querySelector('[data-testid="ip-stats-panel"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="ip-stats-filters"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="ip-stats-error"]')).not.toBeNull();
     expect(container.textContent ?? "").toContain("网关监控");
+    act(() => root.unmount());
+  });
+
+  it("半截 IP 草稿不触发查询；非法值内联校验，合法值 Enter 应用（P1-08）", async () => {
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(AIServicesView, { nodes: [nodeRecord()] }));
+    });
+    await act(async () => {
+      overviewCalls[0].resolve({ ok: true, json: async () => overviewWith([gatewayService]) });
+    });
+    await flushMicrotasks();
+    const input = container.querySelector('input[aria-label="精确 IP 过滤"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    const before = ipStatsCalls.length;
+    act(() => {
+      setter.call(input, "10.0");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(ipStatsCalls.length).toBe(before); // 草稿输入不触发查询
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('[data-testid="ip-stats-ip-invalid"]')).not.toBeNull();
+    expect(ipStatsCalls.length).toBe(before); // 非法值不发起请求（无 400）
+    act(() => {
+      setter.call(input, "10.0.0.8");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(ipStatsCalls.length).toBe(before + 1);
+    expect(lastIpStatsUrl()).toContain("ip=10.0.0.8");
     act(() => root.unmount());
   });
 

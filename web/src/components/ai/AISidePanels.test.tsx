@@ -20,6 +20,7 @@ function statsResp(partial: Partial<AIIPStatsResponse>): AIIPStatsResponse {
 function render(props: {
   ipStats: AIIPStatsResponse | null;
   ipStatsLoading?: boolean;
+  ipStatsError?: string | null;
   filter?: AIIPStatsFilter;
   onFilterChange?: (f: AIIPStatsFilter) => void;
   onClearFilters?: () => void;
@@ -41,9 +42,50 @@ afterEach(() => {
 });
 
 describe("AIPStatsPanel (S2)", () => {
-  it("ipStats 为 null 时不渲染", () => {
-    const { container, root } = render({ ipStats: null });
-    expect(container.textContent).toBe("");
+  it("ipStats 为 null 时面板与过滤控件仍挂载（P1-08）", () => {
+    const onFilterChange = vi.fn();
+    const { container, root } = render({ ipStats: null, onFilterChange });
+    expect(container.querySelector('[data-testid="ip-stats-panel"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="ip-stats-filters"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="精确 IP 过滤"]')).not.toBeNull();
+    expect(container.textContent ?? "").toContain("客户端 IP 请求量");
+    act(() => root.unmount());
+  });
+
+  it("非法 IP 草稿内联校验且不触发回调；合法 IP Enter 应用", () => {
+    const onFilterChange = vi.fn();
+    const { container, root } = render({ ipStats: null, onFilterChange });
+    const input = container.querySelector('input[aria-label="精确 IP 过滤"]') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(input, "10.0");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onFilterChange).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="ip-stats-ip-invalid"]')).not.toBeNull();
+    act(() => {
+      setter.call(input, "10.0.0.1");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onFilterChange).toHaveBeenCalledWith({ ...AI_IP_STATS_DEFAULT_FILTER, ip: "10.0.0.1" });
+    act(() => root.unmount());
+  });
+
+  it("请求错误单独显示且保留最后一次成功结果（P1-08）", () => {
+    const { container, root } = render({
+      ipStats: statsResp({ stats: [{ ip: "10.0.0.1", requests: 5, last_seen_unix: 1 }] }),
+      ipStatsError: "HTTP 400",
+    });
+    const text = container.textContent ?? "";
+    expect(text).toContain("IP 统计请求失败");
+    expect(text).toContain("HTTP 400");
+    expect(text).toContain("10.0.0.1");
     act(() => root.unmount());
   });
 

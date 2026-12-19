@@ -579,6 +579,9 @@ func ParseVLLMPJHMonitorRequests(body []byte, recentCap, ipCap int) (recent []pr
 				Status:           r.Status,
 				PromptTokens:     r.PromptTokens,
 				CompletionTokens: r.CompletionTokens,
+				// 完成时间缺失时用开始时间顶替（上方回退）：时间桶归因是尽力而为，
+				// 显式标记 approximate，Master 据此把序列标为估算。
+				Approximate: r.FinishedAt == nil,
 			})
 		}
 

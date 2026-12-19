@@ -340,6 +340,51 @@ func TestAIIPStatsSourceIsolationAndDualRows(t *testing.T) {
 	}
 }
 
+// TestAIIPStatsGroupByIPSourceMergesAcrossNodes 验证 P1-07：group_by=ip_source
+// 的输出维度即 (ip, source)——跨节点/服务同 IP 同来源合并为一行，集群视图不再
+// 出现不可区分的重复行（React 复合键 source:ip 唯一）。
+func TestAIIPStatsGroupByIPSourceMergesAcrossNodes(t *testing.T) {
+	srv := newBareIPStatsServer(t, t.TempDir())
+	now := time.Now()
+	srv.aiIPStats.record("n1|svc", "10.0.0.1", now)
+	srv.aiIPStats.record("n2|svc", "10.0.0.1", now)
+	srv.aiIPStats.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		IPObservations: []protocol.AIGatewayIPObservation{{RequestID: "g1", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix())}},
+	}, now)
+	res := ipStatsGET(t, srv, "/api/v1/ai/ip-stats?group_by=ip_source")
+	if len(res.Stats) != 2 {
+		t.Fatalf("expected exactly one row per (ip, source): %+v", res.Stats)
+	}
+	bySource := map[string]uint64{}
+	for _, row := range res.Stats {
+		bySource[row.Source] = row.Requests
+	}
+	if bySource[protocol.AIIPSourceProxy] != 2 || bySource[protocol.AIIPSourceGateway] != 1 {
+		t.Fatalf("merged totals: %+v", bySource)
+	}
+	if res.TotalIPs != 1 {
+		t.Fatalf("total IPs: %+v", res)
+	}
+}
+
+// TestAIIPStatsMixedSourceStable 验证 P1-07：合并行（group_by=ip）的混合来源
+// 状态显式维护——含 proxy+gateway 的 IP 行来源恒为空，重复查询稳定（不受
+// map 迭代顺序影响，后续序列不会重新指定来源）。
+func TestAIIPStatsMixedSourceStable(t *testing.T) {
+	srv := newBareIPStatsServer(t, t.TempDir())
+	now := time.Now()
+	srv.aiIPStats.record("n1|svc", "10.0.0.1", now)
+	srv.aiIPStats.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		IPObservations: []protocol.AIGatewayIPObservation{{RequestID: "g1", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix())}},
+	}, now)
+	for i := 0; i < 20; i++ {
+		res := ipStatsGET(t, srv, "/api/v1/ai/ip-stats?service_id=svc&node_id=n1")
+		if len(res.Stats) != 1 || res.Stats[0].Source != "" || res.Stats[0].Requests != 2 {
+			t.Fatalf("mixed row must stay source-less (iteration %d): %+v", i, res.Stats)
+		}
+	}
+}
+
 // TestAIGatewayMonitorIngestionWiring 验证 AIMonitor.pollSingleNode 成功采集后
 // 自动摄取网关归因（ai_monitor.go 接线）。
 func TestAIGatewayMonitorIngestionWiring(t *testing.T) {

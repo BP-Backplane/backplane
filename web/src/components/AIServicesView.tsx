@@ -81,6 +81,8 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [expandedCmdIds, setExpandedCmdIds] = useState<Record<string, boolean>>({});
   const [ipStats, setIpStats] = useState<AIIPStatsResponse | null>(null);
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
+  // P1-08：请求错误单独显示（保留最后一次成功结果，面板与过滤控件不卸载）。
+  const [ipStatsError, setIpStatsError] = useState<string | null>(null);
   // S2 IP 统计过滤器（来源 / 窗口 / 精确 IP）；S1 下钻附加 nodeId/serviceId。变化即触发立即重拉。
   const [ipFilter, setIpFilter] = useState<AIIPStatsFilter>(AI_IP_STATS_DEFAULT_FILTER);
   // S5 网关下钻：点击服务卡片来源 IP 后，IP 统计锁定到该节点与该服务。
@@ -165,10 +167,13 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
         const data = (await res.json()) as AIIPStatsResponse;
         if (gen !== ipStatsGenRef.current) return; // 过期响应：已有更新的选择
         setIpStats(data);
+        setIpStatsError(null);
       } catch (err) {
         if (isAbortError(err)) return;
         if (gen !== ipStatsGenRef.current) return;
-        setIpStats(null);
+        // P1-08：请求失败保留最后一次成功结果并单独显示错误；面板、IP 输入与
+        // 清除过滤按钮保持挂载（半截 IP 的 400 不再清除恢复控件）。
+        setIpStatsError(String(err));
       } finally {
         if (gen === ipStatsGenRef.current) setIpStatsLoading(false);
       }
@@ -611,6 +616,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
             <AIPStatsPanel
               ipStats={ipStats}
               ipStatsLoading={ipStatsLoading}
+              ipStatsError={ipStatsError}
               filter={ipFilter}
               onFilterChange={setIpFilter}
               onClearFilters={() => setIpFilter(AI_IP_STATS_DEFAULT_FILTER)}
