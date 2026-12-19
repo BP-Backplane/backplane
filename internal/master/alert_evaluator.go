@@ -48,6 +48,12 @@ type WebhookAlertDispatcher interface {
 	DispatchAlert(ev AlertEvent) bool
 }
 
+// aiIdentityResolver 抽象遗留显示名身份到稳定 history key 的迁移（R3-P1-01）：
+// aiAlertEvaluator 实现（查询 history 中同显示名序列）。
+type aiIdentityResolver interface {
+	ResolveAIIdentities(nodeID string, names []string) []string
+}
+
 // alertRuleState 单节点单规则的评估内存态（全部字段由 AlertEvaluator.mu 保护）。
 type alertRuleState struct {
 	sinceTS      int64  // 本轮连续超阈起始 unix 秒；0 表示当前未超阈
@@ -59,6 +65,10 @@ type alertRuleState struct {
 	// 服务都必须在本轮观测中有新鲜健康证据（alertCheckResult.healthy）才允许
 	// 自动 resolve；任一受影响服务消失/证据不足时保持活跃事件。非 AI 规则恒为空。
 	affectedServices []string
+	// affectedLegacy 标记 affectedServices 为遗留显示名身份（R3-P1-01：事件
+	// AIServicesVer 低于 aiAIServicesIdentityVer，Round-2 持久化的是显示名而非
+	// history key）。首个 AI 评估 tick 经 aiKeyResolver 迁移为稳定 key 后清除。
+	affectedLegacy bool
 	// needsOutboxReconcile 标记该活跃事件的重启后发件箱补投递待办（P1-05）：
 	// rehydrate 重建时置位，runTick 末端 reconcileOutboxLocked 消费（DispatchAlert
 	// 补建/迁移投递记录并驱动一次投递）后按发件箱持久化结果清除：投递凭据已持久化
@@ -119,6 +129,11 @@ type AlertEvaluator struct {
 	// 判定为数据不可得）。EvaluateNodeAI 在 ev.mu 临界区内被调用，内部自行
 	// 获取/释放 AIMonitor 与 history 锁，绝不反向持有 ev.mu。
 	aiProvider aiAlertProvider
+
+	// aiKeyResolver 把遗留持久化的显示名身份迁移为稳定 history key（R3-P1-01，
+	// 与 aiProvider 同源注入）。rehydrate 标记 affectedLegacy 的身份在首个 AI
+	// 评估 tick 迁移；nil 时遗留身份保持原样（恢复证据永不匹配，保守保持 firing）。
+	aiKeyResolver aiIdentityResolver
 
 	// afterTickFn 在每轮 runTick 末尾（ev.mu 临界区释放后）调用：单测确定性屏障
 	// 注入点——确认本轮 tick 已完整执行 ev.state 读写路径（reconcile/reNotify）
@@ -199,6 +214,9 @@ func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 		// S1 AI 告警（P1-01）：受影响服务身份随事件持久化，rehydrate 必须还原，
 		// 否则重启后「先前受影响服务消失」的恢复证据核对失去基准。
 		st.affectedServices = append([]string(nil), e.AIServices...)
+		// R3-P1-01：Round-2 遗留事件持久化的是显示名，与 Round-3 的 history key
+		// 不可直接比较；标记后由首个 AI 评估 tick 经 aiKeyResolver 迁移。
+		st.affectedLegacy = isAIAlertRule(e.RuleType) && len(e.AIServices) > 0 && e.AIServicesVer < aiAIServicesIdentityVer
 	}
 
 	// resolved 阶段崩溃窗口补查：近期 resolved 且无 resolved 投递凭据的事件入待办。
@@ -428,6 +446,13 @@ func (ev *AlertEvaluator) evalNode(node NodeRecord, rules []AlertRule, now time.
 //   - check 结果 recovered（或 ok=false 且 allowRecoverWithoutData）：恢复 → 冷却判定或自动 resolve。
 func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st *alertRuleState, nowTS int64) {
 	hostname := node.Host.Hostname
+	// R3-P1-01：遗留显示名身份（AIServicesVer < aiAIServicesIdentityVer）在首个
+	// AI 评估 tick 迁移为稳定 history key 后再参与恢复证据核对。resolver 未注入
+	// 时保持原样（永不匹配，保守保持 firing）。
+	if isAIAlertRule(rule.Type) && st.affectedLegacy && ev.aiKeyResolver != nil {
+		st.affectedServices = ev.aiKeyResolver.ResolveAIIdentities(node.ID, st.affectedServices)
+		st.affectedLegacy = false
+	}
 	res := ev.checkRule(rule, node, nowTS)
 
 	if !res.dataOK {
@@ -494,8 +519,21 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 		// 先前受影响服务消失（网关下线/序列退役/流量不足）时，其余健康服务
 		// 不能替代其恢复证据：保持活跃事件，直到该服务重新出现并健康，或
 		// 人工 ack。非 AI 规则与无受影响身份记录（旧事件）不受影响。
-		if isAIAlertRule(rule.Type) && !aiRecoveryEvidenceComplete(st.affectedServices, res.healthy) {
-			return
+		if isAIAlertRule(rule.Type) {
+			// P1-01（R3）：增量恢复持久化——本轮无超阈时，把已有新鲜健康证据
+			// 的身份逐个从受影响集移除并同步落盘（事件 AIServices），否则部分
+			// 恢复必须等待全部先前受影响服务同时健康才能推进。全部恢复（pruned
+			// 为空）时同 tick 直接 resolve，不再额外清空落盘身份。
+			pruned := aiMergeAffectedServices(st.affectedServices, nil, res.healthy)
+			if len(pruned) != len(st.affectedServices) {
+				if len(pruned) > 0 {
+					ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, nowTS)
+				}
+				st.affectedServices = pruned
+			}
+			if !aiRecoveryEvidenceComplete(st.affectedServices, res.healthy) {
+				return
+			}
 		}
 		ev.resolveActiveLocked(rule, node, st, nowTS)
 	}

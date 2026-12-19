@@ -92,6 +92,10 @@ type aiRegressionTarget struct {
 	node      string
 	name      string
 	updatedAt int64 // 序列最近一次观测时间（P1-01 R2：恢复证据新鲜度判定）
+	// present/lastValid（P1-01 R3）：服务是否出现在最近一次节点快照、最近一次
+	// 有效指标观测时间。恢复证据要求 present 且 lastValid 新鲜。
+	present   bool
+	lastValid int64
 }
 
 // evaluateAIRegressions 构建回归检测响应。allowedNode（非 nil 时）在目标选择阶段
@@ -126,7 +130,11 @@ func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID
 		if allowedNode != nil && !allowedNode(se.NodeID) {
 			continue
 		}
-		targets = append(targets, aiRegressionTarget{key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name, updatedAt: se.UpdatedAt})
+		targets = append(targets, aiRegressionTarget{
+			key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name,
+			updatedAt: se.UpdatedAt, lastValid: se.LastValidTS,
+			present: s.aiMonitor.history.seriesPresent(se),
+		})
 	}
 	s.aiMonitor.history.mu.Unlock()
 	resp := aiRegressionsAPIResponse{

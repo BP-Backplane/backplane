@@ -146,6 +146,11 @@ type aiHistorySeries struct {
 	Role      string `json:"role,omitempty"`
 	Source    string `json:"source,omitempty"`
 	UpdatedAt int64  `json:"updated_at_unix"`
+	// LastValidTS/LastGwValidTS（P1-01 R3）：最近一次产生有效指标观测 / 有效网关
+	// 观测的快照时间。UpdatedAt 随服务记录出现即推进（含无指标载荷的轮次），
+	// 不能单独作为恢复证据新鲜度基准；恢复判定用这两个时间戳。
+	LastValidTS   int64 `json:"last_valid_unix,omitempty"`
+	LastGwValidTS int64 `json:"last_gw_valid_unix,omitempty"`
 
 	Fine   []aiHistSample `json:"fine,omitempty"`
 	Minute []aiHistBucket `json:"min,omitempty"`
@@ -181,6 +186,10 @@ type aiHistoryStore struct {
 	path     string
 	data     map[string]*aiHistorySeries
 	lastSeen map[string]map[string]int64 // nodeID -> historyKey -> 最近一次出现时间
+	// snapTS 记录每个节点最近一次 recordSnapshot 的采样时间（P1-01 R3）：
+	// 服务「当前在场」判定 = se.UpdatedAt == snapTS[nodeID]（最近一次快照中出现）。
+	// 重启后为空：首个快照落地前所有服务视为不在场（保守）。
+	snapTS   map[string]int64
 	dirty    bool
 	lastSave time.Time
 	// gen 每次采样递增；落盘成功后仅当 gen 未变才清 dirty（写盘期间有新采样则保留）。
@@ -192,6 +201,7 @@ func newAIHistoryStore(dataDir string) *aiHistoryStore {
 	st := &aiHistoryStore{
 		data:     make(map[string]*aiHistorySeries),
 		lastSeen: make(map[string]map[string]int64),
+		snapTS:   make(map[string]int64),
 	}
 	if dataDir != "" {
 		st.path = filepath.Join(dataDir, aiHistFile)
@@ -343,6 +353,10 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gen++
+	if s.snapTS == nil {
+		s.snapTS = make(map[string]int64)
+	}
+	s.snapTS[nodeID] = nowUnix
 
 	seen := make(map[string]struct{}, len(svcs))
 	for _, svc := range svcs {
@@ -361,11 +375,17 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 		se.UpdatedAt = nowUnix
 		samp := aiSampleFromMetrics(nowUnix, svc.Metrics)
 		if svc.Metrics != nil {
+			// P1-01（R3）：有效指标观测时间戳独立于 UpdatedAt（后者随记录出现
+			// 即推进，含无指标载荷轮次），恢复证据新鲜度判定用。
+			se.LastValidTS = nowUnix
 			// 抢占按窗口增量归档：常量计数器 -> 0，复位 -> 取新值，绝不为负。
 			samp.Preempt = aiPreemptSampleDelta(se, svc.Metrics)
 			// S1 网关请求/错误同样按窗口增量归档（复位/间隔过大/不一致区间
 			// 标记为无网关观测，绝不把累计总量归入首个区间）。
 			samp.GatewayValid, samp.GatewayRequests, samp.GatewayErrors = aiGatewaySampleDelta(se, svc.Metrics, nowUnix)
+			if samp.GatewayValid {
+				se.LastGwValidTS = nowUnix
+			}
 		}
 		s.appendSample(se, samp)
 		if s.lastSeen[nodeID] == nil {
@@ -1127,8 +1147,10 @@ func alignBucketUp(t, bucketSec int64) int64 {
 }
 
 // gatewayWindowAggs 返回节点各服务序列在 [from, to) 的网关请求/错误窗口聚合
-// （含服务名，key 确定性排序；serviceID 非空时精确过滤）。S1 告警错误率判定用：
-// 节点级错误率 = 100 × Σerrors / Σrequests，绝不平均各服务百分比。
+// （含服务名与在场/有效网关观测时间，key 确定性排序；serviceID 非空时精确过滤）。
+// S1 告警错误率判定用：节点级错误率 = 100 × Σerrors / Σrequests，绝不平均各服务
+// 百分比。present = 服务出现在最近一次节点快照（P1-01 R3：消失服务不得凭历史
+// 流量与旧时间戳充当恢复证据）；lastGwValid = 最近一次有效网关观测时间。
 func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to int64) []aiGatewaySvcAgg {
 	s.mu.Lock()
 	keys := make([]string, 0, len(s.data))
@@ -1143,10 +1165,15 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 	}
 	names := make(map[string]string, len(s.data))
 	updated := make(map[string]int64, len(s.data))
+	present := make(map[string]bool, len(s.data))
+	gwValid := make(map[string]int64, len(s.data))
+	lastSnap := s.snapTS[nodeID]
 	for k, se := range s.data {
 		if se.NodeID == nodeID {
 			names[k] = se.Name
 			updated[k] = se.UpdatedAt
+			present[k] = lastSnap != 0 && se.UpdatedAt == lastSnap
+			gwValid[k] = se.LastGwValidTS
 		}
 	}
 	s.mu.Unlock()
@@ -1154,7 +1181,7 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 	out := make([]aiGatewaySvcAgg, 0, len(keys))
 	for _, k := range keys {
 		agg := s.aggregateWindow(k, from, to)
-		out = append(out, aiGatewaySvcAgg{key: k, name: names[k], valid: agg.gwValid, req: agg.gwReq, errs: agg.gwErr, updatedAt: updated[k]})
+		out = append(out, aiGatewaySvcAgg{key: k, name: names[k], valid: agg.gwValid, req: agg.gwReq, errs: agg.gwErr, updatedAt: updated[k], present: present[k], lastGwValid: gwValid[k]})
 	}
 	return out
 }
@@ -1163,10 +1190,12 @@ func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to in
 // serviceID 非空时精确过滤）。minUpdatedAt 非 0 时排除最后观测早于该时刻的
 // 退役序列（P1-02：与 HTTP 回归端点 se.UpdatedAt < baseFrom 过滤同口径，
 // 历史保留期内已退役的无关服务不参与当前监控集判定）。S1 告警回归判定用——
-// HTTP 端点的 64 上限是展示截断，告警必须覆盖全部服务。
+// HTTP 端点的 64 上限是展示截断，告警必须覆盖全部服务。present/lastValid
+// 携带在场与最近有效指标观测时间（P1-01 R3 恢复证据判定）。
 func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string, minUpdatedAt int64) []aiRegressionTarget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	lastSnap := s.snapTS[nodeID]
 	var out []aiRegressionTarget
 	for _, se := range s.data {
 		if se.NodeID != nodeID {
@@ -1178,9 +1207,31 @@ func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string, minUpda
 		if !aiServiceMatchesFilter(se, serviceID) {
 			continue
 		}
-		out = append(out, nodeRegressionTargetsFrom(se))
+		out = append(out, nodeRegressionTargetsFrom(se, lastSnap))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
+	return out
+}
+
+// seriesPresent 报告序列是否出现在该节点最近一次快照中（P1-01 R3 在场判定）。
+// 调用方持有 s.mu。
+func (s *aiHistoryStore) seriesPresent(se *aiHistorySeries) bool {
+	lastSnap := s.snapTS[se.NodeID]
+	return lastSnap != 0 && se.UpdatedAt == lastSnap
+}
+
+// seriesKeysByName 返回节点上显示名恰好为 name 的全部序列 history key（确定性
+// 排序）。R3-P1-01 跨版本迁移用：把遗留持久化的显示名身份映射回稳定 key。
+func (s *aiHistoryStore) seriesKeysByName(nodeID, name string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for k, se := range s.data {
+		if se.NodeID == nodeID && se.Name == name {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

@@ -256,8 +256,11 @@ func (s *Server) initAlertSubsystem(logger *log.Logger) {
 	s.alertEval.Store(newAlertEvaluator(s.store, alerts, s.webhookDisp, s.events))
 	s.alertEval.Load().hardwareExecutor = func() CommandExecutor { return s.executor }
 	// S1 AI 告警观测源：在 monitor 与 history store 初始化之后注入（NewServer
-	// 中 aiMonitor 先于 initAlertSubsystem 构造）。
-	s.alertEval.Load().aiProvider = newAIAlertEvaluator(s.aiMonitor, alerts)
+	// 中 aiMonitor 先于 initAlertSubsystem 构造）。aiKeyResolver 同源注入：
+	// R3-P1-01 遗留显示名身份迁移。
+	aiProv := newAIAlertEvaluator(s.aiMonitor, alerts)
+	s.alertEval.Load().aiProvider = aiProv
+	s.alertEval.Load().aiKeyResolver = aiProv
 	if silences != nil {
 		s.alertEval.Load().silences = silences
 	}
