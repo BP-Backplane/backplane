@@ -52,6 +52,25 @@ opt-in 健康类别（默认 `services,disks,kernel` 不变）：`raid`（拓扑
 
 退出码优先级（首个命中者生效，阶段 1 严格先于阶段 4，零例外）：`2` CLI 参数无效 → `1` 传输/契约失败 → `4` `--strict` 下存在离线/不可用节点（仅当 `--allow-partial` 放行阶段 1 后）→ `3` `--fail-on` 严重度策略命中 → `0` 全部干净。
 
+## 任务中心
+
+分组批量异步任务（持久化，Master 重启后运行中任务标 `interrupted`，不自动重放）：
+
+```bash
+# 创建（type: service_control|hardware_snapshot|ai_snapshot|package_check）
+curl -X POST /api/v1/jobs -d '{"type":"service_control","group":"<分组>","params":{"unit":"vllm.service","operation":"restart"},"confirm":true,"concurrency":6,"timeout_sec":60}'
+# stop/restart 必须显式 confirm=true；concurrency 1-16（默认 6）；timeout_sec 5-300（默认 60）
+# 可选 Idempotency-Key 头：同键同体重试返回既有任务，同键不同体 409
+
+curl /api/v1/jobs                      # 任务摘要列表（受限 PAT 仅本人任务）
+curl /api/v1/jobs/<id>                 # 详情：progress + 逐节点结果
+curl /api/v1/jobs/<id>/nodes/<node_id> # 单节点输出（≤64KiB）
+curl -X POST /api/v1/jobs/<id>/cancel  # 取消（提交者或管理员；pending 节点不再启动）
+curl /api/v1/jobs/<id>/export?format=json|csv  # 导出（CSV 经公式前缀中和）
+```
+
+节点状态：`pending/running/succeeded/failed/timed_out/offline/unsupported/cancelled/interrupted`；任务状态：`queued/running/succeeded/partial/failed/cancelling/cancelled/interrupted`。package_check 走 Agent `pkg_check_updates` 只读检查（apt/dnf/pacman/apk/zypper/brew；DNF 退出码 100=有更新；老 Agent/不支持平台 per-node `unsupported`）。保留策略：终态任务 30 天 / 500 条。
+
 ## 告警
 
 ```bash

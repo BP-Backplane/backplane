@@ -13,7 +13,9 @@ func init() {
 	registerTimeout("pkg_sources_save", 120*time.Second)
 	registerTimeout("pkg_mirror_apply", 120*time.Second)
 	registerTimeout("pkg_update", 120*time.Second)
+	registerTimeout(protocol.ActionPkgCheckUpdates, 90*time.Second)
 
+	registerCommand(protocol.ActionPkgCheckUpdates, handlePkgCheckUpdates)
 	registerCommand("pkg_sources_list", handlePkgSourcesList)
 	registerCommand("pkg_sources_save", handlePkgSourcesSave)
 	registerCommand("pkg_sources_delete", handlePkgSourcesDelete)
