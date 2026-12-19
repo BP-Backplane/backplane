@@ -154,6 +154,26 @@ func NewConsoleAuth(dataDir, initialPassword string) (*ConsoleAuth, string, erro
 		if !hasConsoleAdmin(a.accounts) {
 			return nil, "", errors.New("控制台账号文件中缺少管理员")
 		}
+		// P0-01：升级前存量账号可能没有 AccountID（账号生成身份）。启动时迁移：
+		// 为缺失账号分配稳定 ID 并立即落盘，此后 Cookie 归属/幂等所有权不再依赖
+		// 可被同名复用的用户名。
+		migrated := false
+		for name, account := range a.accounts {
+			if account.AccountID == "" {
+				id, err := randomHex(8)
+				if err != nil {
+					return nil, "", err
+				}
+				account.AccountID = "acc_" + id
+				a.accounts[name] = account
+				migrated = true
+			}
+		}
+		if migrated {
+			if err := a.persistAccounts(a.accounts); err != nil {
+				return nil, "", fmt.Errorf("迁移控制台账号身份失败: %w", err)
+			}
+		}
 		if _, err := os.Stat(a.bootstrap); err == nil {
 			return a, a.bootstrap, nil
 		}
@@ -246,7 +266,7 @@ func (a *ConsoleAuth) saveUser(username string, role consoleRole, password strin
 		updated.Hash, updated.Salt = old.Hash, old.Salt
 	}
 	// P0-01：账号生成身份——更新沿用旧 ID；新建（含删除后重建同名）分配新 ID。
-	if exists {
+	if exists && old.AccountID != "" {
 		updated.AccountID = old.AccountID
 	} else {
 		id, err := randomHex(8)
@@ -551,6 +571,7 @@ func (a *ConsoleAuth) tokenByIDValid(id string) bool {
 
 // tokenByID 返回指定 ID 的存活令牌记录（未撤销且未过期）；不存在/已撤销/已过期
 // 返回 nil。任务派发前复核用（P0-02：执行期完整授权复核需读取实时策略）。
+// 返回值是锁内深拷贝快照：调用方在锁外读取 Policy 切片不会与策略变更竞争。
 func (a *ConsoleAuth) tokenByID(id string) *apiToken {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -559,7 +580,15 @@ func (a *ConsoleAuth) tokenByID(id string) *apiToken {
 			if token.ExpiresAt != 0 && token.ExpiresAt < time.Now().Unix() {
 				return nil
 			}
-			return token
+			snapshot := *token
+			if token.Policy != nil {
+				snapshot.Policy = &TokenPolicy{
+					Permissions: slices.Clone(token.Policy.Permissions),
+					Groups:      slices.Clone(token.Policy.Groups),
+					NodeIDs:     slices.Clone(token.Policy.NodeIDs),
+				}
+			}
+			return &snapshot
 		}
 	}
 	return nil

@@ -117,18 +117,19 @@ func (st *AuditStore) loadEvents() {
 		return
 	}
 	st.events = saved
-	st.markPersistedLocked()
+	for i := range st.events {
+		st.markPersistedIDLocked(st.events[i].ID)
+	}
 }
 
-// markPersistedLocked 把当前全部内存事件标记为已持久化（调用方持有写锁，
-// 且最近一次 persistEventsLocked 成功）。
-func (st *AuditStore) markPersistedLocked() {
+// markPersistedIDLocked 标记单个事件 ID 已持久化（调用方持有写锁）。
+// P1-16/R5-P2-02：持久化标记按事件增量维护并与保留裁剪同步（裁剪时删除被
+// 裁事件的 ID），绝不全量重扫、绝不无界增长。
+func (st *AuditStore) markPersistedIDLocked(id string) {
 	if st.persistedIDs == nil {
-		st.persistedIDs = make(map[string]struct{}, len(st.events))
+		st.persistedIDs = make(map[string]struct{})
 	}
-	for i := range st.events {
-		st.persistedIDs[st.events[i].ID] = struct{}{}
-	}
+	st.persistedIDs[id] = struct{}{}
 }
 
 // preserveCorruptFile 尽力把损坏文件的原始字节保存为 <path>.corrupt.<unix>。
@@ -152,7 +153,9 @@ func (st *AuditStore) persistEventsLocked() error {
 		return nil
 	}
 	if st.eventsLoadFailed {
-		return nil
+		// P1-16：审计历史无法安全加载时拒绝写入并返回错误——内存追加绝不
+		// 产生虚假的持久化确认（FinalAudited 标记随之下游失效）。
+		return fmt.Errorf("审计历史加载失败，拒绝覆盖 %s", st.eventsPath)
 	}
 	data, err := json.MarshalIndent(st.events, "", "  ")
 	if err != nil {
@@ -209,15 +212,20 @@ func (st *AuditStore) Record(ev AuditEvent) error {
 				st.auditLog().Printf("error: 审计事件 %s 重试落盘失败（仍未持久化）: %v", out.ID, err)
 				return err
 			}
-			st.markPersistedLocked()
+			st.markPersistedIDLocked(out.ID)
 			return nil
 		}
 	}
 
 	st.events = append(st.events, out)
 	// 超限统一裁剪：从追加序最旧开始删，保证最新事件永远在。
+	// R5-P2-02：被裁剪事件的持久化 ID 同步删除（索引与保留集合同步，绝不无界增长）。
 	if len(st.events) > auditEventsMax {
+		removed := st.events[:len(st.events)-auditEventsMax]
 		st.events = st.events[len(st.events)-auditEventsMax:]
+		for _, e := range removed {
+			delete(st.persistedIDs, e.ID)
+		}
 	}
 
 	if err := st.persistEventsLocked(); err != nil {
@@ -225,7 +233,7 @@ func (st *AuditStore) Record(ev AuditEvent) error {
 		st.auditLog().Printf("error: 审计事件落盘失败（已保留在内存，不影响业务）: %v", err)
 		return err
 	}
-	st.markPersistedLocked()
+	st.markPersistedIDLocked(out.ID)
 	return nil
 }
 
@@ -321,7 +329,9 @@ func (st *AuditStore) Close() error {
 	if err := st.persistEventsLocked(); err != nil {
 		return err
 	}
-	st.markPersistedLocked()
+	for i := range st.events {
+		st.markPersistedIDLocked(st.events[i].ID)
+	}
 	return nil
 }
 

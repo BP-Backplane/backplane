@@ -156,6 +156,23 @@ func handleServicesSnapshotWindows(ctx context.Context, _ protocol.CommandReques
 	}
 }
 
+// winListServiceNames returns the live SCM service names (one per line) for
+// inventory resolution (P1-10). Empty list on any failure — resolveWinSCMName
+// then keeps the requested name and sc.exe surfaces the authoritative error.
+func winListServiceNames(ctx context.Context) []string {
+	out, err := winRunPowerShell(ctx, windowsPowerShellTimeout, `(Get-CimInstance Win32_Service).Name`)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if n := strings.TrimSpace(line); n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
 // start/stop/restart go through sc.exe (fast, no PowerShell startup cost);
 // enable/disable use `sc config <name> start= auto|disabled` — note the
 // mandatory space after `start=` which sc.exe requires verbatim.
@@ -168,6 +185,9 @@ func handleServiceControlWindows(ctx context.Context, req protocol.CommandReques
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
+	// P1-10：执行身份解析回真实 SCM 清单（大小写不敏感精确匹配优先；未命中
+	// 且带 .service 展示后缀时才尝试去后缀变体），绝不使用有损归一化名。
+	name = resolveWinSCMName(name, winListServiceNames(ctx))
 	op, _ := req.Params["operation"].(string)
 	op = strings.ToLower(strings.TrimSpace(op))
 	switch op {
@@ -285,6 +305,8 @@ func handleServiceLogsWindows(ctx context.Context, req protocol.CommandRequest, 
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
+	// P1-10：事件查询的 provider 同样解析回真实 SCM 名。
+	name = resolveWinSCMName(name, winListServiceNames(ctx))
 	limit := 200
 	if v, ok := req.Params["lines"].(float64); ok && v > 0 {
 		limit = int(v)

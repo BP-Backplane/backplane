@@ -182,7 +182,14 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		if exit != 0 && exit != 100 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("%s check-update 退出码 %d", binary, exit)
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: parseDnfCheckUpdate(out), Truncated: overflow}, nil
+		pkgs := parseDnfCheckUpdate(out)
+		// P1-15：退出码 100（有更新）与解析结果零记录矛盾——输出形态未知，
+		// 计数只是下界，绝不发布无依据的精确零。
+		truncated := overflow
+		if exit == 100 && len(pkgs) == 0 {
+			truncated = true
+		}
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: pkgs, Truncated: truncated}, nil
 	case "pacman":
 		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
 		if err != nil {
@@ -291,10 +298,11 @@ func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 }
 
 // parseDnfCheckUpdate 解析 `dnf -C check-update` / `yum -C check-update` 输出：
-// 只接受后端特有的包记录形态 `name.arch  version  repo`（version 列必须以
-// 数字开头）。诊断/信息输出（"Loaded plugins: fastestmirror"、"Last metadata
-// expiration check"、表头、空行、stderr 混入行）一律跳过，绝不混入计数
-// （P1-15：信息行曾把 "Loaded" 误计为包）。
+// 只接受后端特有的包记录形态 `name[.arch]  version  repo`（三字段以上，版本列
+// 必须含数字）。诊断/信息输出（"Loaded plugins: fastestmirror"、"Notice: 12
+// packages excluded"、"Loading mirror speeds ..."、表头、空行、stderr 混入行）
+// 一律跳过，绝不混入计数（P1-15：信息行曾把 "Loaded" 误计为包；无仓库列的
+// 两字段残行同样不是完整记录）。
 func parseDnfCheckUpdate(out string) []protocol.PackageUpdateItem {
 	var items []protocol.PackageUpdateItem
 	for _, line := range strings.Split(out, "\n") {
@@ -304,23 +312,43 @@ func parseDnfCheckUpdate(out string) []protocol.PackageUpdateItem {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) < 3 {
 			continue
 		}
-		// 包记录校验：版本列必须以数字开头（排除 "Loaded plugins: fastestmirror"
-		// 这类任意多字段信息行）。
-		if !isVersionLikeField(fields[1]) {
+		// 包记录校验：名称列不得以冒号结尾（排除 "Notice: 12 packages excluded"
+		// 这类键值信息行），版本列必须含数字与版本分隔符（排除 "Loading mirror
+		// speeds ..." 纯词行与 "weird dnf5 output" 这类数字粘连词；"v2.0-1"
+		// 等字母开头版本合法）。
+		if strings.HasSuffix(fields[0], ":") || !isVersionField(fields[1]) {
 			continue
 		}
-		name, _ := splitPkgNameVersion(fields[0])
+		name := strings.TrimSuffix(fields[0], ".")
+		if dot := strings.LastIndex(name, "."); dot >= 0 && pkgCheckArchTokens[name[dot+1:]] {
+			name = name[:dot]
+		}
+		name, _ = splitPkgNameVersion(name)
 		items = append(items, protocol.PackageUpdateItem{Name: name, New: fields[1]})
 	}
 	return items
 }
 
-// isVersionLikeField 报告字段是否形如包版本（首字符为数字）。
-func isVersionLikeField(s string) bool {
-	return s != "" && s[0] >= '0' && s[0] <= '9'
+// isVersionField 报告字段是否形如包版本：含数字且含版本分隔符（排除纯词信息行
+// 与数字粘连词）。
+func isVersionField(s string) bool {
+	if !containsDigit(s) {
+		return false
+	}
+	return strings.ContainsAny(s, ".-+~:_")
+}
+
+// containsDigit 报告 s 是否包含数字字符。
+func containsDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // parsePacmanQu 解析 `pacman -Qu`：`pkg 1.2.3-1 -> 1.2.4-1`。

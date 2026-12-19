@@ -78,17 +78,17 @@ func TestIsCoreBackplaneService(t *testing.T) {
 }
 
 func TestNormalizeAndValidateServiceName(t *testing.T) {
+	// P1-10：执行身份保留精确 SCM 名（仅 trim/校验，绝不小写化/去后缀）。
 	name, err := normalizeAndValidateServiceName("  bp-agent.service ")
-	if err != nil || name != "bp-agent" {
-		t.Fatalf("expected bp-agent, got %q err=%v", name, err)
+	if err != nil || name != "bp-agent.service" {
+		t.Fatalf("expected bp-agent.service, got %q err=%v", name, err)
 	}
-	// P1-10：与 Master 锁键共享归一化契约——小写 + 反复去 .service 后缀直到稳定。
 	name, err = normalizeAndValidateServiceName("  Acme.Service.service ")
-	if err != nil || name != "acme" {
-		t.Fatalf("expected acme, got %q err=%v", name, err)
+	if err != nil || name != "Acme.Service.service" {
+		t.Fatalf("expected Acme.Service.service, got %q err=%v", name, err)
 	}
-	if name, err := normalizeAndValidateServiceName("Acme.Service"); err != nil || name != "acme" {
-		t.Fatalf("expected acme, got %q err=%v", name, err)
+	if name, err := normalizeAndValidateServiceName("Acme.Service"); err != nil || name != "Acme.Service" {
+		t.Fatalf("expected Acme.Service, got %q err=%v", name, err)
 	}
 	if _, err := normalizeAndValidateServiceName("   "); err == nil {
 		t.Fatal("expected error for empty name")
@@ -98,6 +98,33 @@ func TestNormalizeAndValidateServiceName(t *testing.T) {
 	}
 	if _, err := normalizeAndValidateServiceName("bad\nname"); err == nil {
 		t.Fatal("expected error for embedded newline")
+	}
+}
+
+// TestResolveWinSCMName 验证 P1-10：执行身份解析回真实 SCM 清单——精确
+// 大小写不敏感匹配优先；仅未命中且带 .service 后缀时才尝试去后缀变体；
+// "Acme" 与 "Acme.Service" 共存时绝不互相顶替。
+func TestResolveWinSCMName(t *testing.T) {
+	inventory := []string{"Acme", "Acme.Service", "bp-agent", "Spooler"}
+	if got := resolveWinSCMName("Acme.Service", inventory); got != "Acme.Service" {
+		t.Fatalf("exact match must win: %q", got)
+	}
+	if got := resolveWinSCMName("acme.service", inventory); got != "Acme.Service" {
+		t.Fatalf("case-insensitive exact match must win: %q", got)
+	}
+	if got := resolveWinSCMName("Acme", inventory); got != "Acme" {
+		t.Fatalf("plain name must match itself: %q", got)
+	}
+	// 清单只有 Acme.Service 时，"Acme.Service.service" 去后缀命中。
+	if got := resolveWinSCMName("Acme.Service.service", []string{"Acme.Service"}); got != "Acme.Service" {
+		t.Fatalf("suffix-stripped variant must resolve: %q", got)
+	}
+	// 无法解析时原样返回（sc.exe 报权威错误）。
+	if got := resolveWinSCMName("Missing.Service", inventory); got != "Missing.Service" {
+		t.Fatalf("unresolvable name must pass through: %q", got)
+	}
+	if got := resolveWinSCMName("Whatever", nil); got != "Whatever" {
+		t.Fatalf("empty inventory must pass through: %q", got)
 	}
 }
 

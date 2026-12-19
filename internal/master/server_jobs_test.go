@@ -567,7 +567,7 @@ func TestJobIdempotencyStartupReconcile(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	doc := `{"admin|k1":{"body_hash":"x","principal":"admin|k1","created_at_unix":1},"admin|k2":{"body_hash":"y","job_id":"job_1","principal":"admin|k2","created_at_unix":2},"admin|k3":{"body_hash":"z","job_id":"job_gone","principal":"admin|k3","created_at_unix":3}}`
+	doc := `{"admin|k1":{"body_hash":"x","principal":"admin|k1","created_at_unix":1},"admin|k2":{"body_hash":"y","job_id":"job_1","principal":"admin|k2","created_at_unix":2},"admin|k3":{"body_hash":"z","job_id":"job_gone","principal":"admin|k3","created_at_unix":3},"admin|k4":{"body_hash":"w","job_id":"job_1","principal":"admin|k4","created_at_unix":4,"in_flight":true,"reservation_token":"tok-crash"}}`
 	if err := os.WriteFile(srv.jobsIdemPath(), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -586,6 +586,11 @@ func TestJobIdempotencyStartupReconcile(t *testing.T) {
 	if e, ok := srv.jobsIdempotency["admin|k2"]; !ok || e.JobID != "job_1" {
 		t.Fatalf("complete mapping lost: %+v", e)
 	}
+	// R5-P2-01：任务文档仍存在的崩溃残留在途预留对账为完成映射（InFlight 清除、
+	// 预留令牌清空），重放绝不无限 409，且重新参与有界淘汰。
+	if e, ok := srv.jobsIdempotency["admin|k4"]; !ok || e.JobID != "job_1" || e.InFlight || e.ReservationToken != "" {
+		t.Fatalf("crash-resident in-flight reservation must reconcile to completed: %+v", e)
+	}
 }
 
 // TestJobIdempotencyEvictProtectsInflight 验证 P1-11：有界淘汰绝不淘汰
@@ -600,7 +605,7 @@ func TestJobIdempotencyEvictProtectsInflight(t *testing.T) {
 			BodyHash: "h", JobID: fmt.Sprintf("job_%d", i), Principal: "admin", CreatedAtUnix: base + int64(i),
 		}
 	}
-	srv.jobsIdempotency["admin|inflight"] = jobsIdempotencyEntry{BodyHash: "h", Principal: "admin", CreatedAtUnix: base - 1000, InFlight: true, ReservationToken: "tok-inflight"}
+	srv.jobsIdempotency["admin|inflight"] = jobsIdempotencyEntry{BodyHash: "h", JobID: "job_inflight", Principal: "admin", CreatedAtUnix: base - 1000, InFlight: true, ReservationToken: "tok-inflight"}
 	srv.jobsIdemEvictLocked()
 	n := len(srv.jobsIdempotency)
 	_, inflight := srv.jobsIdempotency["admin|inflight"]

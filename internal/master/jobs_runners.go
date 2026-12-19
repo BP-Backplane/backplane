@@ -175,6 +175,19 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 				data.Outcome = "unknown"
 			}
 		}
+		// P1-14：outcome 分类一致传导到节点状态——contradictory（状态与操作
+		// 矛盾）与 unknown（状态缺失/无法判定）绝不发布成功，任务摘要/进度/
+		// 审计/导出随节点状态自然收敛。
+		switch data.Outcome {
+		case "contradictory":
+			res.Status = JobNodeFailed
+			res.ErrorCode = "outcome_contradictory"
+			res.Error = "服务状态与操作语义矛盾（视同失败）"
+		case "unknown":
+			res.Status = JobNodeFailed
+			res.ErrorCode = "outcome_unknown"
+			res.Error = "服务状态缺失或无法判定，执行结果未知（不自动重试）"
+		}
 	} else {
 		res.Status = JobNodeFailed
 		// P1-16：Agent 显式 Code 透传（service_partial 等），无 Code 才是明确拒绝。
