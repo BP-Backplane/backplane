@@ -57,11 +57,18 @@ const (
 	// 为 V1 兼容条目（有界过渡：随 24h 保留期过期）。V1 兼容集合只收录升级前
 	// 以旧格式持久化的历史条目：命中即消费删除，新接受的 V2 观察不再写入。
 	aiGatewaySeenFmtV1 = 1
-	// R3-P1-02（R5）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1 文档：无标记条目
-	// 为 V2，"|1" 条目为 8c7dac1 对每条 V2 观察双写的合成 V1 指纹（%.0f 同秒取整
-	// 会碰撞亚秒级不同的观察，真实去重由其 V2 条目承担），升级加载时全部丢弃。
+	// R3-P1-02（R5/R6）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1/9215ad9 文档：
+	// 无标记条目为 V2；"|1" 条目存在来源歧义——既可能是 8c7dac1 对每条 V2 观察
+	// 双写的合成 V1 指纹（%.0f 同秒取整，与其 V2 条目收录时间同秒），也可能是自
+	// f194b78（#177 之前）文档经 Round-5 携带而来的真正历史 V1 条目。指纹为不透明
+	// 哈希、V1 取整丢失亚秒精度，无法从 fpV1 反推 fpV2，故采用显式迁移策略：
+	// "|1" 条目若存在收录时间同秒的 V2 条目则判定为合成双写并丢弃（真实去重由其
+	// V2 条目承担）；无同秒 V2 对应者的 "|1" 条目判定为真正历史 V1，载入兼容去重
+	// 集合（命中即消费、随 24h 保留期有界淘汰），使升级后重放的 #177 前观察仍被
+	// 去重而非整体重计。残余歧义（同秒碰撞致真正 V1 被误判合成而丢弃）以保守方式
+	// 接受：最多损失同秒一条 #177 前观察的重放去重，远优于丢弃全部真正 V1。
 	// 3 = 当前文档：无标记条目为 V2，"|1" 条目为真正的历史 V1 条目（自 #177 之前
-	// 文档加载，保留期内参与兼容去重）。
+	// 文档加载，保留期内参与兼容去重），无歧义。
 	aiGatewaySeenFmtDualWrite = 2
 	aiGatewaySeenFmtCurrent   = 3
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
@@ -99,6 +106,11 @@ type aiIPSeries struct {
 	Minute    map[int64]aiIPBucketCounts // 稀疏分钟桶（键 = 分钟起点 unix 秒）
 	Hour      map[int64]aiIPBucketCounts // 稀疏小时桶（键 = 小时起点 unix 秒）
 	UpdatedAt int64
+	// GwBaselineLost（R2-P1-02/R6）：该网关序列的高水位估计器已丢失（过期/上限
+	// 裁剪）且淘汰基线也因全局上限裁剪被删除（序列仍存活）。下一次聚合轮询在
+	// 无任何估计器/基线可用时以当前聚合保守重建基线（增量 0），不得把整个聚合
+	// 重放为新流量。随文档持久化。
+	GwBaselineLost bool
 }
 
 type aiIPStatEntry struct {
@@ -120,9 +132,10 @@ type aiIPStatsFileDoc struct {
 	Version   int   `json:"version,omitempty"`
 	Generated int64 `json:"generated_unix,omitempty"`
 	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：3 = 当前（无标记
-	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1）；2 = 8c7dac1 文档（"|1" 条目为
-	// 合成双写 V1，加载丢弃）；缺省/1 = 旧文档（无标记条目为 V1 %.0f 格式指纹，
-	// 加载进兼容去重集合）。
+	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1）；2 = 8c7dac1/9215ad9 文档（"|1"
+	// 条目来源歧义：同秒存在 V2 条目者判定为合成双写并丢弃，否则判定为真正历史
+	// V1 载入兼容集合，见 aiGatewaySeenFmtDualWrite 注释）；缺省/1 = 旧文档（无标记
+	// 条目为 V1 %.0f 格式指纹，加载进兼容去重集合）。
 	GatewaySeenFmt    int                                 `json:"gw_seen_fmt,omitempty"`
 	Services          map[string]map[string]aiIPStatEntry `json:"services,omitempty"`
 	Series            []aiIPSeriesPersist                 `json:"series,omitempty"`
@@ -190,6 +203,7 @@ type aiIPSeriesPersist struct {
 	LastSeen         int64                      `json:"last_seen_unix"`
 	Approximate      bool                       `json:"approximate,omitempty"`
 	Legacy           bool                       `json:"legacy,omitempty"`
+	GwBaselineLost   bool                       `json:"gw_baseline_lost,omitempty"`
 	Minute           map[int64]aiIPBucketCounts `json:"min,omitempty"`
 	Hour             map[int64]aiIPBucketCounts `json:"hour,omitempty"`
 }
@@ -326,6 +340,14 @@ func (s *aiIPStatsStore) loadDoc() {
 		return
 	}
 	now := time.Now().Unix()
+	// R3-P1-02（R6）：两遍解析。第一遍收集 V2 条目（含收录秒集合）与 "|1" 候选；
+	// 第二遍按文档格式版本应用迁移策略（见 aiGatewaySeenFmtDualWrite 注释）。
+	type seenCandidate struct {
+		fp string
+		ts int64
+	}
+	var v1Candidates []seenCandidate
+	v2Seconds := make(map[int64]struct{})
 	for _, entry := range doc.GatewaySeen {
 		if entry == "" {
 			continue
@@ -353,14 +375,24 @@ func (s *aiIPStatsStore) loadDoc() {
 			continue
 		}
 		if fmtV == aiGatewaySeenFmtV1 {
-			if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite {
-				// 8c7dac1 合成双写 V1 条目（V2 观察的 %.0f 取整哈希）：升级加载
-				// 丢弃（R3-P1-02/R5），真实去重由同观察的 V2 条目承担。
-				continue
-			}
-			s.gatewaySeenV1[fp] = ts
+			v1Candidates = append(v1Candidates, seenCandidate{fp, ts})
+			continue
 		}
 		s.gatewaySeen[fp] = ts
+		v2Seconds[ts] = struct{}{}
+	}
+	for _, c := range v1Candidates {
+		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite {
+			// fmt==2 歧义迁移策略：8c7dac1 合成双写 V1 条目与其 V2 条目收录时间
+			// 同秒（同一 nowUnix 写入），据此判定并丢弃；无同秒 V2 对应者判定为
+			// 自 #177 之前文档经 Round-5 携带的真正历史 V1，载入兼容去重集合，
+			// 升级后重放的旧观察仍被去重而非整体重计（R3-P1-02/R6）。
+			if _, synth := v2Seconds[c.ts]; synth {
+				continue
+			}
+		}
+		s.gatewaySeenV1[c.fp] = c.ts
+		s.gatewaySeen[c.fp] = c.ts
 	}
 	for _, hw := range doc.GatewayHighWater {
 		if hw.Key != "" {
@@ -419,7 +451,8 @@ func (s *aiIPStatsStore) loadDoc() {
 				Requests: rec.Requests, Errors: rec.Errors,
 				PromptTokens: rec.PromptTokens, CompletionTokens: rec.CompletionTokens,
 				LastSeen: rec.LastSeen, Approximate: rec.Approximate, Legacy: rec.Legacy,
-				Minute: rec.Minute, Hour: rec.Hour, UpdatedAt: rec.LastSeen,
+				GwBaselineLost: rec.GwBaselineLost,
+				Minute:         rec.Minute, Hour: rec.Hour, UpdatedAt: rec.LastSeen,
 			}
 			if se.Minute == nil {
 				se.Minute = map[int64]aiIPBucketCounts{}
@@ -629,6 +662,19 @@ func (s *aiIPStatsStore) trimExpiredLocked(now time.Time) {
 				break
 			}
 			delete(s.gwEvictedBaseline, e.key)
+			// R2-P1-02（R6）：基线被上限裁剪而对应序列仍存活时，把估计器丢失
+			// 状态记录到序列本身（GwBaselineLost）：后续无估计器/基线可用的聚合
+			// 轮询以当前聚合保守重建基线（增量 0），不得整体重放（见
+			// ingestGatewayLegacyTx）。gwEvictedBaseline 上限（100k）小于全局
+			// 序列上限（200k），存活序列多于基线上限时必须有此序列级标记。
+			nodeID, serviceID, ip, ok := parseAIGatewayHWKey(e.key)
+			if !ok {
+				continue
+			}
+			if se, exist := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: ip}]; exist {
+				se.GwBaselineLost = true
+				se.Approximate = true
+			}
 		}
 	}
 }
@@ -1093,6 +1139,23 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 				prevEntry = bl
 			}
 		}
+		// R2-P1-02（R6）：估计器丢失且淘汰基线也被上限裁剪（序列仍存活）：
+		// 无任何 prev 可用时以当前聚合保守重建基线（增量 0），不得把整个聚合
+		// 重放为新流量（100 -> 100 保持 100，而非 200）。丢失窗口内增长的流量
+		// 保守丢弃（序列已标 approximate）。
+		if gse := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: c.ip}]; gse != nil && gse.GwBaselineLost {
+			switch {
+			case hasHW:
+				gse.GwBaselineLost = false
+			default:
+				if _, hasBL := s.gwEvictedBaseline[hwKey]; hasBL {
+					gse.GwBaselineLost = false
+				} else {
+					prevEntry = aiGatewayHWEntry{Counts: c.cur, UpdatedAt: nowUnix}
+					gse.GwBaselineLost = false
+				}
+			}
+		}
 		prev := prevEntry.Counts
 		var d aiIPBucketCounts
 		if c.cur.Requests == 0 && c.cur.Errors == 0 && c.cur.PromptTokens == 0 && c.cur.CompletionTokens == 0 {
@@ -1272,7 +1335,8 @@ func (s *aiIPStatsStore) snapshotDocLocked() aiIPStatsFileDoc {
 			Requests: se.Requests, Errors: se.Errors,
 			PromptTokens: se.PromptTokens, CompletionTokens: se.CompletionTokens,
 			LastSeen: se.LastSeen, Approximate: se.Approximate, Legacy: se.Legacy,
-			Minute: minute, Hour: hour,
+			GwBaselineLost: se.GwBaselineLost,
+			Minute:         minute, Hour: hour,
 		})
 		// 旧版结构兼容：proxy lifetime 计数同时写入 services（旧 Master 可读）。
 		if k.Source == protocol.AIIPSourceProxy {

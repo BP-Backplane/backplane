@@ -463,14 +463,18 @@ func TestAIGatewayHWExpiryBaselineSurvivesForSeries(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now)
-	// 高水位过期（超过 7d 保留期），对应序列存活。
+	// R6-P2-02：100 次请求已触发异步快照写（unsavedReqs >= 50）。先等待在途异步
+	// 写盘结束，再做维护与断言；否则其 trimExpiredLocked（持 st.mu）与本测试的
+	// 维护调用竞态，并可能掩盖待断言的过期转移。
+	if err := st.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	// 高水位过期（超过 7d 保留期），对应序列存活。维护调用与状态检查同在 st.mu 内。
 	st.mu.Lock()
 	e := st.gwHighWater["n1|svc|gw|10.0.0.1"]
 	e.UpdatedAt = now.Unix() - aiGatewayHWRetentionSec - 100
 	st.gwHighWater["n1|svc|gw|10.0.0.1"] = e
-	st.mu.Unlock()
 	st.trimExpiredLocked(now)
-	st.mu.Lock()
 	_, hwOK := st.gwHighWater["n1|svc|gw|10.0.0.1"]
 	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
@@ -485,8 +489,8 @@ func TestAIGatewayHWExpiryBaselineSurvivesForSeries(t *testing.T) {
 		t.Fatalf("surviving series must be marked approximate: %+v", se)
 	}
 	// 重复裁剪：只要序列存活，基线不因时间被删除。
-	st.trimExpiredLocked(now.Add(time.Hour))
 	st.mu.Lock()
+	st.trimExpiredLocked(now.Add(time.Hour))
 	_, blStillOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
 	st.mu.Unlock()
 	if !blStillOK {
@@ -496,6 +500,9 @@ func TestAIGatewayHWExpiryBaselineSurvivesForSeries(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now.Add(2*time.Hour))
+	if err := st.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 100 {
 		t.Fatalf("unchanged aggregate after expiry must not replay: %+v", res.Rows)
@@ -571,5 +578,126 @@ func TestAIGatewayDualWriteV1UpgradeAcceptsSubSecond(t *testing.T) {
 	res = st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 1 {
 		t.Fatalf("historical V1 entry must still dedup under current format: %+v", res.Rows)
+	}
+}
+
+// TestAIGatewayBaselineCapEvictionReestablishesConservatively 验收 R2-P1-02（R6）：
+// 存活网关序列数超过淘汰基线上限时，基线被上限裁剪而序列仍存活，估计器丢失状态
+// 记录到序列本身（GwBaselineLost）；随后无估计器/基线可用的聚合轮询以当前聚合
+// 保守重建基线（增量 0），未变化的聚合保持 100 而非重放为 200。
+func TestAIGatewayBaselineCapEvictionReestablishesConservatively(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
+	}, now)
+	if err := st.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	// 高水位过期并裁剪：存活序列保留基线（100）。
+	st.mu.Lock()
+	e := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	e.UpdatedAt = now.Unix() - aiGatewayHWRetentionSec - 100
+	st.gwHighWater["n1|svc|gw|10.0.0.1"] = e
+	st.trimExpiredLocked(now)
+	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	st.mu.Unlock()
+	if !blOK || bl.Counts.Requests != 100 {
+		t.Fatalf("expired estimator must retain baseline: %+v", bl)
+	}
+	// 基线填满至上限并加入目标键（字典序最先，必被首先裁剪），触发上限裁剪：
+	// 目标基线被裁剪、序列存活，GwBaselineLost 置位。
+	st.mu.Lock()
+	for i := 0; i < maxAIGatewayHighWater; i++ {
+		ip := aiHWTestIP(1000 + i)
+		st.gwEvictedBaseline[aiHWTestKey(1000+i)] = aiGatewayHWEntry{
+			Counts: aiIPBucketCounts{Requests: uint64(i + 1)}, UpdatedAt: now.Unix(),
+		}
+		st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: ip}] = &aiIPSeries{
+			Requests: uint64(i + 1), UpdatedAt: now.Unix(),
+		}
+	}
+	st.trimExpiredLocked(now)
+	_, targetBL := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
+	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
+	st.mu.Unlock()
+	if targetBL {
+		t.Fatal("target baseline must be capacity-evicted")
+	}
+	if se == nil || !se.GwBaselineLost {
+		t.Fatalf("surviving series must be marked baseline-lost: %+v", se)
+	}
+	// 未变化聚合（100）返回：无估计器/基线，GwBaselineLost 以增量 0 保守重建，
+	// lifetime 保持 100（不是 200）。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
+	}, now.Add(time.Minute))
+	if err := st.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
+	if res.TotalReqs != 100 {
+		t.Fatalf("unchanged aggregate after baseline cap eviction must not replay: %+v", res.Rows)
+	}
+	st.mu.Lock()
+	_, hwBack := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	se2 := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
+	st.mu.Unlock()
+	if !hwBack {
+		t.Fatal("fresh high-water baseline must be re-established")
+	}
+	if se2 == nil || se2.GwBaselineLost {
+		t.Fatalf("baseline-lost flag must clear after re-establishment: %+v", se2)
+	}
+}
+
+// TestAIGatewayFingerprintChainedLegacyRound5Round6 验收 R3-P1-02（R6）：真正历史
+// V1 指纹（f194b78，#177 之前）经 Round-5（9215ad9，gw_seen_fmt=2）携带，升级
+// Round-6 加载时按显式迁移策略保留（无同秒 V2 对应者判定为真正历史 V1），重放
+// 带亚秒完成时间的原观察时经 V1 兼容集合去重，不得整体重计。
+func TestAIGatewayFingerprintChainedLegacyRound5Round6(t *testing.T) {
+	now := time.Now()
+	base := now.Add(-2 * time.Hour) // 在 24h V1 保留期内
+	dir := t.TempDir()
+	// #177 之前的真正观察：亚秒完成时间，V1（%.0f 取整）指纹。
+	fpV1 := aiGatewayFingerprintV1("n1", "svc", "10.0.0.7", "g1", float64(base.Unix())+0.4, 200)
+	// Round-5 时代接受的另一条 V2 观察（收录秒与 fpV1 不同）。
+	v2Ts := base.Unix() + 120
+	fpV2 := aiGatewayFingerprint("n1", "svc", "10.0.0.7", "g2", float64(v2Ts)+0.9, 200)
+	// Round-5（9215ad9）落盘文档：gw_seen_fmt=2，真正历史 V1 "|1" 条目（自
+	// #177 之前携带）+ 一条 V2 条目（收录秒不同，非合成双写）。
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":2,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.7","requests":2,"last_seen_unix":%d}],"gateway_seen":["%s|%d","%s|%d|1"]}`,
+		base.Unix(), fpV2, v2Ts, fpV1, base.Unix())
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.mu.Lock()
+	_, v1OK := st.gatewaySeenV1[fpV1]
+	_, v2OK := st.gatewaySeen[fpV2]
+	st.mu.Unlock()
+	if !v1OK {
+		t.Fatal("genuine historical V1 carried through Round-5 must survive fmt==2 upgrade")
+	}
+	if !v2OK {
+		t.Fatal("V2 entry must survive upgrade")
+	}
+	// 重放 #177 之前的原观察（亚秒完成时间）：其全精度 V2 指纹与存留的 V1 哈希
+	// 不同，须经 V1 兼容集合去重（命中即消费），lifetime 保持 2 而非 3。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "g1", ClientIP: "10.0.0.7", Status: 200, FinishedAtUnix: float64(base.Unix()) + 0.4},
+	}}, now)
+	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 2 {
+		t.Fatalf("chained legacy V1 observation must be deduped, not re-counted: %+v", res.Rows)
+	}
+	st.mu.Lock()
+	_, v1Consumed := st.gatewaySeenV1[fpV1]
+	st.mu.Unlock()
+	if v1Consumed {
+		t.Fatal("historical V1 entry must be consumed on match")
 	}
 }
