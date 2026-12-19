@@ -102,6 +102,19 @@ func aiIsStableIdentity(nodeID, identity string) bool {
 	return nodeID != "" && strings.HasPrefix(identity, prefix) && len(identity) > len(prefix)
 }
 
+// aiAllStableIdentities 报告身份集合是否全部为当前稳定 history key 格式
+// （R3-P1-01 R5）：混有未解析遗留显示名时整份集合视为未完成迁移，持久化必须
+// 保留遗留版本（AIServicesVer=0），使再次重启 rehydrate 仍标记 affectedLegacy
+// 并继续重试解析未出现的身份。
+func aiAllStableIdentities(nodeID string, identities []string) bool {
+	for _, id := range identities {
+		if !aiIsStableIdentity(nodeID, id) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *aiAlertEvaluator) EvaluateNodeAI(nodeID string, rules []AlertRule, now time.Time) map[string]alertCheckResult {
 	out := make(map[string]alertCheckResult, len(rules))
 	for _, rule := range rules {
