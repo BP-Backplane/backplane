@@ -126,6 +126,8 @@ func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 		genSum, promptSum          float64
 		runSum, waitSum            float64
 		preempt                    float64
+		gwValid                    int
+		gwReq, gwErr               float64
 	}
 	byTS := make(map[int64]*acc)
 	order := make([]int64, 0)
@@ -161,6 +163,9 @@ func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 				a.maxTTFT = p.MaxTTFTMs
 			}
 			a.preempt += p.PreemptTotal
+			a.gwValid += p.GatewayValidSamples
+			a.gwReq += p.RequestsDelta
+			a.gwErr += p.RequestErrorsDelta
 		}
 	}
 	out := make([]aiHistoryPoint, 0, len(order))
@@ -183,27 +188,41 @@ func mergeAIHistoryPoints(groups [][]aiHistoryPoint) []aiHistoryPoint {
 			coverage = float64(a.valid) / float64(a.samples) * 100
 		}
 		out = append(out, aiHistoryPoint{
-			TimestampUnix: ts,
-			SampleCount:   a.samples,
-			ValidSamples:  a.valid,
-			CoveragePct:   coverage,
-			Gap:           a.samples > 0 && a.valid == 0,
-			AvgTTFTMs:     latAvg(a.ttftSum),
-			MaxTTFTMs:     a.maxTTFT,
-			AvgTPOTMs:     latAvg(a.tpotSum),
-			AvgE2EMs:      latAvg(a.e2eSum),
-			AvgPrefillMs:  latAvg(a.prefillSum),
-			AvgQueueMs:    latAvg(a.qtimeSum),
-			GenToksPerSec: sampleAvg(a.genSum, a.genW),
-			PromptToksSec: sampleAvg(a.promptSum, a.promptW),
-			RunAvg:        sampleAvg(a.runSum, a.runW),
-			WaitAvg:       sampleAvg(a.waitSum, a.waitW),
-			KVCachePct:    latAvg(a.kvSum),
-			PrefixHitPct:  latAvg(a.prefixSum),
-			PreemptTotal:  a.preempt,
+			TimestampUnix:       ts,
+			SampleCount:         a.samples,
+			ValidSamples:        a.valid,
+			CoveragePct:         coverage,
+			Gap:                 a.samples > 0 && a.valid == 0,
+			AvgTTFTMs:           latAvg(a.ttftSum),
+			MaxTTFTMs:           a.maxTTFT,
+			AvgTPOTMs:           latAvg(a.tpotSum),
+			AvgE2EMs:            latAvg(a.e2eSum),
+			AvgPrefillMs:        latAvg(a.prefillSum),
+			AvgQueueMs:          latAvg(a.qtimeSum),
+			GenToksPerSec:       sampleAvg(a.genSum, a.genW),
+			PromptToksSec:       sampleAvg(a.promptSum, a.promptW),
+			RunAvg:              sampleAvg(a.runSum, a.runW),
+			WaitAvg:             sampleAvg(a.waitSum, a.waitW),
+			KVCachePct:          latAvg(a.kvSum),
+			PrefixHitPct:        latAvg(a.prefixSum),
+			PreemptTotal:        a.preempt,
+			GatewayValidSamples: a.gwValid,
+			RequestsDelta:       a.gwReq,
+			RequestErrorsDelta:  a.gwErr,
+			ErrorRatePct:        aiGatewayRatePtr(a.gwReq, a.gwErr),
 		})
 	}
 	return out
+}
+
+// aiGatewayRatePtr 按窗口加权错误率构造可选输出：分母（请求增量和）为零时
+// 返回 nil（缺省），真实零错误率保留 0 值指针。绝不平均各服务/桶的百分比。
+func aiGatewayRatePtr(req, errs float64) *float64 {
+	if req <= 0 {
+		return nil
+	}
+	rate := round1(errs * 100 / req)
+	return &rate
 }
 
 // handleAIHistoryScoped 是 GET /api/v1/ai/history 的作用域包装：
@@ -239,24 +258,28 @@ func (s *Server) handleAIHistoryScoped(w http.ResponseWriter, r *http.Request) {
 	out := make([]aiHistoryPointResponse, 0, len(pts))
 	for _, p := range pts {
 		out = append(out, aiHistoryPointResponse{
-			TimestampUnix: p.TimestampUnix,
-			SampleCount:   p.SampleCount,
-			ValidSamples:  p.ValidSamples,
-			CoveragePct:   p.CoveragePct,
-			Gap:           p.Gap,
-			AvgTTFTMs:     p.AvgTTFTMs,
-			MaxTTFTMs:     p.MaxTTFTMs,
-			AvgTPOTMs:     p.AvgTPOTMs,
-			AvgE2EMs:      p.AvgE2EMs,
-			AvgPrefillMs:  p.AvgPrefillMs,
-			AvgQueueMs:    p.AvgQueueMs,
-			GenToksPerSec: p.GenToksPerSec,
-			PromptToksSec: p.PromptToksSec,
-			RunAvg:        p.RunAvg,
-			WaitAvg:       p.WaitAvg,
-			KVCachePct:    p.KVCachePct,
-			PrefixHitPct:  p.PrefixHitPct,
-			PreemptTotal:  p.PreemptTotal,
+			TimestampUnix:       p.TimestampUnix,
+			SampleCount:         p.SampleCount,
+			ValidSamples:        p.ValidSamples,
+			CoveragePct:         p.CoveragePct,
+			Gap:                 p.Gap,
+			AvgTTFTMs:           p.AvgTTFTMs,
+			MaxTTFTMs:           p.MaxTTFTMs,
+			AvgTPOTMs:           p.AvgTPOTMs,
+			AvgE2EMs:            p.AvgE2EMs,
+			AvgPrefillMs:        p.AvgPrefillMs,
+			AvgQueueMs:          p.AvgQueueMs,
+			GenToksPerSec:       p.GenToksPerSec,
+			PromptToksSec:       p.PromptToksSec,
+			RunAvg:              p.RunAvg,
+			WaitAvg:             p.WaitAvg,
+			KVCachePct:          p.KVCachePct,
+			PrefixHitPct:        p.PrefixHitPct,
+			PreemptTotal:        p.PreemptTotal,
+			GatewayValidSamples: p.GatewayValidSamples,
+			RequestsDelta:       p.RequestsDelta,
+			RequestErrorsDelta:  p.RequestErrorsDelta,
+			ErrorRatePct:        p.ErrorRatePct,
 		})
 	}
 	writeJSON(w, http.StatusOK, aiHistoryAPIResponse{

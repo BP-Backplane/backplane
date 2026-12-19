@@ -144,6 +144,10 @@ export function aiHistoryPointsToSeries(points: AIHistoryPoint[]): TimeSeriesPoi
         kv: counter(p.kv_cache_usage_pct),
         prefix: counter(p.prefix_cache_hit_rate_pct),
         preempt: counter(p.preemption_total),
+        // S1 网关窗口增量与加权错误率（error_rate_pct 为百分比，缺失桶不计）。
+        gw_rate: latency(p.error_rate_pct),
+        gw_req: counter(p.requests_delta),
+        gw_err: counter(p.request_errors_delta),
         coverage: p.coverage_pct,
       },
     };

@@ -778,6 +778,8 @@ export interface AIMetricsSnapshot {
   requests_total?: number;
   request_errors_total?: number;
   error_rate_pct?: number;
+  /** S1：本次抓取成功解析网关累计计数器（含零值）；Master 据此建立/复位差值基线。 */
+  gateway_counters_valid?: boolean;
 }
 
 export interface AIGatewayRequestSample {
@@ -1039,6 +1041,14 @@ export interface AIHistoryPoint {
   kv_cache_usage_pct?: number;
   prefix_cache_hit_rate_pct?: number;
   preemption_total?: number;
+  /** S1 网关窗口增量：该桶网关有效采样数（计数器可用且区间一致）。 */
+  gateway_valid_samples?: number;
+  /** S1 网关窗口请求增量合计。 */
+  requests_delta?: number;
+  /** S1 网关窗口错误增量合计。 */
+  request_errors_delta?: number;
+  /** S1 网关窗口加权错误率（%）；分母（请求增量）为 0 时缺省。 */
+  error_rate_pct?: number;
 }
 
 export interface AIHistoryResponse {
@@ -1402,7 +1412,8 @@ export interface PerfAnalysisReport {
 // ============================================================================
 
 export type AlertType = "node_offline" | "cpu_high" | "mem_high" | "temp_high" | "raid_degraded" | "kernel_alert" | "disk_io_saturation"
-  | "smart_bad_sector" | "disk_temp_high" | "kernel_mce" | "kernel_pcie_aer";
+  | "smart_bad_sector" | "disk_temp_high" | "kernel_mce" | "kernel_pcie_aer"
+  | "ai_error_rate_high" | "ai_regression";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type AlertStatus = "firing" | "resolved" | "acked";
 
@@ -1415,6 +1426,14 @@ export interface AlertRule {
   threshold?: number;
   duration_sec?: number;
   cooldown_sec?: number;
+  /** S1 AI 规则：评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）。 */
+  window?: string;
+  /** S1 AI 错误率规则：窗口最低请求数门槛。 */
+  min_requests?: number;
+  /** S1 AI 回归规则：关注指标（空 = 全部）。 */
+  metric?: string;
+  /** S1 AI 规则：节点内精确服务过滤（空 = 全部服务）。 */
+  service_id?: string;
 }
 
 export interface AlertEvent {
@@ -1430,6 +1449,8 @@ export interface AlertEvent {
   triggered_at_unix: number;
   resolved_at_unix?: number;
   acked_at_unix?: number;
+  /** S1 AI 告警：受影响服务名列表（多服务恢复判定与重启 rehydrate 依赖）。 */
+  ai_services?: string[];
   /** 维护窗口静默标记：事件照常持久化/计数，仅通知被抑制（WS toast 与 Webhook/邮件投递）。 */
   silenced?: boolean;
   silence_id?: string;

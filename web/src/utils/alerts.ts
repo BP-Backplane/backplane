@@ -122,6 +122,8 @@ const ALERT_TYPE_LABELS: Record<AlertType, string> = {
   disk_temp_high: "物理硬盘过温",
   kernel_mce: "CPU Machine Check 异常",
   kernel_pcie_aer: "PCIe AER 错误",
+  ai_error_rate_high: "AI 网关错误率过高",
+  ai_regression: "AI 推理性能回归",
 };
 
 const WEBHOOK_KIND_LABELS: Record<WebhookKind, string> = {
@@ -145,6 +147,8 @@ export const ALERT_TYPES: AlertType[] = [
   "disk_temp_high",
   "kernel_mce",
   "kernel_pcie_aer",
+  "ai_error_rate_high",
+  "ai_regression",
 ];
 
 export const WEBHOOK_KINDS: WebhookKind[] = ["generic", "feishu", "dingtalk", "slack", "wecom", "email"];
@@ -178,11 +182,21 @@ export function webhookKindLabel(kind: WebhookKind | string): string {
 
 /** 规则编辑表单原始输入（string 便于表单绑定）。 */
 export interface RuleDraftInput {
+  /** 规则类型：AI 类型触发专属字段校验（window/min_requests/metric/service_id）。 */
+  type: AlertType;
   severity: string;
   /** 可留空（表示规则无阈值语义）；填了必须是有限数值且 >= 0 */
   threshold: string;
   duration_sec: string;
   cooldown_sec: string;
+  /** AI 规则：评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）。 */
+  window: string;
+  /** AI 错误率规则：窗口最低请求数门槛（留空 = 不下发）。 */
+  min_requests: string;
+  /** AI 回归规则：关注指标（留空 = 全部）。 */
+  metric: string;
+  /** AI 规则：节点内精确服务过滤（留空 = 全部服务）。 */
+  service_id: string;
 }
 
 export interface RuleDraftNormalized {
@@ -190,6 +204,10 @@ export interface RuleDraftNormalized {
   threshold?: number;
   duration_sec?: number;
   cooldown_sec?: number;
+  window?: string;
+  min_requests?: number;
+  metric?: string;
+  service_id?: string;
 }
 
 export type RuleDraftResult =
@@ -197,6 +215,24 @@ export type RuleDraftResult =
   | { ok: false; errors: string[] };
 
 const SEVERITIES: AlertSeverity[] = ["info", "warning", "critical"];
+
+/** AI 规则窗口白名单（与后端 alertValidateAIFields 对齐）。 */
+export const AI_ERROR_RATE_WINDOWS = ["1m", "5m", "15m", "30m", "1h"] as const;
+export const AI_REGRESSION_WINDOWS = ["30m", "1h", "6h", "24h", "7d"] as const;
+export const AI_REGRESSION_METRICS = [
+  "ttft",
+  "tpot",
+  "throughput",
+  "queue",
+  "preemption",
+  "cache_hit",
+  "telemetry",
+] as const;
+
+/** 是否 AI 告警类型。 */
+export function isAIAlertType(type: AlertType | string): boolean {
+  return type === "ai_error_rate_high" || type === "ai_regression";
+}
 
 /** 解析非负整数字符串；失败返回 null（"" / 空白 / 负数 / 小数 / NaN 均失败）。 */
 export function parseNonNegativeInt(raw: string): number | null {
@@ -222,6 +258,8 @@ export function parseThreshold(raw: string): { ok: true; value?: number } | { ok
  * - severity 必须为 info/warning/critical
  * - threshold：留空合法；非空需有限数值 >= 0
  * - duration_sec / cooldown_sec：留空合法；非空需非负整数（duration 负数报错）
+ * - AI 类型：window 必须在对应白名单；min_requests 留空或正整数；metric 留空或回归指标集；
+ *   service_id 去空白；错误率 threshold 必填且 (0,100]。
  */
 export function normalizeRuleDraft(input: RuleDraftInput): RuleDraftResult {
   const errors: string[] = [];
@@ -251,13 +289,53 @@ export function normalizeRuleDraft(input: RuleDraftInput): RuleDraftResult {
     }
   }
 
-  if (errors.length > 0) return { ok: false, errors };
-
   const rule: RuleDraftNormalized = { severity: severity as AlertSeverity };
   // 此分支 thresholdRes.ok 必为 true（错误已在上方拦截），安全收窄
   if (thresholdRes.ok && thresholdRes.value !== undefined) rule.threshold = thresholdRes.value;
   if (normalized.duration_sec !== undefined) rule.duration_sec = normalized.duration_sec;
   if (normalized.cooldown_sec !== undefined) rule.cooldown_sec = normalized.cooldown_sec;
+
+  if (isAIAlertType(input.type)) {
+    const window = input.window.trim();
+    if (input.type === "ai_error_rate_high") {
+      if (!(AI_ERROR_RATE_WINDOWS as readonly string[]).includes(window)) {
+        errors.push(`错误率窗口须为 ${AI_ERROR_RATE_WINDOWS.join("/")}：${input.window || "(空)"}`);
+      } else {
+        rule.window = window;
+      }
+      // 错误率阈值必填且 (0, 100]。
+      const t = rule.threshold;
+      if (t === undefined || !(t > 0 && t <= 100)) {
+        errors.push(`错误率阈值须为 (0, 100] 的数值：${input.threshold || "(空)"}`);
+      }
+      const mrRaw = input.min_requests.trim();
+      if (mrRaw) {
+        const mr = Number(mrRaw);
+        if (!Number.isSafeInteger(mr) || mr <= 0 || mr > 1000000) {
+          errors.push(`min_requests 须为 1–1000000 的整数：${mrRaw}`);
+        } else {
+          rule.min_requests = mr;
+        }
+      }
+    } else {
+      // ai_regression
+      if (!(AI_REGRESSION_WINDOWS as readonly string[]).includes(window)) {
+        errors.push(`回归窗口须为 ${AI_REGRESSION_WINDOWS.join("/")}：${input.window || "(空)"}`);
+      } else {
+        rule.window = window;
+      }
+      const metric = input.metric.trim();
+      if (metric && !(AI_REGRESSION_METRICS as readonly string[]).includes(metric)) {
+        errors.push(`回归指标须为 ${AI_REGRESSION_METRICS.join("/")} 或留空：${metric}`);
+      } else if (metric) {
+        rule.metric = metric;
+      }
+    }
+    const sid = input.service_id.trim();
+    if (sid) rule.service_id = sid;
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
   return { ok: true, rule };
 }
 
@@ -267,6 +345,10 @@ export function rulePatchBody(rule: RuleDraftNormalized): Record<string, unknown
   if (rule.threshold !== undefined) body.threshold = rule.threshold;
   if (rule.duration_sec !== undefined) body.duration_sec = rule.duration_sec;
   if (rule.cooldown_sec !== undefined) body.cooldown_sec = rule.cooldown_sec;
+  if (rule.window !== undefined) body.window = rule.window;
+  if (rule.min_requests !== undefined) body.min_requests = rule.min_requests;
+  if (rule.metric !== undefined) body.metric = rule.metric;
+  if (rule.service_id !== undefined) body.service_id = rule.service_id;
   return body;
 }
 
@@ -366,9 +448,15 @@ export function relativeTimeLabel(unix: number, nowUnix?: number): string {
 }
 
 /** 规则参数摘要（用于规则列表展示，如 "阈值 90 / 持续 300s / 冷却 600s"）。 */
-export function ruleParamsSummary(rule: Pick<AlertRule, "threshold" | "duration_sec" | "cooldown_sec">): string {
+export function ruleParamsSummary(
+  rule: Pick<AlertRule, "threshold" | "duration_sec" | "cooldown_sec" | "window" | "min_requests" | "metric" | "service_id">
+): string {
   const parts: string[] = [];
   if (rule.threshold !== undefined) parts.push(`阈值 ${rule.threshold}`);
+  if (rule.window) parts.push(`窗口 ${rule.window}`);
+  if (rule.min_requests !== undefined) parts.push(`最少请求 ${rule.min_requests}`);
+  if (rule.metric) parts.push(`指标 ${rule.metric}`);
+  if (rule.service_id) parts.push(`服务 ${rule.service_id}`);
   if (rule.duration_sec !== undefined) parts.push(`持续 ${rule.duration_sec}s`);
   if (rule.cooldown_sec !== undefined) parts.push(`冷却 ${rule.cooldown_sec}s`);
   return parts.length ? parts.join(" / ") : "无参数";

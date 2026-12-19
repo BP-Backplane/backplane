@@ -110,6 +110,11 @@ type AlertEvaluator struct {
 	hardwareExecutor func() CommandExecutor
 	hardware         map[string]hardwareAlertSample // guarded by mu
 
+	// aiProvider 为 S1 AI 告警观测源（initAlertSubsystem 注入；nil 时 AI 规则
+	// 判定为数据不可得）。EvaluateNodeAI 在 ev.mu 临界区内被调用，内部自行
+	// 获取/释放 AIMonitor 与 history 锁，绝不反向持有 ev.mu。
+	aiProvider aiAlertProvider
+
 	// afterTickFn 在每轮 runTick 末尾（ev.mu 临界区释放后）调用：单测确定性屏障
 	// 注入点——确认本轮 tick 已完整执行 ev.state 读写路径（reconcile/reNotify）
 	// 后再启动并发 RemoveNodeState 风暴。生产路径为 nil（零开销）。
@@ -419,6 +424,11 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 
 	if !res.dataOK {
 		if !st.activeEvent && !res.recoverWithoutData {
+			// AI 规则：数据不可得同样清除进行中的超阈计时，防止被遥测间隙
+			// 分隔的无关观测累计满足 duration_sec。
+			if isAIAlertRule(rule.Type) {
+				st.sinceTS = 0
+			}
 			return // 数据不可得且无活跃告警：什么都不做
 		}
 		if res.recoverWithoutData {
@@ -474,11 +484,21 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 
 // alertCheckResult 单规则判定结果。
 type alertCheckResult struct {
-	dataOK             bool   // 数据可得且完成判定（false 时无样本/无拓扑）
-	breach             bool   // 超阈
-	sampleTS           int64  // 判定依据数据的产生时间（unix 秒，用于样本过期判定）；0 = 无时间戳概念
-	detail             string // 触发/刷新事件的详情文本
-	recoverWithoutData bool   // 数据不可得但仍视为恢复（仅 node_offline 上线）
+	dataOK             bool     // 数据可得且完成判定（false 时无样本/无拓扑）
+	breach             bool     // 超阈
+	sampleTS           int64    // 判定依据数据的产生时间（unix 秒，用于样本过期判定）；0 = 无时间戳概念
+	detail             string   // 触发/刷新事件的详情文本
+	recoverWithoutData bool     // 数据不可得但仍视为恢复（仅 node_offline 上线）
+	services           []string // S1 AI 规则：受影响服务身份（持久化到事件 AIServices，供恢复证据与 rehydrate）
+}
+
+// isAIAlertRule 报告规则类型是否为 S1 AI 告警。
+func isAIAlertRule(ruleType string) bool {
+	switch ruleType {
+	case AlertTypeAIErrorRateHigh, AlertTypeAIRegression:
+		return true
+	}
+	return false
 }
 
 // checkRule 按规则类型采集实时数据并判定超阈（纯读 Store，无副作用）。
@@ -511,6 +531,17 @@ func (ev *AlertEvaluator) checkRule(rule AlertRule, node NodeRecord, nowTS int64
 		return ev.checkMetricThreshold(rule, node, nowTS, func(s HostMetricSample) (float64, string) {
 			return s.DiskIOPS, fmt.Sprintf("磁盘 IOPS %.1f ≥ 阈值 %.1f", s.DiskIOPS, rule.Threshold)
 		})
+	case AlertTypeAIErrorRateHigh, AlertTypeAIRegression:
+		// S1 AI 告警：观测源未注入（纯内存单测/降级）或节点离线时数据不可得，
+		// 活跃事件保持不恢复。判定在 provider 内完成（自持 monitor/history 锁）。
+		if ev.aiProvider == nil || node.Status != graph.StatusOnline {
+			return alertCheckResult{}
+		}
+		res, ok := ev.aiProvider.EvaluateNodeAI(node.ID, []AlertRule{rule}, time.Unix(nowTS, 0))[rule.ID]
+		if !ok {
+			return alertCheckResult{}
+		}
+		return res
 	default:
 		return alertCheckResult{}
 	}
@@ -709,7 +740,7 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	if w := ev.matchingSilenceLocked(node, rule.Type, nowTS); w != nil {
 		window = w
 	}
-	event, created, err := ev.alerts.TriggerEventWithSilence(rule, node.ID, hostname, title, res.detail, window, nowTS)
+	event, created, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, title, res.detail, window, res.services, nowTS)
 	if err != nil {
 		fmt.Printf("alert evaluator: 触发事件持久化失败 rule=%s node=%s: %v\n", rule.ID, node.ID, err)
 		return

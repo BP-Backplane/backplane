@@ -31,7 +31,7 @@ func TestHardwareAlertRulesMigrationPreservesEdits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rules := store.ListRules(); len(rules) != 11 || rules[0].Enabled || rules[7].Enabled {
+		if rules := store.ListRules(); len(rules) != 13 || rules[0].Enabled || rules[7].Enabled {
 			t.Fatalf("unexpected migrated rules: %+v", rules)
 		}
 	}

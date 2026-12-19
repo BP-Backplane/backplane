@@ -81,10 +81,12 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [expandedCmdIds, setExpandedCmdIds] = useState<Record<string, boolean>>({});
   const [ipStats, setIpStats] = useState<AIIPStatsResponse | null>(null);
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
-  // S2 IP 统计过滤器（来源 / 窗口 / 精确 IP）；变化即触发立即重拉。
+  // S2 IP 统计过滤器（来源 / 窗口 / 精确 IP）；S1 下钻附加 nodeId/serviceId。变化即触发立即重拉。
   const [ipFilter, setIpFilter] = useState<AIIPStatsFilter>(AI_IP_STATS_DEFAULT_FILTER);
   // 请求代际计数：过期的响应绝不覆盖更新的选择。
   const ipStatsGenRef = useRef(0);
+  // S1：IP 统计面板容器 ref，用于下钻时滚动/聚焦。
+  const ipStatsPanelRef = useRef<HTMLDivElement | null>(null);
   const [aiPanelTab, setAIPanelTab] = useState<"services" | "charts">("services");
   // F-05：指标历史面板选中的服务（空 = 全部聚合）；服务卡片「历史」按钮会跳到该服务。
   const [historyServiceId, setHistoryServiceId] = useState<string>("");
@@ -147,7 +149,11 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
       setIpStatsLoading(true);
       try {
         const params = new URLSearchParams();
-        if (nodeId) params.set("node_id", nodeId);
+        // S1：下钻携带的节点优先，否则回退视图节点；服务精确过滤随下钻携带。
+        const targetNode = ipFilter.nodeId?.trim() || nodeId;
+        const targetService = ipFilter.serviceId?.trim();
+        if (targetNode) params.set("node_id", targetNode);
+        if (targetService) params.set("service_id", targetService);
         if (ipFilter.source) params.set("source", ipFilter.source);
         params.set("window", ipFilter.window);
         params.set("group_by", "ip_source");
@@ -302,6 +308,21 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
     toast.success("已复制到剪贴板");
     window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
   };
+
+  // S1：从服务卡片点击 IP 下钻。保留来源节点、设置服务/网关来源/精确 IP，
+  // 立即重拉 IP 统计（ipFilter 变化触发 usePolling），并滚动/聚焦面板。
+  const handleShowIPStats = useCallback((svc: AIServiceRecord, ip: string) => {
+    setIpFilter((prev) => ({
+      ...prev,
+      nodeId: svc.node_id || undefined,
+      serviceId: svc.id,
+      ip,
+      source: "gateway",
+    }));
+    window.requestAnimationFrame(() => {
+      ipStatsPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }, []);
 
   const executeControl = async () => {
     if (!controlConfirm) return;
@@ -567,6 +588,7 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
                       onControl={(service, operation) => setControlConfirm({ service, operation })}
                       onDeleteManual={(manualId, name) => void deleteManualEndpoint(manualId, name)}
                       onSelectNode={(id) => onSelectNode?.(id, "ai")}
+                      onShowIPStats={handleShowIPStats}
                       onShowHistory={(svc) => {
                         setHistoryServiceId(aiServiceKey(svc.node_id, svc.id));
                         setAIPanelTab("charts");
@@ -578,14 +600,16 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
             </div>
           )}
 
-          {/* 客户端 IP 请求量（S2：代理 + 网关上报，来源区分与滚动窗口） */}
-          <AIPStatsPanel
-            ipStats={ipStats}
-            ipStatsLoading={ipStatsLoading}
-            filter={ipFilter}
-            onFilterChange={setIpFilter}
-            onClearFilters={() => setIpFilter(AI_IP_STATS_DEFAULT_FILTER)}
-          />
+          {/* 客户端 IP 请求量（S2：代理 + 网关上报，来源区分与滚动窗口；S1：下钻滚动/聚焦） */}
+          <div ref={ipStatsPanelRef} tabIndex={-1} className="scroll-mt-4 outline-none">
+            <AIPStatsPanel
+              ipStats={ipStats}
+              ipStatsLoading={ipStatsLoading}
+              filter={ipFilter}
+              onFilterChange={setIpFilter}
+              onClearFilters={() => setIpFilter(AI_IP_STATS_DEFAULT_FILTER)}
+            />
+          </div>
 
           {/* 已注册自定义端点 */}
           <AIManualEndpointsPanel manualEndpoints={manualEndpoints} onDelete={(id, name) => void deleteManualEndpoint(id, name)} />

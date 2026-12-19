@@ -16,6 +16,9 @@ const (
 	AlertTypeDiskTempHigh     = "disk_temp_high"
 	AlertTypeKernelMCE        = "kernel_mce"
 	AlertTypeKernelPCIEAER    = "kernel_pcie_aer"
+	// S1 AI 告警：网关错误率与推理性能回归。
+	AlertTypeAIErrorRateHigh = "ai_error_rate_high"
+	AlertTypeAIRegression    = "ai_regression"
 )
 
 // Alert severity constants.
@@ -63,6 +66,14 @@ type AlertRule struct {
 	Threshold   float64 `json:"threshold,omitempty"`
 	DurationSec int     `json:"duration_sec,omitempty"`
 	CooldownSec int     `json:"cooldown_sec,omitempty"`
+	// S1 AI 规则可选参数（仅 ai_error_rate_high / ai_regression 使用）：
+	// Window 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）；
+	// MinRequests 网关错误率最低请求数门槛；Metric 回归关注指标（空 = 全部）；
+	// ServiceID 节点内精确服务过滤（空 = 全部服务）。
+	Window      string `json:"window,omitempty"`
+	MinRequests int    `json:"min_requests,omitempty"`
+	Metric      string `json:"metric,omitempty"`
+	ServiceID   string `json:"service_id,omitempty"`
 }
 
 // AlertEvent records one alert lifecycle instance bound to a rule and node.
@@ -85,6 +96,9 @@ type AlertEvent struct {
 	Silenced    bool   `json:"silenced,omitempty"`
 	SilenceID   string `json:"silence_id,omitempty"`
 	SilenceName string `json:"silence_name,omitempty"`
+	// AIServices 记录触发该事件的受影响 AI 服务名（S1 AI 告警）：多服务恢复
+	// 判定与重启 rehydrate 依赖该身份列表；仅 AI 规则填充，omitempty。
+	AIServices []string `json:"ai_services,omitempty"`
 	// DeliveryState 为该事件通知投递的聚合状态（由通知发件箱 alert_notification_outbox
 	// 派生并写回，仅内存态、不随事件历史持久化）：pending（待发送）/ suppressed（已静默）/
 	// delivered（已投递）/ failed（投递失败）；空串表示该事件暂无投递记录。

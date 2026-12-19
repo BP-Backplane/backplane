@@ -12,6 +12,10 @@ export interface AIIPStatsFilter {
   source: "" | AIIPStatSource;
   window: AIIPStatsWindow;
   ip: string;
+  /** S1：下钻时携带的来源节点（缺省回退视图节点）。 */
+  nodeId?: string;
+  /** S1：下钻时携带的服务精确过滤。 */
+  serviceId?: string;
 }
 
 export const AI_IP_STATS_DEFAULT_FILTER: AIIPStatsFilter = { source: "", window: "all", ip: "" };
@@ -58,7 +62,8 @@ export function AIPStatsPanel({
   const hasErrors = stats.some((r) => (r.errors ?? 0) > 0);
   const hasTokens = stats.some((r) => (r.prompt_tokens ?? 0) > 0 || (r.completion_tokens ?? 0) > 0);
   const hasApprox = stats.some((r) => r.approximate);
-  const filtersActive = filter.source !== "" || filter.window !== "all" || filter.ip.trim() !== "";
+  const filtersActive =
+    filter.source !== "" || filter.window !== "all" || filter.ip.trim() !== "" || !!filter.nodeId || !!filter.serviceId;
   return (
     <>
       {/* 客户端 IP 请求量（Master AI 反向代理计数 + 网关上报归因） */}
