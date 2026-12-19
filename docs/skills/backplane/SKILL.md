@@ -62,18 +62,18 @@ opt-in 健康类别（默认 `services,disks,kernel` 不变）：`raid`（拓扑
 
 ## 任务中心
 
-分组批量异步任务（持久化，Master 重启后运行中任务标 `interrupted`，不自动重放）：
+分组批量异步任务（持久化，Master 重启后运行中任务标 `interrupted`，不自动重放；变更类任务失败绝不自动重放，重跑需显式新建）：
 
 ```bash
-# 创建（type: service_control|hardware_snapshot|ai_snapshot|package_check）
+# 创建 → 202 {"job":{...}}（type: service_control|hardware_snapshot|ai_snapshot|package_check）
 curl -X POST /api/v1/jobs -d '{"type":"service_control","group":"<分组>","params":{"unit":"vllm.service","operation":"restart"},"confirm":true,"concurrency":6,"timeout_sec":60}'
 # stop/restart 必须显式 confirm=true；concurrency 1-16（默认 6）；timeout_sec 5-300（默认 60）
 # 可选 Idempotency-Key 头：同键同体重试返回既有任务，同键不同体 409
 
-curl /api/v1/jobs                      # 任务摘要列表（受限 PAT 仅本人任务）
-curl /api/v1/jobs/<id>                 # 详情：progress + 逐节点结果
-curl /api/v1/jobs/<id>/nodes/<node_id> # 单节点输出（≤64KiB）
-curl -X POST /api/v1/jobs/<id>/cancel  # 取消（提交者或管理员；pending 节点不再启动）
+curl /api/v1/jobs                      # {"jobs":[...],"count":N} 任务摘要列表（受限 PAT 仅本人任务）
+curl /api/v1/jobs/<id>                 # 详情：progress{total,pending,running,succeeded,failed,completed} + 逐节点结果
+curl /api/v1/jobs/<id>/nodes/<node_id> # 单节点输出（≤64KiB，超出 truncated=true）
+curl -X POST /api/v1/jobs/<id>/cancel  # → 202 {"job":{...}}（提交者或管理员；pending 节点不再启动）
 curl /api/v1/jobs/<id>/export?format=json|csv  # 导出（CSV 经公式前缀中和）
 ```
 
@@ -203,7 +203,7 @@ bpctl --json bmc operation <operation-id>   # 中断后续查，不重发指令
 - 目标 IP 经 `net/netip` 校验；operation 仅 `on/off/cycle`；`off/cycle` 必须 `--confirm`（客户端拦截，退出 2）。
 - 默认使用 Master 已存凭据；显式凭据用 `--username` + `--password-stdin`（密码走 stdin，不进命令行）。
 - POST `/api/v1/bmc/power` **恰好一次**；409 = 同目标已有验证中操作（退出 1）；失败派发响应中的 `operation_id` 保留在错误信息里，用 `bmc operation <id>` 续查。
-- `--wait` 轮询 `GET /api/v1/bmc/operations/{id}` 直至终态；轮询预算独立于单请求超时，Ctrl+C/截止取消退出 4 并输出最后已知状态；瞬时 GET 失败仅在预算内重试；401/403/404 立即停止。
+- `--wait` 轮询 `GET /api/v1/bmc/operations/{id}` 直至终态；单次轮询请求超时被剩余 `--timeout` 预算截断（总等待不超预算）；Ctrl+C/截止取消退出 4 并输出最后已知状态；瞬时 GET 失败（网络错误、408/429/5xx）仅在预算内重试，其余 4xx 及 401/403/404 立即停止（退出 1）。
 
 验证状态机：
 
@@ -215,6 +215,7 @@ bpctl --json bmc operation <operation-id>   # 中断后续查，不重发指令
 | verified（cycle） | recovered | 成功，退出 0 |
 | verified（cycle） | unavailable | 终态部分验证，退出 3 |
 | verified（cycle） | 缺失（旧服务器） | 退出 0，仅报告物理验证，不声称 Agent 恢复 |
+| verified（cycle） | 未知值 | 协议错误，退出 1 |
 | waiting_agent / timed_out / indeterminate | 任意 | 终态未验证，退出 3 |
 | dispatch_status=failed | 任意 | 退出 1 |
 | 未知状态 | 任意 | 协议错误，退出 1 |
@@ -230,21 +231,6 @@ bpctl --json audit list [--node-id <id>] [--category <cat>] [--status success|fa
 bpctl --json versions inventory          # 固件/驱动版本清单 observations[]
 bpctl --json versions drift [--group <g>] # 版本基线漂移统计（matched/mismatched/unknown/unconfigured）
 ```
-
-## S3 Job Center（作业中心，API 落地后启用）
-
-持久化异步作业，四类作业（服务控制/包更新/文件分发/巡检批跑）有界并发、逐节点输出隔离、可取消、可导出。契约：
-
-```
-POST /api/v1/jobs                       创建作业（202，返回 JobSummary）
-GET  /api/v1/jobs                       作业摘要列表
-GET  /api/v1/jobs/{id}                  元数据 + 进度 + 目标摘要
-GET  /api/v1/jobs/{id}/nodes/{node_id}  单节点输出（JobNodeResult）
-POST /api/v1/jobs/{id}/cancel           请求取消
-GET  /api/v1/jobs/{id}/export?format=json|csv   结构化导出
-```
-
-变更类作业失败绝不自动重放；重跑需显式新建作业。
 
 ## 错误处理约定
 

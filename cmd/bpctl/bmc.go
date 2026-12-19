@@ -16,6 +16,7 @@ package main
 //	verified(cycle)  recovered       成功 exit 0
 //	verified(cycle)  unavailable     终态部分验证 exit 3
 //	verified(cycle)  （缺失）         旧服务器仅物理验证：exit 0 + 明示未确认恢复
+//	verified(cycle)  未知非空值       协议错误 exit 1（不得当作旧服务器缺失）
 //	waiting_agent    任意            终态未验证 exit 3
 //	timed_out        任意            终态失败 exit 3
 //	indeterminate    任意            终态未知 exit 3
@@ -189,6 +190,10 @@ func dispatchEnvelopeMap(d bmcDispatchResponse) map[string]any {
 	}
 }
 
+// bmcPollRequestTimeout 是单次轮询 GET 的请求超时上限；实际每次请求还会被
+// --wait 剩余总预算进一步截断（见 bmcWaitPoll），保证总等待不超过广告超时。
+const bmcPollRequestTimeout = 30 * time.Second
+
 // bmcWaitPoll 轮询操作验证进度直至终态/预算耗尽。返回退出码：
 // 0 成功；1 协议/服务端错误；3 终态未验证；4 客户端超时/取消。
 // --json 模式下 stdout 只输出最终一个 JSON 文档（轮询进度走 stderr）。
@@ -203,7 +208,13 @@ func (c *cli) bmcWaitPoll(opID, operation string, timeout, interval time.Duratio
 		if !time.Now().Before(deadline) {
 			return c.bmcWaitTimeoutExit(opID, last)
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		// 每次请求的超时被剩余总预算截断：临近 deadline 发起的请求
+		// 不可能把整体等待拖过 --timeout。
+		reqTimeout := bmcPollRequestTimeout
+		if remaining := time.Until(deadline); remaining < reqTimeout {
+			reqTimeout = remaining
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 		data, status, err := c.doRequestContext(reqCtx, http.MethodGet, path, nil)
 		cancel()
 		if err != nil {
@@ -246,9 +257,17 @@ func (c *cli) bmcWaitPoll(opID, operation string, timeout, interval time.Duratio
 			}
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 			return c.failExit(status, data)
-		default:
-			// 5xx 等视为瞬时失败，预算内重试。
+		case http.StatusRequestTimeout, http.StatusTooManyRequests:
+			// 408/429：文档化瞬时失败，预算内重试。
 			_, _ = fmt.Fprintf(c.stderr, "warning: 轮询 HTTP %d（预算内重试）\n", status)
+		default:
+			if status >= 500 {
+				// 5xx：瞬时失败，预算内重试。
+				_, _ = fmt.Fprintf(c.stderr, "warning: 轮询 HTTP %d（预算内重试）\n", status)
+			} else {
+				// 其余 4xx 不在瞬时失败清单内：协议/服务端错误，立即停止。
+				return c.failExit(status, data)
+			}
 		}
 		if !sleepWithin(ctx, interval, deadline) {
 			return c.bmcWaitTimeoutExit(opID, last)
@@ -269,17 +288,27 @@ func bmcWaitVerdict(insp map[string]any, operation string) (string, int, string)
 		return "", -1, ""
 	case "verified":
 		if operation == "cycle" {
-			switch rec, _ := insp["agent_recovery"].(string); rec {
+			// agent_recovery 契约（pkg/protocol/bmc_verification.go）：
+			// waiting/recovered/unavailable；缺失（omitempty）= 旧服务器仅物理验证；
+			// 未知非空值 = 协议错误，不得落入旧服务器分支。
+			recRaw, present := insp["agent_recovery"]
+			rec, isStr := recRaw.(string)
+			if !isStr && present {
+				return fmt.Sprintf("协议错误: agent_recovery 非字符串（%T）", recRaw), 1, ""
+			}
+			switch rec {
 			case "waiting":
 				return "", -1, ""
 			case "recovered":
 				return "cycle 物理验证通过且 Agent 已恢复", 0, ""
 			case "unavailable":
 				return "cycle 物理验证通过，但受控主机不可用（agent_recovery=unavailable）", 3, ""
-			default:
+			case "":
 				// 旧服务器无 agent_recovery 元数据：只报告物理验证。
 				return "cycle 物理验证通过（旧服务器无 Agent 恢复元数据，未确认 Agent 恢复）", 0,
 					"仅物理验证可用：未携带 agent_recovery 元数据，未确认受控主机恢复。"
+			default:
+				return "协议错误: 未知 agent_recovery " + fmt.Sprintf("%q", rec), 1, ""
 			}
 		}
 		return "物理验证通过（" + operation + "）", 0, ""
