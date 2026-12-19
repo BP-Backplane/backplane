@@ -29,6 +29,10 @@ import (
 // 更新修订时拒绝旧快照，恢复队列据此干净丢弃（绝非存储 I/O 失败，绝不无限重试）。
 var errJobStaleRevision = errors.New("修订号已被更新修订取代")
 
+// errJobNotFound 标记存储中已不存在的任务（R8-P1-01）：任务已被保留清理退役
+// 或被更新修订取代后删除，对应待恢复迁移干净退役（绝非存储 I/O 失败）。
+var errJobNotFound = errors.New("任务不存在")
+
 type JobStore struct {
 	mu     sync.Mutex
 	dir    string
@@ -90,7 +94,7 @@ func (st *JobStore) loadExisting() error {
 			continue
 		}
 		var doc jobStoreDoc
-		if err := json.Unmarshal(raw, &doc); err != nil || doc.Version != jobsDocVersion || doc.Job.ID == "" {
+		if err := json.Unmarshal(raw, &doc); err != nil || doc.Version < 1 || doc.Version > jobsDocVersion || doc.Job.ID == "" {
 			st.logger.Printf("warning: 任务文档损坏，已隔离: %s", name)
 			st.quarantineCorrupt(name)
 			continue
@@ -98,11 +102,17 @@ func (st *JobStore) loadExisting() error {
 		if doc.Revision <= 0 {
 			doc.Revision = 1
 		}
-		// P1-16（R7）：升级前存量终态服务任务没有 mutation_audited 字段——
-		// 终态审计已完成（FinalAudited）即视为变更审计义务在升级时点完成，
-		// 绝不每次启动重放已过期/已交付的历史变更审计事件。
-		if doc.Job.Type == JobServiceControl && isJobTerminalStatus(doc.Job.Status) && doc.FinalAudited && !doc.MutationAudited {
-			doc.MutationAudited = true
+		// P1-16（R8）：仅 v1 历史文档（升级前写入、mutation_audited 语义缺失）
+		// 在加载时一次性迁移——终态审计已完成（FinalAudited）即视为变更审计
+		// 义务在升级时点完成，绝不每次启动重放已过期/已交付的历史变更审计事件。
+		// v2 及以后文档的 MutationAudited=false 是真实的未完成义务（排队取消/
+		// 启动凭据失败/审计未交付），绝不提升为 true：重启后仍受保留保护，
+		// 由周期对账（PendingMutationAudit → reconcileFinalAudits）重建。
+		if doc.Version < jobsDocVersion {
+			if doc.Job.Type == JobServiceControl && isJobTerminalStatus(doc.Job.Status) && doc.FinalAudited && !doc.MutationAudited {
+				doc.MutationAudited = true
+			}
+			doc.Version = jobsDocVersion
 		}
 		if !isJobTerminalStatus(doc.Job.Status) {
 			markJobInterrupted(&doc.Job, "Master 重启，执行结果未知")
@@ -245,7 +255,7 @@ func (st *JobStore) Save(job BatchJob, rev int64) error {
 	}
 	doc, ok := st.jobs[job.ID]
 	if !ok {
-		return fmt.Errorf("任务 %s 不存在", job.ID)
+		return fmt.Errorf("任务 %s 不存在: %w", job.ID, errJobNotFound)
 	}
 	if rev <= st.revs[job.ID] {
 		return fmt.Errorf("任务 %s 修订号过期（%d ≤ %d）: %w", job.ID, rev, st.revs[job.ID], errJobStaleRevision)

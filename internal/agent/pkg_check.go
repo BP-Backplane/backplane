@@ -313,15 +313,26 @@ func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 	return items
 }
 
-// dnfInfoPrefixes 是 DNF/YUM 已识别的信息输出前缀（跳过且不计为畸形包记录）。
+// dnfInfoPrefixes 是 DNF/YUM 已识别的信息输出关键词前缀。匹配要求关键词之后
+// 紧跟显式分隔符（冒号或空白），绝不做无约束前缀匹配——"Extras-tools.noarch"
+// 之类以关键词开头的包记录绝不因前缀相同被静默丢弃（P1-15）。
 var dnfInfoPrefixes = []string{
 	"Last metadata", "Obsoleting", "Loaded plugins", "Loading mirror speeds", "Notice:", "Extras",
 }
 
 // isDnfInfoLine 报告是否为已识别的信息/装饰行（空行、信息前缀、分隔线）。
+// 信息关键词必须后跟冒号或空白（或行尾），避免把包名当作信息行吞掉。
 func isDnfInfoLine(line string) bool {
 	for _, p := range dnfInfoPrefixes {
-		if strings.HasPrefix(line, p) {
+		if !strings.HasPrefix(line, p) {
+			continue
+		}
+		rest := line[len(p):]
+		if rest == "" {
+			return true
+		}
+		switch rest[0] {
+		case ':', ' ', '\t':
 			return true
 		}
 	}
@@ -345,6 +356,28 @@ func isDnfRepoField(s string) bool {
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
 		case c == '.' || c == '_' || c == '-' || c == '+' || c == '@' || c == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isDnfPkgName 报告字段是否形如 RPM 包名（P1-15）：首字符必须为字母或数字，
+// 其余字符限 [a-zA-Z0-9._+-]。标点/散文 token（"@@@"、"Notice"）绝不当作包名。
+func isDnfPkgName(s string) bool {
+	if s == "" {
+		return false
+	}
+	c := s[0]
+	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '-' || c == '+':
 		default:
 			return false
 		}
@@ -387,7 +420,9 @@ func parseDnfCheckUpdate(out string) ([]protocol.PackageUpdateItem, bool) {
 			}
 			name = name[:dot]
 		}
-		if !isDnfRepoField(name) {
+		// P1-15：包名用专属 RPM 包名语法校验（绝不复用仓库 token 校验——
+		// "@@@" 之类标点 token 与散文词一律拒绝）。
+		if !isDnfPkgName(name) {
 			incomplete = true
 			continue
 		}

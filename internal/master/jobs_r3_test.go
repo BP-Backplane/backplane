@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -311,8 +312,10 @@ func TestJobDispatchRevalidateDuringServiceLockWait(t *testing.T) {
 func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 	exec := newJobTestExecutor()
 	gate := &gatedSessionExec{CommandExecutor: exec, entered: make(chan struct{}, 2), gate: make(chan struct{})}
-	t.Cleanup(gate.release)
+	// R7-P2-02：gate.release 必须在 jobHTTPTestServer 之后注册——t.Cleanup
+	// LIFO 执行，确保 Shutdown（srv.Close）join worker 前 gate 已释放。
 	srv, ts, admin := jobHTTPTestServer(t, gate)
+	t.Cleanup(gate.release)
 	patCreateUser(t, ts, admin, "jobadmpersist", "operator", "job-adm-password-1")
 	admitAcct := mustAccountIDOf(t, srv, "jobadmpersist")
 	// j2 置为在线：两节点都走到终界授权复核（离线节点会在复核前记 offline）。
@@ -369,8 +372,10 @@ func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 func TestJobDispatchNodeGroupChangeDuringSessionWait(t *testing.T) {
 	exec := newJobTestExecutor()
 	gate := &gatedSessionExec{CommandExecutor: exec, entered: make(chan struct{}, 1), gate: make(chan struct{})}
-	t.Cleanup(gate.release)
+	// R7-P2-02：gate.release 在 jobHTTPTestServer 之后注册（LIFO：Shutdown
+	// join worker 前 gate 已释放）。
 	srv, _, _ := jobHTTPTestServer(t, gate)
+	t.Cleanup(gate.release)
 	j := BatchJob{ID: "job_grpmove", Type: JobServiceControl, Group: "prod", Status: JobStatusQueued,
 		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
@@ -405,8 +410,10 @@ func TestJobDispatchNodeGroupChangeDuringSessionWait(t *testing.T) {
 func TestJobDispatchHardwareCredentialRevokedDuringPrep(t *testing.T) {
 	exec := newJobTestExecutor()
 	gate := &gatedSessionExec{CommandExecutor: exec, entered: make(chan struct{}, 1), gate: make(chan struct{})}
-	t.Cleanup(gate.release)
+	// R7-P2-02：gate.release 在 jobHTTPTestServer 之后注册（LIFO：Shutdown
+	// join worker 前 gate 已释放）。
 	srv, ts, admin := jobHTTPTestServer(t, gate)
+	t.Cleanup(gate.release)
 	patCreateUser(t, ts, admin, "jhwprep", "operator", "jhw-prep-password-1")
 	acct := mustAccountIDOf(t, srv, "jhwprep")
 	j := BatchJob{ID: "job_hwprep", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusQueued,
@@ -457,8 +464,10 @@ func TestJobDispatchAICredentialRevokedDuringCollectPrep(t *testing.T) {
 	exec := newJobTestExecutor()
 	exec.resp["j1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{CollectedAtUnix: 1}}}
 	gate := &gatedAICollectExec{jobTestExecutor: exec, entered: make(chan struct{}, 1), gate: make(chan struct{})}
-	t.Cleanup(gate.release)
+	// R7-P2-02：gate.release 在 jobHTTPTestServer 之后注册（LIFO：Shutdown
+	// join worker 前 gate 已释放）。
 	srv, ts, admin := jobHTTPTestServer(t, gate)
+	t.Cleanup(gate.release)
 	patCreateUser(t, ts, admin, "jaiprep", "operator", "jai-prep-password-1")
 	acct := mustAccountIDOf(t, srv, "jaiprep")
 	j := BatchJob{ID: "job_aiprep", Type: JobAISnapshot, Group: "prod", Status: JobStatusQueued,
@@ -697,6 +706,81 @@ func TestJobPendingSaveRecoveryReleasesAdmission(t *testing.T) {
 	}
 }
 
+// ---------------- R8-P1-01：取代性提交 + 保留退役后排空 manager 级待恢复迁移 ----------------
+
+// TestJobPendingSaveRetiredBySupersededCommitAndRetention 验证 R8-P1-01：中间
+// 状态落盘失败登记高修订待恢复迁移（挂起准入）→ 存储恢复 → 低修订取代性终态
+// 提交 + 终态审计 → 保留清理退役文档 → 恢复周期命中 errJobNotFound 干净退役，
+// pendingSaves 排空、admissionHeld 归还 false。
+func TestJobPendingSaveRetiredBySupersededCommitAndRetention(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "ret1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "ret"}})
+	m := srv.jobManager
+	// 手动构造运行态（不入队，杜绝 dispatchLoop 干扰修订号）。
+	job := BatchJob{ID: "job_retire", Type: JobHardwareSnapshot, Group: "ret", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "ret1", Status: JobNodePending}}}
+	recomputeJobProgress(&job)
+	auth := jobAuthMeta{Actor: "admin", AuthMethod: "cookie"}
+	if err := m.store.Create(&jobStoreDoc{Version: jobsDocVersion, Revision: 1, Job: cloneBatchJob(job), Auth: auth}); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	run := &jobRunState{job: cloneBatchJob(job), ctx: runCtx, cancel: runCancel, rev: 1, started: true, persisted: true}
+	m.mu.Lock()
+	m.runs[job.ID] = run
+	m.mu.Unlock()
+	// 中间状态落盘失败：rev 2/3/4 全部失败，pendingSaves 停在 rev4，准入挂起。
+	m.store.saveErrFn = func(BatchJob, int64) error { return errors.New("disk full") }
+	for i := 0; i < 3; i++ {
+		m.mutateRun(run, auth, func(*BatchJob) {})
+	}
+	m.mu.Lock()
+	held := m.admissionHeld
+	pend := m.pendingSaves[job.ID]
+	m.mu.Unlock()
+	if !held || pend.rev != 4 {
+		t.Fatalf("intermediate failures must hold admission and keep pending rev 4: held=%v pend=%+v", held, pend)
+	}
+	// 存储恢复：取代性终态提交（rev 2 > 存储 rev 1，且 <= pending rev 4）。
+	m.store.saveErrFn = nil
+	term := cloneBatchJob(run.job)
+	term.Status = JobStatusSucceeded
+	term.FinishedAtUnix = time.Now().Unix()
+	recomputeJobProgress(&term)
+	if err := m.saveRunLocked(run, term, 2, auth, ""); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, stillPending := m.pendingSaves[job.ID]
+	m.mu.Unlock()
+	if !stillPending {
+		t.Fatal("pending rev above committed rev must survive superseding commit")
+	}
+	// 终态审计补记（提交 rev3）。
+	if err := m.store.MarkFinalAudited(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 保留清理退役：时钟前推 40 天 → 终态已审计硬件任务被删除。
+	m.store.mu.Lock()
+	m.store.nowFn = func() time.Time { return time.Now().Add(40 * 24 * time.Hour) }
+	m.store.mu.Unlock()
+	m.store.EnforceRetention()
+	if _, ok := m.store.Get(job.ID); ok {
+		t.Fatal("retention must evict the final-audited hardware job")
+	}
+	// 恢复周期：pending rev4 的 Save 命中 errJobNotFound → 干净退役，准入恢复。
+	m.recoverPending()
+	m.mu.Lock()
+	heldAfter := m.admissionHeld
+	pendingCount := len(m.pendingSaves)
+	m.mu.Unlock()
+	if pendingCount != 0 || heldAfter {
+		t.Fatalf("recovery must drain pending saves and release admission: pending=%d held=%v", pendingCount, heldAfter)
+	}
+}
+
 // ---------------- P1-10：大小写/点号变体锁键归一 ----------------
 
 // TestJobServiceLockCaseAndDotVariants 验证 P1-10：共享规范化契约使大小写与
@@ -806,18 +890,25 @@ func TestJobIdempotencyReservationRollbackOnPersistFailure(t *testing.T) {
 // worker 正在 run.mu 下重登记落盘失败的终态迁移（run.mu → m.mu 路径与
 // Shutdown 的 m.mu → run.mu 扫描交错），锁反转绝不死锁。R5 强化：被取消的
 // job_qcsq 真正处于排队状态（活动槽位全部被阻塞执行器占满），取消返回的
-// 是 cancelled 终态（落盘失败也返回已构造的终态快照）。
+// 是 cancelled 终态（落盘失败也返回已构造的终态快照）。R8-P2-03 强化：
+// 取消落盘阻塞、Shutdown 进入 run.mu 扫描交错点均由通道钩子确定性观测，
+// 绝无计时依赖。
 func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 	exec := newJobTestExecutor()
 	exec.block = make(chan struct{})
 	srv := jobTestServerWithNodes(t, exec,
 		NodeRecord{ID: "qcs1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "qcs"}})
 	// 落盘失败门控：填充阶段保存成功（执行器阻塞占槽），随后翻转使取消/
-	// 终态落盘全部失败（50ms 慢路径放大 run.mu 持有窗口）。
+	// 终态落盘全部失败。失败路径阻塞在 releaseSaves 上并在首次阻塞时发出
+	// saveBlocked 信号（R8-P2-03：确定性交错观测点）。
 	var failSaves atomic.Bool
+	saveBlocked := make(chan struct{})
+	releaseSaves := make(chan struct{})
+	var signalOnce sync.Once
 	srv.jobManager.store.saveErrFn = func(job BatchJob, rev int64) error {
 		if failSaves.Load() {
-			time.Sleep(50 * time.Millisecond)
+			signalOnce.Do(func() { close(saveBlocked) })
+			<-releaseSaves
 			return errors.New("disk full")
 		}
 		return nil
@@ -841,9 +932,7 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 	if err := srv.jobManager.Submit(mkJob("job_qcsq"), jobAuthMeta{Actor: "carol", AuthMethod: "cookie"}); err != nil {
 		t.Fatal(err)
 	}
-	// 取消先行（其落盘失败路径含 50ms 慢写）：确定性等待 Cancel 把 job_qcsq
-	// 摘出运行表（排队取消在 m.mu 内摘除），确保取消路径与 Shutdown 扫描
-	// 真实交错，且 Shutdown 开始时任务确已不在队列/运行表。
+	// 取消先行：其落盘失败路径阻塞在 saveErrFn（run.mu 持有中）。
 	type cancelResult struct {
 		job BatchJob
 		err error
@@ -853,30 +942,33 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 		job, err := srv.jobManager.Cancel("job_qcsq")
 		cancelDone <- cancelResult{job: job, err: err}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		srv.jobManager.mu.Lock()
-		_, still := srv.jobManager.runs["job_qcsq"]
-		srv.jobManager.mu.Unlock()
-		if !still {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("Cancel never dequeued job_qcsq before shutdown interleave")
-		}
-		time.Sleep(5 * time.Millisecond)
+	// 确定性等待：取消的终态落盘真实阻塞在持久化钩子上（排队取消已在
+	// m.mu 内摘出运行表/队列）。
+	select {
+	case <-saveBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel persist never blocked in storage hook")
 	}
 	// 并发：Shutdown 释放 m.mu 后逐个扫描 run.mu；取消路径与 worker 终态路径
 	// 正在 run.mu 下做失败落盘并重登记（run.mu → m.mu）。旧锁序（Shutdown 持
 	// m.mu 锁 run.mu）在此必然死锁。
+	srv.jobManager.shutdownScan = make(chan struct{})
 	shutdownDone := make(chan struct{})
 	go func() {
 		srv.jobManager.Shutdown()
 		close(shutdownDone)
 	}()
+	// 确定性等待：Shutdown 已越过 m.mu 进入 run.mu 扫描交错点，且取消的
+	// 持久化仍被阻塞（releaseSaves 未关闭）。
+	select {
+	case <-srv.jobManager.shutdownScan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown never reached run.mu scan interleave while persist blocked")
+	}
 	// 放开执行器阻塞：worker 走到终态落盘（失败 → run.mu 下重登记）。
-	time.Sleep(100 * time.Millisecond)
 	close(exec.block)
+	// 放开被阻塞的持久化：全部失败并重登记。
+	close(releaseSaves)
 	select {
 	case <-shutdownDone:
 	case <-time.After(10 * time.Second):
@@ -1348,29 +1440,41 @@ func TestJobStoreRetiredJobNotResurrectedByRecovery(t *testing.T) {
 	}
 }
 
-// TestJobStoreUpgradeMigrationMutationAudited 验证 P1-16（D，R7）：升级前
-// 存量终态服务任务（无 mutation_audited 字段、FinalAudited=true）加载时视为
-// 审计义务已完成，绝不每次启动重放；FinalAudited=false 的任务仍重建。
+// TestJobStoreUpgradeMigrationMutationAudited 验证 P1-16（R8）：仅 v1 历史
+// 文档（升级前写入、mutation_audited 语义缺失）在加载时一次性迁移为已完成；
+// v2 及以后文档的 MutationAudited=false 是真实未完成义务，加载时绝不提升。
 func TestJobStoreUpgradeMigrationMutationAudited(t *testing.T) {
 	dir := t.TempDir()
 	st, err := newJobStore(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// v1 历史文档：FinalAudited=true、无 mutation_audited → 升级时点视为完成。
 	audited := BatchJob{ID: "job_legacy_a", Type: JobServiceControl, Group: "g", Status: JobStatusSucceeded,
 		CreatedAtUnix: time.Now().Unix(), FinishedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
 		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeSucceeded}}}
 	recomputeJobProgress(&audited)
-	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: audited, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
+	if err := st.Create(&jobStoreDoc{Version: 1, Job: audited, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
 		t.Fatal(err)
 	}
+	// v1 历史文档：FinalAudited=false → 仍重建变更审计。
 	pending := BatchJob{ID: "job_legacy_b", Type: JobServiceControl, Group: "g", Status: JobStatusSucceeded,
 		CreatedAtUnix: time.Now().Unix(), FinishedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
 		Params:  JobParams{Unit: "y.service", Operation: "restart"},
 		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeSucceeded}}}
 	recomputeJobProgress(&pending)
-	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: pending, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
+	if err := st.Create(&jobStoreDoc{Version: 1, Job: pending, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
+		t.Fatal(err)
+	}
+	// v2 当前文档：FinalAudited=true、MutationAudited=false（排队取消/审计未
+	// 交付留下的真实未完成义务）→ 加载时绝不提升为已完成。
+	current := BatchJob{ID: "job_v2_pending", Type: JobServiceControl, Group: "g", Status: JobStatusCancelled,
+		CreatedAtUnix: time.Now().Unix(), FinishedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Params:  JobParams{Unit: "z.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeCancelled, ErrorCode: "not_dispatched"}}}
+	recomputeJobProgress(&current)
+	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: current, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -1382,17 +1486,114 @@ func TestJobStoreUpgradeMigrationMutationAudited(t *testing.T) {
 	defer st2.Close()
 	st2.mu.Lock()
 	migrated := st2.jobs["job_legacy_a"].MutationAudited
+	v2Version := st2.jobs["job_v2_pending"].Version
 	st2.mu.Unlock()
 	if !migrated {
-		t.Fatal("pre-upgrade final-audited service job must migrate to mutation-audited")
+		t.Fatal("pre-upgrade (v1) final-audited service job must migrate to mutation-audited")
+	}
+	if v2Version != jobsDocVersion {
+		t.Fatalf("v2 doc version must be preserved, got %d", v2Version)
 	}
 	var pendingIDs []string
 	for _, job := range st2.PendingMutationAudit() {
 		pendingIDs = append(pendingIDs, job.ID)
 	}
-	if len(pendingIDs) != 1 || pendingIDs[0] != "job_legacy_b" {
-		t.Fatalf("only final-unaudited jobs must rebuild mutation audits: %v", pendingIDs)
+	sort.Strings(pendingIDs)
+	if len(pendingIDs) != 2 || pendingIDs[0] != "job_legacy_b" || pendingIDs[1] != "job_v2_pending" {
+		t.Fatalf("only v1 final-unaudited and v2 outstanding jobs must rebuild mutation audits: %v", pendingIDs)
 	}
+}
+
+// TestJobMutationAuditSurvivesRestartWhenPending 验证 P1-16（R8）：当前版本
+// （Version>=2）写入的终态服务任务带 FinalAudited=true、MutationAudited=false
+// 时，重启后绝不丢失未完成变更审计义务——PendingMutationAudit 仍返回它，
+// 周期对账把变更审计重建交付到重开的审计存储，并收敛完成标记。
+func TestJobMutationAuditSurvivesRestartWhenPending(t *testing.T) {
+	dir := t.TempDir()
+	// 第一任实例：写入终态服务任务（FinalAudited=true、MutationAudited=false）。
+	st, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	job := BatchJob{ID: "job_restart_pend", Type: JobServiceControl, Group: "g", Status: JobStatusCancelled,
+		CreatedAtUnix: now, FinishedAtUnix: now, Concurrency: 1, TimeoutSec: 10,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeCancelled, ErrorCode: "not_dispatched", FinishedAtUnix: now}}}
+	recomputeJobProgress(&job)
+	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: job, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	// 原始磁盘 JSON：version>=2、final_audited=true、mutation_audited 缺席。
+	raw, err := os.ReadFile(filepath.Join(dir, "jobs", "job_job_restart_pend.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk jobStoreDoc
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.Version < 2 || !onDisk.FinalAudited || onDisk.MutationAudited {
+		t.Fatalf("on-disk doc must carry outstanding mutation obligation: %+v", onDisk)
+	}
+	if !strings.Contains(string(raw), `"final_audited": true`) || strings.Contains(string(raw), `"mutation_audited"`) {
+		t.Fatalf("raw JSON must persist final_audited and omit mutation_audited: %s", raw)
+	}
+	// 第二任实例 A：全新 JobStore 重启（无自动对账）——PendingMutationAudit
+	// 仍返回该任务（绝未被启动迁移吞掉），完成标记仍缺席。
+	stR, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := stR.PendingMutationAudit()
+	var found bool
+	for _, p := range pending {
+		if p.ID == "job_restart_pend" {
+			found = true
+		}
+	}
+	stR.Close()
+	if !found {
+		t.Fatalf("outstanding mutation obligation lost across restart: %+v", pending)
+	}
+	// 第二任实例 B：全新 Server + JobManager（同目录）重启，自动对账重建。
+	store2, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub2 := NewHub(store2, log.New(io.Discard, "", 0))
+	t.Cleanup(hub2.CloseAll)
+	srv2 := NewServer(Config{DataDir: dir}, store2, hub2, log.New(io.Discard, "", 0))
+	t.Cleanup(func() { _ = srv2.Close() })
+	// 对账把变更审计重建交付到重开的审计存储（恰好一次）。
+	srv2.jobManager.reconcileFinalAudits()
+	st2 := srv2.readAuditStore()
+	if st2 == nil {
+		t.Fatal("audit store unavailable")
+	}
+	q := st2.Query(AuditQueryFilter{Q: "job_restart_pend", Limit: 10})
+	var jsm int
+	for _, ev := range q.Events {
+		if ev.ID == "jsm_job_restart_pend_n1" {
+			jsm++
+		}
+	}
+	if jsm != 1 {
+		t.Fatalf("mutation audit must be rebuilt exactly once across restart, got %d", jsm)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		raw2, err := os.ReadFile(filepath.Join(dir, "jobs", "job_job_restart_pend.json"))
+		if err == nil {
+			var doc2 jobStoreDoc
+			if json.Unmarshal(raw2, &doc2) == nil && doc2.MutationAudited {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("mutation completion mark never converged after restart reconciliation")
 }
 
 // TestJobAuditLoadFailureNoFalseAck 验证 P1-16（R5）：审计历史无法安全加载

@@ -279,6 +279,62 @@ func TestParseDnfCheckUpdateProseRejected(t *testing.T) {
 	}
 }
 
+// TestParseDnfCheckUpdateExtrasPrefixPackage 验证 P1-15（R8）：以信息关键词
+// 开头的包记录（Extras-tools.noarch）绝不被信息行前缀匹配静默丢弃——关键词
+// 后无显式分隔符（冒号/空白）即按包记录解析，计数精确。
+func TestParseDnfCheckUpdateExtrasPrefixPackage(t *testing.T) {
+	items, incomplete := parseDnfCheckUpdate("kernel.x86_64 6.8.0 updates\nExtras-tools.noarch 2.0-1 updates\n")
+	if incomplete {
+		t.Fatalf("extras-prefix package record must parse cleanly: %+v", items)
+	}
+	if len(items) != 2 {
+		t.Fatalf("extras-prefix package must be counted, got %+v", items)
+	}
+	if items[1].Name != "Extras-tools" || items[1].New != "2.0-1" {
+		t.Fatalf("bad extras-prefix item: %+v", items[1])
+	}
+	// 端到端：退出码 100 双记录 → 精确计数 2，绝不静默下钻为 1。
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "kernel.x86_64 6.8.0 updates\nExtras-tools.noarch 2.0-1 updates\n", "", 100, 3, false, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = withCount(res)
+	if len(res.Packages) != 2 || res.AvailableCount != 2 || res.Truncated {
+		t.Fatalf("exact count must include extras-prefix record: %+v", res)
+	}
+}
+
+// TestParseDnfCheckUpdatePunctuationNameRejected 验证 P1-15（R8）：仓库 token
+// 校验绝不当作包名语法——"@@@ 1.2 packages" 之类标点 token 拒绝并标记
+// incomplete（计数只是下界）。
+func TestParseDnfCheckUpdatePunctuationNameRejected(t *testing.T) {
+	items, incomplete := parseDnfCheckUpdate("kernel.x86_64 6.8.0 updates\n@@@ 1.2 packages\n")
+	if !incomplete {
+		t.Fatal("punctuation-only package name must mark output incomplete")
+	}
+	if len(items) != 1 || items[0].Name != "kernel" {
+		t.Fatalf("bad items: %+v", items)
+	}
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "kernel.x86_64 6.8.0 updates\n@@@ 1.2 packages\n", "", 100, 3, false, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = withCount(res)
+	if len(res.Packages) != 1 || res.AvailableCount != 1 || !res.Truncated {
+		t.Fatalf("punctuation name must be rejected with inexact count: %+v", res)
+	}
+}
+
 func TestRunPkgUpdateCheckStderrNotMerged(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })

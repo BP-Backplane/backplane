@@ -165,6 +165,10 @@ type JobManager struct {
 	recoveryInterval time.Duration
 	// recoveryWake 通知 recoveryLoop 立即以最新周期重建计时器并重试（P1-09）。
 	recoveryWake chan struct{}
+	// shutdownScan 是测试钩子（R8-P2-03）：首个 Shutdown 调用者在释放 m.mu
+	// 之后、逐 run.mu 扫描之前关闭，供测试确定性观测关停已进入与取消/失败
+	// 落盘重登记交错的临界点。生产为 nil。
+	shutdownScan chan struct{}
 	// retentionRuns 统计周期性保留清理执行次数（P1-13 测试观测用）。
 	retentionRuns atomic.Int64
 }
@@ -279,6 +283,13 @@ func (m *JobManager) recoverPending() {
 				m.server.logger.Printf("info: 任务 %s 待恢复迁移 rev %d 已被更新修订取代，丢弃", id, p.rev)
 				continue
 			}
+			if errors.Is(err, errJobNotFound) {
+				// R8-P1-01：任务文档已被保留清理退役（或取代后删除），存储
+				// 中已无此任务——待恢复迁移绝不可能再落盘成功，干净退役，
+				// 绝不当作存储 I/O 失败无限重试挂起准入。
+				m.server.logger.Printf("info: 任务 %s 已被保留清理退役，待恢复迁移 rev %d 干净丢弃", id, p.rev)
+				continue
+			}
 			m.requeuePendingSaveLocked(id, p)
 			m.server.logger.Printf("warning: 任务 %s 待恢复迁移重试 %d 失败（rev %d）: %v", id, p.attempts, p.rev, err)
 			continue
@@ -334,6 +345,20 @@ func (m *JobManager) requeuePendingSave(id string, p jobPendingSave) {
 		return
 	}
 	m.pendingSaves[id] = p
+}
+
+// retireSupersededPendingSave 在更新修订成功提交存储后退役同一任务的陈旧待
+// 恢复迁移（R8-P1-01）：队列排空后恢复服务变更准入。可在 run.mu 下调用
+// （锁序 run.mu → m.mu 与既有失败登记路径一致）。
+func (m *JobManager) retireSupersededPendingSave(id string, rev int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.pendingSaves[id]; ok && cur.rev <= rev {
+		delete(m.pendingSaves, id)
+		if len(m.pendingSaves) == 0 {
+			m.admissionHeld = false
+		}
+	}
 }
 
 // dispatchLoop 是有界活动任务调度器：活动任务数未达上限时按 FIFO 启动排队任务。
@@ -496,6 +521,9 @@ func (m *JobManager) Cancel(jobID string) (BatchJob, error) {
 		if !isJobNodeTerminalStatus(run.job.Results[i].Status) {
 			run.job.Results[i].Status = JobNodeCancelled
 			run.job.Results[i].Error = "任务取消，节点未启动"
+			// R8-P2-02：排队取消的节点带明确派发前错误码，历史重建归类
+			// pre_dispatch_failed（变更未执行），绝不当作 unknown/cancelled。
+			run.job.Results[i].ErrorCode = "not_dispatched"
 		}
 	}
 	recomputeJobProgress(&run.job)
@@ -524,6 +552,9 @@ func (m *JobManager) saveRunLocked(run *jobRunState, job BatchJob, rev int64, au
 	var err error
 	for attempt := 0; attempt < jobsSaveRetries; attempt++ {
 		if err = m.store.Save(job, rev); err == nil {
+			// R8-P1-01：更新修订提交成功后，同一任务的陈旧待恢复迁移条目
+			// 已被取代，干净退役；队列排空即恢复服务变更准入。
+			m.retireSupersededPendingSave(job.ID, rev)
 			return nil
 		}
 		if errors.Is(err, errJobStaleRevision) {
@@ -840,7 +871,7 @@ func (m *JobManager) auditNodeWorkerMutation(auth jobAuthMeta, running BatchJob,
 	if running.Type != JobServiceControl {
 		return true
 	}
-	res := JobNodeResult{Status: status, Error: msg, ErrorCode: code}
+	res := JobNodeResult{Status: status, Error: msg, ErrorCode: code, FinishedAtUnix: time.Now().Unix()}
 	if idx < len(running.Results) {
 		res.NodeID = running.Results[idx].NodeID
 		res.Hostname = running.Results[idx].Hostname
@@ -913,6 +944,9 @@ func (m *JobManager) markNodeResult(run *jobRunState, auth jobAuthMeta, idx int,
 			job.Results[idx].Status = status
 			job.Results[idx].Error = msg
 			job.Results[idx].ErrorCode = code
+			// R8-P2-02：派发前/取消路径的节点结果同样携带真实完成时间戳，
+			// 历史重建绝不回退到重建时刻。
+			job.Results[idx].FinishedAtUnix = time.Now().Unix()
 		}
 	})
 }
@@ -1203,6 +1237,11 @@ func (m *JobManager) Shutdown() {
 	}
 	m.queue = nil
 	m.mu.Unlock()
+	// R8-P2-03：测试钩子——关停已越过 m.mu，进入逐 run.mu 扫描/worker join
+	// 阶段（与取消/失败落盘重登记的 run.mu → m.mu 路径交错）。
+	if m.shutdownScan != nil {
+		close(m.shutdownScan)
+	}
 	// 关停时仍非终态的任务 ID（interrupted 审计只归因本次关停中断的任务，
 	// 历史中断任务绝不重复补记，P1-13）。m.mu 已释放，逐个获取 run.mu。
 	pendingAudit := make(map[string]bool, len(runs))
