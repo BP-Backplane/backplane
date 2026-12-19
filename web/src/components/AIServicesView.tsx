@@ -42,7 +42,7 @@ import { AI_COMPARE_MAX, serviceCompareKey } from "../utils/aiCompare";
 import { aiServiceKey } from "../utils/aiRegression";
 import { AIHistoryPanel } from "./ai/AIHistoryPanel";
 import { AIRegressionPanel } from "./ai/AIRegressionPanel";
-import { AIPStatsPanel, AIManualEndpointsPanel } from "./ai/AISidePanels";
+import { AIPStatsPanel, AIManualEndpointsPanel, AI_IP_STATS_DEFAULT_FILTER, type AIIPStatsFilter } from "./ai/AISidePanels";
 
 // ===========================================================================
 // 集群 / 单机 AI 服务与算力监控主视图：负责数据拉取（usePolling 轮询）、
@@ -81,6 +81,10 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   const [expandedCmdIds, setExpandedCmdIds] = useState<Record<string, boolean>>({});
   const [ipStats, setIpStats] = useState<AIIPStatsResponse | null>(null);
   const [ipStatsLoading, setIpStatsLoading] = useState(false);
+  // S2 IP 统计过滤器（来源 / 窗口 / 精确 IP）；变化即触发立即重拉。
+  const [ipFilter, setIpFilter] = useState<AIIPStatsFilter>(AI_IP_STATS_DEFAULT_FILTER);
+  // 请求代际计数：过期的响应绝不覆盖更新的选择。
+  const ipStatsGenRef = useRef(0);
   const [aiPanelTab, setAIPanelTab] = useState<"services" | "charts">("services");
   // F-05：指标历史面板选中的服务（空 = 全部聚合）；服务卡片「历史」按钮会跳到该服务。
   const [historyServiceId, setHistoryServiceId] = useState<string>("");
@@ -136,24 +140,32 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
   // 首次拉取 + 周期轮询：usePolling 立即执行一次；fetchData 随节点变化时中止旧请求并重拉
   usePolling((signal) => fetchData(false, signal), { intervalMs: 15_000, deps: [fetchData] });
 
-  // 客户端 IP 请求量（来自 Master AI 反向代理计数，无数据时静默降级）。
+  // 客户端 IP 请求量（S2：来源区分 + 滚动窗口 + 精确 IP；无数据时静默降级）。
   const fetchIPStats = useCallback(
     async (signal?: AbortSignal) => {
+      const gen = ++ipStatsGenRef.current;
       setIpStatsLoading(true);
       try {
         const params = new URLSearchParams();
         if (nodeId) params.set("node_id", nodeId);
+        if (ipFilter.source) params.set("source", ipFilter.source);
+        params.set("window", ipFilter.window);
+        params.set("group_by", "ip_source");
+        if (ipFilter.ip.trim()) params.set("ip", ipFilter.ip.trim());
         const res = await fetch(`/api/v1/ai/ip-stats?${params.toString()}`, { signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        setIpStats((await res.json()) as AIIPStatsResponse);
+        const data = (await res.json()) as AIIPStatsResponse;
+        if (gen !== ipStatsGenRef.current) return; // 过期响应：已有更新的选择
+        setIpStats(data);
       } catch (err) {
         if (isAbortError(err)) return;
+        if (gen !== ipStatsGenRef.current) return;
         setIpStats(null);
       } finally {
-        setIpStatsLoading(false);
+        if (gen === ipStatsGenRef.current) setIpStatsLoading(false);
       }
     },
-    [nodeId]
+    [nodeId, ipFilter]
   );
 
   usePolling((signal) => fetchIPStats(signal), { intervalMs: 30_000, deps: [fetchIPStats] });
@@ -566,8 +578,14 @@ export function AIServicesView({ nodes, nodeId, onSelectNode, onDetailChange }: 
             </div>
           )}
 
-          {/* 客户端 IP 请求量（Master AI 反向代理计数） */}
-          <AIPStatsPanel ipStats={ipStats} ipStatsLoading={ipStatsLoading} />
+          {/* 客户端 IP 请求量（S2：代理 + 网关上报，来源区分与滚动窗口） */}
+          <AIPStatsPanel
+            ipStats={ipStats}
+            ipStatsLoading={ipStatsLoading}
+            filter={ipFilter}
+            onFilterChange={setIpFilter}
+            onClearFilters={() => setIpFilter(AI_IP_STATS_DEFAULT_FILTER)}
+          />
 
           {/* 已注册自定义端点 */}
           <AIManualEndpointsPanel manualEndpoints={manualEndpoints} onDelete={(id, name) => void deleteManualEndpoint(id, name)} />

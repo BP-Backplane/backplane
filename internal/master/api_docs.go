@@ -236,9 +236,18 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		},
 		"/api/v1/ai/ip-stats": map[string]any{
 			"get": map[string]any{
-				"summary":     "AI 服务 IP 统计",
+				"summary":     "AI 服务 IP 统计（代理/网关来源区分 + 滚动窗口）",
 				"operationId": "getAIIPStats",
-				"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+				"parameters": []any{
+					map[string]any{"name": "node_id", "in": "query", "schema": map[string]any{"type": "string"}, "description": "按节点限定统计键过滤"},
+					map[string]any{"name": "service_id", "in": "query", "schema": map[string]any{"type": "string"}, "description": "精确服务或手工端点身份"},
+					map[string]any{"name": "ip", "in": "query", "schema": map[string]any{"type": "string"}, "description": "精确归一化 IPv4/IPv6 地址"},
+					map[string]any{"name": "source", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"proxy", "gateway"}}, "description": "来源过滤；缺省双来源"},
+					map[string]any{"name": "window", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"30m", "1h", "24h", "7d", "all"}}, "description": "滚动窗口，默认 all（lifetime）"},
+					map[string]any{"name": "group_by", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"ip", "ip_source"}}, "description": "聚合维度，默认 ip"},
+					map[string]any{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer", "maximum": 10000}, "description": "结果上限，默认 10000"},
+				},
+				"responses": map[string]any{"200": map[string]any{"description": "OK"}},
 			},
 		},
 		"/api/v1/ai/proxy/{service_id}/{path...}": map[string]any{
