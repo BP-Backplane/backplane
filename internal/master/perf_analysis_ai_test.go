@@ -64,14 +64,14 @@ func s5InjectGatewayHistory(t *testing.T, srv *Server) {
 	t.Helper()
 	now := time.Now().Unix()
 	var fine []aiHistSample
-	// 基线窗口累计 5→100 请求、0→1 错误（~1%）；当前窗口累计 110→300 请求、2→40
-	// 错误（~20%）。当前/基线增量差（≥190 vs ≤95）远大于 HTTP 路径的窗口边界漂移，
-	// 避免累计计数器复位守卫（CurrentRequests < BaselineRequests）误触发。
+	// S1 共享聚合语义：每条采样携带归档期算好的窗口增量（GatewayValid/Requests/Errors）。
+	// 基线窗口 [now-600, now-300)：20 采样 × 5 请求 0.05 错误 → 100 请求 1 错误（1%）。
+	// 当前窗口 [now-300, now)：20 采样 × 10 请求 2 错误 → 200 请求 40 错误（20%）。
 	for i := 0; i < 20; i++ {
-		fine = append(fine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, ReqT: float64(i)*5 + 5, ErrT: float64(i / 10)})
+		fine = append(fine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 5, GatewayErrors: 0.05})
 	}
 	for j := 0; j < 20; j++ {
-		fine = append(fine, aiHistSample{T: now - 300 + int64(j)*15, Valid: true, ReqT: 110 + float64(j)*10, ErrT: 2 + float64(j*2)})
+		fine = append(fine, aiHistSample{T: now - 300 + int64(j)*15, Valid: true, GatewayValid: true, GatewayRequests: 10, GatewayErrors: 2})
 	}
 	srv.aiMonitor.history.mu.Lock()
 	srv.aiMonitor.history.data["n1|manual:gw-1"] = &aiHistorySeries{
@@ -207,6 +207,38 @@ func TestPerfAnalysisConcurrentWaiters(t *testing.T) {
 	// 防重入：在途等待期间快照动作只派发一次。
 	if n := exec.snapCalls(); n != 1 {
 		t.Fatalf("expected exactly 1 snapshot dispatch, got %d", n)
+	}
+}
+
+// P1-21 回归：并发调用方在「无在途任务」判定与任务注册之间不得有竞态窗口。
+// 16 个 refresh=1 请求经同一起跑线同时放行：原子注册后快照动作只能派发一次，
+// 全部请求拿到 200。旧实现在两次锁获取之间允许重复派发并互相覆盖注册任务。
+func TestPerfAnalysisAtomicFlightRegistration(t *testing.T) {
+	_, ts, exec := s5PerfEnv(t, 300*time.Millisecond)
+	admin := patScopeLogin(t, ts)
+	tok := patCreateToken(t, ts, admin, `{"name":"ar","role":"viewer","ttl_days":7,"policy":{"permissions":["metrics.read"],"groups":[],"node_ids":["n1"]}}`)
+	const n = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	statuses := make([]int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			resp, _ := patDoJSONBody(t, ts, "GET", "/api/v1/nodes/n1/perf-analysis?refresh=1", "", nil, tok)
+			statuses[i] = resp.StatusCode
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := range statuses {
+		if statuses[i] != http.StatusOK {
+			t.Fatalf("requester %d got %d", i, statuses[i])
+		}
+	}
+	if nSnap := exec.snapCalls(); nSnap != 1 {
+		t.Fatalf("expected exactly 1 snapshot dispatch, got %d", nSnap)
 	}
 }
 
