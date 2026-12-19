@@ -1567,6 +1567,12 @@ func newSQLAlertStore(repo *sqlRepo) (*AlertStore, error) {
 		if err := st.persistRulesLocked(); err != nil {
 			return nil, err
 		}
+	} else if merged := mergeMissingBuiltinAlertRules(st.rules, alertDefaultRules()); len(merged) != len(st.rules) {
+		// 升级补齐缺失的内置规则（含 S1 AI 规则），保留全部用户已改规则。
+		st.rules = merged
+		if err := st.persistRulesLocked(); err != nil {
+			return nil, err
+		}
 	}
 
 	// Events

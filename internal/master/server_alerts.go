@@ -155,6 +155,10 @@ func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, p
 		threshold   float64
 		durationSec int
 		cooldownSec int
+		window      string
+		minRequests int
+		metric      string
+		serviceID   string
 	)
 	if apply("name", &name) {
 		merged.Name = strings.TrimSpace(name)
@@ -176,6 +180,19 @@ func (s *Server) handleUpsertAlertRule(w http.ResponseWriter, r *http.Request, p
 	}
 	if apply("cooldown_sec", &cooldownSec) {
 		merged.CooldownSec = cooldownSec
+	}
+	// S1 AI 规则专属字段（仅 AI 类型生效，校验在 UpsertRule 内完成）。
+	if apply("window", &window) {
+		merged.Window = strings.TrimSpace(window)
+	}
+	if apply("min_requests", &minRequests) {
+		merged.MinRequests = minRequests
+	}
+	if apply("metric", &metric) {
+		merged.Metric = strings.TrimSpace(metric)
+	}
+	if apply("service_id", &serviceID) {
+		merged.ServiceID = strings.TrimSpace(serviceID)
 	}
 	// id 字段不允许改（保持与路径一致）。
 	merged.ID = id

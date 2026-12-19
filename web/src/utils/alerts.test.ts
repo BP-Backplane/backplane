@@ -142,7 +142,17 @@ describe("中文标签与样式映射", () => {
 });
 
 describe("规则参数校验与归一化", () => {
-  const base = { severity: "warning", threshold: "90", duration_sec: "300", cooldown_sec: "600" };
+  const base = {
+    type: "cpu_high" as const,
+    severity: "warning",
+    threshold: "90",
+    duration_sec: "300",
+    cooldown_sec: "600",
+    window: "",
+    min_requests: "",
+    metric: "",
+    service_id: "",
+  };
 
   it("valid draft normalizes to numbers", () => {
     const res = normalizeRuleDraft(base);
@@ -178,7 +188,7 @@ describe("规则参数校验与归一化", () => {
     if (zero.ok) expect(zero.rule.duration_sec).toBe(0);
   });
   it("multiple errors are all reported", () => {
-    const res = normalizeRuleDraft({ severity: "bad", threshold: "-5", duration_sec: "-1", cooldown_sec: "x" });
+    const res = normalizeRuleDraft({ ...base, severity: "bad", threshold: "-5", duration_sec: "-1", cooldown_sec: "x" });
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.errors.length).toBeGreaterThanOrEqual(4);
@@ -219,6 +229,47 @@ describe("规则参数校验与归一化", () => {
     expect(body.threshold).toBe(0);
     expect("threshold" in body).toBe(true);
     expect(rulePatchBody(res.rule)).toMatchObject({ threshold: 0 });
+  });
+
+  it("AI error-rate rule requires window in whitelist and threshold in (0,100]", () => {
+    const ok = normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "5", window: "5m", min_requests: "20" });
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+    expect(ok.rule).toMatchObject({ window: "5m", threshold: 5, min_requests: 20 });
+
+    expect(normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "5", window: "2h" }).ok).toBe(false);
+    expect(normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "0", window: "5m" }).ok).toBe(false);
+    expect(normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "101", window: "5m" }).ok).toBe(false);
+    expect(normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "", window: "5m" }).ok).toBe(false);
+    expect(normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "5", window: "5m", min_requests: "0" }).ok).toBe(false);
+    expect(normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "5", window: "5m", min_requests: "1.5" }).ok).toBe(false);
+  });
+
+  it("AI regression rule validates window and metric", () => {
+    const ok = normalizeRuleDraft({ ...base, type: "ai_regression", threshold: "", window: "1h", metric: "ttft", service_id: "qwen" });
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+    expect(ok.rule).toMatchObject({ window: "1h", metric: "ttft", service_id: "qwen" });
+
+    expect(normalizeRuleDraft({ ...base, type: "ai_regression", threshold: "", window: "5m" }).ok).toBe(false);
+    expect(normalizeRuleDraft({ ...base, type: "ai_regression", threshold: "", window: "1h", metric: "bogus" }).ok).toBe(false);
+    // 留空 metric = 全部指标，合法
+    expect(normalizeRuleDraft({ ...base, type: "ai_regression", threshold: "", window: "1h", metric: "" }).ok).toBe(true);
+  });
+
+  it("rulePatchBody includes AI fields when set", () => {
+    const res = normalizeRuleDraft({ ...base, type: "ai_error_rate_high", threshold: "5", window: "15m", min_requests: "50", service_id: "svc" });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(rulePatchBody(res.rule)).toEqual({
+      severity: "warning",
+      threshold: 5,
+      duration_sec: 300,
+      cooldown_sec: 600,
+      window: "15m",
+      min_requests: 50,
+      service_id: "svc",
+    });
   });
 });
 
