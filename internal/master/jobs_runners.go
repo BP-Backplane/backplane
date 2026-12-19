@@ -373,14 +373,16 @@ func (s *Server) runJobPackageCheck(ctx context.Context, job BatchJob, res *JobN
 }
 
 // truncateJobText 按字节上限截断节点文本输出（回退到 rune 边界，不产生替换符），
-// 返回截断文本与是否发生截断。
+// 返回截断文本与是否发生截断。P1-17：省略号（UTF-8 3 字节）计入上限，截断后
+// 总长度绝不超 max，与文档化的 ≤64KiB 契约一致。
 func truncateJobText(s string, max int) (string, bool) {
 	if len(s) <= max {
 		return s, false
 	}
-	cut := max
+	const ellipsis = "…"
+	cut := max - len(ellipsis)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "…", true
+	return s[:cut] + ellipsis, true
 }

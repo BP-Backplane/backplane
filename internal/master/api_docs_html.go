@@ -61,7 +61,7 @@ a { color: #0969da; }
 <tr><td class="method">GET</td><td>/api/v1/webservices/overview</td><td>Webservices 总览</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/inspections</td><td>分组巡检（NDJSON，findings/severity；opt-in 健康类别 raid/smart/network/firmware/pressure 输出 health[] coverage：healthy|degraded|unavailable|unsupported）</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/jobs</td><td>创建分组批量任务（service_control/hardware_snapshot/ai_snapshot/package_check；202 异步；stop/restart 需 confirm；保留 30 天/500 条终态；重启后运行中任务标 interrupted，变更不自动重放；老 Agent package_check 记 unsupported）</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/jobs</td><td>任务摘要列表（受限令牌仅本人任务，结果按当前作用域过滤）</td></tr>
+<tr><td class="method">GET</td><td>/api/v1/jobs</td><td>任务摘要列表（管理员可见全部，非管理员仅本人任务，结果按当前作用域过滤）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/jobs/{id}</td><td>任务详情（进度/节点结果）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/jobs/{id}/nodes/{node_id}</td><td>单节点输出</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/jobs/{id}/cancel</td><td>取消任务（提交者或管理员）</td></tr>
