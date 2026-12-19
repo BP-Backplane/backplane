@@ -4,7 +4,11 @@ import { Loader2, Pencil, RefreshCw, X } from "lucide-react";
 import type { AlertRule } from "../../types/backplane";
 import { CustomSelect } from "../CustomSelect";
 import {
+  AI_ERROR_RATE_WINDOWS,
+  AI_REGRESSION_METRICS,
+  AI_REGRESSION_WINDOWS,
   alertTypeLabel,
+  isAIAlertType,
   ruleParamsSummary,
   severityLabel,
   severityTone,
@@ -135,11 +139,17 @@ export function RuleEditModal({
   onClose: () => void;
   onSave: (draft: RuleDraftInput, close: () => void) => Promise<void>;
 }) {
+  const isAI = isAIAlertType(rule.type);
   const [draft, setDraft] = useState<RuleDraftInput>({
+    type: rule.type,
     severity: rule.severity,
     threshold: rule.threshold !== undefined ? String(rule.threshold) : "",
     duration_sec: rule.duration_sec !== undefined ? String(rule.duration_sec) : "",
     cooldown_sec: rule.cooldown_sec !== undefined ? String(rule.cooldown_sec) : "",
+    window: rule.window ?? (rule.type === "ai_error_rate_high" ? "5m" : rule.type === "ai_regression" ? "1h" : ""),
+    min_requests: rule.min_requests !== undefined ? String(rule.min_requests) : "",
+    metric: rule.metric ?? "",
+    service_id: rule.service_id ?? "",
   });
   const [saving, setSaving] = useState(false);
 
@@ -218,8 +228,65 @@ export function RuleEditModal({
               />
             </div>
           </div>
+          {isAI && (
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="mb-1 block text-xs text-zinc-400">评估窗口</label>
+                <CustomSelect
+                  value={draft.window}
+                  onChange={(v: string) => setDraft((d) => ({ ...d, window: v }))}
+                  className="w-full"
+                  ariaLabel="选择评估窗口"
+                  options={(rule.type === "ai_error_rate_high" ? AI_ERROR_RATE_WINDOWS : AI_REGRESSION_WINDOWS).map((w) => ({
+                    value: w,
+                    label: w,
+                  }))}
+                />
+              </div>
+              {rule.type === "ai_error_rate_high" && (
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">最低请求数</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={draft.min_requests}
+                    onChange={(e) => setDraft((d) => ({ ...d, min_requests: e.target.value }))}
+                    placeholder="留空 = 默认 20"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
+                  />
+                </div>
+              )}
+              {rule.type === "ai_regression" && (
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">关注指标</label>
+                  <CustomSelect
+                    value={draft.metric}
+                    onChange={(v: string) => setDraft((d) => ({ ...d, metric: v }))}
+                    className="w-full"
+                    ariaLabel="选择回归指标"
+                    options={[
+                      { value: "", label: "全部指标" },
+                      ...AI_REGRESSION_METRICS.map((m) => ({ value: m, label: m })),
+                    ]}
+                  />
+                </div>
+              )}
+              <div className="col-span-2">
+                <label className="mb-1 block text-xs text-zinc-400">服务过滤（service_id，留空 = 全部服务）</label>
+                <input
+                  type="text"
+                  value={draft.service_id}
+                  onChange={(e) => setDraft((d) => ({ ...d, service_id: e.target.value }))}
+                  placeholder="留空"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500/50"
+                />
+              </div>
+            </div>
+          )}
           <p className="text-[13px] text-zinc-500">
-            阈值须为 ≥0 数值；持续/冷却须为非负整数秒。
+            {isAI
+              ? "错误率阈值须为 (0,100]；窗口/指标须为白名单值；最低请求数留空用默认。"
+              : "阈值须为 ≥0 数值；持续/冷却须为非负整数秒。"}
           </p>
         </div>
 

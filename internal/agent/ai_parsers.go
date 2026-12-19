@@ -199,6 +199,10 @@ type PromRawMetrics struct {
 	CacheHitRatioSum   float64
 	CacheHitRatioCount float64
 	BackendsReady      map[string]bool
+	// GatewayCountersParsed is set whenever pd_proxy_requests_total was parsed,
+	// including when its value is zero (idle gateway). Master relies on it to
+	// distinguish "gateway counters observed at zero" from "no gateway data".
+	GatewayCountersParsed bool
 }
 
 // ParseAIPrometheusMetrics parses text-exposition `/metrics` from vLLM, SGLang, llama.cpp, or Triton.
@@ -380,6 +384,7 @@ func ParseVLLMPJHGatewayProm(body string) PromRawMetrics {
 			if code, err := strconv.Atoi(promLabelValue(line, "status")); err == nil && code >= 400 {
 				m.RequestErrorsTotal += val
 			}
+			m.GatewayCountersParsed = true
 			m.MatchedAnyMetric = true
 		case "pd_proxy_backend_ready":
 			if backend := promLabelValue(line, "backend"); backend != "" {
@@ -423,6 +428,9 @@ func MergeAIRawPromMetrics(dst *PromRawMetrics, src PromRawMetrics) {
 	dst.PrefillTimeSum += src.PrefillTimeSum
 	dst.PrefillTimeCount += src.PrefillTimeCount
 	dst.KVOffloadTokens += src.KVOffloadTokens
+	if src.GatewayCountersParsed {
+		dst.GatewayCountersParsed = true
+	}
 }
 
 // VLLMPJHMonitorStats represents the JSON payload returned by GET /monitor/stats.

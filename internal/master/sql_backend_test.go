@@ -1149,8 +1149,10 @@ func TestSQLP111HydrationFailuresPreserveTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("final newSQLAlertStore: %v", err)
 	}
-	if len(alertSt.ListRules()) != 1 {
-		t.Fatalf("expected 1 rule (r1), got %d", len(alertSt.ListRules()))
+	// S1：SQL 初始化经 mergeMissingBuiltinAlertRules 补齐缺失内置规则——
+	// 用户规则 r1 保留 + 13 条内置默认（r1 非内置 ID，全部补入）。
+	if len(alertSt.ListRules()) != 14 {
+		t.Fatalf("expected 14 rules (r1 + 13 builtin), got %d", len(alertSt.ListRules()))
 	}
 }
 

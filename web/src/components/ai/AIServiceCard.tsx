@@ -12,7 +12,8 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import type { AIServiceRecord } from "../../types/backplane";
+import type { AIServiceRecord, AIGatewayRequestSample } from "../../types/backplane";
+import { formatGatewayDuration, summarizeGatewayFailures } from "../../utils/aiGateway";
 import {
   ENGINE_META,
   ROLE_META,
@@ -30,6 +31,62 @@ import {
 // 身份行（引擎/角色/状态徽标 + 操作按钮）、模型或训练命令、算力卡与显存、
 // 实时性能遥测（含详细指标面板）与探测告警。
 // ===========================================================================
+
+// GatewayFailureSection S1 网关失败请求下钻：先过滤失败再截取展示，
+// 摘要行给出总失败数与有 elapsed 的均值/最慢（缺失耗时显示 —，不计入均值）。
+function GatewayFailureSection({
+  svc,
+  requests,
+  onShowIPStats,
+}: {
+  svc: AIServiceRecord;
+  requests: AIGatewayRequestSample[];
+  onShowIPStats?: (service: AIServiceRecord, ip: string) => void;
+}) {
+  const s = summarizeGatewayFailures(requests, 5);
+  if (s.total === 0) return null;
+  return (
+    <div className="mt-2 rounded-md border border-rose-500/20 bg-rose-500/5 px-2 py-1.5">
+      <div className="text-[11px] font-medium text-rose-300">最近失败请求 · {s.summary}</div>
+      <div className="mt-1 space-y-0.5">
+        {s.rows.map((req) => (
+          <div
+            key={req.request_id}
+            className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-zinc-300"
+          >
+            <span className="text-rose-300">{req.status}</span>
+            <span className="text-zinc-400">{req.error_code?.trim() || req.status}</span>
+            {req.api && <span className="max-w-[180px] truncate text-zinc-400">{req.api}</span>}
+            {req.client_ip && onShowIPStats ? (
+              <button
+                type="button"
+                onClick={() => onShowIPStats(svc, req.client_ip!)}
+                className="text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-200"
+                title={`查看 ${req.client_ip} 的请求统计`}
+              >
+                {req.client_ip}
+              </button>
+            ) : req.client_ip ? (
+              <span className="text-zinc-400">{req.client_ip}</span>
+            ) : null}
+            <span>耗时 {formatGatewayDuration(req.elapsed_ms)}</span>
+            {req.ttft_ms ? <span>TTFT {formatGatewayDuration(req.ttft_ms)}</span> : null}
+            {req.prefill_ms || req.decode_ms ? (
+              <span>
+                Prefill/Decode {formatGatewayDuration(req.prefill_ms)} / {formatGatewayDuration(req.decode_ms)}
+              </span>
+            ) : null}
+            {req.finished_at_unix ? (
+              <span className="text-zinc-500">
+                {new Date(req.finished_at_unix * 1000).toLocaleTimeString([], { hour12: false })}
+              </span>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function DetailMetric({
   label,
@@ -64,6 +121,7 @@ export function AIServiceCard({
   onDeleteManual,
   onSelectNode,
   onShowHistory,
+  onShowIPStats,
 }: {
   svc: AIServiceRecord;
   showNodeLink: boolean;
@@ -78,6 +136,8 @@ export function AIServiceCard({
   onDeleteManual: (manualId: string, name: string) => void;
   onSelectNode: (nodeId: string) => void;
   onShowHistory?: (svc: AIServiceRecord) => void;
+  /** S1：点击客户端 IP 下钻到 IP 统计面板（携带节点/服务/精确 IP）。 */
+  onShowIPStats?: (service: AIServiceRecord, ip: string) => void;
 }) {
   const eng = ENGINE_META[svc.engine] ?? ENGINE_META.custom;
   const role = ROLE_META[svc.role] ?? ROLE_META.inference;
@@ -552,11 +612,27 @@ export function AIServiceCard({
               ))}
             {svc.gateway.client_ips && svc.gateway.client_ips.length > 0 && (
               <span className="tabular-nums text-zinc-400">
-                来源 IP {svc.gateway.client_ips.length} 个（Top: {svc.gateway.client_ips[0].ip} ·{" "}
-                {svc.gateway.client_ips[0].requests} 次）
+                来源 IP {svc.gateway.client_ips.length} 个
               </span>
             )}
           </div>
+          {svc.gateway.client_ips && svc.gateway.client_ips.length > 0 && onShowIPStats && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {svc.gateway.client_ips.slice(0, 5).map((cip) => (
+                <button
+                  key={cip.ip}
+                  type="button"
+                  onClick={() => onShowIPStats(svc, cip.ip)}
+                  title={`查看 ${cip.ip} 的请求统计`}
+                  className="inline-flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300 hover:border-sky-500/40 hover:text-sky-200"
+                >
+                  <span>{cip.ip}</span>
+                  <span className="text-zinc-500">{formatCompactCount(cip.requests)} 次</span>
+                  {(cip.errors ?? 0) > 0 && <span className="text-rose-300">{formatCompactCount(cip.errors!)} 错</span>}
+                </button>
+              ))}
+            </div>
+          )}
           {svc.gateway.recent_requests && svc.gateway.recent_requests.length > 0 && (
             <div className="mt-1.5 flex flex-wrap gap-1.5 tabular-nums">
               {svc.gateway.recent_requests.slice(0, 5).map((req) => (
@@ -571,12 +647,26 @@ export function AIServiceCard({
                   )}
                 >
                   <span>{req.status}</span>
-                  {req.client_ip && <span className="text-zinc-400">{req.client_ip}</span>}
+                  {req.client_ip && onShowIPStats ? (
+                    <button
+                      type="button"
+                      onClick={() => onShowIPStats(svc, req.client_ip!)}
+                      className="text-zinc-400 underline decoration-zinc-700 underline-offset-2 hover:text-sky-300"
+                      title={`查看 ${req.client_ip} 的请求统计`}
+                    >
+                      {req.client_ip}
+                    </button>
+                  ) : (
+                    <span className="text-zinc-400">{req.client_ip}</span>
+                  )}
                   {req.ttft_ms ? <span>TTFT {req.ttft_ms.toFixed(0)}ms</span> : null}
                   {req.elapsed_ms ? <span className="text-zinc-400">{(req.elapsed_ms / 1000).toFixed(2)}s</span> : null}
                 </span>
               ))}
             </div>
+          )}
+          {svc.gateway.recent_requests && svc.gateway.recent_requests.length > 0 && (
+            <GatewayFailureSection svc={svc} requests={svc.gateway.recent_requests} onShowIPStats={onShowIPStats} />
           )}
         </div>
       )}

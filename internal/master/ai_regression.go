@@ -53,6 +53,8 @@ type aiWindowAgg struct {
 	genSum, promptSum, kvSum, prefixSum float64
 	preemptSum                          float64
 	runSum, waitSum                     int
+	gwValid                             int
+	gwReq, gwErr                        float64
 }
 
 func (a aiWindowAgg) ttftAvg() float64 {
@@ -144,88 +146,11 @@ func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID
 	for _, t := range targets {
 		cur := s.aiMonitor.history.aggregateWindow(t.key, curFrom, curTo)
 		base := s.aiMonitor.history.aggregateWindow(t.key, baseFrom, baseTo)
-		curCov := coveragePct(cur)
-		baseCov := coveragePct(base)
-		// 当前与基线窗口都必须有足够样本覆盖才下结论（回归或健康），否则只报 info。
-		curOK := cur.valid >= aiRegressionMinValidSamples && curCov >= aiRegressionMinCoveragePct
-		baseOK := base.valid >= aiRegressionMinValidSamples && baseCov >= aiRegressionMinCoveragePct
-		if !curOK || !baseOK {
-			findings = append(findings, aiRegressionFinding{
-				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "telemetry", Severity: "info",
-				Current: curCov, Baseline: baseCov,
-				Message:          fmt.Sprintf("当前或基线窗口样本覆盖不足（当前 %.0f%% / 基线 %.0f%%），无法判定回归", curCov, baseCov),
-				CurrentCoverage:  curCov,
-				BaselineCoverage: baseCov,
-			})
-			continue
+		res := evaluateAIRegressionTarget(t, cur, base)
+		if res.Sufficient {
+			sufficientCount++
 		}
-		sufficientCount++
-
-		// TTFT/TPOT 恶化 >25% warn / >60% critical。
-		checkLatencyRegression(&findings, t, "ttft", "TTFT", cur.ttftAvg(), base.ttftAvg(), curCov, baseCov, 25, 60)
-		checkLatencyRegression(&findings, t, "tpot", "TPOT", cur.tpotAvg(), base.tpotAvg(), curCov, baseCov, 25, 60)
-
-		// 可比负载下吞吐持续下降：gen 均值降 >30% 且运行/排队并发变化 <30%。
-		curGen, baseGen := cur.genAvg(), base.genAvg()
-		curLoad := float64(cur.runSum+cur.waitSum) / float64(max1(cur.n))
-		baseLoad := float64(base.runSum+base.waitSum) / float64(max1(base.n))
-		if baseGen > 1 && curGen < baseGen*0.7 && math.Abs(pctChange(curLoad, baseLoad)) < 30 {
-			findings = append(findings, aiRegressionFinding{
-				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "throughput", Severity: "warn",
-				Current: round1(curGen), Baseline: round1(baseGen), ChangePct: round1(pctChange(curGen, baseGen)),
-				Message:          fmt.Sprintf("可比负载下 Decode 吞吐下降 %.0f%%", math.Abs(pctChange(curGen, baseGen))),
-				CurrentCoverage:  curCov,
-				BaselineCoverage: baseCov,
-			})
-		}
-
-		// 队列压力：等待均值 >=2 且较基线升 >50%。
-		curWait := float64(cur.waitSum) / float64(max1(cur.n))
-		baseWait := float64(base.waitSum) / float64(max1(base.n))
-		if curWait >= 2 && curWait > baseWait*1.5 {
-			findings = append(findings, aiRegressionFinding{
-				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "queue", Severity: "warn",
-				Current: round1(curWait), Baseline: round1(baseWait), ChangePct: round1(pctChange(curWait, baseWait)),
-				Message:          "排队等待显著上升",
-				CurrentCoverage:  curCov,
-				BaselineCoverage: baseCov,
-			})
-		}
-
-		// 抢占率上升：当前窗口抢占增量 > 基线 2 倍且 >0。
-		curPre, basePre := cur.preemptSum, base.preemptSum
-		if curPre > 0 && curPre > basePre*2 {
-			findings = append(findings, aiRegressionFinding{
-				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "preemption", Severity: "warn",
-				Current: round1(curPre), Baseline: round1(basePre), ChangePct: round1(pctChange(curPre, basePre)),
-				Message:          "抢占次数显著上升",
-				CurrentCoverage:  curCov,
-				BaselineCoverage: baseCov,
-			})
-		}
-
-		// 前缀缓存命中下降：基线 >20% 且当前低于基线 15 个百分点以上。
-		curPrefix, basePrefix := cur.prefixAvg(), base.prefixAvg()
-		if basePrefix > 20 && curPrefix < basePrefix-15 {
-			findings = append(findings, aiRegressionFinding{
-				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "cache_hit", Severity: "warn",
-				Current: round1(curPrefix), Baseline: round1(basePrefix), ChangePct: round1(pctChange(curPrefix, basePrefix)),
-				Message:          "前缀缓存命中率下降",
-				CurrentCoverage:  curCov,
-				BaselineCoverage: baseCov,
-			})
-		}
-
-		// 遥测缺失/陈旧：覆盖率 <60% 或 gap 占比高。
-		if curCov < 60 || (cur.n > 0 && float64(cur.gaps)/float64(cur.n) > 0.4) {
-			findings = append(findings, aiRegressionFinding{
-				ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "telemetry", Severity: "warn",
-				Current: curCov, Baseline: baseCov,
-				Message:          fmt.Sprintf("遥测覆盖不足（当前 %.0f%%）", curCov),
-				CurrentCoverage:  curCov,
-				BaselineCoverage: baseCov,
-			})
-		}
+		findings = append(findings, res.Findings...)
 	}
 	resp.Findings = findings
 	if sufficientCount == 0 {
@@ -233,6 +158,103 @@ func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID
 		resp.Message = "样本覆盖或流量不足"
 	}
 	return resp
+}
+
+// aiRegressionResult 是单目标回归判定的可复用结果：Sufficient 表示当前与基线
+// 窗口都达到样本覆盖门槛（可下回归或健康结论）；Findings 含覆盖不足的 info
+// 提示与全部可行动发现（warn/critical）。HTTP 回归端点与告警评估器共用
+// evaluateAIRegressionTarget，保证两侧判定完全一致。
+type aiRegressionResult struct {
+	Sufficient bool
+	Findings   []aiRegressionFinding
+}
+
+// evaluateAIRegressionTarget 对单个服务目标执行回归判定（纯计算，无 I/O）。
+func evaluateAIRegressionTarget(t aiRegressionTarget, cur, base aiWindowAgg) aiRegressionResult {
+	curCov := coveragePct(cur)
+	baseCov := coveragePct(base)
+	// 当前与基线窗口都必须有足够样本覆盖才下结论（回归或健康），否则只报 info。
+	curOK := cur.valid >= aiRegressionMinValidSamples && curCov >= aiRegressionMinCoveragePct
+	baseOK := base.valid >= aiRegressionMinValidSamples && baseCov >= aiRegressionMinCoveragePct
+	if !curOK || !baseOK {
+		return aiRegressionResult{Findings: []aiRegressionFinding{{
+			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "telemetry", Severity: "info",
+			Current: curCov, Baseline: baseCov,
+			Message:          fmt.Sprintf("当前或基线窗口样本覆盖不足（当前 %.0f%% / 基线 %.0f%%），无法判定回归", curCov, baseCov),
+			CurrentCoverage:  curCov,
+			BaselineCoverage: baseCov,
+		}}}
+	}
+
+	findings := []aiRegressionFinding{}
+
+	// TTFT/TPOT 恶化 >25% warn / >60% critical。
+	checkLatencyRegression(&findings, t, "ttft", "TTFT", cur.ttftAvg(), base.ttftAvg(), curCov, baseCov, 25, 60)
+	checkLatencyRegression(&findings, t, "tpot", "TPOT", cur.tpotAvg(), base.tpotAvg(), curCov, baseCov, 25, 60)
+
+	// 可比负载下吞吐持续下降：gen 均值降 >30% 且运行/排队并发变化 <30%。
+	curGen, baseGen := cur.genAvg(), base.genAvg()
+	curLoad := float64(cur.runSum+cur.waitSum) / float64(max1(cur.n))
+	baseLoad := float64(base.runSum+base.waitSum) / float64(max1(base.n))
+	if baseGen > 1 && curGen < baseGen*0.7 && math.Abs(pctChange(curLoad, baseLoad)) < 30 {
+		findings = append(findings, aiRegressionFinding{
+			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "throughput", Severity: "warn",
+			Current: round1(curGen), Baseline: round1(baseGen), ChangePct: round1(pctChange(curGen, baseGen)),
+			Message:          fmt.Sprintf("可比负载下 Decode 吞吐下降 %.0f%%", math.Abs(pctChange(curGen, baseGen))),
+			CurrentCoverage:  curCov,
+			BaselineCoverage: baseCov,
+		})
+	}
+
+	// 队列压力：等待均值 >=2 且较基线升 >50%。
+	curWait := float64(cur.waitSum) / float64(max1(cur.n))
+	baseWait := float64(base.waitSum) / float64(max1(base.n))
+	if curWait >= 2 && curWait > baseWait*1.5 {
+		findings = append(findings, aiRegressionFinding{
+			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "queue", Severity: "warn",
+			Current: round1(curWait), Baseline: round1(baseWait), ChangePct: round1(pctChange(curWait, baseWait)),
+			Message:          "排队等待显著上升",
+			CurrentCoverage:  curCov,
+			BaselineCoverage: baseCov,
+		})
+	}
+
+	// 抢占率上升：当前窗口抢占增量 > 基线 2 倍且 >0。
+	curPre, basePre := cur.preemptSum, base.preemptSum
+	if curPre > 0 && curPre > basePre*2 {
+		findings = append(findings, aiRegressionFinding{
+			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "preemption", Severity: "warn",
+			Current: round1(curPre), Baseline: round1(basePre), ChangePct: round1(pctChange(curPre, basePre)),
+			Message:          "抢占次数显著上升",
+			CurrentCoverage:  curCov,
+			BaselineCoverage: baseCov,
+		})
+	}
+
+	// 前缀缓存命中下降：基线 >20% 且当前低于基线 15 个百分点以上。
+	curPrefix, basePrefix := cur.prefixAvg(), base.prefixAvg()
+	if basePrefix > 20 && curPrefix < basePrefix-15 {
+		findings = append(findings, aiRegressionFinding{
+			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "cache_hit", Severity: "warn",
+			Current: round1(curPrefix), Baseline: round1(basePrefix), ChangePct: round1(pctChange(curPrefix, basePrefix)),
+			Message:          "前缀缓存命中率下降",
+			CurrentCoverage:  curCov,
+			BaselineCoverage: baseCov,
+		})
+	}
+
+	// 遥测缺失/陈旧：覆盖率 <60% 或 gap 占比高。
+	if curCov < 60 || (cur.n > 0 && float64(cur.gaps)/float64(cur.n) > 0.4) {
+		findings = append(findings, aiRegressionFinding{
+			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "telemetry", Severity: "warn",
+			Current: curCov, Baseline: baseCov,
+			Message:          fmt.Sprintf("遥测覆盖不足（当前 %.0f%%）", curCov),
+			CurrentCoverage:  curCov,
+			BaselineCoverage: baseCov,
+		})
+	}
+
+	return aiRegressionResult{Sufficient: true, Findings: findings}
 }
 
 func (s *Server) handleAIRegressions(w http.ResponseWriter, r *http.Request) {
@@ -359,6 +381,9 @@ func foldAIBucket(agg *aiWindowAgg, b aiHistBucket) {
 	agg.preemptSum += b.SumPre
 	agg.runSum += b.RunSum
 	agg.waitSum += b.WaitSum
+	agg.gwValid += b.GwValid
+	agg.gwReq += b.SumGwReq
+	agg.gwErr += b.SumGwErr
 }
 
 func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
@@ -381,4 +406,9 @@ func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
 	agg.preemptSum += samp.Preempt
 	agg.runSum += samp.Run
 	agg.waitSum += samp.Wait
+	if samp.GatewayValid {
+		agg.gwValid++
+		agg.gwReq += samp.GatewayRequests
+		agg.gwErr += samp.GatewayErrors
+	}
 }

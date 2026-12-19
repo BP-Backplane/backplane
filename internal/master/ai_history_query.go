@@ -28,6 +28,11 @@ type aiHistoryPointResponse struct {
 	KVCachePct    float64 `json:"kv_cache_usage_pct,omitempty"`
 	PrefixHitPct  float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
 	PreemptTotal  float64 `json:"preemption_total,omitempty"`
+	// S1 网关请求/错误窗口增量与错误率（与 aiHistoryPoint 同口径）。
+	GatewayValidSamples int      `json:"gateway_valid_samples,omitempty"`
+	RequestsDelta       float64  `json:"requests_delta,omitempty"`
+	RequestErrorsDelta  float64  `json:"request_errors_delta,omitempty"`
+	ErrorRatePct        *float64 `json:"error_rate_pct,omitempty"`
 }
 
 type aiHistoryAPIResponse struct {
@@ -107,24 +112,28 @@ func (s *Server) handleAIHistory(w http.ResponseWriter, r *http.Request) {
 	out := make([]aiHistoryPointResponse, 0, len(pts))
 	for _, p := range pts {
 		out = append(out, aiHistoryPointResponse{
-			TimestampUnix: p.TimestampUnix,
-			SampleCount:   p.SampleCount,
-			ValidSamples:  p.ValidSamples,
-			CoveragePct:   p.CoveragePct,
-			Gap:           p.Gap,
-			AvgTTFTMs:     p.AvgTTFTMs,
-			MaxTTFTMs:     p.MaxTTFTMs,
-			AvgTPOTMs:     p.AvgTPOTMs,
-			AvgE2EMs:      p.AvgE2EMs,
-			AvgPrefillMs:  p.AvgPrefillMs,
-			AvgQueueMs:    p.AvgQueueMs,
-			GenToksPerSec: p.GenToksPerSec,
-			PromptToksSec: p.PromptToksSec,
-			RunAvg:        p.RunAvg,
-			WaitAvg:       p.WaitAvg,
-			KVCachePct:    p.KVCachePct,
-			PrefixHitPct:  p.PrefixHitPct,
-			PreemptTotal:  p.PreemptTotal,
+			TimestampUnix:       p.TimestampUnix,
+			SampleCount:         p.SampleCount,
+			ValidSamples:        p.ValidSamples,
+			CoveragePct:         p.CoveragePct,
+			Gap:                 p.Gap,
+			AvgTTFTMs:           p.AvgTTFTMs,
+			MaxTTFTMs:           p.MaxTTFTMs,
+			AvgTPOTMs:           p.AvgTPOTMs,
+			AvgE2EMs:            p.AvgE2EMs,
+			AvgPrefillMs:        p.AvgPrefillMs,
+			AvgQueueMs:          p.AvgQueueMs,
+			GenToksPerSec:       p.GenToksPerSec,
+			PromptToksSec:       p.PromptToksSec,
+			RunAvg:              p.RunAvg,
+			WaitAvg:             p.WaitAvg,
+			KVCachePct:          p.KVCachePct,
+			PrefixHitPct:        p.PrefixHitPct,
+			PreemptTotal:        p.PreemptTotal,
+			GatewayValidSamples: p.GatewayValidSamples,
+			RequestsDelta:       p.RequestsDelta,
+			RequestErrorsDelta:  p.RequestErrorsDelta,
+			ErrorRatePct:        p.ErrorRatePct,
 		})
 	}
 	writeJSON(w, http.StatusOK, aiHistoryAPIResponse{

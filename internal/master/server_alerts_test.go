@@ -93,8 +93,8 @@ func TestAlertRulesGetDefaultAndPutMergeSemantics(t *testing.T) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		t.Fatalf("decode rules: %v", err)
 	}
-	if len(list.Rules) != 11 {
-		t.Fatalf("expected 7 default rules, got %d", len(list.Rules))
+	if len(list.Rules) != 13 {
+		t.Fatalf("expected 13 default rules, got %d", len(list.Rules))
 	}
 
 	// 关键回归：PUT 部分字段 {"enabled":false} 必须真正关闭且保留其余字段。

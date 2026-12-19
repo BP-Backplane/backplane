@@ -87,6 +87,11 @@ type AIMetricsSnapshot struct {
 	RequestsTotal      float64 `json:"requests_total,omitempty"`
 	RequestErrorsTotal float64 `json:"request_errors_total,omitempty"`
 	ErrorRatePct       float64 `json:"error_rate_pct,omitempty"`
+	// GatewayCountersValid marks that the gateway cumulative request/error counter
+	// pair was successfully parsed in this scrape, including when the value is zero.
+	// Master uses it to seed/reset its per-series delta baseline; old Agents omit
+	// it and Master falls back to nonzero cumulative counters.
+	GatewayCountersValid bool `json:"gateway_counters_valid,omitempty"`
 }
 
 // AIGatewayRequestSample captures one recent request from a gateway/router monitor (e.g. vllm-pjh /monitor/requests).

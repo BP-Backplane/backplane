@@ -484,6 +484,14 @@ func aiSnapshotStaleLocked(snap *nodeAISnapshot, nowUnix int64) bool {
 	return nowUnix-snap.LastGoodAt > 90
 }
 
+// NodeAIFresh 报告节点是否存在非陈旧的 AI 快照（最近一次成功采集在 90s 内）。
+// S1 告警评估器用它在告警 tick 内判断数据新鲜度，不触发任何 Agent 命令。
+func (m *AIMonitor) NodeAIFresh(nodeID string, nowUnix int64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !aiSnapshotStaleLocked(m.snapshots[nodeID], nowUnix)
+}
+
 func (m *AIMonitor) recordTrendsLocked(nodes []NodeRecord) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
