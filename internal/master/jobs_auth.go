@@ -101,16 +101,19 @@ func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsA
 		}
 		if auth.AuthMethod == "cookie" && auth.Actor != "" && auth.Actor == user.Username {
 			// P0-01：Cookie 归属绑定稳定账号生成身份——账号删除后重建的同名
-			// 账号（新 AccountID）绝不继承历史任务；旧任务无 AccountID 时按
-			// 用户名回退（兼容）。任务有 AccountID 而账号记录缺失时 fail-closed：
-			// 绝不回退用户名匹配（防止同名顶替他人账号的授权可见性）。
+			// 账号（新 AccountID）绝不继承历史任务；任务有 AccountID 而账号记录
+			// 缺失时 fail-closed：绝不回退用户名匹配（防止同名顶替他人账号的
+			// 授权可见性）。
 			if auth.AccountID != "" {
 				if user.AccountID == "" || user.AccountID != auth.AccountID {
 					return jobsAccessNone
 				}
 				return jobsAccessOwner
 			}
-			return jobsAccessOwner
+			// P0-01（R6）：升级前历史任务无 AccountID——账号连续性无法独立建立，
+			// 保守 fail-closed：非管理员绝不按用户名回退取得归属，仅管理员监督
+			// 适用（上方 admin 分支）。
+			return jobsAccessNone
 		}
 		return jobsAccessNone
 	}
@@ -161,6 +164,11 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 		return nil, errors.New("创建任务的账号已不存在")
 	}
 	// P0-01：账号删除重建后同名新账号绝不继承历史任务的执行授权。
+	if auth.AuthMethod == "cookie" && auth.AccountID == "" {
+		// 升级前历史 Cookie 任务：账号生成身份缺失，连续性无法独立建立，
+		// fail-closed 拒绝执行授权（与归属裁决同一契约）。
+		return nil, errors.New("历史任务缺少账号生成身份，账号连续性无法建立")
+	}
 	if auth.AccountID != "" {
 		accountID, ok := s.cfg.ConsoleAuth.userAccountID(auth.Actor)
 		if !ok || accountID != auth.AccountID {
@@ -176,10 +184,10 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 // jobsRevalidateTarget 在每次节点派发前复核目标资格（规格 3.8）：
 // 节点仍存在、仍在任务分组的实时成员、受限令牌作用域仍覆盖该节点。
 // tok 为 jobsRevalidateCredential 返回的存活令牌（可能为 nil）：受限时优先用
-// 实时策略判定作用域，无实时策略时回退创建时快照。
-func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult, tok *apiToken) error {
-	node, ok := s.store.GetNode(target.NodeID)
-	if !ok {
+// 实时策略判定作用域，无实时策略时回退创建时快照。node/nodeOK 是派发终界
+// 已解析的节点记录（P0-02：终界复核不再重复阻塞的 GetNode 查找）。
+func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult, node NodeRecord, nodeOK bool, tok *apiToken) error {
+	if !nodeOK {
 		return fmt.Errorf("目标节点已不存在")
 	}
 	if strings.TrimSpace(node.Meta.Group) != strings.TrimSpace(job.Group) {
@@ -192,7 +200,7 @@ func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target Job
 			scopeNodeIDs = tok.Policy.NodeIDs
 			scopeGroups = tok.Policy.Groups
 		}
-		if !jobsScopeCoversNode(*node, scopeNodeIDs, scopeGroups) {
+		if !jobsScopeCoversNode(node, scopeNodeIDs, scopeGroups) {
 			return fmt.Errorf("节点已不在令牌作用域内")
 		}
 	}

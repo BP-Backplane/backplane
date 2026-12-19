@@ -122,11 +122,19 @@ func (st *JobStore) loadExisting() error {
 // RetryPendingRecovery 重试启动恢复状态落盘失败的文档（P1-13：显式重试义务），
 // 成功落盘后移出队列；返回本次成功排空的条数。存储恢复后由恢复循环周期调用，
 // 保证磁盘最终收敛到已发布的 interrupted 恢复态。
+// P1-13：修订号感知——恢复文档登记后若已提交更新修订（如 MarkFinalAudited
+// 克隆-交换 N → N+1），陈旧恢复文档绝不覆盖新修订，义务干净退役。
 func (st *JobStore) RetryPendingRecovery() int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	n := 0
 	for id, doc := range st.pendingRecovery {
+		if cur, ok := st.jobs[id]; ok && cur.Revision > doc.Revision {
+			// 更新修订已提交：陈旧恢复义务被取代，干净退役。
+			delete(st.pendingRecovery, id)
+			n++
+			continue
+		}
 		if err := st.persistDoc(doc); err != nil {
 			continue
 		}
@@ -234,7 +242,7 @@ func (st *JobStore) Save(job BatchJob, rev int64) error {
 		}
 	}
 	next := cloneBatchJob(job)
-	nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: rev, Job: next, Auth: doc.Auth, FinalAudited: doc.FinalAudited}
+	nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: rev, Job: next, Auth: doc.Auth, FinalAudited: doc.FinalAudited, MutationAudited: doc.MutationAudited}
 	if err := st.persistDoc(nextDoc); err != nil {
 		return err
 	}
@@ -311,7 +319,7 @@ func (st *JobStore) MarkInterruptedActive(reason string) error {
 		}
 		next := cloneBatchJob(doc.Job)
 		markJobInterrupted(&next, reason)
-		nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: doc.Revision + 1, Job: next, Auth: doc.Auth, FinalAudited: doc.FinalAudited}
+		nextDoc := &jobStoreDoc{Version: jobsDocVersion, Revision: doc.Revision + 1, Job: next, Auth: doc.Auth, FinalAudited: doc.FinalAudited, MutationAudited: doc.MutationAudited}
 		if err := st.persistDoc(nextDoc); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -333,7 +341,7 @@ func (st *JobStore) MarkFinalAudited(id string) error {
 	if !ok || doc.FinalAudited {
 		return nil
 	}
-	next := jobStoreDoc{Version: doc.Version, Revision: doc.Revision + 1, Job: cloneBatchJob(doc.Job), Auth: doc.Auth, FinalAudited: true}
+	next := jobStoreDoc{Version: doc.Version, Revision: doc.Revision + 1, Job: cloneBatchJob(doc.Job), Auth: doc.Auth, FinalAudited: true, MutationAudited: doc.MutationAudited}
 	if err := st.persistDoc(&next); err != nil {
 		return err
 	}
@@ -354,6 +362,39 @@ func (st *JobStore) PendingFinalAudit() []BatchJob {
 		out = append(out, cloneBatchJob(doc.Job))
 	}
 	return out
+}
+
+// PendingMutationAudit 返回尚未完成逐目标变更审计对账的终态服务任务
+// （P1-16：周期对账只重建未完成的变更审计义务，绝不重放全部保留任务）。
+func (st *JobStore) PendingMutationAudit() []BatchJob {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var out []BatchJob
+	for _, doc := range st.jobs {
+		if doc.MutationAudited || doc.Job.Type != JobServiceControl || !isJobTerminalStatus(doc.Job.Status) {
+			continue
+		}
+		out = append(out, cloneBatchJob(doc.Job))
+	}
+	return out
+}
+
+// MarkMutationAudited 持久化变更审计义务完成标记（P1-16：对账幂等，重启后
+// 不重复重建）。克隆-交换：先持久化新文档，成功后才替换已发布内存文档。
+func (st *JobStore) MarkMutationAudited(id string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	doc, ok := st.jobs[id]
+	if !ok || doc.MutationAudited {
+		return nil
+	}
+	next := jobStoreDoc{Version: doc.Version, Revision: doc.Revision + 1, Job: cloneBatchJob(doc.Job), Auth: doc.Auth, FinalAudited: doc.FinalAudited, MutationAudited: true}
+	if err := st.persistDoc(&next); err != nil {
+		return err
+	}
+	st.jobs[id] = &next
+	st.revs[id] = next.Revision
+	return nil
 }
 
 // EnforceRetention 执行保留清理（周期任务入口，P1-13）。

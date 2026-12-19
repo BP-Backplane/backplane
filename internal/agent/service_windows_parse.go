@@ -159,12 +159,24 @@ func normalizeAndValidateServiceName(raw string) (string, error) {
 	return name, nil
 }
 
+// trimServiceSuffixFold removes a trailing ".service" suffix case-insensitively
+// (handles ".service", ".Service", ".SERVICE", ...). R6-P2-03: the display-suffix
+// fallback must match the case-insensitive exact matching above.
+func trimServiceSuffixFold(s string) string {
+	const suffix = ".service"
+	if len(s) > len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return s[:len(s)-len(suffix)]
+	}
+	return s
+}
+
 // resolveWinSCMName resolves a requested service name against the discovered
 // SCM inventory (P1-10): an exact case-insensitive match wins and the
 // inventory's spelling is preserved. If the name is not found and carries a
-// ".service" display suffix, the suffix-stripped variant (repeatedly stripped
-// until stable, case-insensitively) is matched the same way. Unresolvable
-// names are returned unchanged so sc.exe reports the authoritative error.
+// ".service" display suffix (any case, R6-P2-03), the suffix-stripped variant
+// (repeatedly stripped until stable, case-insensitively) is matched the same
+// way. Unresolvable names are returned unchanged so sc.exe reports the
+// authoritative error.
 func resolveWinSCMName(name string, inventory []string) string {
 	for _, n := range inventory {
 		if strings.EqualFold(n, name) {
@@ -173,7 +185,7 @@ func resolveWinSCMName(name string, inventory []string) string {
 	}
 	candidate := name
 	for {
-		stripped := strings.TrimSuffix(candidate, ".service")
+		stripped := trimServiceSuffixFold(candidate)
 		if strings.EqualFold(stripped, candidate) {
 			break
 		}

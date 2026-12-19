@@ -123,10 +123,11 @@ func TestJobCookieOwnershipAccountRecreation(t *testing.T) {
 	close(exec.block)
 }
 
-// TestJobPreUpgradeAccountIDMigration 验证 P0-01（R5）：升级前存量账号没有
+// TestJobPreUpgradeAccountIDMigration 验证 P0-01（R5/R6）：升级前存量账号没有
 // AccountID——NewConsoleAuth 启动迁移必须分配稳定身份并落盘；历史任务文档
-// （无 account_id）按用户名回退归属；任务有 AccountID 而账号记录缺失时
-// fail-closed（绝不回退用户名匹配）。回归夹具独立加载升级前账号与任务文档。
+// （无 account_id）从磁盘独立加载：非管理员绝不按用户名回退取得归属
+// （fail-closed），仅管理员监督适用；执行复核按同一契约 fail-closed；任务有
+// AccountID 而账号记录缺失时同样 fail-closed。
 func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
 	dir := t.TempDir()
 	// 首次启动创建 admin + operator 账号。
@@ -137,6 +138,20 @@ func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
 	if err := ca0.saveUser("ops4s3", roleOperator, "ops4s3-password-1", true); err != nil {
 		t.Fatal(err)
 	}
+	// 升级前历史任务文档（无 account_id）独立持久化到磁盘。
+	st0, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyJob := BatchJob{ID: "job_legacy_r6", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusSucceeded,
+		CreatedBy: "ops4s3", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeSucceeded}}}
+	recomputeJobProgress(&legacyJob)
+	if err := st0.Create(&jobStoreDoc{Version: jobsDocVersion, Revision: 1, Job: legacyJob,
+		Auth: jobAuthMeta{Actor: "ops4s3", AuthMethod: "cookie", Role: "operator"}}); err != nil {
+		t.Fatal(err)
+	}
+	st0.Close()
 	// 伪造升级前状态：抹掉全部 account_id（独立重读-改写-重开）。
 	usersPath := filepath.Join(dir, "console-users.json")
 	raw, err := os.ReadFile(usersPath)
@@ -175,11 +190,30 @@ func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
 	if !strings.Contains(string(rawAfter), `"account_id"`) {
 		t.Fatal("migrated account ids must be persisted")
 	}
-	// 独立加载的升级前任务文档（无 account_id）：按用户名回退归属。
-	legacyAuth := jobAuthMeta{Actor: "ops4s3", AuthMethod: "cookie", Role: "operator"}
-	user := consoleUser{Username: "ops4s3", Role: roleOperator, AccountID: mustAccountID(t, ca, "ops4s3")}
-	if got := jobsResolveAccess(legacyAuth, user, nil); got != jobsAccessOwner {
-		t.Fatalf("legacy job without account id must fall back to username owner: %v", got)
+	// 从磁盘独立加载升级前任务文档（无 account_id）。
+	st, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	auth, ok := st.GetAuth("job_legacy_r6")
+	if !ok || auth.AccountID != "" || auth.AuthMethod != "cookie" {
+		t.Fatalf("legacy job doc must load without account id: ok=%v %+v", ok, auth)
+	}
+	// 非管理员同名账号：账号连续性无法建立，fail-closed（绝不用户名回退）。
+	opsUser := consoleUser{Username: "ops4s3", Role: roleOperator, AccountID: mustAccountID(t, ca, "ops4s3")}
+	if got := jobsResolveAccess(auth, opsUser, nil); got != jobsAccessNone {
+		t.Fatalf("legacy job without account id must fail closed for non-admin: %v", got)
+	}
+	// 管理员监督适用。
+	adminUser := consoleUser{Username: "admin", Role: roleAdmin, AccountID: mustAccountID(t, ca, "admin")}
+	if got := jobsResolveAccess(auth, adminUser, nil); got != jobsAccessAdmin {
+		t.Fatalf("admin oversight must apply to legacy job: %v", got)
+	}
+	// 执行复核同一契约：历史 Cookie 任务缺账号生成身份 → fail-closed。
+	srv := &Server{cfg: Config{ConsoleAuth: ca}}
+	if _, err := srv.jobsRevalidateCredential(auth, JobHardwareSnapshot); err == nil {
+		t.Fatal("legacy cookie job without account continuity must fail execution revalidation")
 	}
 	// 任务有 AccountID 而账号记录缺失（损坏）：fail-closed，绝不回退用户名。
 	brokenAuth := jobAuthMeta{Actor: "ops4s3", AuthMethod: "cookie", AccountID: "acc_deadbeef"}
@@ -192,10 +226,35 @@ func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
 func mustAccountID(t *testing.T, ca *ConsoleAuth, username string) string {
 	t.Helper()
 	id, ok := ca.userAccountID(username)
-	if !ok {
-		t.Fatalf("account %s not found", username)
+	if !ok || id == "" {
+		t.Fatalf("account %s has no migrated id", username)
 	}
 	return id
+}
+
+// mustAccountIDOf 返回测试服务器控制台账号的稳定生成身份（Cookie 任务落盘
+// 授权元数据用，P0-01）。无控制台认证的测试服务器（ConsoleAuth 为 nil）不做
+// 执行复核，返回占位身份即可。
+func mustAccountIDOf(t *testing.T, srv *Server, username string) string {
+	t.Helper()
+	if srv.cfg.ConsoleAuth == nil {
+		return "acc_noauth"
+	}
+	return mustAccountID(t, srv.cfg.ConsoleAuth, username)
+}
+
+// gatedSessionExec 在 preparation 阶段的会话查找上设门：worker 阻塞在
+// HasSession（admission 持久化之后、派发终界复核之前），供确定性注入授权变更。
+type gatedSessionExec struct {
+	CommandExecutor
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (g *gatedSessionExec) HasSession(nodeID string) bool {
+	g.entered <- struct{}{}
+	<-g.gate
+	return g.CommandExecutor.HasSession(nodeID)
 }
 
 // ---------------- P0-02：派发终界复核覆盖锁等待与持久化等待 ----------------
@@ -208,6 +267,7 @@ func TestJobDispatchRevalidateDuringServiceLockWait(t *testing.T) {
 	srv, ts, admin := jobHTTPTestServer(t, exec)
 	_ = srv
 	patCreateUser(t, ts, admin, "joblockop", "operator", "job-lock-password-1")
+	lockAcct := mustAccountIDOf(t, srv, "joblockop")
 	mkJob := func(id string) BatchJob {
 		j := BatchJob{ID: id, Type: JobServiceControl, Group: "prod", Status: JobStatusQueued,
 			CreatedBy: "joblockop", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
@@ -216,11 +276,11 @@ func TestJobDispatchRevalidateDuringServiceLockWait(t *testing.T) {
 		recomputeJobProgress(&j)
 		return j
 	}
-	if err := srv.jobManager.Submit(mkJob("lockwait_a"), jobAuthMeta{Actor: "joblockop", AuthMethod: "cookie"}); err != nil {
+	if err := srv.jobManager.Submit(mkJob("lockwait_a"), jobAuthMeta{Actor: "joblockop", AuthMethod: "cookie", AccountID: lockAcct}); err != nil {
 		t.Fatal(err)
 	}
 	waitForNodeStart(t, exec, 1)
-	if err := srv.jobManager.Submit(mkJob("lockwait_b"), jobAuthMeta{Actor: "joblockop", AuthMethod: "cookie"}); err != nil {
+	if err := srv.jobManager.Submit(mkJob("lockwait_b"), jobAuthMeta{Actor: "joblockop", AuthMethod: "cookie", AccountID: lockAcct}); err != nil {
 		t.Fatal(err)
 	}
 	// job_b 等待 j1 单元锁；锁等待期间降级创建者角色。
@@ -238,22 +298,15 @@ func TestJobDispatchRevalidateDuringServiceLockWait(t *testing.T) {
 }
 
 // TestJobDispatchRevalidateDuringAdmissionPersistWait 验证 P0-02：admission
-// 持久化等待期间的授权变更同样在派发终界复核生效。R4 强化：多目标 + 并发 2，
-// 一个 worker 在 run.mu 下的慢速 admission 持久化期间，另一个 worker 阻塞在
-// snapshot/状态获取上；授权变更必须对其同样生效（终界复核覆盖快照锁争用）。
+// 持久化之后的准备阶段争用（会话查找门控）期间的授权变更在派发终界复核生效。
+// 确定性同步：两个 worker 都阻塞在 admission 持久化完成后的 HasSession 查找
+// 门上，此时降级创建者角色，再放行——终界复核必须看到已降级的角色。
 func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 	exec := newJobTestExecutor()
-	srv, ts, admin := jobHTTPTestServer(t, exec)
-	// admission 落盘（rev 3/4）注入 600ms 延迟，制造持久化等待窗口。
-	var admStarted int64
-	srv.jobManager.store.saveErrFn = func(job BatchJob, rev int64) error {
-		if rev == 3 || rev == 4 {
-			atomic.StoreInt64(&admStarted, 1)
-			time.Sleep(600 * time.Millisecond)
-		}
-		return nil
-	}
+	gate := &gatedSessionExec{CommandExecutor: exec, entered: make(chan struct{}, 2), gate: make(chan struct{})}
+	srv, ts, admin := jobHTTPTestServer(t, gate)
 	patCreateUser(t, ts, admin, "jobadmpersist", "operator", "job-adm-password-1")
+	admitAcct := mustAccountIDOf(t, srv, "jobadmpersist")
 	// j2 置为在线：两节点都走到终界授权复核（离线节点会在复核前记 offline）。
 	if n, ok := srv.store.GetNode("j2"); ok {
 		n.Status = graph.StatusOnline
@@ -266,41 +319,36 @@ func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
 		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}, {NodeID: "j2", Status: JobNodePending}}}
 	recomputeJobProgress(&j)
-	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "jobadmpersist", AuthMethod: "cookie"}); err != nil {
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "jobadmpersist", AuthMethod: "cookie", AccountID: admitAcct}); err != nil {
 		t.Fatal(err)
 	}
-	// 等待进入 admission 持久化（rev 3 落盘含 600ms 延迟，经原子标志观测，
-	// 避免轮询 store.mu 被落盘期间的持锁睡眠阻塞）后降级角色。
-	deadline := time.Now().Add(2 * time.Second)
-	for atomic.LoadInt64(&admStarted) == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	// 两个 worker 都进入 admission 持久化之后的准备阶段会话查找门。
+	for i := 0; i < 2; i++ {
+		select {
+		case <-gate.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("workers never reached session-lookup gate")
+		}
 	}
-	if atomic.LoadInt64(&admStarted) == 0 {
-		t.Fatal("admission persist never started")
+	// admission 持久化已在终界复核之前完成（两节点 running）。
+	mid, _ := srv.jobManager.store.Get("job_admwait")
+	for _, r := range mid.Results {
+		if r.Status != JobNodeRunning {
+			t.Fatalf("admission must persist before dispatch boundary: %+v", mid.Results)
+		}
 	}
-	// 在 w0 的慢速 admission 持久化（持 run.mu）进行中降级：w0 完成 admission
-	// 后 snapshot 需等待 run.mu（被 w1 的 rev 4 admission 持久化占用），释放后
-	// 终界复核必须看到已降级的角色。
+	// 准备争用窗口内（admission 之后、终界复核之前）降级角色。
 	upResp, _ := patDoJSONBody(t, ts, http.MethodPut, "/api/v1/auth/users/jobadmpersist", `{"role":"viewer"}`, admin)
 	patRequireCode(t, upResp.StatusCode, http.StatusOK)
-	// P0-02 强化：独立制造 snapshot 边界争用——测试直接持有 run.mu，把两个
-	// worker 的 snapshot/终界复核都推迟到释放之后，绝不依赖 admission 持久化
-	// 延迟与降级时序的偶然重叠。
-	run, ok := srv.jobManager.lookupRun("job_admwait")
-	if !ok {
-		t.Fatal("run not found for snapshot contention")
-	}
-	run.mu.Lock()
-	time.Sleep(100 * time.Millisecond)
-	run.mu.Unlock()
+	close(gate.gate)
 	final := waitForJobTerminal(t, srv, "job_admwait")
-	// 两个 worker 都必须在终界复核失败（含快照锁争用后恢复的 worker）。
+	// 两个 worker 都必须在终界复核失败（含准备争用后恢复的 worker）。
 	if len(final.Results) != 2 {
 		t.Fatalf("expected 2 results, got %+v", final.Results)
 	}
 	for _, r := range final.Results {
 		if r.Status != JobNodeFailed || r.ErrorCode != "credential_revoked" {
-			t.Fatalf("admission/snapshot-wait revalidation must fail dispatch: %+v", r)
+			t.Fatalf("admission/preparation-wait revalidation must fail dispatch: %+v", r)
 		}
 	}
 }
@@ -408,7 +456,7 @@ func TestJobPendingSaveRecoveryReleasesAdmission(t *testing.T) {
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
 		Results: []JobNodeResult{{NodeID: "psr1", Status: JobNodePending}}}
 	recomputeJobProgress(&j)
-	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie"}); err != nil {
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -767,7 +815,7 @@ func TestJobMutationAuditOutcomeRejected(t *testing.T) {
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
 		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodePending}}}
 	recomputeJobProgress(&j)
-	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie"}); err != nil {
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
 		t.Fatal(err)
 	}
 	waitForJobTerminal(t, srv, "job_mar")
@@ -785,19 +833,27 @@ func TestJobMutationAuditOutcomeRejected(t *testing.T) {
 }
 
 // TestJobMutationAuditPendingQueue 验证 P1-16：变更审计落盘失败进入待恢复
-// 队列，恢复重试成功后恰好记录一次（确定性 ID 去重）。
+// 队列，恢复重试成功后恰好记录一次（确定性 ID 去重）。R6 强化：n2 门控使
+// 任务保持 running（终态审计绝不发生），n1 的变更审计内联重试全部失败进入
+// 恢复队列——直接读审计文件证明是恢复队列（而非内联重试/终态审计写入）
+// 交付了事件。
 func TestJobMutationAuditPendingQueue(t *testing.T) {
 	exec := newJobTestExecutor()
-	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "mpq"}})
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"state": "active"}}
+	gate := &mpqGateExec{jobTestExecutor: exec, n2: make(chan struct{})}
+	srv := jobTestServerWithNodes(t, gate,
+		NodeRecord{ID: "n1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "mpq"}},
+		NodeRecord{ID: "n2", Status: graph.StatusOnline, Meta: NodeMeta{Group: "mpq"}})
 	setRecoveryInterval(srv.jobManager, 20*time.Millisecond)
 	st := srv.readAuditStore()
 	var calls int64
 	auditPath := filepath.Join(srv.cfg.DataDir, "audit_log.json")
 	st.persistEventsFn = func(events []AuditEvent) error {
+		// 前 3 次失败 = n1 变更审计的全部内联重试（jobsSaveRetries）。
 		if atomic.AddInt64(&calls, 1) <= 3 {
 			return errors.New("audit disk full")
 		}
-		// 成功后真实落盘：重启对账（重新打开 AuditStore）可验证持久性。
+		// 成功后真实落盘：恢复队列重试与磁盘文件可直接验证。
 		raw, err := json.MarshalIndent(events, "", "  ")
 		if err != nil {
 			return err
@@ -805,51 +861,76 @@ func TestJobMutationAuditPendingQueue(t *testing.T) {
 		return writeFileAtomic(auditPath, raw)
 	}
 	j := BatchJob{ID: "job_mpq", Type: JobServiceControl, Group: "mpq", Status: JobStatusQueued,
-		CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 2, TimeoutSec: 10,
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
-		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodePending}}}
+		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodePending}, {NodeID: "n2", Status: JobNodePending}}}
 	recomputeJobProgress(&j)
-	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie"}); err != nil {
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
 		t.Fatal(err)
 	}
-	waitForJobTerminal(t, srv, "job_mpq")
-	deadline := time.Now().Add(5 * time.Second)
+	// n1 完成且变更审计内联重试全部失败（进入恢复队列）；n2 门控阻塞（任务
+	// 保持 running，终态审计绝不发生）。恢复队列重试成功后 n1 变更事件落盘。
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		q := st.Query(AuditQueryFilter{Q: "job_mpq", Limit: 50})
-		var mutations int
-		for _, ev := range q.Events {
-			if ev.Action == "job_service_mutation" {
-				mutations++
-			}
-		}
-		srv.jobManager.mu.Lock()
-		pendingAudits := len(srv.jobManager.pendingAudits)
-		srv.jobManager.mu.Unlock()
-		// 待恢复审计队列排空 = 恢复重试的 Record 已成功（persistEventsFn 已
-		// 真实落盘），此刻重开存储验证持久性。
-		if mutations == 1 && pendingAudits == 0 {
-			// P1-16/R5：用重新打开的 AuditStore 验证事件确实持久化（内存查询
-			// 会掩盖未落盘的虚假确认）。绝不先 Close 旧存储——Close 自身会把
-			// outstanding 内存状态刷盘，掩盖恢复队列从未交付的假象。
-			st2, err := newAuditStore(srv.cfg.DataDir)
-			if err != nil {
-				t.Fatalf("reopen audit store: %v", err)
-			}
-			defer st2.Close()
-			q2 := st2.Query(AuditQueryFilter{Q: "job_mpq", Limit: 50})
-			var persisted int
-			for _, ev := range q2.Events {
-				if ev.Action == "job_service_mutation" {
-					persisted++
-				}
-			}
-			if persisted == 1 {
-				return
+		raw, err := os.ReadFile(auditPath)
+		if err == nil {
+			text := string(raw)
+			if strings.Contains(text, "jsm_job_mpq_n1") && !strings.Contains(text, "jfa_") {
+				break
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("mutation audit never recovered into audit store exactly once")
+	raw, err := os.ReadFile(auditPath)
+	if err != nil || !strings.Contains(string(raw), "jsm_job_mpq_n1") || strings.Contains(string(raw), "jfa_") {
+		t.Fatalf("recovery queue must persist mutation audit before any final audit: err=%v raw=%s", err, string(raw))
+	}
+	// 放开 n2：任务终态，终态审计独立补记（恰好一次）；n2 变更审计内联成功。
+	close(gate.n2)
+	waitForJobTerminal(t, srv, "job_mpq")
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err = os.ReadFile(auditPath)
+		if err == nil && strings.Contains(string(raw), "jfa_job_mpq") {
+			var persisted []AuditEvent
+			if json.Unmarshal(raw, &persisted) == nil {
+				n1, n2, finals := 0, 0, 0
+				for _, ev := range persisted {
+					switch ev.ID {
+					case "jsm_job_mpq_n1":
+						n1++
+					case "jsm_job_mpq_n2":
+						n2++
+					case "jfa_job_mpq":
+						finals++
+					}
+				}
+				if n1 == 1 && n2 == 1 && finals == 1 {
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("mutation/final audit never converged exactly once on disk")
+}
+
+// mpqGateExec 仅门控 n2 节点执行（n1 立即完成），供 TestJobMutationAuditPendingQueue
+// 制造「n1 变更审计已入恢复队列、任务尚未终态」的确定性窗口。
+type mpqGateExec struct {
+	*jobTestExecutor
+	n2 chan struct{}
+}
+
+func (g *mpqGateExec) ExecuteCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error) {
+	if nodeID == "n2" {
+		select {
+		case <-g.n2:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.jobTestExecutor.ExecuteCommand(ctx, nodeID, req)
 }
 
 // TestJobAuditLoadFailureNoFalseAck 验证 P1-16（R5）：审计历史无法安全加载

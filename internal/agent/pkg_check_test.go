@@ -128,7 +128,10 @@ func itoaAgent(i int) string {
 func TestParseDnfCheckUpdate(t *testing.T) {
 	// dnf check-update 输出：元数据行 + 空行 + 包行（name version repo）。
 	out := "Last metadata expiration check: 1:23:45 ago.\n\nfirewall 1.2-1 fedora\nkernel 6.8.0 updates\n"
-	items := parseDnfCheckUpdate(out)
+	items, incomplete := parseDnfCheckUpdate(out)
+	if incomplete {
+		t.Fatalf("clean output must not be incomplete: %+v", items)
+	}
 	if len(items) != 2 {
 		t.Fatalf("expected 2 items, got %d: %+v", len(items), items)
 	}
@@ -148,19 +151,47 @@ func TestParseDnfCheckUpdateYumInformationalLines(t *testing.T) {
 		"Notice: 12 packages excluded\n" +
 		strings.Repeat("-", 40) + "\n" +
 		"nginx    1.24.0-1    base\n"
-	items := parseDnfCheckUpdate(out)
+	items, incomplete := parseDnfCheckUpdate(out)
+	if incomplete {
+		t.Fatalf("informational lines must not mark output incomplete: %+v", items)
+	}
 	if len(items) != 1 || items[0].Name != "nginx" || items[0].New != "1.24.0-1" {
 		t.Fatalf("informational lines must not count as packages: %+v", items)
 	}
 }
 
+// TestParseDnfCheckUpdateMixedMalformed 验证 P1-15（R6）：有效记录与畸形包形态
+// 残行混杂时返回 incomplete（计数绝不发布为精确值）；版本状信息散文行
+// （"Notice 1.2 packages excluded"）同样计为畸形残行。
+func TestParseDnfCheckUpdateMixedMalformed(t *testing.T) {
+	// 反例 1：两字段残行与完整记录混杂。
+	items, incomplete := parseDnfCheckUpdate("kernel.x86_64 6.8.0 updates\nexample.x86_64 2.0-1\n")
+	if !incomplete || len(items) != 1 || items[0].Name != "kernel" {
+		t.Fatalf("mixed malformed records must be incomplete: %+v %v", items, incomplete)
+	}
+	// 反例 2：版本状散文行。
+	items, incomplete = parseDnfCheckUpdate("Notice 1.2 packages excluded\n")
+	if !incomplete || len(items) != 0 {
+		t.Fatalf("version-like prose line must be malformed: %+v %v", items, incomplete)
+	}
+	// 完整三字段记录 + 信息行：complete。
+	items, incomplete = parseDnfCheckUpdate("Loading mirror speeds from cached hostfile\nkernel.x86_64 6.8.0 updates\n")
+	if incomplete || len(items) != 1 {
+		t.Fatalf("clean records with info lines must be complete: %+v %v", items, incomplete)
+	}
+}
+
 // TestParseDnfCheckUpdateRecordShape 验证 P1-15：记录形态校验——带 arch 的
-// 完整记录接受；字母开头的版本（v2.0-1）接受；无仓库列的两字段残行拒绝。
+// 完整记录接受；字母开头的版本（v2.0-1）接受；无仓库列的两字段残行拒绝并
+// 标记 incomplete（R6：混杂残行时计数不精确）。
 func TestParseDnfCheckUpdateRecordShape(t *testing.T) {
 	out := "kernel.x86_64 6.8.0 updates\n" +
 		"example.x86_64 v2.0-1 updates\n" +
 		"kernel.x86_64 6.8.0\n"
-	items := parseDnfCheckUpdate(out)
+	items, incomplete := parseDnfCheckUpdate(out)
+	if !incomplete {
+		t.Fatal("two-field残行 must mark output incomplete")
+	}
 	if len(items) != 2 {
 		t.Fatalf("expected 2 items, got %d: %+v", len(items), items)
 	}
@@ -191,6 +222,31 @@ func TestRunPkgUpdateCheckDnfExit100NoRecords(t *testing.T) {
 
 // TestRunPkgUpdateCheckStderrNotMerged 验证 P1-15：stderr 诊断（Loaded plugins
 // 等）经 runner 独立通道返回，绝不与 stdout 包记录混合解析。
+// TestRunPkgUpdateCheckDnfMixedMalformedListTruncated 验证 P1-15（R6）：有效
+// 记录与畸形包形态残行混杂时 ListTruncated=true（计数绝不发布为精确值），
+// Truncated 仍仅由输出溢出/退出码矛盾置位。
+func TestRunPkgUpdateCheckDnfMixedMalformedListTruncated(t *testing.T) {
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "kernel.x86_64 6.8.0 updates\nexample.x86_64 2.0-1\n", "", 100, 3, false, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = withCount(res)
+	if len(res.Packages) != 1 || res.Packages[0].Name != "kernel" {
+		t.Fatalf("bad packages: %+v", res.Packages)
+	}
+	if !res.ListTruncated || res.Truncated {
+		t.Fatalf("mixed malformed records must mark ListTruncated only: %+v", res)
+	}
+	if res.AvailableCount != 1 {
+		t.Fatalf("count must reflect parsed records: %+v", res)
+	}
+}
+
 func TestRunPkgUpdateCheckStderrNotMerged(t *testing.T) {
 	orig := pkgCheckRunner
 	t.Cleanup(func() { pkgCheckRunner = orig })

@@ -119,6 +119,14 @@ func TestResolveWinSCMName(t *testing.T) {
 	if got := resolveWinSCMName("Acme.Service.service", []string{"Acme.Service"}); got != "Acme.Service" {
 		t.Fatalf("suffix-stripped variant must resolve: %q", got)
 	}
+	// R6-P2-03：去后缀回退大小写不敏感（.service / .Service / .SERVICE 同义）。
+	if inv := []string{"Acme"}; true {
+		for _, req := range []string{"Acme.service", "Acme.Service", "Acme.SERVICE", "Acme.SeRvIcE"} {
+			if got := resolveWinSCMName(req, inv); got != "Acme" {
+				t.Fatalf("case-insensitive suffix fallback must resolve %q to Acme, got %q", req, got)
+			}
+		}
+	}
 	// 无法解析时原样返回（sc.exe 报权威错误）。
 	if got := resolveWinSCMName("Missing.Service", inventory); got != "Missing.Service" {
 		t.Fatalf("unresolvable name must pass through: %q", got)

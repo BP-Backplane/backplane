@@ -114,6 +114,8 @@ func waitForJobTerminal(t *testing.T, srv *Server, jobID string) BatchJob {
 
 func TestJobManagerAsyncLifecycle(t *testing.T) {
 	exec := newJobTestExecutor()
+	// P1-14：服务变更必须有操作后状态观测才可确认——提供 active 状态。
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"state": "active"}}
 	srv := jobTestServerWithNodes(t, exec,
 		NodeRecord{ID: "n1", Status: graph.StatusOnline, Host: protocol.HostSummary{Hostname: "h1"}, Meta: NodeMeta{Group: "prod"}})
 	job := BatchJob{
@@ -185,8 +187,11 @@ func TestJobManagerIsolation(t *testing.T) {
 		NodeRecord{ID: "n-err", Status: graph.StatusOnline, Meta: NodeMeta{Group: "iso"}},
 		NodeRecord{ID: "n-ok", Status: graph.StatusOnline, Meta: NodeMeta{Group: "iso"}})
 	results := []JobNodeResult{{NodeID: "n-panic"}, {NodeID: "n-offline"}, {NodeID: "n-err"}, {NodeID: "n-ok"}}
+	// P1-14：服务变更需要状态观测才可确认——n-ok 提供 active 状态。
+	exec.resp["n-ok"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"state": "active"}}
 	job := BatchJob{ID: "job_iso", Type: JobServiceControl, Group: "iso", Status: JobStatusQueued,
-		CreatedAtUnix: time.Now().Unix(), Concurrency: 4, TimeoutSec: 5, Results: results}
+		CreatedAtUnix: time.Now().Unix(), Concurrency: 4, TimeoutSec: 5, Results: results,
+		Params: JobParams{Unit: "x.service", Operation: "restart"}}
 	recomputeJobProgress(&job)
 	if err := srv.jobManager.Submit(job, jobAuthMeta{Actor: "admin"}); err != nil {
 		t.Fatal(err)

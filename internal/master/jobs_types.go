@@ -237,12 +237,15 @@ type jobAuthMeta struct {
 // Revision 是单调修订号：存储拒绝旧修订覆盖新修订（P1-09 串行化状态迁移）。
 // FinalAudited 是终态审计补记的持久化幂等标记（P1-13/P1-16：重启后不重复补记，
 // 审计写入失败时不落标记，下次启动可重放）。
+// MutationAudited 是逐目标变更审计义务的完成标记（P1-16：周期对账只重建尚未
+// 完成变更审计对账的终态服务任务，绝不重放全部保留任务）。
 type jobStoreDoc struct {
-	Version      int         `json:"version"`
-	Revision     int64       `json:"revision,omitempty"`
-	Job          BatchJob    `json:"job"`
-	Auth         jobAuthMeta `json:"auth"`
-	FinalAudited bool        `json:"final_audited,omitempty"`
+	Version         int         `json:"version"`
+	Revision        int64       `json:"revision,omitempty"`
+	Job             BatchJob    `json:"job"`
+	Auth            jobAuthMeta `json:"auth"`
+	FinalAudited    bool        `json:"final_audited,omitempty"`
+	MutationAudited bool        `json:"mutation_audited,omitempty"`
 }
 
 // BatchJobCreateRequest 是 POST /api/v1/jobs 的请求体。

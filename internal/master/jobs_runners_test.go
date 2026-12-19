@@ -29,17 +29,19 @@ func TestRunJobNodeServiceControlSuccess(t *testing.T) {
 }
 
 func TestRunJobNodeServiceControlAsyncAccepted(t *testing.T) {
-	// 异步接受（--no-block 重启）：无确认状态数据 → Confirmed=false。
+	// 异步接受（--no-block 重启）：明确过渡态 activating → Confirmed=false，
+	// 仅异步接受（P1-14：无状态观测的接受响应是 unknown，绝非异步接受）。
 	exec := newJobTestExecutor()
-	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "已触发 vllm.service 重启，连接将在数秒内恢复"}
+	exec.resp["n1"] = &protocol.CommandResponse{OK: true, Output: "已触发 vllm.service 重启，连接将在数秒内恢复",
+		Data: map[string]any{"state": "activating"}}
 	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "n1", Status: graph.StatusOnline})
 	job := BatchJob{Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "vllm.service", Operation: "restart"}}
 	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "n1"})
 	if res.Status != JobNodeSucceeded {
 		t.Fatalf("status %s err %s", res.Status, res.Error)
 	}
-	if res.Data == nil || res.Data.Service == nil || res.Data.Service.Confirmed {
-		t.Fatalf("async acceptance must not be confirmed: %+v", res.Data)
+	if res.Data == nil || res.Data.Service == nil || res.Data.Service.Confirmed || res.Data.Service.Outcome != "async" {
+		t.Fatalf("async acceptance must be unconfirmed async outcome: %+v", res.Data)
 	}
 }
 
