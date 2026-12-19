@@ -13,7 +13,9 @@ package master
 //     绝不是 VRAM 容量利用率的替身；
 //   - 通用 CPU/主板温度告警事件不能单独确立加速卡过热：temp_high 事件只能作为
 //     「同期加速卡实测温度同样偏高」时的佐证；
-//   - 计数器复位/网关重启（当前窗口累计低于基线）不得制造伪骤升。
+//   - 计数器复位/网关重启在采样归档时处理（aiGatewaySampleDelta 把复位区间标记为
+//     无网关观测并排除出增量），窗口聚合直接复用 S1 共享实现，诊断侧绝不再做
+//     首末累计差分，也绝不把「当前窗口流量低于基线」误判为计数器复位。
 
 import (
 	"fmt"
@@ -68,6 +70,8 @@ type aiGatewayEvidence struct {
 	ToUnix           int64
 	LastSampleUnix   int64
 	CoveragePct      float64
+	// BaselineCoveragePct 基线窗口的网关有效采样覆盖率（%），与当前窗口独立判定。
+	BaselineCoveragePct float64
 }
 
 // acceleratorEvidence 是一张加速卡在某一时刻的真实观测（显存 + 温度）。
@@ -104,15 +108,19 @@ func aiGatewayErrorSpike(ev aiGatewayEvidence, now int64) (bool, string) {
 	if ev.CoveragePct < diagAIGatewayMinCoveragePct {
 		return false, ""
 	}
+	// 基线窗口覆盖率独立强制（P1-19）：基线不可信时骤升判定无意义。
+	if ev.BaselineCoveragePct < diagAIGatewayMinCoveragePct {
+		return false, ""
+	}
 	if ev.CurrentRequests < diagAIGatewayMinWindowReqs || ev.BaselineRequests < diagAIGatewayMinWindowReqs {
 		return false, ""
 	}
 	if ev.CurrentErrors > ev.CurrentRequests || ev.BaselineErrors > ev.BaselineRequests {
 		return false, "" // 计数不自洽，不评估
 	}
-	if ev.CurrentRequests < ev.BaselineRequests {
-		return false, "" // 累计计数器复位/网关重启：绝不制造伪骤升
-	}
+	// 注意：绝不把「当前窗口请求数低于基线」当作计数器复位拒绝（P1-19）：
+	// 窗口增量已在采样归档时做过复位处理（aiGatewaySampleDelta），流量自然
+	// 下降（如 200 → 100 请求）是有效比较，必须参与骤升判定。
 	curRate := 100 * float64(ev.CurrentErrors) / float64(ev.CurrentRequests)
 	baseRate := 100 * float64(ev.BaselineErrors) / float64(ev.BaselineRequests)
 	if curRate < diagAIGatewaySpikeRatePct {
@@ -170,8 +178,11 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 			continue
 		}
 		// 骤升窗口 ±2 分钟内的同节点加速卡观测。
+		// P1-20：同一观测同时命中显存与温度只计一条样本（按设备+时间戳去重）；
+		// 设备标签只收录确有异常命中的设备，健康设备绝不进入 finding。
 		var hits []aiAccelHit
-		seenDev := make(map[string]bool)
+		seenObs := make(map[string]bool)
+		devSeen := make(map[string]bool)
 		var devLabels []string
 		for _, a := range input.Accelerators {
 			if input.NodeID != "" && a.NodeID != input.NodeID {
@@ -180,21 +191,28 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 			if a.Timestamp < ev.FromUnix-diagAIAccelProximitySec || a.Timestamp > ev.ToUnix+diagAIAccelProximitySec {
 				continue
 			}
+			hot := a.TempC >= diagAIAccelTempCHigh
+			hasVRAMHit := false
+			vramPct := 0.0
+			if pct, ok := aiAccelVRAMPct(a.MemUsedMB, a.MemTotalMB); ok && pct >= diagAIAccelVRAMPressurePct {
+				hasVRAMHit = true
+				vramPct = pct
+			}
+			if !hasVRAMHit && !hot {
+				continue // 健康观测不参与计数与标签
+			}
 			label := aiAccelLabel(a.Vendor, a.Index, a.Name)
-			hit := aiAccelHit{label: label, timestamp: a.Timestamp, tempC: a.TempC, memUsedMB: a.MemUsedMB, memTotalMB: a.MemTotalMB}
-			if pct, ok := aiAccelVRAMPct(a.MemUsedMB, a.MemTotalMB); ok {
-				hit.hasVRAM = true
-				hit.vramPct = pct
-				if pct >= diagAIAccelVRAMPressurePct {
-					hits = append(hits, hit)
-				}
+			obsKey := fmt.Sprintf("%s|%d", label, a.Timestamp)
+			if seenObs[obsKey] {
+				continue
 			}
-			if a.TempC >= diagAIAccelTempCHigh {
-				hit.hot = true
-				hits = append(hits, hit)
-			}
-			if !seenDev[label] {
-				seenDev[label] = true
+			seenObs[obsKey] = true
+			hits = append(hits, aiAccelHit{
+				label: label, timestamp: a.Timestamp, vramPct: vramPct, hasVRAM: hasVRAMHit,
+				memUsedMB: a.MemUsedMB, memTotalMB: a.MemTotalMB, tempC: a.TempC, hot: hot,
+			})
+			if !devSeen[label] {
+				devSeen[label] = true
 				devLabels = append(devLabels, label)
 			}
 		}
@@ -297,102 +315,81 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 }
 
 // ---------------------------------------------------------------------------
-// 网关窗口聚合（复用 S1 AI 历史 Fine 层累计计数）
+// 网关窗口聚合（复用 S1 共享实现：gatewayWindowAggs → aggregateWindow →
+// collectTieredSamples 无损分层 + 采样期复位处理 aiGatewaySampleDelta）
 // ---------------------------------------------------------------------------
 
-// aiGatewayWinAgg 是一个时间窗口内网关累计计数的增量聚合。
-type aiGatewayWinAgg struct {
-	requests uint64
-	errors   uint64
-	samples  int
-	valid    int
-	lastT    int64
-}
-
-// aiFoldGatewayWindow 折叠 [from, to) 内的 Fine 采样：请求/错误取窗口内首末累计值
-// 之差；计数器在窗口内复位（末值 < 首值）时取末值单独作为增量（新计数器 alone）。
-func aiFoldGatewayWindow(samples []aiHistSample, from, to int64) aiGatewayWinAgg {
-	var agg aiGatewayWinAgg
-	var firstReq, lastReq, firstErr, lastErr float64
-	have := false
-	for _, s := range samples {
-		if s.T < from || s.T >= to {
-			continue
-		}
-		agg.samples++
-		if s.Gap {
-			continue
-		}
-		agg.valid++
-		if s.ReqT <= 0 && s.ErrT <= 0 {
-			continue
-		}
-		if !have {
-			firstReq, firstErr, have = s.ReqT, s.ErrT, true
-		}
-		lastReq, lastErr = s.ReqT, s.ErrT
-		agg.lastT = s.T
+// aiGatewayCoveragePct 网关有效采样覆盖率：gwValid 为窗口内网关有效采样数
+// （缺失/gap/复位区间不计入），expected 为窗口期望采样数。上限 100%。
+func aiGatewayCoveragePct(gwValid int, expected float64) float64 {
+	if expected <= 0 {
+		return 0
 	}
-	if have {
-		if lastReq >= firstReq {
-			agg.requests = uint64(lastReq - firstReq)
-		} else {
-			agg.requests = uint64(lastReq)
-		}
-		if lastErr >= firstErr {
-			agg.errors = uint64(lastErr - firstErr)
-		} else {
-			agg.errors = uint64(lastErr)
-		}
+	pct := float64(gwValid) / expected * 100
+	if pct > 100 {
+		pct = 100
 	}
-	return agg
+	return pct
 }
 
 // aiGatewayEvidenceForNode 为节点上所有上报过网关累计计数的服务构造当前/基线
-// 5 分钟窗口证据。now 为注入的当前 Unix 秒。
+// 5 分钟窗口证据。now 为注入的当前 Unix 秒。窗口增量与网关有效采样数完全复用
+// S1 告警路径的共享聚合（半开区间 [from, to)，边界样本只属于当前窗口，无丢失
+// 无双计；计数器复位/间隔过大/不一致区间在采样归档时已标记为无网关观测）。
 func (s *aiHistoryStore) aiGatewayEvidenceForNode(nodeID string, now int64) []aiGatewayEvidence {
 	if s == nil || nodeID == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	curFrom := now - diagAIGatewayWindowSec
 	baseFrom := now - 2*diagAIGatewayWindowSec
 	expected := float64(diagAIGatewayWindowSec / diagAIGatewayPollSec)
-	var out []aiGatewayEvidence
-	for _, se := range s.data {
-		if se == nil || se.NodeID != nodeID {
+	curAggs := s.gatewayWindowAggs(nodeID, "", curFrom, now)
+	baseAggs := s.gatewayWindowAggs(nodeID, "", baseFrom, curFrom)
+	baseByKey := make(map[string]aiGatewaySvcAgg, len(baseAggs))
+	for _, a := range baseAggs {
+		baseByKey[a.key] = a
+	}
+	// 最近一条网关有效采样的时间戳（仅作参考展示，不参与判定）。
+	lastT := make(map[string]int64)
+	s.mu.Lock()
+	for k, se := range s.data {
+		if se.NodeID != nodeID {
 			continue
 		}
-		cur := aiFoldGatewayWindow(se.Fine, curFrom, now)
-		base := aiFoldGatewayWindow(se.Fine, baseFrom, curFrom)
-		if cur.requests == 0 && base.requests == 0 {
+		for i := len(se.Fine) - 1; i >= 0; i-- {
+			if se.Fine[i].T >= curFrom && se.Fine[i].GatewayValid {
+				lastT[k] = se.Fine[i].T
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	var out []aiGatewayEvidence
+	for _, cur := range curAggs {
+		base := baseByKey[cur.key]
+		if cur.req <= 0 && base.req <= 0 {
 			continue
 		}
 		ev := aiGatewayEvidence{
 			NodeID:           nodeID,
-			ServiceID:        se.RecordID,
-			ServiceName:      se.Name,
-			CurrentRequests:  cur.requests,
-			CurrentErrors:    cur.errors,
-			BaselineRequests: base.requests,
-			BaselineErrors:   base.errors,
+			ServiceID:        strings.TrimPrefix(cur.key, nodeID+"|"),
+			ServiceName:      cur.name,
+			CurrentRequests:  uint64(cur.req),
+			CurrentErrors:    uint64(cur.errs),
+			BaselineRequests: uint64(base.req),
+			BaselineErrors:   uint64(base.errs),
 			FromUnix:         curFrom,
 			ToUnix:           now,
-			LastSampleUnix:   cur.lastT,
+			LastSampleUnix:   lastT[cur.key],
 		}
-		if cur.requests > 0 {
-			ev.CurrentRatePct = 100 * float64(cur.errors) / float64(cur.requests)
+		if cur.req > 0 {
+			ev.CurrentRatePct = 100 * cur.errs / cur.req
 		}
-		if base.requests > 0 {
-			ev.BaselineRatePct = 100 * float64(base.errors) / float64(base.requests)
+		if base.req > 0 {
+			ev.BaselineRatePct = 100 * base.errs / base.req
 		}
-		if expected > 0 {
-			ev.CoveragePct = float64(cur.samples) / expected * 100
-			if ev.CoveragePct > 100 {
-				ev.CoveragePct = 100
-			}
-		}
+		ev.CoveragePct = aiGatewayCoveragePct(cur.valid, expected)
+		ev.BaselineCoveragePct = aiGatewayCoveragePct(base.valid, expected)
 		out = append(out, ev)
 	}
 	return out
