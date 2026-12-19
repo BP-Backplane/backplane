@@ -102,12 +102,13 @@ func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsA
 		if auth.AuthMethod == "cookie" && auth.Actor != "" && auth.Actor == user.Username {
 			// P0-01：Cookie 归属绑定稳定账号生成身份——账号删除后重建的同名
 			// 账号（新 AccountID）绝不继承历史任务；旧任务无 AccountID 时按
-			// 用户名回退（兼容）。
-			if auth.AccountID != "" && user.AccountID != "" {
-				if auth.AccountID == user.AccountID {
-					return jobsAccessOwner
+			// 用户名回退（兼容）。任务有 AccountID 而账号记录缺失时 fail-closed：
+			// 绝不回退用户名匹配（防止同名顶替他人账号的授权可见性）。
+			if auth.AccountID != "" {
+				if user.AccountID == "" || user.AccountID != auth.AccountID {
+					return jobsAccessNone
 				}
-				return jobsAccessNone
+				return jobsAccessOwner
 			}
 			return jobsAccessOwner
 		}

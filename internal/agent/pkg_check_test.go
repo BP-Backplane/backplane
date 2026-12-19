@@ -139,17 +139,53 @@ func TestParseDnfCheckUpdate(t *testing.T) {
 
 // TestParseDnfCheckUpdateYumInformationalLines 验证 P1-15：YUM/DNF 信息输出
 // （Loaded plugins、Loading mirror speeds 等多字段信息行）绝不混入包计数；
-// 包记录必须满足 version 列以数字开头的形态校验。
+// 包记录必须满足 name[.arch] version repo 的记录形态（版本列含数字）。
 func TestParseDnfCheckUpdateYumInformationalLines(t *testing.T) {
 	out := "Loaded plugins: fastestmirror\n" +
 		"Loading mirror speeds from cached hostfile\n" +
 		"Last metadata expiration check: 0:00:01 ago.\n" +
 		"Obsoleting Packages\n" +
+		"Notice: 12 packages excluded\n" +
 		strings.Repeat("-", 40) + "\n" +
 		"nginx    1.24.0-1    base\n"
 	items := parseDnfCheckUpdate(out)
 	if len(items) != 1 || items[0].Name != "nginx" || items[0].New != "1.24.0-1" {
 		t.Fatalf("informational lines must not count as packages: %+v", items)
+	}
+}
+
+// TestParseDnfCheckUpdateRecordShape 验证 P1-15：记录形态校验——带 arch 的
+// 完整记录接受；字母开头的版本（v2.0-1）接受；无仓库列的两字段残行拒绝。
+func TestParseDnfCheckUpdateRecordShape(t *testing.T) {
+	out := "kernel.x86_64 6.8.0 updates\n" +
+		"example.x86_64 v2.0-1 updates\n" +
+		"kernel.x86_64 6.8.0\n"
+	items := parseDnfCheckUpdate(out)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d: %+v", len(items), items)
+	}
+	if items[0].Name != "kernel" || items[0].New != "6.8.0" {
+		t.Fatalf("bad item 0: %+v", items[0])
+	}
+	if items[1].Name != "example" || items[1].New != "v2.0-1" {
+		t.Fatalf("bad item 1: %+v", items[1])
+	}
+}
+
+// TestRunPkgUpdateCheckDnfExit100NoRecords 验证 P1-15：退出码 100（有更新）
+// 与零解析记录矛盾时计数标记为不完整（Truncated），绝不发布精确零。
+func TestRunPkgUpdateCheckDnfExit100NoRecords(t *testing.T) {
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "weird dnf5 output nobody parsed\n", "", 100, 3, false, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Packages) != 0 || !res.Truncated {
+		t.Fatalf("exit 100 with zero records must mark count inexact: %+v", res)
 	}
 }
 

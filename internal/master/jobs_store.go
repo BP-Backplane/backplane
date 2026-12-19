@@ -37,6 +37,10 @@ type JobStore struct {
 	revs   map[string]int64 // 每任务当前修订号
 	nowFn  func() time.Time
 	closed bool
+	// pendingRecovery 登记启动恢复状态落盘失败的文档（P1-13：显式重试义务）：
+	// 内存已发布 interrupted 恢复态但磁盘仍是旧修订，恢复循环周期重试直到
+	// 落盘成功（JobManager.recoverPending 调用 RetryPendingRecovery 排空）。
+	pendingRecovery map[string]*jobStoreDoc
 	// saveErrFn / persistErrFn / preCreateFn 是测试注入的故障/延迟钩子
 	// （P1-09/P1-11/P1-13 回归用）。
 	saveErrFn    func(job BatchJob, rev int64) error
@@ -49,11 +53,12 @@ func newJobStore(dir string, logger *log.Logger) (*JobStore, error) {
 		logger = log.Default()
 	}
 	st := &JobStore{
-		dir:    filepath.Join(dir, "jobs"),
-		logger: logger,
-		jobs:   make(map[string]*jobStoreDoc),
-		revs:   make(map[string]int64),
-		nowFn:  time.Now,
+		dir:             filepath.Join(dir, "jobs"),
+		logger:          logger,
+		jobs:            make(map[string]*jobStoreDoc),
+		revs:            make(map[string]int64),
+		pendingRecovery: make(map[string]*jobStoreDoc),
+		nowFn:           time.Now,
 	}
 	if err := os.MkdirAll(st.dir, 0o700); err != nil {
 		return nil, err
@@ -96,11 +101,15 @@ func (st *JobStore) loadExisting() error {
 		if !isJobTerminalStatus(doc.Job.Status) {
 			markJobInterrupted(&doc.Job, "Master 重启，执行结果未知")
 			// P1-13：恢复状态先尝试落盘；瞬时落盘失败（含一次重试）绝不隔离
-			// 有效文档——内存发布 interrupted 恢复态，后续 Save/关停落盘会
-			// 收敛磁盘状态。
+			// 有效文档——内存发布 interrupted 恢复态，文档登记为显式重试义务
+			// （pendingRecovery），由恢复循环周期重试直到磁盘收敛。
 			if err := st.persistDoc(&doc); err != nil {
 				if err2 := st.persistDoc(&doc); err2 != nil {
-					st.logger.Printf("warning: 任务 %s 恢复状态落盘失败（保留内存恢复态，不隔离）: %v", doc.Job.ID, err2)
+					if st.pendingRecovery == nil {
+						st.pendingRecovery = make(map[string]*jobStoreDoc)
+					}
+					st.pendingRecovery[doc.Job.ID] = &doc
+					st.logger.Printf("warning: 任务 %s 恢复状态落盘失败（登记重试义务，不隔离）: %v", doc.Job.ID, err2)
 				}
 			}
 		}
@@ -108,6 +117,30 @@ func (st *JobStore) loadExisting() error {
 		st.revs[doc.Job.ID] = doc.Revision
 	}
 	return nil
+}
+
+// RetryPendingRecovery 重试启动恢复状态落盘失败的文档（P1-13：显式重试义务），
+// 成功落盘后移出队列；返回本次成功排空的条数。存储恢复后由恢复循环周期调用，
+// 保证磁盘最终收敛到已发布的 interrupted 恢复态。
+func (st *JobStore) RetryPendingRecovery() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := 0
+	for id, doc := range st.pendingRecovery {
+		if err := st.persistDoc(doc); err != nil {
+			continue
+		}
+		delete(st.pendingRecovery, id)
+		n++
+	}
+	return n
+}
+
+// PendingRecoveryCount 返回待重试的启动恢复落盘失败条数（测试观测用）。
+func (st *JobStore) PendingRecoveryCount() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.pendingRecovery)
 }
 
 // quarantineCorrupt 把损坏文档移入 jobs/corrupt/（隔离而非删除，保留取证）。

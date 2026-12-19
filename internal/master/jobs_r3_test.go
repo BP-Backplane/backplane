@@ -123,6 +123,81 @@ func TestJobCookieOwnershipAccountRecreation(t *testing.T) {
 	close(exec.block)
 }
 
+// TestJobPreUpgradeAccountIDMigration 验证 P0-01（R5）：升级前存量账号没有
+// AccountID——NewConsoleAuth 启动迁移必须分配稳定身份并落盘；历史任务文档
+// （无 account_id）按用户名回退归属；任务有 AccountID 而账号记录缺失时
+// fail-closed（绝不回退用户名匹配）。回归夹具独立加载升级前账号与任务文档。
+func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
+	dir := t.TempDir()
+	// 首次启动创建 admin + operator 账号。
+	ca0, _, err := NewConsoleAuth(dir, "initial-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ca0.saveUser("ops4s3", roleOperator, "ops4s3-password-1", true); err != nil {
+		t.Fatal(err)
+	}
+	// 伪造升级前状态：抹掉全部 account_id（独立重读-改写-重开）。
+	usersPath := filepath.Join(dir, "console-users.json")
+	raw, err := os.ReadFile(usersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accounts map[string]map[string]any
+	if err := json.Unmarshal(raw, &accounts); err != nil {
+		t.Fatal(err)
+	}
+	for _, acc := range accounts {
+		delete(acc, "account_id")
+	}
+	rewritten, err := json.MarshalIndent(accounts, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usersPath, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 重开触发迁移：admin/operator 都获得稳定身份且立即落盘。
+	ca, _, err := NewConsoleAuth(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"admin", "ops4s3"} {
+		id, ok := ca.userAccountID(name)
+		if !ok || !strings.HasPrefix(id, "acc_") {
+			t.Fatalf("account %s missing migrated id: ok=%v id=%q", name, ok, id)
+		}
+	}
+	rawAfter, err := os.ReadFile(usersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawAfter), `"account_id"`) {
+		t.Fatal("migrated account ids must be persisted")
+	}
+	// 独立加载的升级前任务文档（无 account_id）：按用户名回退归属。
+	legacyAuth := jobAuthMeta{Actor: "ops4s3", AuthMethod: "cookie", Role: "operator"}
+	user := consoleUser{Username: "ops4s3", Role: roleOperator, AccountID: mustAccountID(t, ca, "ops4s3")}
+	if got := jobsResolveAccess(legacyAuth, user, nil); got != jobsAccessOwner {
+		t.Fatalf("legacy job without account id must fall back to username owner: %v", got)
+	}
+	// 任务有 AccountID 而账号记录缺失（损坏）：fail-closed，绝不回退用户名。
+	brokenAuth := jobAuthMeta{Actor: "ops4s3", AuthMethod: "cookie", AccountID: "acc_deadbeef"}
+	brokenUser := consoleUser{Username: "ops4s3", Role: roleOperator}
+	if got := jobsResolveAccess(brokenAuth, brokenUser, nil); got != jobsAccessNone {
+		t.Fatalf("missing account record must fail closed: %v", got)
+	}
+}
+
+func mustAccountID(t *testing.T, ca *ConsoleAuth, username string) string {
+	t.Helper()
+	id, ok := ca.userAccountID(username)
+	if !ok {
+		t.Fatalf("account %s not found", username)
+	}
+	return id
+}
+
 // ---------------- P0-02：派发终界复核覆盖锁等待与持久化等待 ----------------
 
 // TestJobDispatchRevalidateDuringServiceLockWait 验证 P0-02：等待服务单元锁
@@ -169,12 +244,12 @@ func TestJobDispatchRevalidateDuringServiceLockWait(t *testing.T) {
 func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 	exec := newJobTestExecutor()
 	srv, ts, admin := jobHTTPTestServer(t, exec)
-	// admission 落盘（rev 3/4）注入 400ms 延迟，制造持久化等待窗口。
+	// admission 落盘（rev 3/4）注入 600ms 延迟，制造持久化等待窗口。
 	var admStarted int64
 	srv.jobManager.store.saveErrFn = func(job BatchJob, rev int64) error {
 		if rev == 3 || rev == 4 {
 			atomic.StoreInt64(&admStarted, 1)
-			time.Sleep(400 * time.Millisecond)
+			time.Sleep(600 * time.Millisecond)
 		}
 		return nil
 	}
@@ -194,7 +269,7 @@ func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "jobadmpersist", AuthMethod: "cookie"}); err != nil {
 		t.Fatal(err)
 	}
-	// 等待进入 admission 持久化（rev 3 落盘含 400ms 延迟，经原子标志观测，
+	// 等待进入 admission 持久化（rev 3 落盘含 600ms 延迟，经原子标志观测，
 	// 避免轮询 store.mu 被落盘期间的持锁睡眠阻塞）后降级角色。
 	deadline := time.Now().Add(2 * time.Second)
 	for atomic.LoadInt64(&admStarted) == 0 && time.Now().Before(deadline) {
@@ -203,9 +278,21 @@ func TestJobDispatchRevalidateDuringAdmissionPersistWait(t *testing.T) {
 	if atomic.LoadInt64(&admStarted) == 0 {
 		t.Fatal("admission persist never started")
 	}
-	time.Sleep(200 * time.Millisecond)
+	// 在 w0 的慢速 admission 持久化（持 run.mu）进行中降级：w0 完成 admission
+	// 后 snapshot 需等待 run.mu（被 w1 的 rev 4 admission 持久化占用），释放后
+	// 终界复核必须看到已降级的角色。
 	upResp, _ := patDoJSONBody(t, ts, http.MethodPut, "/api/v1/auth/users/jobadmpersist", `{"role":"viewer"}`, admin)
 	patRequireCode(t, upResp.StatusCode, http.StatusOK)
+	// P0-02 强化：独立制造 snapshot 边界争用——测试直接持有 run.mu，把两个
+	// worker 的 snapshot/终界复核都推迟到释放之后，绝不依赖 admission 持久化
+	// 延迟与降级时序的偶然重叠。
+	run, ok := srv.jobManager.lookupRun("job_admwait")
+	if !ok {
+		t.Fatal("run not found for snapshot contention")
+	}
+	run.mu.Lock()
+	time.Sleep(100 * time.Millisecond)
+	run.mu.Unlock()
 	final := waitForJobTerminal(t, srv, "job_admwait")
 	// 两个 worker 都必须在终界复核失败（含快照锁争用后恢复的 worker）。
 	if len(final.Results) != 2 {
@@ -305,11 +392,13 @@ func TestJobPendingSaveRecoveryReleasesAdmission(t *testing.T) {
 	// 恢复周期放长：先观测延后语义，再等待恢复排空。
 	setRecoveryInterval(srv.jobManager, 2*time.Second)
 	var saves int64
-	failUntil := int64(12)
+	// R5-P2-03：failUntil 被异步落盘回调读取、被测试 goroutine 修改，必须原子。
+	var failUntil atomic.Int64
+	failUntil.Store(12)
 	// saveRunLocked 每次落盘带 3 次内部重试：running(1-3)/admission(4-6)/
 	// markNode(7-9)/final(10-12) 全部失败，admission 与 final 进入待恢复队列。
 	srv.jobManager.store.saveErrFn = func(job BatchJob, rev int64) error {
-		if atomic.AddInt64(&saves, 1) <= failUntil {
+		if atomic.AddInt64(&saves, 1) <= failUntil.Load() {
 			return errors.New("disk full")
 		}
 		return nil
@@ -347,7 +436,7 @@ func TestJobPendingSaveRecoveryReleasesAdmission(t *testing.T) {
 	jobsSaveRecoveryMaxAttempts = 2
 	t.Cleanup(func() { jobsSaveRecoveryMaxAttempts = origMax })
 	setRecoveryInterval(srv.jobManager, 50*time.Millisecond)
-	failUntil = atomic.LoadInt64(&saves) + 100000
+	failUntil.Store(atomic.LoadInt64(&saves) + 100000)
 	deadline = time.Now().Add(10 * time.Second)
 	exhausted := false
 	for time.Now().Before(deadline) {
@@ -368,7 +457,7 @@ func TestJobPendingSaveRecoveryReleasesAdmission(t *testing.T) {
 		t.Fatal("pending saves must be retained past retry exhaustion")
 	}
 	// 恢复队列重试成功后：准入恢复、终态落盘、审计仅一次、运行表摘除。
-	failUntil = atomic.LoadInt64(&saves)
+	failUntil.Store(atomic.LoadInt64(&saves))
 	deadline = time.Now().Add(10 * time.Second)
 	for {
 		srv.jobManager.mu.Lock()
@@ -507,7 +596,9 @@ func TestJobIdempotencyReservationRollbackOnPersistFailure(t *testing.T) {
 // TestJobQueuedCancelPersistFailureShutdown 验证 P1-12：排队取消终态落盘失败
 // 时 wg 名额照常归还，Shutdown 绝不无限等待。R4 强化：并发关停 + 运行中
 // worker 正在 run.mu 下重登记落盘失败的终态迁移（run.mu → m.mu 路径与
-// Shutdown 的 m.mu → run.mu 扫描交错），锁反转绝不死锁。
+// Shutdown 的 m.mu → run.mu 扫描交错），锁反转绝不死锁。R5 强化：被取消的
+// job_qcsq 真正处于排队状态（活动槽位全部被阻塞执行器占满），取消返回的
+// 是 cancelled 终态（落盘失败也返回已构造的终态快照）。
 func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 	exec := newJobTestExecutor()
 	exec.block = make(chan struct{})
@@ -530,18 +621,30 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 		recomputeJobProgress(&j)
 		return j
 	}
-	for i := 0; i < jobsMaxActiveJobs-1; i++ {
+	// 占满全部活动槽位（执行器阻塞，绝不释放）。
+	for i := 0; i < jobsMaxActiveJobs; i++ {
 		if err := srv.jobManager.Submit(mkJob("fillcs"+itoa(i)), jobAuthMeta{Actor: "admin"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	waitForNodeStart(t, exec, jobsMaxActiveJobs-1)
-	// job_qcsq 占据最后一个活动槽位并启动执行（阻塞在 exec.block）。
+	waitForNodeStart(t, exec, jobsMaxActiveJobs)
+	failSaves.Store(true)
+	// job_qcsq 进入队列（活动槽位已满，绝不启动）。
 	if err := srv.jobManager.Submit(mkJob("job_qcsq"), jobAuthMeta{Actor: "carol", AuthMethod: "cookie"}); err != nil {
 		t.Fatal(err)
 	}
-	waitForNodeStart(t, exec, jobsMaxActiveJobs)
-	failSaves.Store(true)
+	// 取消先行（其落盘失败路径含 50ms 慢写）：确保 Cancel 在 Shutdown 排空
+	// 队列前已摘出 job_qcsq，取消路径与 Shutdown 扫描真实交错。
+	type cancelResult struct {
+		job BatchJob
+		err error
+	}
+	cancelDone := make(chan cancelResult, 1)
+	go func() {
+		job, err := srv.jobManager.Cancel("job_qcsq")
+		cancelDone <- cancelResult{job: job, err: err}
+	}()
+	time.Sleep(100 * time.Millisecond)
 	// 并发：Shutdown 释放 m.mu 后逐个扫描 run.mu；取消路径与 worker 终态路径
 	// 正在 run.mu 下做失败落盘并重登记（run.mu → m.mu）。旧锁序（Shutdown 持
 	// m.mu 锁 run.mu）在此必然死锁。
@@ -549,11 +652,6 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 	go func() {
 		srv.jobManager.Shutdown()
 		close(shutdownDone)
-	}()
-	cancelDone := make(chan struct{})
-	go func() {
-		_, _ = srv.jobManager.Cancel("job_qcsq")
-		close(cancelDone)
 	}()
 	// 放开执行器阻塞：worker 走到终态落盘（失败 → run.mu 下重登记）。
 	time.Sleep(100 * time.Millisecond)
@@ -564,7 +662,12 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 		t.Fatal("shutdown deadlocked with concurrent failed-save requeue")
 	}
 	select {
-	case <-cancelDone:
+	case cr := <-cancelDone:
+		// 排队取消：落盘失败也返回 cancelled 终态快照（P1-09：公开响应只
+		// 返回已提交修订——排队取消无已提交终态，返回构造的终态快照）。
+		if cr.job.Status != JobStatusCancelled {
+			t.Fatalf("queued cancel must return cancelled terminal state, got %+v", cr.job)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("cancel never returned")
 	}
@@ -719,12 +822,15 @@ func TestJobMutationAuditPendingQueue(t *testing.T) {
 				mutations++
 			}
 		}
-		if mutations == 1 {
-			// P1-16：用重新打开的 AuditStore 验证事件确实持久化（内存查询
-			// 会掩盖未落盘的虚假确认）。
-			if err := st.Close(); err != nil {
-				t.Fatalf("close audit store: %v", err)
-			}
+		srv.jobManager.mu.Lock()
+		pendingAudits := len(srv.jobManager.pendingAudits)
+		srv.jobManager.mu.Unlock()
+		// 待恢复审计队列排空 = 恢复重试的 Record 已成功（persistEventsFn 已
+		// 真实落盘），此刻重开存储验证持久性。
+		if mutations == 1 && pendingAudits == 0 {
+			// P1-16/R5：用重新打开的 AuditStore 验证事件确实持久化（内存查询
+			// 会掩盖未落盘的虚假确认）。绝不先 Close 旧存储——Close 自身会把
+			// outstanding 内存状态刷盘，掩盖恢复队列从未交付的假象。
 			st2, err := newAuditStore(srv.cfg.DataDir)
 			if err != nil {
 				t.Fatalf("reopen audit store: %v", err)
@@ -737,14 +843,47 @@ func TestJobMutationAuditPendingQueue(t *testing.T) {
 					persisted++
 				}
 			}
-			if persisted != 1 {
-				t.Fatalf("mutation audit not durable after recovery, persisted=%d", persisted)
+			if persisted == 1 {
+				return
 			}
-			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("mutation audit never recovered into audit store exactly once")
+}
+
+// TestJobAuditLoadFailureNoFalseAck 验证 P1-16（R5）：审计历史无法安全加载
+// （读取失败）时 Record 返回持久化错误，绝不产生虚假的已交付确认；事件保留
+// 在内存中等待真实落盘。
+func TestJobAuditLoadFailureNoFalseAck(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit_log.json")
+	if err := os.WriteFile(auditPath, []byte(`[{"id":"old","category":"operations","status":"success"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(auditPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(auditPath, 0o600) })
+	st, err := newAuditStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := AuditEvent{ID: "job_la_1", TimestampUnix: 100, Category: AuditCategoryOperations,
+		Action: "job_final_x", Target: "job_la", Status: AuditStatusSuccess, Summary: "load-fail ack"}
+	if err := st.Record(ev); err == nil {
+		t.Fatal("record after audit load failure must return persistence error")
+	}
+	// 事件仍在内存（best-effort），但从未被标记为已持久化。
+	st.mu.RLock()
+	_, acked := st.persistedIDs[ev.ID]
+	st.mu.RUnlock()
+	if acked {
+		t.Fatal("unpersisted event must not be acknowledged as durable")
+	}
 }
 
 // ---------------- P1-14：输出上限含标记 + 操作专属确认 ----------------
@@ -764,7 +903,10 @@ func TestJobTruncateFitsLimitWithMarker(t *testing.T) {
 }
 
 // TestJobServiceConfirmStateMismatch 验证 P1-14：返回状态与操作语义不符不记
-// 确认（异步接受独立保留）。
+// 确认，且 outcome 分类一致传导到节点状态、审计状态与审计分类：
+//   - start 返回 inactive：contradictory，节点 failed（视同失败），审计 failed；
+//   - stop 返回 inactive：confirmed，节点 succeeded，审计 success；
+//   - start 返回无法识别状态：unknown，节点 failed（结果未知），审计 failed。
 func TestJobServiceConfirmStateMismatch(t *testing.T) {
 	exec := newJobTestExecutor()
 	exec.resp["start-bad"] = &protocol.CommandResponse{OK: true, Data: map[string]any{
@@ -773,18 +915,52 @@ func TestJobServiceConfirmStateMismatch(t *testing.T) {
 	exec.resp["stop-ok"] = &protocol.CommandResponse{OK: true, Data: map[string]any{
 		"service": map[string]any{"active_state": "inactive", "sub_state": "dead"},
 	}}
+	exec.resp["start-unknown"] = &protocol.CommandResponse{OK: true, Data: map[string]any{
+		"service": map[string]any{"active_state": "quantum-foam", "sub_state": "flux"},
+	}}
 	srv := jobTestServerWithNodes(t, exec,
 		NodeRecord{ID: "start-bad", Status: graph.StatusOnline, Meta: NodeMeta{Group: "scf"}},
-		NodeRecord{ID: "stop-ok", Status: graph.StatusOnline, Meta: NodeMeta{Group: "scf"}})
-	job := BatchJob{Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "x.service", Operation: "start"}}
-	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "start-bad"})
-	if res.Data == nil || res.Data.Service == nil || res.Data.Service.Confirmed {
-		t.Fatalf("start returning inactive must not confirm: %+v", res.Data)
+		NodeRecord{ID: "stop-ok", Status: graph.StatusOnline, Meta: NodeMeta{Group: "scf"}},
+		NodeRecord{ID: "start-unknown", Status: graph.StatusOnline, Meta: NodeMeta{Group: "scf"}})
+	job := BatchJob{ID: "job_csm", Type: JobServiceControl, TimeoutSec: 10, Params: JobParams{Unit: "x.service", Operation: "start"}}
+	resBad := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "start-bad"})
+	if resBad.Data == nil || resBad.Data.Service == nil || resBad.Data.Service.Confirmed {
+		t.Fatalf("start returning inactive must not confirm: %+v", resBad.Data)
+	}
+	if resBad.Data.Service.Outcome != "contradictory" || resBad.Status != JobNodeFailed || resBad.ErrorCode != "outcome_contradictory" {
+		t.Fatalf("contradictory outcome must fail the node: %+v", resBad)
 	}
 	job.Params.Operation = "stop"
-	res = srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "stop-ok"})
-	if res.Data == nil || res.Data.Service == nil || !res.Data.Service.Confirmed {
-		t.Fatalf("stop returning inactive must confirm: %+v", res.Data)
+	res := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "stop-ok"})
+	if res.Data == nil || res.Data.Service == nil || !res.Data.Service.Confirmed || res.Data.Service.Outcome != "confirmed" || res.Status != JobNodeSucceeded {
+		t.Fatalf("stop returning inactive must confirm and succeed: %+v %+v", res.Data, res.Status)
+	}
+	job.Params.Operation = "start"
+	resUnknown := srv.runJobNode(context.Background(), job, JobNodeResult{NodeID: "start-unknown"})
+	if resUnknown.Data == nil || resUnknown.Data.Service == nil || resUnknown.Data.Service.Outcome != "unknown" || resUnknown.Status != JobNodeFailed || resUnknown.ErrorCode != "outcome_unknown" {
+		t.Fatalf("unrecognized state must be unknown and fail the node: %+v %+v", resUnknown.Data, resUnknown.Status)
+	}
+	// 审计分类与状态：contradictory/unknown → failed；confirmed → success。
+	auth := jobAuthMeta{Actor: "admin", AuthMethod: "cookie"}
+	srv.jobManager.auditJobNodeMutation(auth, job, resBad)
+	srv.jobManager.auditJobNodeMutation(auth, job, res)
+	srv.jobManager.auditJobNodeMutation(auth, job, resUnknown)
+	st := srv.readAuditStore()
+	q := st.Query(AuditQueryFilter{Q: "x.service", Limit: 50})
+	byNode := map[string]AuditEvent{}
+	for _, ev := range q.Events {
+		if ev.Action == "job_service_mutation" {
+			byNode[ev.NodeID] = ev
+		}
+	}
+	if ev, ok := byNode["start-bad"]; !ok || ev.Status != AuditStatusFailed || !strings.Contains(ev.Detail["outcome"], "contradictory") {
+		t.Fatalf("contradictory mutation audit must be failed: %+v", byNode["start-bad"])
+	}
+	if ev, ok := byNode["stop-ok"]; !ok || ev.Status != AuditStatusSuccess {
+		t.Fatalf("confirmed mutation audit must be success: %+v", byNode["stop-ok"])
+	}
+	if ev, ok := byNode["start-unknown"]; !ok || ev.Status != AuditStatusFailed || !strings.Contains(ev.Detail["outcome"], "unknown") {
+		t.Fatalf("unknown mutation audit must be failed: %+v", byNode["start-unknown"])
 	}
 }
 

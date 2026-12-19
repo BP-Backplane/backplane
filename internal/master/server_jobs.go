@@ -75,7 +75,8 @@ func (s *Server) jobsIdemPath() string {
 // jobsIdemLoad 启动时加载持久化的 Idempotency 映射（缺失/损坏静默忽略）。
 // 启动对账（P1-11）：JobID 为空的在途预留无法恢复对应任务，直接丢弃；
 // JobID 对应任务已不在存储（保留清理淘汰/从未创建）的条目同样丢弃，
-// 同键请求将重建。
+// 同键请求将重建。R5-P2-01：任务文档仍存在的崩溃残留在途预留对账为完成
+// 映射——InFlight 是崩溃前的过期状态，保留会使重放无限 409 且排除出淘汰。
 func (s *Server) jobsIdemLoad() {
 	raw, err := os.ReadFile(s.jobsIdemPath())
 	if err != nil {
@@ -95,6 +96,10 @@ func (s *Server) jobsIdemLoad() {
 		if s.jobManager != nil {
 			if _, ok := s.jobManager.store.Get(v.JobID); !ok {
 				continue
+			}
+			if v.InFlight {
+				v.InFlight = false
+				v.ReservationToken = ""
 			}
 		}
 		s.jobsIdempotency[k] = v

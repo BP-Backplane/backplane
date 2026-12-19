@@ -138,12 +138,13 @@ func isCoreBackplaneService(name string) bool {
 }
 
 // normalizeAndValidateServiceName trims and validates an SCM service name
-// coming from a master command. Identity derivation shares the frozen
-// protocol.NormalizeServiceUnitForOS contract with the master scheduler lock
-// key (P1-10): lowercase plus repeated ".service" suffix stripping, so
-// "Acme.Service" and "Acme.Service.service" resolve to the same SCM identity
-// ("acme"; sc.exe matching is case-insensitive). Names are matched against
-// the real SCM inventory at runtime, so the local charset check is lenient.
+// coming from a master command. The exact (trimmed) name is the execution
+// identity: P1-10 keeps the lossy protocol.NormalizeServiceUnitForOS folding
+// (lowercase + repeated ".service" stripping) for scheduler lock keys only —
+// here "Acme.Service" must stay "Acme.Service" so it never collapses onto a
+// different SCM service ("Acme") that merely shares the normalized form.
+// Names are matched against the real SCM inventory at runtime (see
+// resolveWinSCMName), so the local charset check is lenient.
 func normalizeAndValidateServiceName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if name == "" {
@@ -155,7 +156,35 @@ func normalizeAndValidateServiceName(raw string) (string, error) {
 	if strings.ContainsAny(name, "\t\r\n") {
 		return "", errWinServiceNameInvalid
 	}
-	return protocol.NormalizeServiceUnitForOS(name, true), nil
+	return name, nil
+}
+
+// resolveWinSCMName resolves a requested service name against the discovered
+// SCM inventory (P1-10): an exact case-insensitive match wins and the
+// inventory's spelling is preserved. If the name is not found and carries a
+// ".service" display suffix, the suffix-stripped variant (repeatedly stripped
+// until stable, case-insensitively) is matched the same way. Unresolvable
+// names are returned unchanged so sc.exe reports the authoritative error.
+func resolveWinSCMName(name string, inventory []string) string {
+	for _, n := range inventory {
+		if strings.EqualFold(n, name) {
+			return n
+		}
+	}
+	candidate := name
+	for {
+		stripped := strings.TrimSuffix(candidate, ".service")
+		if strings.EqualFold(stripped, candidate) {
+			break
+		}
+		candidate = stripped
+		for _, n := range inventory {
+			if strings.EqualFold(n, candidate) {
+				return n
+			}
+		}
+	}
+	return name
 }
 
 // checkWinServiceControlPolicy enforces the core-service protection: bp-agent

@@ -227,6 +227,24 @@ func TestJobStoreRecoveryPersistFailurePublishes(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "jobs", "corrupt", "job_job_rec.json")); err == nil {
 		t.Fatal("recovered doc must not be quarantined on transient persist failure")
 	}
+	// P1-13（R5）：落盘失败登记为显式重试义务；存储恢复后重试排空，新开的
+	// 存储从磁盘收敛到已发布的 interrupted 恢复态（绝不长期停留在旧修订）。
+	if st2.PendingRecoveryCount() != 1 {
+		t.Fatalf("failed recovery persist must register a retry obligation, got %d", st2.PendingRecoveryCount())
+	}
+	st2.persistErrFn = nil
+	if n := st2.RetryPendingRecovery(); n != 1 {
+		t.Fatalf("recovery retry must converge disk state, retried %d", n)
+	}
+	st3, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	job3, ok := st3.Get("job_rec")
+	if !ok || job3.Status != JobStatusInterrupted {
+		t.Fatalf("disk must converge to interrupted recovery state: ok=%v status=%q", ok, job3.Status)
+	}
 }
 
 // TestJobRetentionOnTerminalTransition 验证 P1-13：任务进入终态即触发保留
