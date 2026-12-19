@@ -41,6 +41,7 @@ func contractConcretePath(path string) string {
 		"{username}", "admin",
 		"{service_id}", "svc",
 		"{filename}", "f",
+		"{node_id}", "n1",
 		"{path...}", "p",
 	)
 	return r.Replace(path)
@@ -62,7 +63,7 @@ func TestOpenAPIRefsResolve(t *testing.T) {
 		"BmcPowerRequest", "BmcPowerTracking", "BmcOperationInspect",
 		"AIRegressionFinding", "AIRegressionsResponse", "AIHistoryPoint", "AIHistoryResponse",
 		"AIIPStat", "AIIPStatsResponse",
-		"JobCreateRequest", "JobSummary", "JobNodeResult", "JobProgress",
+		"JobCreateRequest", "BatchJob", "JobNodeResult", "JobProgress",
 		"Error",
 	} {
 		if _, ok := schemas[name]; !ok {
@@ -298,6 +299,206 @@ func TestAIRegressionsBaselineValidation(t *testing.T) {
 		w := doAPI(t, server, http.MethodGet, "/api/v1/ai/regressions"+tc.query, "", cookie)
 		if w.Code != tc.status {
 			t.Errorf("baseline%q: got %d, want %d (%s)", tc.query, w.Code, tc.status, w.Body.String())
+		}
+	}
+}
+
+// ---- S4 P1-17：字段级 schema 契约兼容测试 ----
+
+// openAPISchemas 返回规范 components.schemas 映射。
+func openAPISchemas(t *testing.T, spec map[string]any) map[string]any {
+	t.Helper()
+	components, _ := spec["components"].(map[string]any)
+	schemas, _ := components["schemas"].(map[string]any)
+	if len(schemas) == 0 {
+		t.Fatal("no component schemas")
+	}
+	return schemas
+}
+
+// openAPISchemaProps 返回指定组件 schema 的 properties 映射。
+func openAPISchemaProps(t *testing.T, schemas map[string]any, name string) map[string]any {
+	t.Helper()
+	s, ok := schemas[name].(map[string]any)
+	if !ok {
+		t.Fatalf("missing schema %q", name)
+	}
+	props, _ := s["properties"].(map[string]any)
+	if props == nil {
+		t.Fatalf("schema %q has no properties", name)
+	}
+	return props
+}
+
+func f64ptr(v float64) *float64 { return &v }
+
+// TestOpenAPISchemaFieldsMatchImplementation 验证 OpenAPI 组件 schema 覆盖
+// 实现结构体的全部 JSON 字段（以真实结构体序列化结果为基准，P1-17 字段级兼容）。
+func TestOpenAPISchemaFieldsMatchImplementation(t *testing.T) {
+	server, _ := contractTestServer(t)
+	spec := fetchOpenAPISpec(t, server)
+	schemas := openAPISchemas(t, spec)
+
+	cases := []struct {
+		schema string
+		sample any
+	}{
+		{"BatchJob", BatchJob{
+			ID: "j1", Type: JobServiceControl, Group: "g1", Status: JobStatusQueued,
+			CreatedBy: "admin", CreatedAtUnix: 1, StartedAtUnix: 2, FinishedAtUnix: 3,
+			Concurrency: 6, TimeoutSec: 60,
+			Params:   JobParams{Unit: "u.service", Operation: "restart", Manager: "apt"},
+			Progress: JobProgress{Total: 1, Pending: 1},
+			Results:  []JobNodeResult{{NodeID: "n1", Hostname: "h1", Status: JobNodePending, StartedAtUnix: 1, FinishedAtUnix: 2, DurationMs: 3, Output: "out", ErrorCode: "ec", Error: "err", Truncated: true, Data: &JobNodeData{}}},
+		}},
+		{"JobProgress", JobProgress{Total: 1, Pending: 1, Running: 1, Succeeded: 1, Failed: 1, Completed: 1}},
+		{"JobNodeResult", JobNodeResult{NodeID: "n1", Hostname: "h1", Status: JobNodeSucceeded, StartedAtUnix: 1, FinishedAtUnix: 2, DurationMs: 3, Output: "out", ErrorCode: "ec", Error: "err", Truncated: true, Data: &JobNodeData{}}},
+		{"JobCreateRequest", BatchJobCreateRequest{Type: JobServiceControl, Group: "g1", Concurrency: 6, TimeoutSec: 60, Params: JobParams{Unit: "u", Operation: "start", Manager: "apt"}, Confirm: true}},
+		{"AlertRule", AlertRule{ID: "r1", Name: "n", Enabled: true, Type: "ai_error_rate_high", Severity: "critical", Threshold: 1.5, DurationSec: 2, CooldownSec: 3, Window: "5m", MinRequests: 10, Metric: "ttft", ServiceID: "svc"}},
+		{"AIHistoryPoint", aiHistoryPointResponse{
+			TimestampUnix: 1, SampleCount: 2, ValidSamples: 1, CoveragePct: 50, Gap: true,
+			AvgTTFTMs: 1, MaxTTFTMs: 2, AvgTPOTMs: 3, AvgE2EMs: 4, AvgPrefillMs: 5, AvgQueueMs: 6,
+			GenToksPerSec: 7, PromptToksSec: 8, RunAvg: 9, WaitAvg: 10, KVCachePct: 11,
+			PrefixHitPct: 12, PreemptTotal: 13, GatewayValidSamples: 14, RequestsDelta: 15,
+			RequestErrorsDelta: 16, ErrorRatePct: f64ptr(1.5),
+		}},
+	}
+	for _, tc := range cases {
+		raw, err := json.Marshal(tc.sample)
+		if err != nil {
+			t.Fatalf("marshal %s sample: %v", tc.schema, err)
+		}
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &keys); err != nil {
+			t.Fatalf("unmarshal %s sample: %v", tc.schema, err)
+		}
+		props := openAPISchemaProps(t, schemas, tc.schema)
+		for k := range keys {
+			if _, ok := props[k]; !ok {
+				t.Errorf("schema %q missing implementation field %q", tc.schema, k)
+			}
+		}
+	}
+
+	// 关键枚举与字段集合（P1-17 表格逐项）。
+	batchProps := openAPISchemaProps(t, schemas, "BatchJob")
+	statusEnum, _ := batchProps["status"].(map[string]any)["enum"].([]any)
+	gotStatuses := make(map[string]bool, len(statusEnum))
+	for _, v := range statusEnum {
+		gotStatuses[v.(string)] = true
+	}
+	for _, want := range []string{JobStatusQueued, JobStatusRunning, JobStatusSucceeded, JobStatusPartial, JobStatusFailed, JobStatusCancelling, JobStatusCancelled, JobStatusInterrupted} {
+		if !gotStatuses[want] {
+			t.Errorf("BatchJob.status enum missing %q (got %v)", want, statusEnum)
+		}
+	}
+	nodeProps := openAPISchemaProps(t, schemas, "JobNodeResult")
+	nodeEnum, _ := nodeProps["status"].(map[string]any)["enum"].([]any)
+	gotNode := make(map[string]bool, len(nodeEnum))
+	for _, v := range nodeEnum {
+		gotNode[v.(string)] = true
+	}
+	for _, want := range []string{JobNodePending, JobNodeRunning, JobNodeSucceeded, JobNodeFailed, JobNodeTimedOut, JobNodeOffline, JobNodeUnsupported, JobNodeCancelled, JobNodeInterrupted} {
+		if !gotNode[want] {
+			t.Errorf("JobNodeResult.status enum missing %q (got %v)", want, nodeEnum)
+		}
+	}
+	progressProps := openAPISchemaProps(t, schemas, "JobProgress")
+	for _, want := range []string{"total", "pending", "running", "succeeded", "failed", "completed"} {
+		if _, ok := progressProps[want]; !ok {
+			t.Errorf("JobProgress missing %q", want)
+		}
+	}
+	for _, stale := range []string{"job_id", "done"} {
+		if _, ok := progressProps[stale]; ok {
+			t.Errorf("JobProgress still carries stale field %q", stale)
+		}
+	}
+	ruleProps := openAPISchemaProps(t, schemas, "AlertRule")
+	for _, want := range []string{"window", "min_requests", "metric", "service_id"} {
+		if _, ok := ruleProps[want]; !ok {
+			t.Errorf("AlertRule missing AI field %q", want)
+		}
+	}
+	histProps := openAPISchemaProps(t, schemas, "AIHistoryPoint")
+	for _, want := range []string{"gateway_valid_samples", "requests_delta", "request_errors_delta", "error_rate_pct"} {
+		if _, ok := histProps[want]; !ok {
+			t.Errorf("AIHistoryPoint missing gateway field %q", want)
+		}
+	}
+	createProps := openAPISchemaProps(t, schemas, "JobCreateRequest")
+	for _, want := range []string{"type", "group", "concurrency", "timeout_sec", "params", "confirm"} {
+		if _, ok := createProps[want]; !ok {
+			t.Errorf("JobCreateRequest missing %q", want)
+		}
+	}
+	if _, ok := createProps["node_ids"]; ok {
+		t.Error("JobCreateRequest still carries stale node_ids placeholder")
+	}
+}
+
+// TestOpenAPIResponseEnvelopesMatchHandlers 验证响应信封与 handler 实际输出一致：
+// 创建/取消 → {job}，列表 → {jobs,count}，详情 → BatchJob，告警规则更新 → {ok,rule}。
+func TestOpenAPIResponseEnvelopesMatchHandlers(t *testing.T) {
+	server, _ := contractTestServer(t)
+	spec := fetchOpenAPISpec(t, server)
+	paths, _ := spec["paths"].(map[string]any)
+
+	// opSchema(path, method, status) 返回对应响应的 JSON schema。
+	opSchema := func(path, method, status string) map[string]any {
+		t.Helper()
+		item, _ := paths[path].(map[string]any)
+		op, _ := item[method].(map[string]any)
+		responses, _ := op["responses"].(map[string]any)
+		resp, _ := responses[status].(map[string]any)
+		content, _ := resp["content"].(map[string]any)
+		js, _ := content["application/json"].(map[string]any)
+		schema, _ := js["schema"].(map[string]any)
+		if schema == nil {
+			t.Fatalf("%s %s %s: no JSON schema", method, path, status)
+		}
+		return schema
+	}
+	refName := func(schema map[string]any) string {
+		t.Helper()
+		ref, _ := schema["$ref"].(string)
+		return strings.TrimPrefix(ref, "#/components/schemas/")
+	}
+
+	// POST /api/v1/jobs 202 → {"job": BatchJob}
+	createSchema := opSchema("/api/v1/jobs", "post", "202")
+	createProps, _ := createSchema["properties"].(map[string]any)
+	if refName(createProps["job"].(map[string]any)) != "BatchJob" {
+		t.Errorf("POST /api/v1/jobs 202 job = %v, want $ref BatchJob", createProps["job"])
+	}
+	// POST /api/v1/jobs/{id}/cancel 202 → {"job": BatchJob}
+	cancelSchema := opSchema("/api/v1/jobs/{id}/cancel", "post", "202")
+	cancelProps, _ := cancelSchema["properties"].(map[string]any)
+	if refName(cancelProps["job"].(map[string]any)) != "BatchJob" {
+		t.Errorf("cancel 202 job = %v, want $ref BatchJob", cancelProps["job"])
+	}
+	// GET /api/v1/jobs 200 → {"jobs":[BatchJob],"count"}
+	listSchema := opSchema("/api/v1/jobs", "get", "200")
+	listProps, _ := listSchema["properties"].(map[string]any)
+	if _, ok := listProps["jobs"]; !ok {
+		t.Error("GET /api/v1/jobs 200 missing jobs")
+	}
+	if _, ok := listProps["count"]; !ok {
+		t.Error("GET /api/v1/jobs 200 missing count")
+	}
+	// GET /api/v1/jobs/{id} 200 → BatchJob
+	if got := refName(opSchema("/api/v1/jobs/{id}", "get", "200")); got != "BatchJob" {
+		t.Errorf("GET /api/v1/jobs/{id} schema = %q, want BatchJob", got)
+	}
+	// 告警规则更新（两条路径）200 → {ok, rule}
+	for _, path := range []string{"/api/v1/alerts/rules", "/api/v1/alerts/rules/{id}"} {
+		schema := opSchema(path, "put", "200")
+		props, _ := schema["properties"].(map[string]any)
+		if _, ok := props["ok"]; !ok {
+			t.Errorf("%s PUT 200 missing ok", path)
+		}
+		if refName(props["rule"].(map[string]any)) != "AlertRule" {
+			t.Errorf("%s PUT 200 rule = %v, want $ref AlertRule", path, props["rule"])
 		}
 	}
 }
