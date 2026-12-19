@@ -119,6 +119,10 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if scope.active() {
+				// S1：告警帧对受限令牌额外要求 alerts.read 权限（在节点授权之外）。
+				if isAlertWSEvent(msg) && !scope.policy.allowsPermission(PermAlertsRead) {
+					continue
+				}
 				// P1-02：作用域判定在净化前的原始帧上进行（appliance 事件的
 				// 放行依据是 payload.owner_node_id，顶层 node_id 是可越权的
 				// 代理节点）；判定通过后下发净化节点引用后的帧。
@@ -146,6 +150,18 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 // P1-01：appliance/BMC 事件按目标设备的归属节点作用域判定（payload.owner_node_id
 // 由发布端按 Host.BMC.IP 精确匹配解析），而非执行探测的代理节点——代理节点
 // 与 BMC 归属节点可以不同；归属无法解析（手工探测 IP 等）时 fail-closed 丢弃。
+// isAlertWSEvent 报告一帧已序列化事件是否为告警生命周期帧（alert_ 前缀：
+// alert_triggered / alert_resolved 等）。受限令牌订阅告警帧须额外持有 alerts.read。
+func isAlertWSEvent(msg []byte) bool {
+	var evt struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(msg, &evt); err != nil {
+		return false
+	}
+	return strings.HasPrefix(evt.Type, "alert_")
+}
+
 func wsEventInScope(s *Server, msg []byte, scope tokenPolicyScope) bool {
 	var evt Event
 	if err := json.Unmarshal(msg, &evt); err != nil {

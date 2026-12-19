@@ -270,6 +270,29 @@ export function AIHistoryPanel({
         syncGroup="ai-history"
       />
 
+      {fetchMode && (
+        <TimeSeriesChart
+          title="网关请求 / 错误 / 错误率（窗口增量）"
+          icon={<Zap className="h-4 w-4 text-rose-400" />}
+          points={fetchedPoints}
+          series={[
+            { key: "gw_req", label: "请求增量", color: "#38bdf8" },
+            { key: "gw_err", label: "错误增量", color: "#fb7185" },
+            { key: "gw_rate", label: "错误率 %", color: "#fbbf24" },
+          ]}
+          presets={chartPresets}
+          defaultPresetId={chartDefaultPreset}
+          maxSpanSec={chartMaxSpan}
+          emptyText="该范围暂无网关请求增量"
+          formatYTick={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
+          formatValue={(v) => `${Math.round(v)}`}
+          yMinFixed={0}
+          height={200}
+          resetKey={chartResetKey}
+          syncGroup="ai-history"
+        />
+      )}
+
       {/* 详细记录：最近采样明细（最新在上） */}
       <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
         <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-zinc-300">

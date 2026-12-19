@@ -54,6 +54,11 @@ type aiHistSample struct {
 	KV      float64 `json:"kv,omitempty"`
 	Prefix  float64 `json:"ph,omitempty"`
 	Preempt float64 `json:"pr,omitempty"`
+	// S1 网关累计计数器窗口增量：GatewayValid=false 表示该采样无可用网关观测
+	//（计数器缺失/复位间隔/不一致区间），与指标 valid 独立。
+	GatewayValid    bool    `json:"gwv,omitempty"`
+	GatewayRequests float64 `json:"gwr,omitempty"`
+	GatewayErrors   float64 `json:"gwe,omitempty"`
 }
 
 // aiHistBucket 是分钟/15 分钟聚合桶：保存各指标的和与样本计数，查询时还原均值/最大值。
@@ -81,6 +86,11 @@ type aiHistBucket struct {
 	SumPrefix  float64 `json:"sf,omitempty"`
 	RunSum     int     `json:"sr,omitempty"`
 	WaitSum    int     `json:"sw,omitempty"`
+	// S1 网关请求/错误窗口增量聚合：GwValid 为网关有效采样数，
+	// SumGwReq/SumGwErr 为窗口内请求/错误增量之和。
+	GwValid  int     `json:"gwv,omitempty"`
+	SumGwReq float64 `json:"gwr,omitempty"`
+	SumGwErr float64 `json:"gwe,omitempty"`
 }
 
 func (b *aiHistBucket) fold(s aiHistSample) {
@@ -110,6 +120,11 @@ func (b *aiHistBucket) fold(s aiHistSample) {
 	b.SumPrefix += s.Prefix
 	b.RunSum += s.Run
 	b.WaitSum += s.Wait
+	if s.GatewayValid {
+		b.GwValid++
+		b.SumGwReq += s.GatewayRequests
+		b.SumGwErr += s.GatewayErrors
+	}
 	if s.TTFT > b.MaxTTFT {
 		b.MaxTTFT = s.TTFT
 	}
@@ -139,6 +154,15 @@ type aiHistorySeries struct {
 	// preemptCum 记录最近一次累计抢占计数（用于旧 Agent 无 delta 字段时求窗口增量）。
 	preemptCum    float64
 	hasPreemptCum bool
+
+	// S1 网关累计计数器基线（随盘持久化）：gwCumReq/gwCumErr 为最近一次观测的
+	// 累计 (requests, errors)，gwHasCum 表示基线已建立，gwCumTS 为基线观测时间。
+	// 重启后基线过旧（超过 aiGatewayCounterMaxGapSec）时重新基线化，绝不把旧的
+	// 累计总量归入启动后第一个区间。
+	GWCumReq float64 `json:"gw_cr,omitempty"`
+	GWCumErr float64 `json:"gw_ce,omitempty"`
+	GWHasCum bool    `json:"gw_hc,omitempty"`
+	GWCumTS  int64   `json:"gw_ct,omitempty"`
 }
 
 type aiHistoryStore struct {
@@ -250,6 +274,9 @@ func mergeAIBuckets(dst *aiHistBucket, src aiHistBucket) {
 	dst.SumPrefix += src.SumPrefix
 	dst.RunSum += src.RunSum
 	dst.WaitSum += src.WaitSum
+	dst.GwValid += src.GwValid
+	dst.SumGwReq += src.SumGwReq
+	dst.SumGwErr += src.SumGwErr
 	if src.MaxTTFT > dst.MaxTTFT {
 		dst.MaxTTFT = src.MaxTTFT
 	}
@@ -330,6 +357,9 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 		if svc.Metrics != nil {
 			// 抢占按窗口增量归档：常量计数器 -> 0，复位 -> 取新值，绝不为负。
 			samp.Preempt = aiPreemptSampleDelta(se, svc.Metrics)
+			// S1 网关请求/错误同样按窗口增量归档（复位/间隔过大/不一致区间
+			// 标记为无网关观测，绝不把累计总量归入首个区间）。
+			samp.GatewayValid, samp.GatewayRequests, samp.GatewayErrors = aiGatewaySampleDelta(se, svc.Metrics, nowUnix)
 		}
 		s.appendSample(se, samp)
 		if s.lastSeen[nodeID] == nil {
@@ -381,6 +411,58 @@ func aiPreemptSampleDelta(se *aiHistorySeries, m *protocol.AIMetricsSnapshot) fl
 	se.preemptCum = m.PreemptionTotal
 	se.hasPreemptCum = true
 	return 0
+}
+
+// aiGatewayCounterMaxGapSec 网关累计计数器两次观测的最大允许间隔：超过即重新
+// 基线化且该区间不计入网关观测（缺失 != 零），绝不把整个间隔的累计增量归入
+// 单个采样。15s 轮询周期下 5 分钟已覆盖约 20 个周期。
+const aiGatewayCounterMaxGapSec = 300
+
+// aiGatewaySampleDelta 计算本次采样落入历史的网关请求/错误窗口增量。
+// 有效性判定：Agent 显式标记 gateway_counters_valid（含零值），或旧 Agent 回退
+// 为非零累计计数器。区间处理（比抢占计数器更严格的复位边界）：
+//   - 首个观测：建立基线，不计流量（有效 idle 零）；
+//   - 单调不减：归档 current - previous；
+//   - 双计数器不变：有效 idle 区间，零请求；
+//   - 任一复位：重新基线，区间标记不可用（GatewayValid=false）；
+//   - errors > requests：区间不一致，拒绝（GatewayValid=false）；
+//   - 观测间隔过大：重新基线，区间不可用。
+func aiGatewaySampleDelta(se *aiHistorySeries, m *protocol.AIMetricsSnapshot, nowTS int64) (gwValid bool, req, errs float64) {
+	if m == nil {
+		return false, 0, 0
+	}
+	if !m.GatewayCountersValid && m.RequestsTotal <= 0 {
+		return false, 0, 0 // 无网关观测（旧 Agent 且累计为零）
+	}
+	if m.RequestErrorsTotal > m.RequestsTotal {
+		return false, 0, 0 // 不一致区间：errors 超过 requests
+	}
+	if !se.GWHasCum {
+		se.GWCumReq, se.GWCumErr = m.RequestsTotal, m.RequestErrorsTotal
+		se.GWHasCum = true
+		se.GWCumTS = nowTS
+		return true, 0, 0 // 首观测建立基线，不计流量
+	}
+	if nowTS-se.GWCumTS > aiGatewayCounterMaxGapSec {
+		// 间隔过大：重新基线，整个间隔不归入任何采样。
+		se.GWCumReq, se.GWCumErr = m.RequestsTotal, m.RequestErrorsTotal
+		se.GWHasCum = true
+		se.GWCumTS = nowTS
+		return false, 0, 0
+	}
+	dReq := m.RequestsTotal - se.GWCumReq
+	dErr := m.RequestErrorsTotal - se.GWCumErr
+	if dReq < 0 || dErr < 0 || dErr > dReq {
+		// 计数器复位（或不一致增量）：重新基线，区间不可用。
+		se.GWCumReq, se.GWCumErr = m.RequestsTotal, m.RequestErrorsTotal
+		se.GWHasCum = true
+		se.GWCumTS = nowTS
+		return false, 0, 0
+	}
+	se.GWCumReq, se.GWCumErr = m.RequestsTotal, m.RequestErrorsTotal
+	se.GWHasCum = true
+	se.GWCumTS = nowTS
+	return true, dReq, dErr
 }
 
 // recordNodePollFailed 在节点轮询失败时为其全部已知服务补记 gap 采样（缺失 != 零）。
@@ -893,6 +975,14 @@ func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
 	out.SumPrefix = max0f(eff.SumPrefix * frac)
 	out.RunSum = max0i(int(float64(eff.RunSum)*frac + 0.5))
 	out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
+	// 网关有效采样数按同一 cum 确定性划分缩放（与 Valid/Gaps 同语义）。
+	keptGwValid := cumCnt(kept, eff.GwValid, eff.N)
+	if keptGwValid > kept {
+		keptGwValid = kept
+	}
+	out.GwValid = keptGwValid
+	out.SumGwReq = max0f(eff.SumGwReq * frac)
+	out.SumGwErr = max0f(eff.SumGwErr * frac)
 	return out
 }
 
@@ -998,6 +1088,9 @@ func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
 	eff.SumPrefix = max0f(b.SumPrefix - sub.SumPrefix)
 	eff.RunSum = max0i(b.RunSum - sub.RunSum)
 	eff.WaitSum = max0i(b.WaitSum - sub.WaitSum)
+	eff.GwValid = max0i(b.GwValid - sub.GwValid)
+	eff.SumGwReq = max0f(b.SumGwReq - sub.SumGwReq)
+	eff.SumGwErr = max0f(b.SumGwErr - sub.SumGwErr)
 	return eff
 }
 
@@ -1025,6 +1118,57 @@ func alignBucketUp(t, bucketSec int64) int64 {
 		return t + (bucketSec - r)
 	}
 	return t
+}
+
+// gatewayWindowAggs 返回节点各服务序列在 [from, to) 的网关请求/错误窗口聚合
+// （含服务名，key 确定性排序；serviceID 非空时精确过滤）。S1 告警错误率判定用：
+// 节点级错误率 = 100 × Σerrors / Σrequests，绝不平均各服务百分比。
+func (s *aiHistoryStore) gatewayWindowAggs(nodeID, serviceID string, from, to int64) []aiGatewaySvcAgg {
+	s.mu.Lock()
+	keys := make([]string, 0, len(s.data))
+	for k, se := range s.data {
+		if se.NodeID != nodeID || se.UpdatedAt < from {
+			continue
+		}
+		if !aiServiceMatchesFilter(se, serviceID) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	names := make(map[string]string, len(s.data))
+	for k, se := range s.data {
+		if se.NodeID == nodeID {
+			names[k] = se.Name
+		}
+	}
+	s.mu.Unlock()
+	sort.Strings(keys)
+	out := make([]aiGatewaySvcAgg, 0, len(keys))
+	for _, k := range keys {
+		agg := s.aggregateWindow(k, from, to)
+		out = append(out, aiGatewaySvcAgg{key: k, name: names[k], valid: agg.gwValid, req: agg.gwReq, errs: agg.gwErr})
+	}
+	return out
+}
+
+// nodeRegressionTargets 返回节点全部有历史的回归目标（key 确定性排序，无上限；
+// serviceID 非空时精确过滤）。S1 告警回归判定用——HTTP 端点的 64 上限是展示
+// 截断，告警必须覆盖全部服务。
+func (s *aiHistoryStore) nodeRegressionTargets(nodeID, serviceID string) []aiRegressionTarget {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []aiRegressionTarget
+	for _, se := range s.data {
+		if se.NodeID != nodeID {
+			continue
+		}
+		if !aiServiceMatchesFilter(se, serviceID) {
+			continue
+		}
+		out = append(out, nodeRegressionTargetsFrom(se))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
+	return out
 }
 
 // queryAIHistory 按 step 桶聚合若干序列在 [from,to] 区间的数据；三层采样来源由
@@ -1080,6 +1224,9 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 		a.preemptSum += b.SumPre
 		a.runSum += b.RunSum
 		a.waitSum += b.WaitSum
+		a.gwValid += b.GwValid
+		a.gwReq += b.SumGwReq
+		a.gwErr += b.SumGwErr
 		if b.MaxTTFT > a.maxTTFT {
 			a.maxTTFT = b.MaxTTFT
 		}
@@ -1107,6 +1254,11 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 		a.preemptSum += samp.Preempt
 		a.runSum += samp.Run
 		a.waitSum += samp.Wait
+		if samp.GatewayValid {
+			a.gwValid++
+			a.gwReq += samp.GatewayRequests
+			a.gwErr += samp.GatewayErrors
+		}
 		if samp.TTFT > a.maxTTFT {
 			a.maxTTFT = samp.TTFT
 		}
@@ -1163,6 +1315,13 @@ func (s *aiHistoryStore) queryAIHistory(nodeID, serviceID string, from, to int64
 		pt.RunAvg = round1(float64(a.runSum) / den)
 		pt.WaitAvg = round1(float64(a.waitSum) / den)
 		pt.PreemptTotal = round1(a.preemptSum)
+		pt.GatewayValidSamples = a.gwValid
+		pt.RequestsDelta = a.gwReq
+		pt.RequestErrorsDelta = a.gwErr
+		if a.gwReq > 0 {
+			rate := round1(a.gwErr * 100 / a.gwReq)
+			pt.ErrorRatePct = &rate
+		}
 		if a.gaps > 0 && a.valid == 0 {
 			pt.Gap = true
 		}
@@ -1191,6 +1350,12 @@ type aiHistoryPoint struct {
 	KVCachePct    float64 `json:"kv_cache_usage_pct,omitempty"`
 	PrefixHitPct  float64 `json:"prefix_cache_hit_rate_pct,omitempty"`
 	PreemptTotal  float64 `json:"preemption_total,omitempty"`
+	// S1 网关请求/错误窗口增量与错误率：GatewayValidSamples 为网关有效采样数；
+	// ErrorRatePct 用指针区分「零错误率」与「无网关数据」（分母为零时缺省）。
+	GatewayValidSamples int      `json:"gateway_valid_samples,omitempty"`
+	RequestsDelta       float64  `json:"requests_delta,omitempty"`
+	RequestErrorsDelta  float64  `json:"request_errors_delta,omitempty"`
+	ErrorRatePct        *float64 `json:"error_rate_pct,omitempty"`
 }
 
 // aiHistAgg 是查询聚合中间态。
@@ -1200,6 +1365,8 @@ type aiHistAgg struct {
 	e2eSum, qtimeSum, prefillSum        float64
 	kvSum, prefixSum, preemptSum        float64
 	runSum, waitSum                     int
+	gwValid                             int
+	gwReq, gwErr                        float64
 	maxTTFT                             float64
 	seen                                bool
 }

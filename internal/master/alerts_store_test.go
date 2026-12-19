@@ -24,8 +24,8 @@ func TestDefaultRulesSeeded(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := st.ListRules()
-	if len(rules) != 11 {
-		t.Fatalf("默认规则数量 = %d, 期望 11", len(rules))
+	if len(rules) != 13 {
+		t.Fatalf("默认规则数量 = %d, 期望 13", len(rules))
 	}
 	seen := map[string]bool{}
 	for _, r := range rules {
@@ -53,8 +53,8 @@ func TestDefaultRulesSeeded(t *testing.T) {
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if len(saved) != 11 {
-		t.Fatalf("持久化规则数量 = %d, 期望 11", len(saved))
+	if len(saved) != 13 {
+		t.Fatalf("持久化规则数量 = %d, 期望 13", len(saved))
 	}
 }
 
@@ -75,8 +75,8 @@ func TestDefaultRulesIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := st2.ListRules()
-	if len(rules) != 11 {
-		t.Fatalf("重复初始化后规则数量 = %d, 期望 11（幂等失败）", len(rules))
+	if len(rules) != 13 {
+		t.Fatalf("重复初始化后规则数量 = %d, 期望 13（幂等失败）", len(rules))
 	}
 	got, ok := st2.GetRule(modified.ID)
 	if !ok || got.Name != "用户自定义名称" {
@@ -90,7 +90,7 @@ func TestPureMemoryMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.ListRules()) != 11 {
+	if len(st.ListRules()) != 13 {
 		t.Fatal("纯内存模式也应有默认规则")
 	}
 	if _, isNew, err := st.TriggerEvent(st.ListRules()[0], "n1", "h1", "标题", "详情", 100); err != nil || !isNew {
@@ -155,7 +155,7 @@ func TestUpsertRuleValidation(t *testing.T) {
 		}
 	}
 	// 校验失败不得污染存储。
-	if n := len(st.ListRules()); n != 11 {
+	if n := len(st.ListRules()); n != 13 {
 		t.Fatalf("校验失败污染了规则存储: %d", n)
 	}
 	// 自动生成 ID。
@@ -179,8 +179,8 @@ func TestUpsertRuleValidation(t *testing.T) {
 	if got2.ID != got.ID || got2.Name != "改名" {
 		t.Fatalf("整条替换失败: %+v", got2)
 	}
-	if n := len(st.ListRules()); n != 12 {
-		t.Fatalf("替换后规则数量 = %d, 期望 12", n)
+	if n := len(st.ListRules()); n != 14 {
+		t.Fatalf("替换后规则数量 = %d, 期望 14", n)
 	}
 }
 
@@ -745,7 +745,7 @@ func TestAlertAckSameIncidentLifecycle(t *testing.T) {
 }
 
 // TestAlertCorruptRulesFilePreserved 校验启动时规则文件损坏/不可读会被原样保留、
-// 不被默认规则静默覆盖：newAlertStore 不阻断启动，内存规则为 11 条内置默认，
+// 不被默认规则静默覆盖：newAlertStore 不阻断启动，内存规则为 13 条内置默认，
 // 落盘文件仍为原始损坏内容。
 func TestAlertCorruptRulesFilePreserved(t *testing.T) {
 	dir := t.TempDir()
@@ -759,9 +759,9 @@ func TestAlertCorruptRulesFilePreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newAlertStore 不应因损坏规则文件阻断启动: %v", err)
 	}
-	// 内存规则为 11 条内置默认（构造器种入语义）。
-	if rules := st.ListRules(); len(rules) != 11 {
-		t.Fatalf("内存规则数量 = %d, 期望 11", len(rules))
+	// 内存规则为 13 条内置默认（构造器种入语义）。
+	if rules := st.ListRules(); len(rules) != 13 {
+		t.Fatalf("内存规则数量 = %d, 期望 13", len(rules))
 	}
 
 	// 落盘文件原样保留（未被默认规则 JSON 覆盖）。

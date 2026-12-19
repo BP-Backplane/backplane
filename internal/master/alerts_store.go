@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -56,8 +57,8 @@ type AlertStore struct {
 }
 
 // newAlertStore 构造 AlertStore；dataDir 非空时确保目录存在（0700）并加载三个持久化文件，
-// 文件缺失/为空视为空数据，解析失败仅告警不阻断启动。规则文件缺失/为空时种入 7 条内置默认规则
-// （只在缺失时种入，绝不覆盖用户已修改的规则）。
+// 文件缺失/为空视为空数据，解析失败仅告警不阻断启动。规则文件缺失/为空时种入内置默认规则
+// （只在缺失时种入，绝不覆盖用户已修改的规则；升级时经 mergeMissingBuiltinAlertRules 补齐）。
 func newAlertStore(dataDir string) (*AlertStore, error) {
 	st := &AlertStore{deliveryStates: make(map[string]string)}
 	// 无论是否落盘，规则缺失时都种入内置默认规则（纯内存模式与单测保持一致语义）。
@@ -93,11 +94,31 @@ func alertDefaultRules() []AlertRule {
 		{ID: "ar_disk_temp_high", Name: "物理硬盘过温", Type: AlertTypeDiskTempHigh, Severity: SeverityWarning, Threshold: 60},
 		{ID: "ar_kernel_mce", Name: "CPU Machine Check 异常", Type: AlertTypeKernelMCE, Severity: SeverityCritical},
 		{ID: "ar_kernel_pcie_aer", Name: "PCIe AER 错误", Type: AlertTypeKernelPCIEAER, Severity: SeverityWarning},
+		// S1 AI 规则：默认禁用（运维按集群流量启用），阈值/窗口为保守默认。
+		{ID: "ar_ai_error_rate_high", Name: "AI 网关错误率过高", Type: AlertTypeAIErrorRateHigh, Severity: SeverityWarning, Threshold: 5, Window: "5m", MinRequests: 20, DurationSec: 60, CooldownSec: 600},
+		{ID: "ar_ai_regression", Name: "AI 推理性能回归", Type: AlertTypeAIRegression, Severity: SeverityWarning, Window: "1h", DurationSec: 120, CooldownSec: 1800},
 	}
 }
 
+// mergeMissingBuiltinAlertRules 把 defaults 中 ID 不在 existing 的规则追加进去
+// （JSON 与 SQL 初始化共用的合并语义）：用户已修改/已存在的规则一律保留，
+// 仅补齐缺失的内置规则（含 S1 AI 规则），保证旧安装升级后新规则自动种入。
+func mergeMissingBuiltinAlertRules(existing, defaults []AlertRule) []AlertRule {
+	ids := make(map[string]bool, len(existing))
+	for _, r := range existing {
+		ids[r.ID] = true
+	}
+	out := existing
+	for _, r := range defaults {
+		if !ids[r.ID] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // loadRules 加载规则文件；文件不存在/为空时种入默认规则并落盘（幂等初始化）。
-// 已有规则保留用户设置，仅追加缺失的新硬件规则。
+// 已有规则保留用户设置，经 mergeMissingBuiltinAlertRules 仅追加缺失的内置规则。
 func (st *AlertStore) loadRules() error {
 	raw, err := os.ReadFile(st.rulesPath)
 	if err == nil && len(raw) > 0 {
@@ -107,15 +128,7 @@ func (st *AlertStore) loadRules() error {
 			return nil
 		}
 		st.rules = saved
-		ids := make(map[string]bool, len(saved))
-		for _, rule := range saved {
-			ids[rule.ID] = true
-		}
-		for _, rule := range alertDefaultRules() {
-			if isHardwareAlertRule(rule.Type) && !ids[rule.ID] {
-				st.rules = append(st.rules, rule)
-			}
-		}
+		st.rules = mergeMissingBuiltinAlertRules(st.rules, alertDefaultRules())
 		if len(st.rules) != len(saved) {
 			return st.persistRulesLocked()
 		}
@@ -248,8 +261,47 @@ func alertValidateSeverity(sev string) error {
 	return fmt.Errorf("非法的告警级别 %q（合法值: info/warning/critical）", sev)
 }
 
+// alertValidateAIFields 校验 AI 规则专属字段（仅对两类 AI 规则生效）：
+//   - 错误率：threshold 有限且 >0、≤100；window ∈ 1m/5m/15m/30m/1h；
+//   - 回归：window 与回归 API 一致（30m/1h/6h/24h/7d）；metric ∈ 可行动指标集或空；
+//   - 两者：min_requests 正整数且有界；service_id 去空白后长度有界。
+func alertValidateAIFields(rule AlertRule) error {
+	const maxMinRequests = 1000000
+	const maxServiceIDLen = 128
+	if rule.MinRequests < 0 || rule.MinRequests > maxMinRequests {
+		return fmt.Errorf("min_requests 须为 0–%d 的整数", maxMinRequests)
+	}
+	if len(rule.ServiceID) > maxServiceIDLen {
+		return fmt.Errorf("service_id 过长（上限 %d 字符）", maxServiceIDLen)
+	}
+	switch rule.Type {
+	case AlertTypeAIErrorRateHigh:
+		if !(rule.Threshold > 0 && rule.Threshold <= 100) {
+			return fmt.Errorf("错误率阈值须为 (0, 100] 的数值")
+		}
+		switch rule.Window {
+		case "1m", "5m", "15m", "30m", "1h":
+		default:
+			return fmt.Errorf("错误率窗口仅支持 1m/5m/15m/30m/1h")
+		}
+	case AlertTypeAIRegression:
+		switch rule.Window {
+		case "30m", "1h", "6h", "24h", "7d":
+		default:
+			return fmt.Errorf("回归窗口仅支持 30m/1h/6h/24h/7d")
+		}
+		switch rule.Metric {
+		case "", "ttft", "tpot", "throughput", "queue", "preemption", "cache_hit", "telemetry":
+		default:
+			return fmt.Errorf("回归指标仅支持 ttft/tpot/throughput/queue/preemption/cache_hit/telemetry 或留空")
+		}
+	}
+	return nil
+}
+
 // UpsertRule 新增或更新一条规则：
 //   - 校验必填：Name 非空、Type 必须为支持的 AlertType、Severity 必须为 info|warning|critical；
+//   - AI 规则额外校验 window/min_requests/metric/service_id（见 alertValidateAIFields）；
 //   - ID 为空时自动生成（ar_ 前缀 + 随机后缀）；
 //   - ID 命中已有规则时整条替换（含 Enabled/Threshold 等全部字段）。
 //
@@ -261,12 +313,19 @@ func (st *AlertStore) UpsertRule(rule AlertRule) (AlertRule, error) {
 	switch rule.Type {
 	case AlertTypeNodeOffline, AlertTypeCPUHigh, AlertTypeMemHigh, AlertTypeTempHigh,
 		AlertTypeRAIDDegraded, AlertTypeKernelAlert, AlertTypeDiskIOSaturation,
-		AlertTypeSMARTBadSector, AlertTypeDiskTempHigh, AlertTypeKernelMCE, AlertTypeKernelPCIEAER:
+		AlertTypeSMARTBadSector, AlertTypeDiskTempHigh, AlertTypeKernelMCE, AlertTypeKernelPCIEAER,
+		AlertTypeAIErrorRateHigh, AlertTypeAIRegression:
 	default:
 		return AlertRule{}, fmt.Errorf("非法的告警类型 %q", rule.Type)
 	}
 	if err := alertValidateSeverity(rule.Severity); err != nil {
 		return AlertRule{}, err
+	}
+	rule.ServiceID = strings.TrimSpace(rule.ServiceID)
+	if rule.Type == AlertTypeAIErrorRateHigh || rule.Type == AlertTypeAIRegression {
+		if err := alertValidateAIFields(rule); err != nil {
+			return AlertRule{}, err
+		}
 	}
 
 	st.mu.Lock()
@@ -348,7 +407,7 @@ func cloneAlertEvents(list []AlertEvent) []AlertEvent {
 // （1000）上限，全量重写成本可接受，可靠性优先（旧版「未满上限延迟落盘」会在
 // 进程异常退出时丢失新触发事件，已移除）。落盘失败时回滚内存到变更前状态。
 func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, detail string, now int64) (AlertEvent, bool, error) {
-	return st.triggerEvent(rule, nodeID, hostname, title, detail, nil, now)
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, nil, nil, now)
 }
 
 // TriggerEventWithSilence 与 TriggerEvent 语义一致，额外支持把静默标记与命中窗口
@@ -359,11 +418,18 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 //   - silence 为 nil：新建事件不带标记；去重路径保留既有标记（不清除，
 //     标记清除由 UnsilenceEventIfFiring 在窗口过期补发路径完成）。
 func (st *AlertStore) TriggerEventWithSilence(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, now int64) (AlertEvent, bool, error) {
-	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, now)
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, nil, now)
+}
+
+// TriggerEventWithSilenceAndServices 在 TriggerEventWithSilence 基础上携带受影响
+// AI 服务身份列表（S1 AI 告警）：新建事件写入 AIServices，去重刷新路径在非空时
+// 同步更新。多服务恢复证据与重启 rehydrate 依赖该列表。
+func (st *AlertStore) TriggerEventWithSilenceAndServices(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, services []string, now int64) (AlertEvent, bool, error) {
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, services, now)
 }
 
 // triggerEvent 两个 Trigger 入口的共享实现，调用方持有 st.mu 写锁前进入。
-func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, now int64) (AlertEvent, bool, error) {
+func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, services []string, now int64) (AlertEvent, bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -383,6 +449,9 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 			e.Severity = rule.Severity
 			e.RuleType = rule.Type
 			e.TriggeredAtUnix = now
+			if len(services) > 0 {
+				e.AIServices = append([]string(nil), services...)
+			}
 			if silence != nil {
 				e.Silenced = true
 				e.SilenceID = silence.ID
@@ -412,6 +481,9 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 		Detail:          detail,
 		Status:          AlertStatusFiring,
 		TriggeredAtUnix: now,
+	}
+	if len(services) > 0 {
+		ev.AIServices = append([]string(nil), services...)
 	}
 	if silence != nil {
 		ev.Silenced = true

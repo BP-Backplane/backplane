@@ -1,0 +1,357 @@
+package master
+
+// S1 · AI 回归接入告警引擎：AI 观测源（网关错误率 / 推理性能回归）到既有
+// 告警状态机的适配层。
+//
+// 评估生命周期（每 tick）：读启用规则 → 从 AIMonitor/history 读取新鲜节点与
+// 服务身份 → 每个所需聚合只计算一次 → 释放 monitor/history 锁 → 把不可变结果
+// 交给既有规则状态机。不在告警 tick 中调用 Agent 命令或 RefreshAll()。
+//
+// 数据可得性语义：
+//   - 至少一个合格服务超阈：dataOK=true, breach=true；
+//   - 全部相关服务有足够健康观测：dataOK=true, breach=false（恢复）；
+//   - 无有效观测 / 网关请求不足 / 回归仅 info 级数据不足：dataOK=false（证据不足，
+//     有活跃事件时保持不恢复）；
+//   - 节点离线或快照陈旧：dataOK=false（保持活跃事件不恢复）。
+//
+// 事件身份沿用 (nodeID, ruleID)；多服务受影响时确定性选取最严重观测，Detail
+// 最多列 3 个服务名并附其余数量；规则 Severity 为事件路由级别，观测回归严重度
+// 记录在 Detail。受影响服务身份持久化到事件 AIServices（重启 rehydrate 保留）。
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+)
+
+// aiAlertProvider 抽象 AI 观测评估：按节点对启用 AI 规则产出判定结果
+// （key = rule.ID）。实现在 ev.mu 临界区内被调用，内部自持 monitor/history 锁。
+type aiAlertProvider interface {
+	EvaluateNodeAI(nodeID string, rules []AlertRule, now time.Time) map[string]alertCheckResult
+}
+
+// aiErrorRateWindows 错误率规则窗口（与 alertValidateAIFields 一致）。
+var aiErrorRateWindows = map[string]int64{
+	"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
+}
+
+var aiErrorRateWindowLabels = map[string]string{
+	"1m": "1 分钟", "5m": "5 分钟", "15m": "15 分钟", "30m": "30 分钟", "1h": "1 小时",
+}
+
+const (
+	aiAlertDefaultErrorRateThreshold = 5.0
+	aiAlertDefaultMinRequests        = 20
+	aiAlertMaxDetailServices         = 3
+)
+
+type aiAlertEvaluator struct {
+	monitor *AIMonitor
+	alerts  *AlertStore
+}
+
+func newAIAlertEvaluator(monitor *AIMonitor, alerts *AlertStore) *aiAlertEvaluator {
+	return &aiAlertEvaluator{monitor: monitor, alerts: alerts}
+}
+
+func (p *aiAlertEvaluator) EvaluateNodeAI(nodeID string, rules []AlertRule, now time.Time) map[string]alertCheckResult {
+	out := make(map[string]alertCheckResult, len(rules))
+	for _, rule := range rules {
+		switch rule.Type {
+		case AlertTypeAIErrorRateHigh:
+			out[rule.ID] = p.evalErrorRate(rule, nodeID, now)
+		case AlertTypeAIRegression:
+			out[rule.ID] = p.evalRegression(rule, nodeID, now)
+		}
+	}
+	return out
+}
+
+// nodeAIFresh 节点 AI 快照是否新鲜（最近一次成功采集在 90s 内）。
+func (p *aiAlertEvaluator) nodeAIFresh(nodeID string, nowUnix int64) bool {
+	if p.monitor == nil {
+		return false
+	}
+	return p.monitor.NodeAIFresh(nodeID, nowUnix)
+}
+
+// nodeRegressionTargetsFrom 构造节点回归目标（确定性 key 排序，无 64 上限——
+// 告警评估器必须覆盖全部服务，展示上限仅属于 HTTP 端点）。
+func nodeRegressionTargetsFrom(se *aiHistorySeries) aiRegressionTarget {
+	return aiRegressionTarget{key: se.Key, recordID: se.RecordID, node: se.NodeID, name: se.Name}
+}
+
+// aiServiceMatchesFilter 报告序列是否命中规则的 service_id 精确过滤（空 = 全部）。
+func aiServiceMatchesFilter(se *aiHistorySeries, serviceID string) bool {
+	if serviceID == "" {
+		return true
+	}
+	return se.RecordID == serviceID ||
+		se.Key == se.NodeID+"|"+serviceID ||
+		strings.HasSuffix(se.Key, "|"+serviceID)
+}
+
+// ---------------- 网关错误率 ----------------
+
+type aiGatewaySvcAgg struct {
+	key   string
+	name  string
+	valid int
+	req   float64
+	errs  float64
+}
+
+func (p *aiAlertEvaluator) evalErrorRate(rule AlertRule, nodeID string, now time.Time) alertCheckResult {
+	nowUnix := now.Unix()
+	if !p.nodeAIFresh(nodeID, nowUnix) {
+		return alertCheckResult{} // 节点离线/快照陈旧：保持活跃事件，不恢复
+	}
+	windowStr := strings.TrimSpace(rule.Window)
+	if windowStr == "" {
+		windowStr = "5m"
+	}
+	windowSec, ok := aiErrorRateWindows[windowStr]
+	if !ok {
+		return alertCheckResult{}
+	}
+	from := nowUnix - windowSec
+	threshold := rule.Threshold
+	if threshold <= 0 {
+		threshold = aiAlertDefaultErrorRateThreshold
+	}
+	minReqs := rule.MinRequests
+	if minReqs <= 0 {
+		minReqs = aiAlertDefaultMinRequests
+	}
+
+	hist := p.monitor.history
+	if hist == nil {
+		return alertCheckResult{}
+	}
+	aggs := hist.gatewayWindowAggs(nodeID, rule.ServiceID, from, nowUnix)
+
+	var eligible, breached []aiGatewaySvcAgg
+	var totReq, totErr float64
+	for _, a := range aggs {
+		if a.valid <= 0 || a.req <= 0 || a.req < float64(minReqs) {
+			continue // 网关无观测/流量不足：证据不足，不计入分子分母
+		}
+		eligible = append(eligible, a)
+		totReq += a.req
+		totErr += a.errs
+		if a.errs*100/a.req >= threshold {
+			breached = append(breached, a)
+		}
+	}
+	if len(eligible) == 0 {
+		return alertCheckResult{} // 无合格服务：证据不足（不触发也不误恢复）
+	}
+	if len(breached) == 0 {
+		return alertCheckResult{dataOK: true, sampleTS: nowUnix} // 全部健康：恢复
+	}
+
+	// 确定性选取最严重观测：错误率降序，同率按名称升序。
+	sort.SliceStable(breached, func(i, j int) bool {
+		ri, rj := breached[i].errs*100/breached[i].req, breached[j].errs*100/breached[j].req
+		if ri != rj {
+			return ri > rj
+		}
+		return breached[i].name < breached[j].name
+	})
+	worst := breached[0]
+	worstRate := worst.errs * 100 / worst.req
+	label := aiErrorRateWindowLabels[windowStr]
+	if label == "" {
+		label = windowStr
+	}
+	detail := fmt.Sprintf("%s 网关错误率 %s ≥ %s\n最近 %s %d 次请求，%d 次失败",
+		aiSvcDisplayName(worst), aiFmtPct(worstRate), aiFmtPct(threshold), label,
+		int64(math.Round(totReq)), int64(math.Round(totErr)))
+	if len(breached) > 1 {
+		detail += fmt.Sprintf("\n另有 %d 个服务错误率超阈", len(breached)-1)
+	}
+	services := make([]string, 0, len(breached))
+	for _, b := range breached {
+		services = append(services, aiSvcDisplayName(b))
+	}
+	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services}
+}
+
+// ---------------- 推理性能回归 ----------------
+
+func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now time.Time) alertCheckResult {
+	nowUnix := now.Unix()
+	if !p.nodeAIFresh(nodeID, nowUnix) {
+		return alertCheckResult{}
+	}
+	windowStr := strings.TrimSpace(rule.Window)
+	if windowStr == "" {
+		windowStr = "1h"
+	}
+	windowSec, ok := aiHistoryRanges[windowStr]
+	if !ok || windowSec > 7*24*3600 {
+		return alertCheckResult{}
+	}
+	curFrom, curTo := nowUnix-windowSec, nowUnix
+	baseFrom, baseTo := curFrom-windowSec, curFrom
+
+	hist := p.monitor.history
+	if hist == nil {
+		return alertCheckResult{}
+	}
+	targets := hist.nodeRegressionTargets(nodeID, rule.ServiceID)
+	if len(targets) == 0 {
+		return alertCheckResult{} // 无任何历史序列：证据不足
+	}
+
+	type svcOutcome struct {
+		name       string
+		findings   []aiRegressionFinding
+		sufficient bool
+		hasData    bool
+	}
+	var outcomes []svcOutcome
+	anySufficient := false
+	allSufficient := true
+	for _, t := range targets {
+		cur := hist.aggregateWindow(t.key, curFrom, curTo)
+		base := hist.aggregateWindow(t.key, baseFrom, baseTo)
+		hasData := cur.n > 0 || base.n > 0
+		res := evaluateAIRegressionTarget(t, cur, base)
+		var actionable []aiRegressionFinding
+		for _, f := range res.Findings {
+			if f.Severity == "info" {
+				continue
+			}
+			if rule.Metric != "" && f.Metric != rule.Metric {
+				continue
+			}
+			actionable = append(actionable, f)
+		}
+		outcomes = append(outcomes, svcOutcome{name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData})
+		if res.Sufficient {
+			anySufficient = true
+		} else {
+			allSufficient = false
+		}
+	}
+
+	var breaching []aiRegressionFinding
+	for _, o := range outcomes {
+		breaching = append(breaching, o.findings...)
+	}
+	if len(breaching) == 0 {
+		if allSufficient && anySufficient {
+			return alertCheckResult{dataOK: true, sampleTS: nowUnix} // 全部充分且健康：恢复
+		}
+		return alertCheckResult{} // 证据不足：保持活跃事件，不触发不恢复
+	}
+
+	// 确定性选取最严重观测：严重度降序，变化幅度降序，名称升序。
+	rank := func(s string) int {
+		switch s {
+		case "critical":
+			return 2
+		case "warn":
+			return 1
+		}
+		return 0
+	}
+	sort.SliceStable(breaching, func(i, j int) bool {
+		ri, rj := rank(breaching[i].Severity), rank(breaching[j].Severity)
+		if ri != rj {
+			return ri > rj
+		}
+		mi, mj := math.Abs(breaching[i].ChangePct), math.Abs(breaching[j].ChangePct)
+		if mi != mj {
+			return mi > mj
+		}
+		return breaching[i].ServiceName < breaching[j].ServiceName
+	})
+	worst := breaching[0]
+	detail := fmt.Sprintf("%s %s 回归 %s\n当前 %s，基线 %s，窗口 %s，覆盖率 %s",
+		aiRegressionSvcName(worst), aiMetricLabel(worst.Metric), aiFmtPct(worst.ChangePct),
+		aiFmtMetricValue(worst.Metric, worst.Current), aiFmtMetricValue(worst.Metric, worst.Baseline),
+		windowStr, aiFmtPct(worst.CurrentCoverage))
+	if len(breaching) > 1 {
+		detail += fmt.Sprintf("\n另有 %d 项回归发现", len(breaching)-1)
+	}
+	seen := map[string]bool{}
+	var services []string
+	for _, f := range breaching {
+		n := aiRegressionSvcName(f)
+		if !seen[n] {
+			seen[n] = true
+			services = append(services, n)
+		}
+	}
+	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services}
+}
+
+// ---------------- 展示辅助 ----------------
+
+func aiSvcDisplayName(a aiGatewaySvcAgg) string {
+	if a.name != "" {
+		return a.name
+	}
+	return a.key
+}
+
+func aiRegressionSvcName(f aiRegressionFinding) string {
+	if f.ServiceName != "" {
+		return f.ServiceName
+	}
+	return f.ServiceID
+}
+
+func aiMetricLabel(metric string) string {
+	switch metric {
+	case "ttft":
+		return "TTFT"
+	case "tpot":
+		return "TPOT"
+	case "throughput":
+		return "吞吐"
+	case "queue":
+		return "排队"
+	case "preemption":
+		return "抢占"
+	case "cache_hit":
+		return "缓存命中"
+	case "telemetry":
+		return "遥测"
+	}
+	return metric
+}
+
+func aiMetricUnit(metric string) string {
+	switch metric {
+	case "ttft", "tpot":
+		return "ms"
+	case "throughput":
+		return "tok/s"
+	case "cache_hit", "telemetry":
+		return "%"
+	}
+	return ""
+}
+
+// aiFmtPct 百分比格式化：最多 1 位小数，整数去尾零（12.5% / 5%）。
+func aiFmtPct(v float64) string {
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.1f", v), "0"), ".") + "%"
+}
+
+// aiFmtMetricValue 指标值格式化：缺省显示 —，整数去尾零并附单位。
+func aiFmtMetricValue(metric string, v float64) string {
+	if v <= 0 {
+		return "—"
+	}
+	unit := aiMetricUnit(metric)
+	s := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.1f", v), "0"), ".")
+	if unit != "" {
+		s += unit
+	}
+	return s
+}

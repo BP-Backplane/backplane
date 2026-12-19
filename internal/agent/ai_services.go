@@ -88,9 +88,10 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 		}
 		snap.PrefixCacheHitRatePct = rate
 	}
-	if raw.RequestsTotal > 0 {
+	if raw.RequestsTotal > 0 || raw.GatewayCountersParsed {
 		snap.RequestsTotal = raw.RequestsTotal
 		snap.RequestErrorsTotal = raw.RequestErrorsTotal
+		snap.GatewayCountersValid = raw.GatewayCountersParsed
 		if raw.RequestErrorsTotal > 0 {
 			snap.ErrorRatePct = (raw.RequestErrorsTotal / raw.RequestsTotal) * 100.0
 		}
@@ -854,6 +855,9 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 				if gw.RequestsTotal > 0 {
 					merged.RequestsTotal = gw.RequestsTotal
 					merged.RequestErrorsTotal = gw.RequestErrorsTotal
+				}
+				if gw.GatewayCountersParsed {
+					merged.GatewayCountersParsed = true
 				}
 			}
 		}
