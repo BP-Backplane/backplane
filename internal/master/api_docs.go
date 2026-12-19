@@ -439,7 +439,7 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	// ---- 任务中心（S3 Job Center） ----
 	add("/api/v1/jobs", map[string]oaOpSpec{
 		"get": {
-			summary: "任务中心：任务摘要列表（受限令牌仅本人任务，结果按当前作用域过滤）", opID: "listJobs",
+			summary: "任务中心：任务摘要列表（管理员可见全部；非管理员仅本人任务，结果按当前作用域过滤）", opID: "listJobs",
 			success: "200", successDesc: "OK", successSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -462,17 +462,17 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		},
 	})
 	add("/api/v1/jobs/{id}", map[string]oaOpSpec{
-		"get": {summary: "任务详情（元数据、进度与节点结果）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("BatchJob"), errors: []int{403, 404}},
+		"get": {summary: "任务详情（元数据、进度与节点结果；管理员可见全部，非管理员仅本人任务）", opID: "getJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("BatchJob"), errors: []int{403, 404}},
 	})
 	add("/api/v1/jobs/{id}/nodes/{node_id}", map[string]oaOpSpec{
-		"get": {summary: "单节点执行输出", opID: "getJobNode", params: []map[string]any{oaPathParam("id", "作业 ID"), oaPathParam("node_id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("JobNodeResult"), errors: []int{403, 404}},
+		"get": {summary: "单节点执行输出（管理员可见全部，非管理员仅本人任务）", opID: "getJobNode", params: []map[string]any{oaPathParam("id", "作业 ID"), oaPathParam("node_id", "节点 ID")}, success: "200", successDesc: "OK", successSchema: oaRef("JobNodeResult"), errors: []int{403, 404}},
 	})
 	add("/api/v1/jobs/{id}/cancel", map[string]oaOpSpec{
 		"post": {summary: "请求取消任务（提交者本人或管理员；pending 节点不再启动）", opID: "cancelJob", params: []map[string]any{oaPathParam("id", "作业 ID")}, success: "202", successDesc: "cancelling", successSchema: map[string]any{"type": "object", "properties": map[string]any{"job": oaRef("BatchJob")}}, errors: []int{403, 404, 409, 500}},
 	})
 	add("/api/v1/jobs/{id}/export", map[string]oaOpSpec{
 		"get": {
-			summary: "导出任务（format=json|csv，默认 json；均为附件流）", opID: "exportJob",
+			summary: "导出任务（format=json|csv，默认 json；均为附件流；管理员可见全部，非管理员仅本人任务）", opID: "exportJob",
 			params: []map[string]any{
 				oaPathParam("id", "作业 ID"),
 				oaQueryParam("format", oaEnum("json", "csv"), "导出格式，默认 json", false),
@@ -481,8 +481,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 			successContent: map[string]any{
 				"application/json": map[string]any{"schema": oaRef("JobExportResponse")},
 				"text/csv": map[string]any{
-					"type":        "string",
-					"description": "CSV 附件流：表头 job_id,job_type,group,job_status,node_id,hostname,node_status,duration_ms,summary,error,error_code；不可信字段公式前缀中和（=、+、-、@ 前置单引号）",
+					"schema": map[string]any{
+						"type":        "string",
+						"description": "CSV 附件流：表头 job_id,job_type,group,job_status,node_id,hostname,node_status,duration_ms,summary,error,error_code；不可信字段公式前缀中和（=、+、-、@ 前置单引号）",
+					},
 				},
 			},
 			errors: []int{400, 403, 404},
@@ -566,10 +568,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		},
 	})
 	add("/api/v1/ai/proxy/{service_id}/{path...}", map[string]oaOpSpec{
-		"get":    {summary: "AI 服务透明代理（不泄漏控制台会话 Cookie）", opID: "proxyAIService", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
-		"post":   {summary: "AI 服务透明代理（POST）", opID: "proxyAIServicePOST", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
-		"put":    {summary: "AI 服务透明代理（PUT）", opID: "proxyAIServicePUT", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
-		"delete": {summary: "AI 服务透明代理（DELETE）", opID: "proxyAIServiceDELETE", params: []map[string]any{oaPathParam("service_id", "服务身份")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"get":    {summary: "AI 服务透明代理（不泄漏控制台会话 Cookie）", opID: "proxyAIService", params: []map[string]any{oaPathParam("service_id", "服务身份"), oaPathParam("path", "透传子路径（不透明原样转发）")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"post":   {summary: "AI 服务透明代理（POST）", opID: "proxyAIServicePOST", params: []map[string]any{oaPathParam("service_id", "服务身份"), oaPathParam("path", "透传子路径（不透明原样转发）")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"put":    {summary: "AI 服务透明代理（PUT）", opID: "proxyAIServicePUT", params: []map[string]any{oaPathParam("service_id", "服务身份"), oaPathParam("path", "透传子路径（不透明原样转发）")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
+		"delete": {summary: "AI 服务透明代理（DELETE）", opID: "proxyAIServiceDELETE", params: []map[string]any{oaPathParam("service_id", "服务身份"), oaPathParam("path", "透传子路径（不透明原样转发）")}, success: "200", successDesc: "OK", errors: []int{400, 403, 404, 502}},
 	})
 
 	// ---- 告警 ----
@@ -583,10 +585,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	}
 	add("/api/v1/alerts/rules", map[string]oaOpSpec{
 		"get": {summary: "列出已配置告警规则", opID: "listAlertRules", success: "200", successDesc: "OK", successSchema: map[string]any{"type": "object", "properties": map[string]any{"rules": oaArray(oaRef("AlertRule"))}}},
-		"put": {summary: "更新告警规则（字段级补丁，body 读 id 兜底）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRuleUpdateRequest")), errors: []int{400, 404}},
+		"put": {summary: "更新告警规则（字段级补丁；集合路径 id 必填，body 是唯一来源）", opID: "upsertAlertRule", success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRuleUpsertRequest")), errors: []int{400, 404}},
 	})
 	add("/api/v1/alerts/rules/{id}", map[string]oaOpSpec{
-		"put": {summary: "更新指定告警规则（主路径，字段级补丁）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRuleUpdateRequest")), errors: []int{400, 404}},
+		"put": {summary: "更新指定告警规则（主路径，字段级补丁；路径 id 为准，body id 忽略）", opID: "upsertAlertRuleAtPath", params: []map[string]any{oaPathParam("id", "规则 ID")}, success: "200", successDesc: "OK", successSchema: ruleEnvelope, body: oaRequestBody(oaRef("AlertRuleUpdateRequest")), errors: []int{400, 404}},
 	})
 	add("/api/v1/alerts/history", map[string]oaOpSpec{
 		"get": {
@@ -723,6 +725,35 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 // --- OpenAPI components ---
 
 func (s *Server) buildOpenAPIComponents() map[string]any {
+	// 告警规则补丁字段（集合路径与 /{id} 路径共享，P1-17）。min_requests 三态：
+	// 缺省 = 保留；显式 null = 清除回落默认；显式正整数（1-1000000）= 覆盖，0 非法 400。
+	rulePatchProps := map[string]any{
+		"name":         oaStringProp("规则名"),
+		"enabled":      oaBoolProp("是否启用"),
+		"type":         oaStringProp("规则类型（node_offline/cpu_high/ai_error_rate_high/ai_regression/...）"),
+		"severity":     oaEnum("info", "warning", "critical"),
+		"threshold":    map[string]any{"type": "number"},
+		"duration_sec": oaIntProp("持续秒数"),
+		"cooldown_sec": oaIntProp("冷却秒数"),
+		"window":       oaStringProp("AI 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）"),
+		"min_requests": map[string]any{
+			"anyOf": []any{
+				map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000, "description": "网关错误率最低请求数门槛（正整数）"},
+				map[string]any{"type": "null"},
+			},
+			"description": "显式 null = 清除（回落默认）；显式正整数 = 覆盖；0 非法（400）",
+		},
+		"metric":     oaStringProp("回归关注指标（空串 = 全部）"),
+		"service_id": oaStringProp("节点内精确服务过滤（空串 = 全部服务）"),
+	}
+	ruleUpdateProps := map[string]any{"id": oaStringProp("规则 ID（/{id} 路径忽略，以路径为准）")}
+	for k, v := range rulePatchProps {
+		ruleUpdateProps[k] = v
+	}
+	ruleUpsertProps := map[string]any{"id": oaStringProp("规则 ID（集合路径必填，路径无 id 时以 body 为准）")}
+	for k, v := range rulePatchProps {
+		ruleUpsertProps[k] = v
+	}
 	return map[string]any{
 		"Error": map[string]any{
 			"type":        "object",
@@ -791,7 +822,7 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 				"cooldown_sec": oaIntProp("冷却秒数"),
 				// S1 AI 规则专属字段（仅 ai_error_rate_high / ai_regression 生效）。
 				"window":       oaStringProp("AI 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）"),
-				"min_requests": oaIntProp("网关错误率最低请求数门槛（0 时省略；更新时显式传 null 清除回落默认）"),
+				"min_requests": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000, "description": "网关错误率最低请求数门槛（0 时省略；更新时显式传 null 清除回落默认）"},
 				"metric":       oaStringProp("回归关注指标（空 = 全部）"),
 				"service_id":   oaStringProp("节点内精确服务过滤（空 = 全部服务）"),
 			},
@@ -799,24 +830,14 @@ func (s *Server) buildOpenAPIComponents() map[string]any {
 		},
 		"AlertRuleUpdateRequest": map[string]any{
 			"type":        "object",
-			"description": "告警规则字段级补丁（PUT /api/v1/alerts/rules[/{id}]）：仅显式出现的字段覆盖既有值，缺省字段保留；集合路径从 body 读 id 兜底，路径 /{id} 时以路径为准（body id 忽略）。min_requests 显式 null = 清除（回落默认）。",
-			"properties": map[string]any{
-				"id":           oaStringProp("规则 ID（仅集合路径读取兜底；/{id} 路径忽略）"),
-				"name":         oaStringProp("规则名"),
-				"enabled":      oaBoolProp("是否启用"),
-				"type":         oaStringProp("规则类型（node_offline/cpu_high/ai_error_rate_high/ai_regression/...）"),
-				"severity":     oaEnum("info", "warning", "critical"),
-				"threshold":    map[string]any{"type": "number"},
-				"duration_sec": oaIntProp("持续秒数"),
-				"cooldown_sec": oaIntProp("冷却秒数"),
-				"window":       oaStringProp("AI 评估窗口（错误率 1m/5m/15m/30m/1h；回归 30m/1h/6h/24h/7d）"),
-				"min_requests": map[string]any{
-					"anyOf":       []any{oaIntProp("网关错误率最低请求数门槛（正整数）"), map[string]any{"type": "null"}},
-					"description": "显式 null = 清除（回落默认）；显式正整数 = 覆盖；0 非法（400）",
-				},
-				"metric":     oaStringProp("回归关注指标（空串 = 全部）"),
-				"service_id": oaStringProp("节点内精确服务过滤（空串 = 全部服务）"),
-			},
+			"description": "PUT /api/v1/alerts/rules/{id} 字段级补丁：路径 id 为准（body id 忽略）；仅显式出现的字段覆盖既有值，缺省字段保留。min_requests 显式 null = 清除（回落默认）。",
+			"properties":  ruleUpdateProps,
+		},
+		"AlertRuleUpsertRequest": map[string]any{
+			"type":        "object",
+			"description": "PUT /api/v1/alerts/rules（集合路径）字段级补丁：id 必填（路径无 id，body 是唯一来源）；仅显式出现的字段覆盖既有值，缺省字段保留。min_requests 显式 null = 清除（回落默认）。",
+			"properties":  ruleUpsertProps,
+			"required":    []string{"id"},
 		},
 		"AlertEvent": map[string]any{
 			"type": "object",
@@ -1224,7 +1245,7 @@ Backplane 是局域网内的 Agent 集群管理与观测系统（Master + Agent�
 
 ## 任务中心（S3 Job Center）
 - POST /api/v1/jobs {"type":"service_control|hardware_snapshot|ai_snapshot|package_check","group":"<分组>","concurrency":1-16,"timeout_sec":5-300,"params":{...},"confirm":true} → 202 {"job":{...}}；stop/restart 必须 confirm=true；可选 Idempotency-Key 头
-- GET /api/v1/jobs → {"jobs":[...],"count":N}；GET /api/v1/jobs/{id} 详情（progress+results）；GET /api/v1/jobs/{id}/nodes/{node_id} 单节点输出；POST /api/v1/jobs/{id}/cancel → 202 {"job":{...}}；GET /api/v1/jobs/{id}/export?format=json|csv
+- GET /api/v1/jobs → {"jobs":[...],"count":N}（管理员可见全部，非管理员仅本人任务）；GET /api/v1/jobs/{id} 详情（progress+results）；GET /api/v1/jobs/{id}/nodes/{node_id} 单节点输出；POST /api/v1/jobs/{id}/cancel → 202 {"job":{...}}；GET /api/v1/jobs/{id}/export?format=json|csv
 - 任务状态 queued/running/succeeded/partial/failed/cancelling/cancelled/interrupted；progress={total,pending,running,succeeded,failed,completed}
 - 保留 30 天或 500 条终态；Master 重启后运行中任务标 interrupted（变更不自动重放）；老 Agent package_check 记 per-node unsupported
 

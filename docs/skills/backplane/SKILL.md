@@ -70,7 +70,7 @@ curl -X POST /api/v1/jobs -d '{"type":"service_control","group":"<分组>","para
 # stop/restart 必须显式 confirm=true；concurrency 1-16（默认 6）；timeout_sec 5-300（默认 60）
 # 可选 Idempotency-Key 头：同键同体重试返回既有任务，同键不同体 409
 
-curl /api/v1/jobs                      # {"jobs":[...],"count":N} 任务摘要列表（受限 PAT 仅本人任务）
+curl /api/v1/jobs                      # {"jobs":[...],"count":N} 任务摘要列表（管理员可见全部，非管理员仅本人任务）
 curl /api/v1/jobs/<id>                 # 详情：progress{total,pending,running,succeeded,failed,completed} + 逐节点结果
 curl /api/v1/jobs/<id>/nodes/<node_id> # 单节点输出（≤64KiB，超出 truncated=true）
 curl -X POST /api/v1/jobs/<id>/cancel  # → 202 {"job":{...}}（提交者或管理员；pending 节点不再启动）

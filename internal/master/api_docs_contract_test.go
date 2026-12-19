@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -65,7 +66,7 @@ func TestOpenAPIRefsResolve(t *testing.T) {
 	// 必备组件 schema（S4 清单）。
 	for _, name := range []string{
 		"TokenPolicy", "APITokenView", "APITokenCreateRequest", "APITokenCreateResponse",
-		"AlertRule", "AlertEvent", "AlertSilenceWindow", "AlertSilenceView", "AlertSilencePreview",
+		"AlertRule", "AlertRuleUpdateRequest", "AlertRuleUpsertRequest", "AlertEvent", "AlertSilenceWindow", "AlertSilenceView", "AlertSilencePreview",
 		"BmcPowerRequest", "BmcPowerTracking", "BmcOperationInspect",
 		"AIRegressionFinding", "AIRegressionsResponse", "AIHistoryPoint", "AIHistoryResponse",
 		"AIIPStat", "AIIPStatsResponse",
@@ -474,7 +475,8 @@ func TestOpenAPISchemaFieldsMatchImplementation(t *testing.T) {
 		}
 	}
 
-	// P1-17：告警更新请求为字段级补丁（无必填），min_requests 支持显式 null 清除。
+	// P1-17：告警规则更新请求为字段级补丁：/{id} 路径 schema 无必填（id 忽略），
+	// 集合路径 schema 必填 id；min_requests 支持显式 null 清除，数值分支限定正整数。
 	updateSchema, ok := schemas["AlertRuleUpdateRequest"].(map[string]any)
 	if !ok {
 		t.Fatal("missing AlertRuleUpdateRequest schema")
@@ -488,15 +490,65 @@ func TestOpenAPISchemaFieldsMatchImplementation(t *testing.T) {
 			t.Errorf("AlertRuleUpdateRequest missing %q", want)
 		}
 	}
-	minReqSchema, _ := updateProps["min_requests"].(map[string]any)
-	hasNull := false
-	for _, branch := range minReqSchema["anyOf"].([]any) {
-		if m, _ := branch.(map[string]any); m != nil && m["type"] == "null" {
-			hasNull = true
+	upsertSchema, ok := schemas["AlertRuleUpsertRequest"].(map[string]any)
+	if !ok {
+		t.Fatal("missing AlertRuleUpsertRequest schema")
+	}
+	upsertReq := map[string]bool{}
+	for _, k := range oaStringList(upsertSchema["required"]) {
+		upsertReq[k] = true
+	}
+	if !upsertReq["id"] || len(upsertReq) != 1 {
+		t.Errorf("AlertRuleUpsertRequest required = %v, want exactly [id]", upsertSchema["required"])
+	}
+	upsertProps, _ := upsertSchema["properties"].(map[string]any)
+	for k := range updateProps {
+		if _, ok := upsertProps[k]; !ok {
+			t.Errorf("AlertRuleUpsertRequest missing %q", k)
 		}
 	}
-	if !hasNull {
-		t.Error("AlertRuleUpdateRequest.min_requests must allow explicit null (clear to default)")
+	// min_requests：anyOf[integer(min 1,max 1000000), null]，与 handler 三态一致。
+	checkMinRequests := func(schemaName string, props map[string]any) {
+		minReqSchema, _ := props["min_requests"].(map[string]any)
+		if minReqSchema == nil {
+			t.Errorf("%s missing min_requests", schemaName)
+			return
+		}
+		hasNull, hasPositiveInt := false, false
+		for _, branch := range minReqSchema["anyOf"].([]any) {
+			m, _ := branch.(map[string]any)
+			if m == nil {
+				continue
+			}
+			if m["type"] == "null" {
+				hasNull = true
+			}
+			if m["type"] == "integer" {
+				if mn, ok := m["minimum"].(float64); !ok || mn != 1 {
+					t.Errorf("%s.min_requests integer branch minimum = %v, want 1", schemaName, m["minimum"])
+				}
+				if mx, ok := m["maximum"].(float64); !ok || mx != 1000000 {
+					t.Errorf("%s.min_requests integer branch maximum = %v, want 1000000", schemaName, m["maximum"])
+				}
+				hasPositiveInt = true
+			}
+		}
+		if !hasNull {
+			t.Errorf("%s.min_requests must allow explicit null (clear to default)", schemaName)
+		}
+		if !hasPositiveInt {
+			t.Errorf("%s.min_requests must carry a bounded positive integer branch", schemaName)
+		}
+	}
+	checkMinRequests("AlertRuleUpdateRequest", updateProps)
+	checkMinRequests("AlertRuleUpsertRequest", upsertProps)
+	// AlertRule 响应 schema：min_requests omitempty（0 不出现），出现即正整数。
+	ruleMinReq, _ := ruleProps["min_requests"].(map[string]any)
+	if ruleMinReq == nil {
+		t.Fatal("AlertRule missing min_requests schema")
+	}
+	if mn, ok := ruleMinReq["minimum"].(float64); !ok || mn != 1 {
+		t.Errorf("AlertRule.min_requests minimum = %v, want 1", ruleMinReq["minimum"])
 	}
 
 	// P1-17：JobExportResponse 信封与导出实现一致。
@@ -546,11 +598,28 @@ func openAPIResponseContent(t *testing.T, spec map[string]any, path, method, sta
 	return content
 }
 
+// openAPIRequestBodySchema 返回指定 path/method 的 requestBody application/json schema。
+func openAPIRequestBodySchema(t *testing.T, spec map[string]any, path, method string) map[string]any {
+	t.Helper()
+	paths, _ := spec["paths"].(map[string]any)
+	item, _ := paths[path].(map[string]any)
+	op, _ := item[method].(map[string]any)
+	body, _ := op["requestBody"].(map[string]any)
+	bodyContent, _ := body["content"].(map[string]any)
+	bodyJS, _ := bodyContent["application/json"].(map[string]any)
+	schema, _ := bodyJS["schema"].(map[string]any)
+	if schema == nil {
+		t.Fatalf("%s %s: no requestBody JSON schema", method, path)
+	}
+	return schema
+}
+
 // TestOpenAPIResponseEnvelopesMatchHandlers 验证响应信封与 handler 实际输出一致：
 // 创建/取消 → {job}，列表 → {jobs,count}，详情 → BatchJob，告警规则更新 → {ok,rule}。
 func TestOpenAPIResponseEnvelopesMatchHandlers(t *testing.T) {
 	server, _ := contractTestServer(t)
 	spec := fetchOpenAPISpec(t, server)
+	schemas := openAPISchemas(t, spec)
 	refName := func(schema map[string]any) string {
 		t.Helper()
 		ref, _ := schema["$ref"].(string)
@@ -582,25 +651,48 @@ func TestOpenAPIResponseEnvelopesMatchHandlers(t *testing.T) {
 	if got := refName(openAPIOpSchema(t, spec, "/api/v1/jobs/{id}", "get", "200")); got != "BatchJob" {
 		t.Errorf("GET /api/v1/jobs/{id} schema = %q, want BatchJob", got)
 	}
-	// 告警规则更新（两条路径）：请求体为字段级补丁 schema，响应 200 → {ok, rule}
+	// 告警规则更新（两条路径）：请求体为字段级补丁 schema，响应 200 → {ok, rule}。
+	// P1-17：集合路径与 /{id} 路径使用不同 schema——集合路径 id 必填，路径 id 忽略。
 	paths, _ := spec["paths"].(map[string]any)
-	for _, path := range []string{"/api/v1/alerts/rules", "/api/v1/alerts/rules/{id}"} {
-		schema := openAPIOpSchema(t, spec, path, "put", "200")
+	for _, tc := range []struct {
+		path      string
+		wantRef   string
+		wantReqID bool
+	}{
+		{"/api/v1/alerts/rules", "AlertRuleUpsertRequest", true},
+		{"/api/v1/alerts/rules/{id}", "AlertRuleUpdateRequest", false},
+	} {
+		schema := openAPIOpSchema(t, spec, tc.path, "put", "200")
 		props, _ := schema["properties"].(map[string]any)
 		if _, ok := props["ok"]; !ok {
-			t.Errorf("%s PUT 200 missing ok", path)
+			t.Errorf("%s PUT 200 missing ok", tc.path)
 		}
 		if refName(props["rule"].(map[string]any)) != "AlertRule" {
-			t.Errorf("%s PUT 200 rule = %v, want $ref AlertRule", path, props["rule"])
+			t.Errorf("%s PUT 200 rule = %v, want $ref AlertRule", tc.path, props["rule"])
 		}
-		item, _ := paths[path].(map[string]any)
+		item, _ := paths[tc.path].(map[string]any)
 		op, _ := item["put"].(map[string]any)
 		body, _ := op["requestBody"].(map[string]any)
 		bodyContent, _ := body["content"].(map[string]any)
 		bodyJS, _ := bodyContent["application/json"].(map[string]any)
 		bodySchema, _ := bodyJS["schema"].(map[string]any)
-		if refName(bodySchema) != "AlertRuleUpdateRequest" {
-			t.Errorf("%s PUT requestBody = %v, want $ref AlertRuleUpdateRequest（字段级补丁）", path, bodySchema)
+		if got := refName(bodySchema); got != tc.wantRef {
+			t.Errorf("%s PUT requestBody = %v, want $ref %s", tc.path, bodySchema, tc.wantRef)
+			continue
+		}
+		// required 在组件 schema 上，需解析 $ref 后检查。
+		resolved := bodySchema
+		if ref, ok := bodySchema["$ref"].(string); ok {
+			resolved, _ = schemas[strings.TrimPrefix(ref, "#/components/schemas/")].(map[string]any)
+		}
+		gotReqID := false
+		for _, k := range oaStringList(resolved["required"]) {
+			if k == "id" {
+				gotReqID = true
+			}
+		}
+		if gotReqID != tc.wantReqID {
+			t.Errorf("%s PUT requestBody required(id) = %v, want %v", tc.path, gotReqID, tc.wantReqID)
 		}
 	}
 	// 任务导出 200：同时描述 json 信封与 csv 附件流两种格式。
@@ -608,12 +700,21 @@ func TestOpenAPIResponseEnvelopesMatchHandlers(t *testing.T) {
 	if refName(exportContent["application/json"].(map[string]any)["schema"].(map[string]any)) != "JobExportResponse" {
 		t.Errorf("export application/json = %v, want $ref JobExportResponse", exportContent["application/json"])
 	}
-	csvSchema, ok := exportContent["text/csv"].(map[string]any)
+	// P1-17：text/csv 媒体类型必须携带独立 schema 对象（type/description 不得
+	// 直接挂在媒体类型下）。
+	csvMedia, ok := exportContent["text/csv"].(map[string]any)
 	if !ok {
 		t.Fatal("export missing text/csv content")
 	}
+	csvSchema, ok := csvMedia["schema"].(map[string]any)
+	if !ok {
+		t.Fatalf("export text/csv missing schema object: %v", csvMedia)
+	}
+	if typ, _ := csvSchema["type"].(string); typ != "string" {
+		t.Errorf("export text/csv schema type = %v, want string", csvSchema["type"])
+	}
 	if desc, _ := csvSchema["description"].(string); !strings.Contains(desc, "job_id") {
-		t.Errorf("export text/csv description missing header contract: %q", desc)
+		t.Errorf("export text/csv schema description missing header contract: %q", desc)
 	}
 }
 
@@ -761,6 +862,15 @@ func oaCheck(schemas map[string]any, schema map[string]any, value any) []string 
 			add("value %v not in enum %v", value, enum)
 		}
 	}
+	// P1-17：数值边界（minimum/maximum）对 integer/number 值生效。
+	if f, ok := value.(float64); ok {
+		if mn, ok := schema["minimum"].(float64); ok && f < mn {
+			add("value %v below minimum %v", f, mn)
+		}
+		if mx, ok := schema["maximum"].(float64); ok && f > mx {
+			add("value %v above maximum %v", f, mx)
+		}
+	}
 	return errs
 }
 
@@ -773,19 +883,26 @@ func oaValidate(t *testing.T, schemas map[string]any, schema map[string]any, val
 }
 
 // TestTruncateJobTextSetsFlag 验证截断函数返回截断标志（P1-17：runner 据此置
-// JobNodeResult.truncated），且多字节截断保持 rune 边界安全。
+// JobNodeResult.truncated），多字节截断保持 rune 边界安全，且截断后总长
+// （含省略号）绝不超上限（文档化 ≤64KiB 契约）。
 func TestTruncateJobTextSetsFlag(t *testing.T) {
 	short, cut := truncateJobText("abc", 8)
 	if short != "abc" || cut {
 		t.Errorf("short: %q cut=%v", short, cut)
 	}
 	long, cut := truncateJobText(strings.Repeat("x", 20), 8)
-	if !cut || long != strings.Repeat("x", 8)+"…" {
+	if !cut || long != strings.Repeat("x", 5)+"…" {
 		t.Errorf("long: %q cut=%v", long, cut)
 	}
+	if len(long) != 8 {
+		t.Errorf("truncated length = %d, want exactly 8 (ellipsis counted in cap)", len(long))
+	}
 	multi, cut := truncateJobText(strings.Repeat("漢", 10), 8)
-	if !cut || len([]rune(multi)) != 3 { // 8 字节 → 2 个完整 rune + 省略号
+	if !cut || len([]rune(multi)) != 2 { // 8 字节 → 1 个完整 rune + 省略号（rune 边界安全）
 		t.Errorf("multi: %q cut=%v", multi, cut)
+	}
+	if len(multi) != 6 { // 3 字节 rune + 3 字节省略号
+		t.Errorf("multi byte length = %d, want 6", len(multi))
 	}
 }
 
@@ -821,6 +938,11 @@ func TestOpenAPIActualBodiesMatchSchemas(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("POST /api/v1/jobs: %d %s", w.Code, w.Body.String())
 	}
+	var createReq map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"service_control","group":"prod","params":{"unit":"vllm.service","operation":"restart"},"confirm":true,"concurrency":2,"timeout_sec":10}`), &createReq); err != nil {
+		t.Fatal(err)
+	}
+	oaValidate(t, schemas, openAPIRequestBodySchema(t, spec, "/api/v1/jobs", "post"), createReq, "POST /api/v1/jobs request")
 	var createBody map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &createBody); err != nil {
 		t.Fatal(err)
@@ -857,8 +979,8 @@ func TestOpenAPIActualBodiesMatchSchemas(t *testing.T) {
 	if got, _ := nodeResult["truncated"].(bool); !got {
 		t.Error("node result truncated != true despite oversized output")
 	}
-	if out, _ := nodeResult["output"].(string); len(out) != jobsMaxNodeOutput+3 {
-		t.Errorf("truncated output length = %d, want %d (64KiB + ellipsis)", len(out), jobsMaxNodeOutput+3)
+	if out, _ := nodeResult["output"].(string); len(out) != jobsMaxNodeOutput {
+		t.Errorf("truncated output length = %d, want %d (64KiB 含省略号)", len(out), jobsMaxNodeOutput)
 	}
 
 	w = doAPI(t, server, http.MethodGet, "/api/v1/jobs", "", cookie)
@@ -921,7 +1043,13 @@ func TestOpenAPIActualBodiesMatchSchemas(t *testing.T) {
 	}
 
 	// ---- 告警规则：字段级补丁（min_requests 显式 null 清除）+ 列表 ----
-	w = doAPI(t, server, http.MethodPut, "/api/v1/alerts/rules/ar_node_offline", `{"threshold":91,"min_requests":null}`, cookie)
+	pathReqBody := `{"threshold":91,"min_requests":null}`
+	var pathReq map[string]any
+	if err := json.Unmarshal([]byte(pathReqBody), &pathReq); err != nil {
+		t.Fatal(err)
+	}
+	oaValidate(t, schemas, openAPIRequestBodySchema(t, spec, "/api/v1/alerts/rules/{id}", "put"), pathReq, "PUT /api/v1/alerts/rules/{id} request")
+	w = doAPI(t, server, http.MethodPut, "/api/v1/alerts/rules/ar_node_offline", pathReqBody, cookie)
 	if w.Code != http.StatusOK {
 		t.Fatalf("PUT rule: %d %s", w.Code, w.Body.String())
 	}
@@ -938,6 +1066,39 @@ func TestOpenAPIActualBodiesMatchSchemas(t *testing.T) {
 		t.Error("min_requests should be omitted after explicit null clear")
 	}
 
+	// P1-17：集合路径 id 必填（body 是唯一来源）；min_requests 0 非法、正整数覆盖。
+	w = doAPI(t, server, http.MethodPut, "/api/v1/alerts/rules", `{"threshold":92}`, cookie)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("collection PUT without id: got %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+	collectionReqBody := `{"id":"ar_ai_error_rate_high","min_requests":50}`
+	var collectionReq map[string]any
+	if err := json.Unmarshal([]byte(collectionReqBody), &collectionReq); err != nil {
+		t.Fatal(err)
+	}
+	oaValidate(t, schemas, openAPIRequestBodySchema(t, spec, "/api/v1/alerts/rules", "put"), collectionReq, "PUT /api/v1/alerts/rules request")
+	w = doAPI(t, server, http.MethodPut, "/api/v1/alerts/rules", `{"id":"ar_ai_error_rate_high","min_requests":0}`, cookie)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("collection PUT min_requests=0: got %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+	w = doAPI(t, server, http.MethodPut, "/api/v1/alerts/rules", collectionReqBody, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("collection PUT: %d %s", w.Code, w.Body.String())
+	}
+	var collectionBody map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &collectionBody); err != nil {
+		t.Fatal(err)
+	}
+	oaValidate(t, schemas, openAPIOpSchema(t, spec, "/api/v1/alerts/rules", "put", "200"), collectionBody, "PUT /api/v1/alerts/rules 200")
+	if got := collectionBody["rule"].(map[string]any)["min_requests"]; got != float64(50) {
+		t.Errorf("collection PUT rule min_requests = %v, want 50", got)
+	}
+	// 还原默认（显式 null 清除），避免污染后续断言。
+	w = doAPI(t, server, http.MethodPut, "/api/v1/alerts/rules/ar_ai_error_rate_high", `{"min_requests":null}`, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore min_requests: %d %s", w.Code, w.Body.String())
+	}
+
 	w = doAPI(t, server, http.MethodGet, "/api/v1/alerts/rules", "", cookie)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET rules: %d %s", w.Code, w.Body.String())
@@ -947,4 +1108,276 @@ func TestOpenAPIActualBodiesMatchSchemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	oaValidate(t, schemas, openAPIOpSchema(t, spec, "/api/v1/alerts/rules", "get", "200"), rulesBody, "GET /api/v1/alerts/rules 200")
+}
+
+// ---- S4 P1-17：完整 OpenAPI 文档结构校验 ----
+
+// oaValidMediaType 匹配 OpenAPI 媒体类型（type/subtype，允许 +json/+xml 等后缀）。
+var oaValidMediaType = regexp.MustCompile(`^[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+$`)
+
+// oaValidSchemaTypes 是 JSON Schema / OpenAPI 3.1 的合法 type 值。
+var oaValidSchemaTypes = map[string]bool{
+	"array": true, "boolean": true, "integer": true, "null": true,
+	"number": true, "object": true, "string": true,
+}
+
+// oaValidateSchemaNode 递归校验单个 schema 节点的结构合法性：
+// type 合法（string 或数组）、required ⊆ properties、enum 非空、
+// $ref 可解析、anyOf/allOf/oneOf 为非空 schema 数组、items/properties 递归。
+func oaValidateSchemaNode(t *testing.T, where string, schemas map[string]any, node any, depth int) {
+	t.Helper()
+	if depth > 24 {
+		t.Errorf("%s: schema 嵌套超过 24 层", where)
+		return
+	}
+	switch n := node.(type) {
+	case bool:
+		return // JSON Schema 布尔 schema 合法
+	case []any:
+		for i, item := range n {
+			oaValidateSchemaNode(t, fmt.Sprintf("%s[%d]", where, i), schemas, item, depth+1)
+		}
+	case map[string]any:
+		if ref, ok := n["$ref"].(string); ok {
+			const prefix = "#/components/schemas/"
+			if !strings.HasPrefix(ref, prefix) {
+				t.Errorf("%s: 非法 $ref %q", where, ref)
+			} else if _, ok := schemas[strings.TrimPrefix(ref, prefix)]; !ok {
+				t.Errorf("%s: 无法解析的 $ref %q", where, ref)
+			}
+		}
+		if typ := n["type"]; typ != nil {
+			switch v := typ.(type) {
+			case string:
+				if !oaValidSchemaTypes[v] {
+					t.Errorf("%s: 非法 type %q", where, v)
+				}
+			case []any:
+				if len(v) == 0 {
+					t.Errorf("%s: type 数组为空", where)
+				}
+				for _, item := range v {
+					s, _ := item.(string)
+					if !oaValidSchemaTypes[s] {
+						t.Errorf("%s: 非法 type 项 %v", where, item)
+					}
+				}
+			default:
+				t.Errorf("%s: 非法 type 形态 %T", where, typ)
+			}
+		}
+		if req, ok := n["required"]; ok {
+			list := oaStringList(req)
+			if len(list) == 0 {
+				t.Errorf("%s: required 为空数组", where)
+			}
+			if props, ok := n["properties"].(map[string]any); ok {
+				for _, k := range list {
+					if _, ok := props[k]; !ok {
+						t.Errorf("%s: required 字段 %q 不在 properties 中", where, k)
+					}
+				}
+			} else if n["$ref"] == nil {
+				t.Errorf("%s: required 存在但无 properties", where)
+			}
+		}
+		if enum, ok := n["enum"]; ok {
+			if list, ok := enum.([]any); !ok || len(list) == 0 {
+				t.Errorf("%s: enum 必须是非空数组", where)
+			}
+		}
+		for _, key := range []string{"anyOf", "allOf", "oneOf"} {
+			if list, ok := n[key]; ok {
+				arr, ok := list.([]any)
+				if !ok || len(arr) == 0 {
+					t.Errorf("%s: %s 必须是非空数组", where, key)
+					continue
+				}
+				for i, item := range arr {
+					oaValidateSchemaNode(t, fmt.Sprintf("%s.%s[%d]", where, key, i), schemas, item, depth+1)
+				}
+			}
+		}
+		if items, ok := n["items"]; ok {
+			oaValidateSchemaNode(t, where+".items", schemas, items, depth+1)
+		}
+		if props, ok := n["properties"].(map[string]any); ok {
+			for k, v := range props {
+				oaValidateSchemaNode(t, where+".properties."+k, schemas, v, depth+1)
+			}
+		}
+	default:
+		t.Errorf("%s: schema 节点类型非法 %T", where, node)
+	}
+}
+
+// TestOpenAPIDocStructureFullyValid 对整份 OpenAPI 文档做结构校验（P1-17：
+// 自定义 body 校验器之外，文档本身必须完整合法）：顶层字段、securitySchemes、
+// 每个 path item 的方法/参数/请求体/响应媒体类型（每个媒体类型必须携带
+// schema 对象）、全部组件 schema 递归结构。
+func TestOpenAPIDocStructureFullyValid(t *testing.T) {
+	server, _ := contractTestServer(t)
+	spec := fetchOpenAPISpec(t, server)
+	schemas := openAPISchemas(t, spec)
+
+	if v, _ := spec["openapi"].(string); v != openAPIVersion {
+		t.Errorf("openapi = %v, want %s", spec["openapi"], openAPIVersion)
+	}
+	info, _ := spec["info"].(map[string]any)
+	if info == nil {
+		t.Fatal("missing info")
+	}
+	for _, k := range []string{"title", "version"} {
+		if s, _ := info[k].(string); s == "" {
+			t.Errorf("info.%s 缺失", k)
+		}
+	}
+	if servers, ok := spec["servers"].([]any); !ok || len(servers) == 0 {
+		t.Error("servers 缺失或为空")
+	}
+	components, _ := spec["components"].(map[string]any)
+	schemes, _ := components["securitySchemes"].(map[string]any)
+	cookieScheme, _ := schemes["cookieAuth"].(map[string]any)
+	if cookieScheme == nil {
+		t.Fatal("missing cookieAuth securityScheme")
+	}
+	if cookieScheme["type"] != "apiKey" || cookieScheme["in"] != "cookie" {
+		t.Errorf("cookieAuth scheme = %v", cookieScheme)
+	}
+	if name, _ := cookieScheme["name"].(string); name != "backplane_session" {
+		t.Errorf("cookieAuth name = %v", cookieScheme["name"])
+	}
+	bearerScheme, _ := schemes["bearerAuth"].(map[string]any)
+	if bearerScheme == nil {
+		t.Fatal("missing bearerAuth securityScheme")
+	}
+	if bearerScheme["type"] != "http" || bearerScheme["scheme"] != "bearer" {
+		t.Errorf("bearerAuth scheme = %v", bearerScheme)
+	}
+
+	paths, _ := spec["paths"].(map[string]any)
+	if len(paths) == 0 {
+		t.Fatal("no paths")
+	}
+	httpMethods := map[string]bool{"get": true, "post": true, "put": true, "delete": true, "patch": true, "head": true, "options": true, "trace": true}
+	for path, item := range paths {
+		ops, ok := item.(map[string]any)
+		if !ok {
+			t.Errorf("%s: path item 不是对象", path)
+			continue
+		}
+		// 路径模板参数集合（{name} 与 {name...}）。
+		tmplParams := map[string]bool{}
+		for _, seg := range strings.Split(path, "/") {
+			if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+				name := strings.TrimSuffix(strings.TrimPrefix(seg, "{"), "}")
+				tmplParams[strings.TrimSuffix(name, "...")] = true
+			}
+		}
+		for method, op := range ops {
+			where := strings.ToUpper(method) + " " + path
+			entry, ok := op.(map[string]any)
+			if !ok {
+				t.Errorf("%s: operation 不是对象", where)
+				continue
+			}
+			if !httpMethods[method] {
+				t.Errorf("%s: 非法方法键 %q", where, method)
+			}
+			if s, _ := entry["summary"].(string); s == "" {
+				t.Errorf("%s: summary 缺失", where)
+			}
+			if s, _ := entry["operationId"].(string); s == "" {
+				t.Errorf("%s: operationId 缺失", where)
+			}
+			// 参数：name/in/schema 必备；path 参数必须 required 且覆盖模板。
+			declared := map[string]bool{}
+			if params, ok := entry["parameters"].([]any); ok {
+				for i, p := range params {
+					pm, ok := p.(map[string]any)
+					if !ok {
+						t.Errorf("%s: parameter[%d] 不是对象", where, i)
+						continue
+					}
+					name, _ := pm["name"].(string)
+					in, _ := pm["in"].(string)
+					if name == "" {
+						t.Errorf("%s: parameter[%d] 缺 name", where, i)
+					}
+					if in != "path" && in != "query" && in != "header" && in != "cookie" {
+						t.Errorf("%s: parameter %q 非法 in %q", where, name, in)
+					}
+					if _, ok := pm["schema"].(map[string]any); !ok {
+						t.Errorf("%s: parameter %q 缺 schema 对象", where, name)
+					}
+					if _, ok := pm["required"].(bool); !ok {
+						t.Errorf("%s: parameter %q 缺 required 布尔", where, name)
+					}
+					declared[name] = true
+					if in == "path" {
+						if req, _ := pm["required"].(bool); !req {
+							t.Errorf("%s: path 参数 %q 必须 required", where, name)
+						}
+						if !tmplParams[name] {
+							t.Errorf("%s: path 参数 %q 不在路径模板中", where, name)
+						}
+					}
+				}
+			}
+			for name := range tmplParams {
+				if !declared[name] {
+					t.Errorf("%s: 路径模板参数 %q 未声明", where, name)
+				}
+			}
+			// requestBody：application/json + schema。
+			if body, ok := entry["requestBody"].(map[string]any); ok {
+				content, _ := body["content"].(map[string]any)
+				js, _ := content["application/json"].(map[string]any)
+				schema, _ := js["schema"].(map[string]any)
+				if schema == nil {
+					t.Errorf("%s: requestBody 缺 application/json schema", where)
+				} else {
+					oaValidateSchemaNode(t, where+" requestBody", schemas, schema, 0)
+				}
+			}
+			// responses：每个响应必须有 description；content 每个媒体类型
+			// 必须是合法媒体类型且携带 schema 对象。
+			responses, ok := entry["responses"].(map[string]any)
+			if !ok || len(responses) == 0 {
+				t.Errorf("%s: responses 缺失", where)
+				continue
+			}
+			for code, resp := range responses {
+				rm, ok := resp.(map[string]any)
+				if !ok {
+					t.Errorf("%s: response %s 不是对象", where, code)
+					continue
+				}
+				if _, ok := rm["description"].(string); !ok {
+					t.Errorf("%s: response %s 缺 description", where, code)
+				}
+				content, _ := rm["content"].(map[string]any)
+				for mt, media := range content {
+					if !oaValidMediaType.MatchString(mt) {
+						t.Errorf("%s: response %s 非法媒体类型 %q", where, code, mt)
+					}
+					mm, ok := media.(map[string]any)
+					if !ok {
+						t.Errorf("%s: response %s content %s 不是对象", where, code, mt)
+						continue
+					}
+					schema, ok := mm["schema"].(map[string]any)
+					if !ok {
+						t.Errorf("%s: response %s content %s 缺 schema 对象（媒体类型不得直接挂 type/description）", where, code, mt)
+						continue
+					}
+					oaValidateSchemaNode(t, fmt.Sprintf("%s response %s %s", where, code, mt), schemas, schema, 0)
+				}
+			}
+		}
+	}
+	// 全部组件 schema 递归结构校验。
+	for name, schema := range schemas {
+		oaValidateSchemaNode(t, "components.schemas."+name, schemas, schema, 0)
+	}
 }
