@@ -182,14 +182,16 @@ func runPkgUpdateCheck(ctx context.Context, managerID string) (protocol.PackageU
 		if exit != 0 && exit != 100 {
 			return protocol.PackageUpdateCheck{}, fmt.Errorf("%s check-update 退出码 %d", binary, exit)
 		}
-		pkgs := parseDnfCheckUpdate(out)
+		pkgs, incomplete := parseDnfCheckUpdate(out)
 		// P1-15：退出码 100（有更新）与解析结果零记录矛盾——输出形态未知，
 		// 计数只是下界，绝不发布无依据的精确零。
 		truncated := overflow
 		if exit == 100 && len(pkgs) == 0 {
 			truncated = true
 		}
-		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: pkgs, Truncated: truncated}, nil
+		// P1-15：存在无法解析的包形态残行（畸形记录与有效记录混杂）时列表
+		// 不完整，计数绝不发布为精确值。
+		return protocol.PackageUpdateCheck{Supported: true, CheckedAtUnix: now, Packages: pkgs, Truncated: truncated, ListTruncated: incomplete}, nil
 	case "pacman":
 		out, _, exit, _, overflow, err := pkgCheckRunner(ctx, "pacman", []string{"-Qu"})
 		if err != nil {
@@ -297,39 +299,78 @@ func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 	return items
 }
 
-// parseDnfCheckUpdate 解析 `dnf -C check-update` / `yum -C check-update` 输出：
-// 只接受后端特有的包记录形态 `name[.arch]  version  repo`（三字段以上，版本列
-// 必须含数字）。诊断/信息输出（"Loaded plugins: fastestmirror"、"Notice: 12
-// packages excluded"、"Loading mirror speeds ..."、表头、空行、stderr 混入行）
-// 一律跳过，绝不混入计数（P1-15：信息行曾把 "Loaded" 误计为包；无仓库列的
-// 两字段残行同样不是完整记录）。
-func parseDnfCheckUpdate(out string) []protocol.PackageUpdateItem {
+// dnfInfoPrefixes 是 DNF/YUM 已识别的信息输出前缀（跳过且不计为畸形包记录）。
+var dnfInfoPrefixes = []string{
+	"Last metadata", "Obsoleting", "Loaded plugins", "Loading mirror speeds", "Notice:", "Extras",
+}
+
+// isDnfInfoLine 报告是否为已识别的信息/装饰行（空行、信息前缀、分隔线）。
+func isDnfInfoLine(line string) bool {
+	for _, p := range dnfInfoPrefixes {
+		if strings.HasPrefix(line, p) {
+			return true
+		}
+	}
+	if strings.HasPrefix(line, "=") {
+		return true
+	}
+	// 纯分隔线（如 "----..." 表头装饰）。
+	if strings.Trim(line, "-= ") == "" {
+		return true
+	}
+	return false
+}
+
+// isDnfRepoField 报告字段是否形如仓库名：单 token 字母数字与 ._-+@: 组成。
+func isDnfRepoField(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '-' || c == '+' || c == '@' || c == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// parseDnfCheckUpdate 严格解析 `dnf -C check-update` / `yum -C check-update`
+// 输出（P1-15）：只接受完整后端记录形态 `name[.arch] version repo`——恰好三个
+// 字段，名称列不得以冒号结尾且须为包名形态（带有效 arch 后缀或包名字符集），
+// 版本列必须含数字与版本分隔符，仓库列为单 token 仓库名。已识别信息输出
+// （"Loaded plugins: fastestmirror"、"Notice: 12 packages excluded"、"Loading
+// mirror speeds ..."、表头、分隔线、空行）一律跳过；其余无法解析的非空行视为
+// 畸形包形态残行，返回 incomplete=true（计数绝不发布为精确值）。
+func parseDnfCheckUpdate(out string) ([]protocol.PackageUpdateItem, bool) {
 	var items []protocol.PackageUpdateItem
+	incomplete := false
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Last metadata") || strings.HasPrefix(line, "Obsoleting") ||
-			strings.HasPrefix(line, "=") || strings.HasPrefix(line, "Loaded plugins") {
+		if line == "" || isDnfInfoLine(line) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		if len(fields) != 3 || strings.HasSuffix(fields[0], ":") || !isVersionField(fields[1]) || !isDnfRepoField(fields[2]) {
+			incomplete = true
 			continue
 		}
-		// 包记录校验：名称列不得以冒号结尾（排除 "Notice: 12 packages excluded"
-		// 这类键值信息行），版本列必须含数字与版本分隔符（排除 "Loading mirror
-		// speeds ..." 纯词行与 "weird dnf5 output" 这类数字粘连词；"v2.0-1"
-		// 等字母开头版本合法）。
-		if strings.HasSuffix(fields[0], ":") || !isVersionField(fields[1]) {
-			continue
-		}
-		name := strings.TrimSuffix(fields[0], ".")
-		if dot := strings.LastIndex(name, "."); dot >= 0 && pkgCheckArchTokens[name[dot+1:]] {
+		// 名称列形态校验：带有效 arch 后缀，或纯包名字符集（排除散文词行）。
+		name := fields[0]
+		if dot := strings.LastIndex(name, "."); dot >= 0 {
+			if !pkgCheckArchTokens[name[dot+1:]] {
+				incomplete = true
+				continue
+			}
 			name = name[:dot]
 		}
 		name, _ = splitPkgNameVersion(name)
 		items = append(items, protocol.PackageUpdateItem{Name: name, New: fields[1]})
 	}
-	return items
+	return items, incomplete
 }
 
 // isVersionField 报告字段是否形如包版本：含数字且含版本分隔符（排除纯词信息行

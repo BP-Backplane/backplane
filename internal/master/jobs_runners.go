@@ -59,19 +59,23 @@ func validateJobParams(jobType string, params JobParams) error {
 	return nil
 }
 
-// runJobNode 执行单节点任务并返回终态结果。
+// runJobNode 执行单节点任务并返回终态结果（自行解析节点与会话）。
 func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeResult) JobNodeResult {
-	res := JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeRunning, StartedAtUnix: time.Now().Unix()}
-	start := time.Now()
 	node, ok := s.store.GetNode(target.NodeID)
 	if !ok {
-		res.Status = JobNodeOffline
-		res.Error = "节点不存在"
-		res.ErrorCode = "node_missing"
-		return res
+		return JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeOffline, Error: "节点不存在", ErrorCode: "node_missing"}
 	}
+	sessionOK := s.executor != nil && s.executor.HasSession(node.ID)
+	return s.runJobNodeWith(ctx, job, target, *node, sessionOK)
+}
+
+// runJobNodeWith 是派发终界已解析节点/会话后的执行入口（P0-02：绝不重复
+// store.GetNode / executor.HasSession 阻塞查找）。
+func (s *Server) runJobNodeWith(ctx context.Context, job BatchJob, target JobNodeResult, node NodeRecord, sessionOK bool) JobNodeResult {
+	res := JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeRunning, StartedAtUnix: time.Now().Unix()}
+	start := time.Now()
 	res.Hostname = node.Host.Hostname
-	if node.Status != graph.StatusOnline || s.executor == nil || !s.executor.HasSession(node.ID) {
+	if node.Status != graph.StatusOnline || !sessionOK {
 		res.Status = JobNodeOffline
 		res.Error = "Agent 未连接"
 		res.ErrorCode = "offline"
@@ -85,9 +89,9 @@ func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeRes
 	case JobServiceControl:
 		err = s.runJobServiceControl(nodeCtx, job, &res)
 	case JobHardwareSnapshot:
-		err = s.runJobHardwareSnapshot(nodeCtx, *node, &res)
+		err = s.runJobHardwareSnapshot(nodeCtx, node, &res)
 	case JobAISnapshot:
-		err = s.runJobAISnapshot(nodeCtx, job, *node, &res)
+		err = s.runJobAISnapshot(nodeCtx, job, node, &res)
 	case JobPackageCheck:
 		err = s.runJobPackageCheck(nodeCtx, job, &res)
 	}
@@ -174,6 +178,13 @@ func (s *Server) runJobServiceControl(ctx context.Context, job BatchJob, res *Jo
 			} else {
 				data.Outcome = "unknown"
 			}
+		}
+		if data.Outcome == "" {
+			// P1-14（R6）：接受响应但操作后状态观测缺失/为 null/为空——无法建立
+			// 有意的异步接受，按 unknown 分类（与显式 unknown 一致），绝不发布
+			// succeeded/async_accepted。仅明确过渡态（activating/deactivating）
+			// 才是 async。
+			data.Outcome = "unknown"
 		}
 		// P1-14：outcome 分类一致传导到节点状态——contradictory（状态与操作
 		// 矛盾）与 unknown（状态缺失/无法判定）绝不发布成功，任务摘要/进度/

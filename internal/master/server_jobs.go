@@ -246,13 +246,17 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	// 可跨崩溃对账。预留生命周期显式化：InFlight + ReservationToken 标识在途
 	// 所有权；在途预留绝不被淘汰/重建/回滚；重放等待对应任务进入存储，等待
 	// 超时后仍在途的预留返回 409（绝不删除活跃预留）。
-	// P0-01：Cookie 主体的幂等键绑定账号生成身份（账号删除重建不继承预留）。
+	// P0-01：Cookie 主体的幂等键绑定账号生成身份（账号删除重建不继承预留）；
+	// 账号记录缺失生成身份时 fail-closed（与归属裁决/执行复核同一契约）。
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	idemMapKey := user.Username
-	if user.AccountID != "" {
+	if cred == nil {
+		if user.AccountID == "" {
+			writeJSONError(w, http.StatusForbidden, "账号缺少生成身份，无法建立幂等所有权")
+			return
+		}
 		idemMapKey = "acc:" + user.AccountID
-	}
-	if cred != nil {
+	} else {
 		idemMapKey = "pat:" + cred.ID
 	}
 	idemMapKey += "|" + idemKey

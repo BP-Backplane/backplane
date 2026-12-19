@@ -247,6 +247,69 @@ func TestJobStoreRecoveryPersistFailurePublishes(t *testing.T) {
 	}
 }
 
+// TestJobStoreRecoveryRetryRevisionAware 验证 P1-13（R6）：恢复文档登记后若
+// 已提交更新修订（如 MarkFinalAudited 克隆-交换 N → N+1），陈旧恢复文档绝不
+// 覆盖新修订——RetryPendingRecovery 干净退役义务（不落盘、不计入收敛），
+// 磁盘保持新修订状态。
+func TestJobStoreRecoveryRetryRevisionAware(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := BatchJob{ID: "job_rrev", Type: JobHardwareSnapshot, Group: "g", Status: JobStatusRunning,
+		CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeRunning}}}
+	recomputeJobProgress(&running)
+	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: running, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	// 恢复落盘失败：陈旧 interrupted 文档（rev 1）登记为待恢复义务。
+	st2 := &JobStore{
+		dir:          filepath.Join(dir, "jobs"),
+		logger:       log.New(io.Discard, "", 0),
+		jobs:         make(map[string]*jobStoreDoc),
+		revs:         make(map[string]int64),
+		nowFn:        time.Now,
+		persistErrFn: func(doc *jobStoreDoc) error { return errors.New("read-only fs") },
+	}
+	if err := st2.loadExisting(); err != nil {
+		t.Fatal(err)
+	}
+	if st2.PendingRecoveryCount() != 1 {
+		t.Fatalf("failed recovery persist must register a retry obligation, got %d", st2.PendingRecoveryCount())
+	}
+	// 存储恢复后提交更新修订（rev 2，模拟 MarkFinalAudited 类克隆-交换）。
+	st2.persistErrFn = nil
+	job, ok := st2.Get("job_rrev")
+	if !ok {
+		t.Fatal("recovered doc not published")
+	}
+	job.Status = JobStatusSucceeded
+	recomputeJobProgress(&job)
+	if err := st2.Save(job, 2); err != nil {
+		t.Fatal(err)
+	}
+	// 重试：陈旧 rev 1 恢复义务被 rev 2 取代，干净退役（不落盘陈旧文档）。
+	if n := st2.RetryPendingRecovery(); n != 1 {
+		t.Fatalf("stale recovery obligation must retire, retried %d", n)
+	}
+	if st2.PendingRecoveryCount() != 0 {
+		t.Fatal("stale recovery obligation must be removed")
+	}
+	// 磁盘保持 rev 2 状态：新开存储读到 succeeded，绝不被陈旧 interrupted 覆盖。
+	st3, err := newJobStore(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	job3, ok := st3.Get("job_rrev")
+	if !ok || job3.Status != JobStatusSucceeded {
+		t.Fatalf("newer revision must survive stale recovery retire: ok=%v status=%q", ok, job3.Status)
+	}
+}
+
 // TestJobRetentionOnTerminalTransition 验证 P1-13：任务进入终态即触发保留
 // 清理（绝不只在创建/关闭时）。
 func TestJobRetentionOnTerminalTransition(t *testing.T) {
