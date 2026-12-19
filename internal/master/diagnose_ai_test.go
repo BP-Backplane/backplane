@@ -623,6 +623,79 @@ func TestAIGatewayCoverageFollowsIntervalChange(t *testing.T) {
 	}
 }
 
+// 验收（P1-19 R5）：孤立大间隔（监控中断/窗口边界缺口/稀疏采样）没有重复节奏
+// 证据，绝不重定义局部节奏。R5 反例：300s 窗口归档 0,15,30,45,60,285（末样本
+// 为失败轮询），gap 序列 15,15,15,15,225：225s 中断按既定 15s 节奏折算为 15 个
+// 缺失轮询 → 期望 4+15+1=20，覆盖率 5/20=25% < 60%，不产生伪骤升（旧算法取
+// [15,225] 上中位 225 自成一档 → 98.68% 通过门槛）。前导缺口 225..285 同理
+// 25%；稀疏双样本 0,285 无邻居回退默认 15s 节奏 → 期望 20，覆盖率 10%。
+func TestAIGatewayCoverageSparseOutageGaps(t *testing.T) {
+	now := s5Now
+	valid := func(ts int64) aiHistSample {
+		return aiHistSample{T: ts, Valid: true, GatewayValid: true, GatewayRequests: 10, GatewayErrors: 1}
+	}
+	// 基线窗口 [now-600, now-300)：15s 满采样 20 条（安静基线，30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	cases := []struct {
+		name      string
+		curFine   []aiHistSample
+		wantCur   float64
+		wantSpike bool
+	}{
+		{
+			// R5 反例：尾部监控中断。gap 15×4 + 225 → 期望 20，覆盖率 25%。
+			name: "trailing outage gap",
+			curFine: []aiHistSample{
+				valid(now - 300), valid(now - 285), valid(now - 270), valid(now - 255), valid(now - 240),
+				{T: now - 15, Valid: true, GatewayValid: false, GatewayRequests: 10, GatewayErrors: 1},
+			},
+			wantCur: 25, wantSpike: false,
+		},
+		{
+			// 前导缺口：225s 未采样 + 5 条 15s 采样 → 期望 4+15+1=20，覆盖率 25%。
+			name: "leading outage gap",
+			curFine: []aiHistSample{
+				valid(now - 75), valid(now - 60), valid(now - 45), valid(now - 30), valid(now - 15),
+			},
+			wantCur: 25, wantSpike: false,
+		},
+		{
+			// 稀疏双样本 0,285：唯一 gap 无邻居，回退默认 15s 节奏 → 期望 19+1=20，
+			// 覆盖率 2/20=10%。
+			name: "sparse two-sample window",
+			curFine: []aiHistSample{
+				valid(now - 300), valid(now - 15),
+			},
+			wantCur: 10, wantSpike: false,
+		},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), c.curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		if ev.CoveragePct != c.wantCur {
+			t.Fatalf("%s: current coverage = %.1f, want %.1f (%+v)", c.name, ev.CoveragePct, c.wantCur, ev)
+		}
+		if ev.CoveragePct >= diagAIGatewayMinCoveragePct {
+			t.Fatalf("%s: outage gaps must not inflate coverage: %+v", c.name, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		if spike != c.wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, c.wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-20）：展示标签相同但 BDF 身份不同的两台设备不得合并。同一时间戳下
 // 设备 A（显存压力）与设备 B（高温）各计一条命中，凑满两条样本并产出双条件证据。
 func TestDiagnoseAIDistinctDevicesSameLabelNotCollapsed(t *testing.T) {
