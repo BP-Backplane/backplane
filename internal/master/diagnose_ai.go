@@ -388,6 +388,10 @@ const (
 //     轮询，窗口首/尾缺口超出边界节奏时按 floor(gap/c) 折算。孤立大间隔的
 //     分段折算可以把分母压到真实机会数之下（如 11 条归档 + 1 次缺失内部轮询
 //     折成 11.5），离散机会数阻止该虚增；
+//   - 窗口 [from, to) 半开，from 本身是含首的轮询槽位（P1-19 反例 D）：首条
+//     观测在 from+lead 且 lead >= 边界节奏 c 时，from 槽位已完整错过，按
+//     floor(lead/c) 折算前导缺失轮询（lead 恰为 c 时缺 1 次）。尾部 to 为排他
+//     边界，trail 恰为 c 时无缺失槽位（ceil(trail/c)-1 = 0）；
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -490,8 +494,14 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 			missed += math.Max(0, math.Round(gaps[i]/c)-1)
 		}
 	}
+	// P1-19 反例 D：窗口 [from, to) 半开，from 本身是含首的轮询槽位。首条观测
+	// 在 from+lead 且 lead >= 边界节奏 c 时，from 槽位已完整错过，前导缺失轮询
+	// 数 = floor(lead/c)（lead 恰为 c 时缺 1 次，如 [0,300) 首观测 15s：槽位
+	// 0,15,...,285 共 20 个，15..285 只有 19 条采样）。旧的 1.25×c 抖动带上界
+	// 检查（15 >= 18.75 为 false）漏掉整一个节奏的前导缺口，7/11.5=60.87% 错误
+	// 越过门槛；离散机会数 floor(15/15)=1 后为 12，7/12=58.33% 正确拒绝。
 	if lead := float64(ts[0] - from); lead > 0 && gapCad[0] > 0 &&
-		lead >= gapCad[0]*diagAIGatewayCadenceJitterHi {
+		lead >= gapCad[0] {
 		missed += math.Floor(lead / gapCad[0])
 	}
 	// 尾部缺口是半开区间 (ts[n-1], to)：缺失轮询数 = ceil(trail/c)-1（与
