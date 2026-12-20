@@ -391,13 +391,14 @@ const (
 //   - 窗口 [from, to) 半开，from 本身是含首的轮询槽位（P1-19 反例 D）：首条
 //     观测在 from+lead 且 lead >= 边界节奏 c 时，from 槽位已完整错过，按
 //     floor(lead/c) 折算前导缺失轮询（lead 恰为 c 时缺 1 次）。尾部 to 为排他
-//     边界，缺失槽位判定相位感知且锚定重复时序证据（P1-19 反例 E/F/G）：
-//     trail >= 1.25×c 按 ceil(trail/c)-1 折算；c <= trail < 1.25×c 时尾部 run
-//     的相位 p 取 run 内全部样本 (ts-from) mod c 的中位数（相位聚在 0/c-1 两侧
-//     时先映射 >c/2 为 v-c 再取中位、回绕 [0, c)），网格锚 k =
+//     边界，缺失槽位判定相位感知且锚定重复时序证据（P1-19 反例 E/F/G/H）：
+//     trail >= 1.25×c 按 ceil(trail/c)-1 折算；0.75×c <= trail < 1.25×c 时尾部
+//     run 的相位 p 取 run 内全部样本 (ts-from) mod c 的中位数（相位聚在 0/c-1
+//     两侧时先映射 >c/2 为 v-c 再取中位、回绕 [0, c)），网格锚 k =
 //     round((lastTS-(from+p))/c)，gridLast = from+p+k×c，下一槽位 gridLast+c
 //     严格 < to 即计 1 次缺失。首条观测晚完成（ts 3,27,...,270）不再把整条 run
-//     锚死在首样本上；末条晚 1s（trail 恰为 c）同样经相位网格判定。
+//     锚死在首样本上；末条晚 1s（trail 恰为 c）与晚 2s（trail=26 < c=27，反例
+//     H：有界抖动可把末条观测推到节奏阈值两侧）同样经相位网格判定。
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -520,7 +521,10 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	//   - trail >= 1.25×c（大尾部中断）：相位无关，缺失 = ceil(trail/c)-1
 	//     （与 floor(lead/c) 的左闭区间口径相差一个边界采样点，30s 节奏尾部
 	//     180s 缺口为 5 次缺失而非 6 次）；
-	//   - c <= trail < 1.25×c：相位网格下一槽位严格落入窗口即计 1 次缺失。
+	//   - 0.75×c <= trail < 1.25×c：有界完成抖动（±25%）可把末条观测时间戳
+	//     推到节奏阈值两侧（P1-19 R13 反例 H：ts ...,245,274，trail=26 <
+	//     c=27，网格 272 的下一槽位 299 仍在窗口内），相位网格下一槽位严格
+	//     落入窗口即计 1 次缺失。
 	//     27s 调度首条观测晚完成 3s（ts 3,27,...,270，trail=30）：run 相位中位
 	//     0（10 个样本相位 0、仅首样本相位 3），网格 0+10×27=270，下一槽位
 	//     297 < 300 → 1 次缺失（旧实现把整条 run 锚在首样本 ts[runStart]=3 上，
@@ -535,7 +539,7 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 		switch {
 		case trail >= c*diagAIGatewayCadenceJitterHi:
 			missed += math.Max(0, math.Ceil(trail/c)-1)
-		case trail >= c:
+		case trail >= c*diagAIGatewayCadenceJitterLo:
 			runStart := n - 1
 			for runStart > 0 && gapCad[runStart-1] == c {
 				runStart--
