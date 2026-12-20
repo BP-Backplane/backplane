@@ -31,6 +31,22 @@ func (c *cli) doRequest(method, path string, body any) ([]byte, int, error) {
 // the raw body bytes. Polling loops use it so cancellation and per-request
 // deadlines are honored independently of the shared http.Client timeout.
 func (c *cli) doRequestContext(ctx context.Context, method, path string, body any) ([]byte, int, error) {
+	return c.doRequestContextWith(ctx, c.client, method, path, body)
+}
+
+// doRequestNoRedirect issues a request that never follows redirects
+// (301/302/303/307/308 are returned as-is). It shares the shared client's
+// transport and timeout. BMC power dispatch uses it: on 307/308 net/http
+// replays the replayable GetBody (strings.Reader) and issues a second POST,
+// breaking the exactly-once power POST contract (R12-P1-02).
+func (c *cli) doRequestNoRedirect(method, path string, body any) ([]byte, int, error) {
+	rc := *c.client
+	rc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c.doRequestContextWith(context.Background(), &rc, method, path, body)
+}
+
+// doRequestContextWith issues a context-aware request through the given client.
+func (c *cli) doRequestContextWith(ctx context.Context, client *http.Client, method, path string, body any) ([]byte, int, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -49,7 +65,7 @@ func (c *cli) doRequestContext(ctx context.Context, method, path string, body an
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -134,14 +134,19 @@ func (c *cli) cmdBmcPower(pos []string) int {
 		body["password"] = pass
 	}
 
-	// POST 恰好一次；失败绝不重发。
-	data, status, err := c.doRequest(http.MethodPost, "/api/v1/bmc/power", body)
+	// POST 恰好一次；失败绝不重发。使用禁止跟随重定向的客户端：
+	// 307/308 下共享客户端会重放 POST body 产生第二次电源 POST（R12-P1-02）。
+	data, status, err := c.doRequestNoRedirect(http.MethodPost, "/api/v1/bmc/power", body)
 	if err != nil {
 		_, _ = fmt.Fprintf(c.stderr, "error: %v\n", err)
 		return 1
 	}
 	if status == http.StatusConflict {
 		_, _ = fmt.Fprintf(c.stderr, "error: 该 BMC 已有电源操作正在验证中（HTTP 409）: %s\n", strings.TrimSpace(string(data)))
+		return 1
+	}
+	if status >= 300 && status < 400 {
+		_, _ = fmt.Fprintf(c.stderr, "error: 派发遇到重定向 HTTP %d（不跟随，POST 已恰好发送一次）: %s\n", status, strings.TrimSpace(string(data)))
 		return 1
 	}
 	if status < 200 || status >= 300 {
