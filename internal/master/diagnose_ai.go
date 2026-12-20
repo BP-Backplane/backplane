@@ -391,10 +391,13 @@ const (
 //   - 窗口 [from, to) 半开，from 本身是含首的轮询槽位（P1-19 反例 D）：首条
 //     观测在 from+lead 且 lead >= 边界节奏 c 时，from 槽位已完整错过，按
 //     floor(lead/c) 折算前导缺失轮询（lead 恰为 c 时缺 1 次）。尾部 to 为排他
-//     边界，缺失槽位判定相位感知（P1-19 反例 E/F）：trail >= 1.25×c 按
-//     ceil(trail/c)-1 折算；c < trail < 1.25×c 时按尾部 run 的相位网格下一槽位
-//     runStartTS+(runCount+1+run 内缺失)×c 是否 < to 计 1 次缺失（trail 恰为 c
-//     时无缺失槽位）。
+//     边界，缺失槽位判定相位感知且锚定重复时序证据（P1-19 反例 E/F/G）：
+//     trail >= 1.25×c 按 ceil(trail/c)-1 折算；c <= trail < 1.25×c 时尾部 run
+//     的相位 p 取 run 内全部样本 (ts-from) mod c 的中位数（相位聚在 0/c-1 两侧
+//     时先映射 >c/2 为 v-c 再取中位、回绕 [0, c)），网格锚 k =
+//     round((lastTS-(from+p))/c)，gridLast = from+p+k×c，下一槽位 gridLast+c
+//     严格 < to 即计 1 次缺失。首条观测晚完成（ts 3,27,...,270）不再把整条 run
+//     锚死在首样本上；末条晚 1s（trail 恰为 c）同样经相位网格判定。
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -507,36 +510,58 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 		lead >= gapCad[0] {
 		missed += math.Floor(lead / gapCad[0])
 	}
-	// 尾部缺口是半开区间 (ts[n-1], to)。P1-19 R10 反例 E + 反例 F：尾部缺失槽位
-	// 判定必须相位感知。尾部 run = 节奏等于 c = gapCad[n-2] 的最长间隔后缀
-	// （runStart 起共 n-1-runStart 个间隔），其下一调度槽位 =
-	// runStartTS + (runCount+1+run 内缺失数)×c：
+	// 尾部缺口是半开区间 (ts[n-1], to)。P1-19 R10 反例 E + 反例 F + R12 反例 G：
+	// 尾部缺失槽位判定必须相位感知并锚定重复时序证据。尾部 run = 节奏等于
+	// c = gapCad[n-2] 的最长间隔后缀（runStart 起共 n-1-runStart 个间隔），其
+	// 相位 p = run 内全部样本 (ts[k]-from) mod c 的中位数（相位聚在 0/c-1 两侧
+	// 时先把 >c/2 的值映射为 v-c 再取中位，回绕到 [0, c)），网格锚
+	// k = round((lastTS-(from+p))/c)，gridLast = from+p+k×c，下一槽位 =
+	// gridLast+c：
 	//   - trail >= 1.25×c（大尾部中断）：相位无关，缺失 = ceil(trail/c)-1
 	//     （与 floor(lead/c) 的左闭区间口径相差一个边界采样点，30s 节奏尾部
 	//     180s 缺口为 5 次缺失而非 6 次）；
-	//   - c < trail < 1.25×c：相位网格下一槽位严格落入窗口即计 1 次缺失。
-	//     27s 调度整体平移 1s（ts 1,28,...,271，trail=29，旧抖动守卫超出 2 <
-	//     max(2, 2.7) 漏计）：1+11×27 = 298 < 300 → 1 次缺失；27s 调度从 0 起
-	//     （ts 0,27,...,270，trail=30）：0+11×27 = 297 < 300 → 1 次缺失；
-	//     15s 网格末条 284（trail=16）：0+20×15 = 300 不 < 300 → 0 次缺失。
+	//   - c <= trail < 1.25×c：相位网格下一槽位严格落入窗口即计 1 次缺失。
+	//     27s 调度首条观测晚完成 3s（ts 3,27,...,270，trail=30）：run 相位中位
+	//     0（10 个样本相位 0、仅首样本相位 3），网格 0+10×27=270，下一槽位
+	//     297 < 300 → 1 次缺失（旧实现把整条 run 锚在首样本 ts[runStart]=3 上，
+	//     3+11×27=300 不 < 300，漏掉槽位 297）；相位 2 且末条晚 1s（ts
+	//     2,29,...,245,273，trail=27）：相位中位 2，k=round((273-2)/27)=10，
+	//     网格 2+270=272，下一槽位 299 < 300 → 1 次缺失；相位 3 均匀（ts
+	//     3,30,...,273）：网格 273，下一槽位 300 不 < 300 → 0 次缺失；15s 网格
+	//     末条 284（trail=16）：相位中位 0，k=round(284/15)=19，网格 285，
+	//     下一槽位 300 不 < 300 → 0 次缺失。
 	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 {
 		c := gapCad[n-2]
 		switch {
 		case trail >= c*diagAIGatewayCadenceJitterHi:
 			missed += math.Max(0, math.Ceil(trail/c)-1)
-		case trail > c:
+		case trail >= c:
 			runStart := n - 1
 			for runStart > 0 && gapCad[runStart-1] == c {
 				runStart--
 			}
-			missedInRun := 0.0
-			for i := runStart; i <= n-2; i++ {
-				if gaps[i] > c*diagAIGatewayCadenceJitterHi {
-					missedInRun += math.Max(0, math.Round(gaps[i]/c)-1)
-				}
+			ci := int64(math.Round(c))
+			if ci < 1 {
+				ci = 1
 			}
-			nextSlot := float64(ts[runStart]) + float64(n-runStart+int(missedInRun))*c
-			if nextSlot < float64(to) {
+			half := float64(ci) / 2
+			phases := make([]float64, 0, n-runStart)
+			for k := runStart; k <= n-1; k++ {
+				ph := float64((ts[k] - from) % ci)
+				if ph > half {
+					ph -= float64(ci)
+				}
+				phases = append(phases, ph)
+			}
+			sort.Float64s(phases)
+			med := phases[len(phases)/2]
+			p := math.Mod(med, float64(ci))
+			if p < 0 {
+				p += float64(ci)
+			}
+			k := math.Round((float64(ts[n-1]-from) - p) / float64(ci))
+			gridLast := float64(from) + p + k*float64(ci)
+			if gridLast+float64(ci) < float64(to) {
 				missed++
 			}
 		}
