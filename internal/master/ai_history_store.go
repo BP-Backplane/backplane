@@ -390,8 +390,8 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 		if svc.Metrics != nil {
 			// P1-01（R3/R4）：有效指标观测时间戳独立于 UpdatedAt（后者随记录出现
 			// 即推进，含无指标载荷轮次），恢复证据新鲜度判定用。SampleValid=false
-			// 的载荷不推进 LastValidTS；LastGwValidTS 仅在网关计数器有效
-			// （GatewayCountersValid）且归档出有效网关观测时推进。
+			// 的载荷不推进 LastValidTS；LastGwValidTS 仅在归档出有效网关观测
+			// 且遥测通过网关兼容性资格判定（R10-P1-01）时推进。
 			samp.Preempt = aiPreemptSampleDelta(se, svc.Metrics)
 			// S1 网关请求/错误同样按窗口增量归档（复位/间隔过大/不一致区间
 			// 标记为无网关观测，绝不把累计总量归入首个区间）。
@@ -399,7 +399,12 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 			if svc.Metrics.SampleValid {
 				se.LastValidTS = nowUnix
 			}
-			if samp.GatewayValid && svc.Metrics.GatewayCountersValid {
+			// R10-P1-01：恢复证据资格与网关聚合的兼容性谓词同口径：新 Agent
+			// 显式 GatewayCountersValid，或旧 Agent 回退 SampleValid + 非零累计
+			// 计数器。旧 Agent 持续健康流量正常推进 LastGwValidTS，告警可自动
+			// 恢复；显式无效遥测（SampleValid=false / 累计全零 / 无效增量）
+			// 仍不推进。
+			if samp.GatewayValid && aiGatewayTelemetryEligible(svc.Metrics) {
 				se.LastGwValidTS = nowUnix
 			}
 		}
@@ -453,6 +458,18 @@ func aiPreemptSampleDelta(se *aiHistorySeries, m *protocol.AIMetricsSnapshot) fl
 	se.preemptCum = m.PreemptionTotal
 	se.hasPreemptCum = true
 	return 0
+}
+
+// aiGatewayTelemetryEligible 网关遥测兼容性资格判定（R10-P1-01）：新 Agent
+// 显式标记 GatewayCountersValid（含零值 idle），旧 Agent（pre-S1，无该字段）
+// 回退为非零累计计数器（SampleValid 且 RequestsTotal/RequestErrorsTotal 至少
+// 一个非零）。LastGwValidTS 推进与告警恢复证据（alert_ai.go）共用该谓词，
+// 显式无效遥测（!SampleValid 且 !GatewayCountersValid，或累计全零）不得推进。
+func aiGatewayTelemetryEligible(m *protocol.AIMetricsSnapshot) bool {
+	if m == nil {
+		return false
+	}
+	return m.GatewayCountersValid || (m.SampleValid && (m.RequestsTotal > 0 || m.RequestErrorsTotal > 0))
 }
 
 // aiGatewayCounterMaxGapSec 网关累计计数器两次观测的最大允许间隔：超过即重新
