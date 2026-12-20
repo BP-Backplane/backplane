@@ -216,28 +216,33 @@ func TestAIIPStatsStartupReadFailurePreservesHistory(t *testing.T) {
 		t.Fatalf("close must preserve corrupt document: %q", got1)
 	}
 
-	// 情形 2：不可读文件（权限拒绝）。
+	// 情形 2：确定性读取失败（文件路径为目录：ReadFile 返回 EISDIR，不依赖
+	// 文件系统权限与 runner 特权；旧 chmod 000 方案在 root/特权 runner 下读取
+	// 仍可能成功，失败不可确定复现）。原始字节置于目录内，验证加载失败后
+	// flush 拒绝覆盖且字节逐字节保留。
 	dir2 := t.TempDir()
 	path2 := filepath.Join(dir2, "ai-ip-stats.json")
 	orig := []byte(`{"version":2,"services":{"n1|svc":{"10.0.0.9":{"requests":7,"last_seen_unix":1}}}}`)
-	if err := os.WriteFile(path2, orig, 0o600); err != nil {
+	if err := os.Mkdir(path2, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path2, 0o000); err != nil {
+	if err := os.WriteFile(filepath.Join(path2, "payload.json"), orig, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st2 := newAIIPStatsStore(dir2)
+	st2.mu.Lock()
+	lf := st2.loadFailed
+	st2.mu.Unlock()
+	if !lf {
+		st2.Close()
+		t.Fatal("directory at file path must deterministically fail startup read")
+	}
 	st2.record("n1|svc", "10.0.0.8", time.Now())
-	st2.persistLocked(true)
 	if err := st2.Flush(); err == nil {
 		st2.Close()
 		t.Fatal("expected flush failure on unreadable startup document")
 	}
-	if err := os.Chmod(path2, 0o600); err != nil {
-		st2.Close()
-		t.Fatal(err)
-	}
-	got2, err := os.ReadFile(path2)
+	got2, err := os.ReadFile(filepath.Join(path2, "payload.json"))
 	if err != nil {
 		st2.Close()
 		t.Fatalf("read back: %v", err)
@@ -257,6 +262,34 @@ func TestAIIPStatsStartupReadFailurePreservesHistory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir3, "ai-ip-stats.json")); err != nil {
 		t.Fatalf("first-run store must persist: %v", err)
+	}
+}
+
+// TestAIIPStatsStartupFailureCloseWithoutTraffic 验收 R13-P2-01：启动加载失败后
+// 无任何流量（dirty 从未置位）时 Close/Flush 仍必须报告持久化拒绝（不能仅以
+// dirty 判定成功），原始盘上字节逐字节保留；降级运行的查询完整性必须标 partial。
+func TestAIIPStatsStartupFailureCloseWithoutTraffic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ai-ip-stats.json")
+	corrupt := []byte(`{"version":2,"series":[{"node_id":"n1","service_id":"svc"`)
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	res := st.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
+	if !res.Partial {
+		st.Close()
+		t.Fatal("degraded store (load failed) must report partial query completeness")
+	}
+	if err := st.Close(); err == nil {
+		t.Fatal("Close without traffic must report persistence refusal on startup load failure")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !bytes.Equal(got, corrupt) {
+		t.Fatalf("corrupt document must be preserved byte-for-byte: %q", got)
 	}
 }
 
