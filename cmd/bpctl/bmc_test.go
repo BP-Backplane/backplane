@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,40 @@ func TestBmcPowerOnSinglePost(t *testing.T) {
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc["operation_id"] != "op1" {
 		t.Fatalf("doc=%q err=%v", out, err)
+	}
+}
+
+// TestBmcPowerRejects307And308WithoutReplay 验证 307/308 重定向下电源 POST
+// 恰好发出一次：共享客户端在 307/308 会重放 strings.Reader body 产生第二次
+// POST（R12-P1-02）。禁止重定向后 3xx 作为显式派发失败退出非零。
+func TestBmcPowerRejects307And308WithoutReplay(t *testing.T) {
+	for _, status3xx := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("HTTP %d", status3xx), func(t *testing.T) {
+			var posts, followups int32
+			_, srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v1/bmc/power" {
+					atomic.AddInt32(&posts, 1)
+					w.Header().Set("Location", "/api/v1/bmc/power-followup")
+					w.WriteHeader(status3xx)
+					return
+				}
+				if r.URL.Path == "/api/v1/bmc/power-followup" {
+					atomic.AddInt32(&followups, 1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(bmcDispatchOK))
+			})
+			code, _, errOut := runBpctl(t, srv, "--json bmc power --target-ip 10.0.0.50 --operation on")
+			if code == 0 {
+				t.Fatalf("exit=0 want non-zero; stderr=%q", errOut)
+			}
+			if n := atomic.LoadInt32(&posts); n != 1 {
+				t.Fatalf("posts=%d want exactly 1", n)
+			}
+			if n := atomic.LoadInt32(&followups); n != 0 {
+				t.Fatalf("followup requests=%d want 0 (redirect must not be followed)", n)
+			}
+		})
 	}
 }
 
