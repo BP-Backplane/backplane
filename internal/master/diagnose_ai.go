@@ -19,6 +19,7 @@ package master
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -382,6 +383,11 @@ const (
 //     轮询机会（无论有效与否），而抖动带内的间隔（如 [12,15]、[18,15]）按段
 //     节奏折算 g/c 可以全部 <1，使分段总和低于采样数，把覆盖率分母压小、
 //     虚增覆盖率越过 60% 门槛；
+//   - 期望值还绝不低于离散轮询机会数 = 归档采样数 + 缺失轮询数（P1-19 R8，
+//     反例 C）：内部间隔超出本段节奏（g > 1.25×c）时按 round(g/c)-1 折算缺失
+//     轮询，窗口首/尾缺口超出边界节奏时按 floor(gap/c) 折算。孤立大间隔的
+//     分段折算可以把分母压到真实机会数之下（如 11 条归档 + 1 次缺失内部轮询
+//     折成 11.5），离散机会数阻止该虚增；
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -467,6 +473,36 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	// 折成 18.1667），使 7/11.5=60.87%、11/18.1667=60.55% 错误越过 60% 门槛。
 	if obsFloor := float64(n); expected < obsFloor {
 		expected = obsFloor
+	}
+	// P1-19 R8（反例 C）：期望采样数下限 = 离散轮询机会数 = 归档采样数 +
+	// 缺失轮询数。孤立内部缺口（如 30s 节奏中的一次 60s 中断，缺失 1 次轮询）
+	// 的分段折算总和可以低于真实机会数（11 条归档 + 1 次缺失内部轮询折成
+	// 11.5 < 12），7/11.5=60.87% 越过 60% 门槛；离散机会数取 max 后为 12，
+	// 7/12=58.33% 正确拒绝、8/12=66.7% 接受。内部间隔按本段节奏折算缺失数，
+	// 窗口首/尾缺口按边界节奏折算（floor 向下取整，与分段折算同口径）。
+	missed := 0.0
+	for i := range gaps {
+		c := gapCad[i]
+		if c <= 0 {
+			continue
+		}
+		if gaps[i] > c*diagAIGatewayCadenceJitterHi {
+			missed += math.Max(0, math.Round(gaps[i]/c)-1)
+		}
+	}
+	if lead := float64(ts[0] - from); lead > 0 && gapCad[0] > 0 &&
+		lead >= gapCad[0]*diagAIGatewayCadenceJitterHi {
+		missed += math.Floor(lead / gapCad[0])
+	}
+	// 尾部缺口是半开区间 (ts[n-1], to)：缺失轮询数 = ceil(trail/c)-1（与
+	// floor(lead/c) 的左闭区间口径相差一个边界采样点，30s 节奏尾部 180s 缺口
+	// 为 5 次缺失而非 6 次）。
+	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 &&
+		trail >= gapCad[n-2]*diagAIGatewayCadenceJitterHi {
+		missed += math.Max(0, math.Ceil(trail/gapCad[n-2])-1)
+	}
+	if opp := float64(n) + missed; expected < opp {
+		expected = opp
 	}
 	return expected
 }
