@@ -263,10 +263,12 @@ var pkgCheckArchTokens = map[string]bool{
 }
 
 // dnfProseNames 是可能占据 DNF/YUM 输出首列的信息散文词（P1-15：
-// "Notice 1.2 packages" 之类散文行绝不接受为包记录）。
+// "Notice 1.2 packages" 之类散文行绝不接受为包记录）。注意 "extras" 不在
+// 其中：`Extras 2.0-1 updates` 是满足三列包记录形态的歧义信息前缀行，按包
+// 记录计入（P1-15/R9）。
 var dnfProseNames = map[string]bool{
 	"notice": true, "last": true, "loaded": true, "obsoleting": true,
-	"extras": true, "loading": true, "dependencies": true, "resolved": true,
+	"loading": true, "dependencies": true, "resolved": true,
 	"summary": true, "total": true, "nothing": true, "to": true, "do": true,
 	"updated": true, "package": true, "packages": true, "available": true,
 	"updates": true, "upgrade": true, "check": true, "update": true, "installing": true,
@@ -313,35 +315,44 @@ func parseAptUpgradable(out string) []protocol.PackageUpdateItem {
 	return items
 }
 
-// dnfInfoPrefixes 是 DNF/YUM 已识别的信息输出关键词前缀。匹配要求关键词之后
-// 紧跟显式分隔符（冒号或空白），绝不做无约束前缀匹配——"Extras-tools.noarch"
-// 之类以关键词开头的包记录绝不因前缀相同被静默丢弃（P1-15）。
-var dnfInfoPrefixes = []string{
-	"Last metadata", "Obsoleting", "Loaded plugins", "Loading mirror speeds", "Notice:", "Extras",
+// dnfInfoExactHeaders 是精确全形态匹配的 DNF/YUM 信息头行（P1-15/R9）：仅
+// 整行精确匹配才静默跳过（dnf check-update 的 "Extras" 分节头即此形态）。
+var dnfInfoExactHeaders = []string{"Extras"}
+
+// dnfInfoPrefixHeaders 是前缀全形态匹配的 DNF/YUM 信息头行（P1-15/R9）：只
+// 有完整信息头形态才静默跳过。歧义单词前缀（Extras/Obsoleting/Notice/
+// Loading/Loaded/Last/Dependencies 等）绝不单独静默跳过——不匹配完整信息头
+// 时先走包记录结构校验，校验失败标记 incomplete（计数只是下界），包形态记录
+// （如 "Extras 2.0-1 updates"）照常计入精确计数。
+var dnfInfoPrefixHeaders = []string{
+	"Last metadata expiration check:", "Obsoleting Packages", "Loaded plugins:",
+	"Loading mirror speeds", "Notice:", "Dependencies resolved.", "Nothing to do.",
+	"Skipping packages", "Installed:", "Available:", "Security:",
 }
 
-// isDnfInfoLine 报告是否为已识别的信息/装饰行（空行、信息前缀、分隔线）。
-// 信息关键词必须后跟冒号或空白（或行尾），避免把包名当作信息行吞掉。
-func isDnfInfoLine(line string) bool {
-	for _, p := range dnfInfoPrefixes {
-		if !strings.HasPrefix(line, p) {
-			continue
-		}
-		rest := line[len(p):]
-		if rest == "" {
-			return true
-		}
-		switch rest[0] {
-		case ':', ' ', '\t':
-			return true
-		}
-	}
+// isDnfInfoHeader 报告是否为完整形态的 DNF/YUM 信息头/装饰行（P1-15/R9）。
+// 前缀信息头要求关键词之后是词边界（空白/行尾），绝不把包记录吞掉。
+func isDnfInfoHeader(line string) bool {
 	if strings.HasPrefix(line, "=") {
 		return true
 	}
 	// 纯分隔线（如 "----..." 表头装饰）。
 	if strings.Trim(line, "-= ") == "" {
 		return true
+	}
+	for _, h := range dnfInfoExactHeaders {
+		if line == h {
+			return true
+		}
+	}
+	for _, h := range dnfInfoPrefixHeaders {
+		if !strings.HasPrefix(line, h) {
+			continue
+		}
+		rest := line[len(h):]
+		if rest == "" || rest[0] == ' ' || rest[0] == '\t' {
+			return true
+		}
 	}
 	return false
 }
@@ -388,16 +399,18 @@ func isDnfPkgName(s string) bool {
 // parseDnfCheckUpdate 严格解析 `dnf -C check-update` / `yum -C check-update`
 // 输出（P1-15）：只接受完整后端记录形态 `name[.arch] version repo`——恰好三个
 // 字段，名称列不得以冒号结尾且须为包名形态（带有效 arch 后缀或包名字符集），
-// 版本列必须含数字与版本分隔符，仓库列为单 token 仓库名。已识别信息输出
+// 版本列必须含数字与版本分隔符，仓库列为单 token 仓库名。完整形态的信息输出
 // （"Loaded plugins: fastestmirror"、"Notice: 12 packages excluded"、"Loading
-// mirror speeds ..."、表头、分隔线、空行）一律跳过；其余无法解析的非空行视为
-// 畸形包形态残行，返回 incomplete=true（计数绝不发布为精确值）。
+// mirror speeds ..."、"Obsoleting Packages" 分节头、表头、分隔线、空行）一律
+// 跳过；歧义单词信息前缀（"Extras 2.0-1 updates"、"Obsoleting 2.0-1 updates"）
+// 不匹配完整信息头时先走包记录结构校验：满足三列形态的照常计入，其余视为
+// 畸形包形态残行返回 incomplete=true（计数绝不发布为精确值），绝不静默丢弃。
 func parseDnfCheckUpdate(out string) ([]protocol.PackageUpdateItem, bool) {
 	var items []protocol.PackageUpdateItem
 	incomplete := false
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || isDnfInfoLine(line) {
+		if line == "" || isDnfInfoHeader(line) {
 			continue
 		}
 		fields := strings.Fields(line)

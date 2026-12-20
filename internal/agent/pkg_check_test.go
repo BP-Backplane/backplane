@@ -309,6 +309,44 @@ func TestParseDnfCheckUpdateExtrasPrefixPackage(t *testing.T) {
 	}
 }
 
+// TestParseDnfCheckUpdateAmbiguousInfoKeywords 验证 P1-15（R9）：歧义单词信息
+// 前缀行绝不静默丢弃——匹配包记录形态的（"Extras 2.0-1 updates"）照常计入
+// 精确计数；不匹配完整信息头且形态不合格的（"Obsoleting 2.0-1 updates"）标记
+// incomplete（计数只是下界）；完整信息头（"Obsoleting Packages"）仍然跳过。
+func TestParseDnfCheckUpdateAmbiguousInfoKeywords(t *testing.T) {
+	items, incomplete := parseDnfCheckUpdate("kernel.x86_64 6.8.0 updates\nExtras 2.0-1 updates\n")
+	if incomplete {
+		t.Fatalf("package-shaped Extras record must parse cleanly: %+v", items)
+	}
+	if len(items) != 2 || items[1].Name != "Extras" || items[1].New != "2.0-1" {
+		t.Fatalf("ambiguous Extras record must be counted: %+v", items)
+	}
+	// 端到端：退出码 100 双记录 → 精确计数 2，绝不静默下钻为 1。
+	orig := pkgCheckRunner
+	t.Cleanup(func() { pkgCheckRunner = orig })
+	pkgCheckRunner = func(_ context.Context, _ string, _ []string, _ ...string) (string, string, int, int64, bool, error) {
+		return "kernel.x86_64 6.8.0 updates\nExtras 2.0-1 updates\n", "", 100, 3, false, nil
+	}
+	res, err := runPkgUpdateCheck(context.Background(), "dnf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = withCount(res)
+	if len(res.Packages) != 2 || res.AvailableCount != 2 || res.Truncated {
+		t.Fatalf("exact count must include ambiguous Extras record: %+v", res)
+	}
+	// Obsoleting 歧义前缀不匹配完整信息头：标记 incomplete（计数下界）。
+	items, incomplete = parseDnfCheckUpdate("kernel.x86_64 6.8.0 updates\nObsoleting 2.0-1 updates\n")
+	if !incomplete {
+		t.Fatalf("ambiguous Obsoleting record must mark incomplete: %+v", items)
+	}
+	// 完整信息头 "Obsoleting Packages" 与 "Extras" 分节头仍然静默跳过。
+	items, incomplete = parseDnfCheckUpdate("Extras\nObsoleting Packages\nkernel.x86_64 6.8.0 updates\n")
+	if incomplete || len(items) != 1 || items[0].Name != "kernel" {
+		t.Fatalf("full info headers must stay skipped: %+v %v", items, incomplete)
+	}
+}
+
 // TestParseDnfCheckUpdatePunctuationNameRejected 验证 P1-15（R8）：仓库 token
 // 校验绝不当作包名语法——"@@@ 1.2 packages" 之类标点 token 拒绝并标记
 // incomplete（计数只是下界）。

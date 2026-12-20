@@ -518,6 +518,141 @@ func TestJobDispatchCookieRoleAccountAtomicSnapshot(t *testing.T) {
 	}
 }
 
+// ---------------- P0-02（R9）：一致终界授权决策（凭据复核窗口快照一致性） ----------------
+
+// TestJobDispatchCoherentAuthSnapshotGroupChange 验证 P0-02（R9）：派发终界
+// 一致授权决策把节点快照与凭据复核绑定到同一轮——节点快照预读（prod）之后、
+// 凭据复核阻塞期间节点移出目标分组（prod → dev），终界复核必须用同轮最新
+// 快照拒绝派发（target_ineligible），绝不放行混合快照。
+func TestJobDispatchCoherentAuthSnapshotGroupChange(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, _, _ := jobHTTPTestServer(t, exec)
+	gate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv.jobManager.authGateMain = gate
+	// R7-P2-02：gate 释放注册在服务器构造之后（LIFO：Shutdown join worker 前 gate 已释放）。
+	t.Cleanup(gate.release)
+	j := BatchJob{ID: "job_coherent", Type: JobServiceControl, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached coherent auth decision gate")
+	}
+	// 节点快照已预读（prod），凭据复核阻塞在门上：此时把 j1 移出 prod 分组。
+	n, ok := srv.store.GetNode("j1")
+	if !ok {
+		t.Fatal("j1 missing")
+	}
+	n.Meta.Group = "dev"
+	if err := srv.store.SaveNode(n); err != nil {
+		t.Fatal(err)
+	}
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_coherent")
+	if len(final.Results) != 1 || final.Results[0].ErrorCode != "target_ineligible" {
+		t.Fatalf("group change between final credential and target reads must fail dispatch: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchCoherentAuthSnapshotRoleDowngrade 验证 P0-02（R9）：凭据复核
+// 阻塞窗口内创建者角色被降级，同轮凭据复核必须看到已降级的角色（拒绝派发，
+// credential_revoked），绝不使用降级前的凭据证据。
+func TestJobDispatchCoherentAuthSnapshotRoleDowngrade(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	patCreateUser(t, ts, admin, "coherentop", "operator", "coherent-password-1")
+	gate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv.jobManager.authGateMain = gate
+	t.Cleanup(gate.release)
+	acct := mustAccountIDOf(t, srv, "coherentop")
+	j := BatchJob{ID: "job_coherent_role", Type: JobServiceControl, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "coherentop", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "coherentop", AuthMethod: "cookie", AccountID: acct}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached coherent auth decision gate")
+	}
+	upResp, _ := patDoJSONBody(t, ts, http.MethodPut, "/api/v1/auth/users/coherentop", `{"role":"viewer"}`, admin)
+	patRequireCode(t, upResp.StatusCode, http.StatusOK)
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_coherent_role")
+	if len(final.Results) != 1 || final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("role downgrade inside credential revalidation window must fail dispatch: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchCoherentAuthSnapshotAIRevalidate 验证 P0-02（R9，AI 采集
+// 路径）：类型专属准备完成后的 revalidate 回调同样执行一致终界授权决策——
+// 节点快照预读（prod）后、凭据复核阻塞期间节点移出目标分组，派发前必须拒绝。
+func TestJobDispatchCoherentAuthSnapshotAIRevalidate(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["j1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{CollectedAtUnix: 1}}}
+	collect := &gatedAICollectExec{jobTestExecutor: exec, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv, _, _ := jobHTTPTestServer(t, collect)
+	t.Cleanup(collect.release)
+	mainGate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	revalidateGate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv.jobManager.authGateMain = mainGate
+	srv.jobManager.authGateRevalidate = revalidateGate
+	t.Cleanup(mainGate.release)
+	t.Cleanup(revalidateGate.release)
+	j := BatchJob{ID: "job_coherent_ai", Type: JobAISnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	// 主派发终界决策：快照预读后阻塞在门上，不改分组直接放行（主决策通过）。
+	select {
+	case <-mainGate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached main coherent auth gate")
+	}
+	mainGate.release()
+	// AI 采集准备（第二次会话查找）门控。
+	select {
+	case <-collect.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached AI collect-prep gate")
+	}
+	collect.release()
+	// revalidate 回调：节点快照预读（prod）后阻塞；此时把 j1 移出 prod 分组。
+	select {
+	case <-revalidateGate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached revalidate coherent auth gate")
+	}
+	n, ok := srv.store.GetNode("j1")
+	if !ok {
+		t.Fatal("j1 missing")
+	}
+	n.Meta.Group = "dev"
+	if err := srv.store.SaveNode(n); err != nil {
+		t.Fatal(err)
+	}
+	revalidateGate.release()
+	final := waitForJobTerminal(t, srv, "job_coherent_ai")
+	if len(final.Results) != 1 || final.Results[0].Status != JobNodeFailed {
+		t.Fatalf("group change during AI revalidate must fail dispatch: %+v", final.Results)
+	}
+	if final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("AI revalidate rejection must classify credential_revoked: %+v", final.Results[0])
+	}
+}
+
 // ---------------- P0-03：重放/详情使用落盘授权元数据 + 当前作用域 ----------------
 
 // TestJobReplayScopeChangeProjected 验证 P0-03：幂等重放与详情加载落盘授权
@@ -781,6 +916,121 @@ func TestJobPendingSaveRetiredBySupersededCommitAndRetention(t *testing.T) {
 	}
 }
 
+// ---------------- R9-P1-01：分离恢复义务与取代性提交的准入一致性 ----------------
+
+// TestJobRecoveryDetachedObligationHoldsAdmission 验证 R9-P1-01：recoverPending
+// 分离（detach）的待恢复迁移在重试期间对准入决策可见。确定性复现 Round-9
+// 交错：任务 A 落盘失败入队 → recoverPending 语义分离 A（A 进入分离在途，
+// 存储队列排空）→ 任务 B 落盘失败登记（准入挂起）→ B 取代性提交退役 B 的
+// 待恢复条目 → 准入绝不在 A 未解决时恢复 → A 重试失败重登记后准入保持挂起
+// → 存储恢复后 A 排空，准入归还。恢复周期放长到 1h，杜绝 recoveryLoop 干扰。
+func TestJobRecoveryDetachedObligationHoldsAdmission(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv := jobTestServerWithNodes(t, exec, NodeRecord{ID: "r9a1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "r9a"}})
+	m := srv.jobManager
+	setRecoveryInterval(m, time.Hour)
+	auth := jobAuthMeta{Actor: "admin", AuthMethod: "cookie"}
+	mkRun := func(id string) *jobRunState {
+		job := BatchJob{ID: id, Type: JobHardwareSnapshot, Group: "r9a", Status: JobStatusQueued,
+			CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+			Results: []JobNodeResult{{NodeID: "r9a1", Status: JobNodePending}}}
+		recomputeJobProgress(&job)
+		if err := m.store.Create(&jobStoreDoc{Version: jobsDocVersion, Revision: 1, Job: cloneBatchJob(job), Auth: auth}); err != nil {
+			t.Fatal(err)
+		}
+		runCtx, runCancel := context.WithCancel(context.Background())
+		t.Cleanup(runCancel)
+		run := &jobRunState{job: cloneBatchJob(job), ctx: runCtx, cancel: runCancel, rev: 1, started: true, persisted: true}
+		m.mu.Lock()
+		m.runs[id] = run
+		m.mu.Unlock()
+		return run
+	}
+	runA := mkRun("job_r9a")
+	runB := mkRun("job_r9b")
+	// A 的落盘按 aSucceed 控制最终成功；B 的落盘按 bFail 控制。
+	var aSucceed atomic.Bool
+	var bFail atomic.Bool
+	bFail.Store(true)
+	m.store.saveErrFn = func(job BatchJob, rev int64) error {
+		if job.ID == "job_r9a" {
+			if aSucceed.Load() {
+				return nil
+			}
+			return errors.New("disk full")
+		}
+		if bFail.Load() {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	// 任务 A 中间状态落盘失败：pendingSaves[A rev4]，准入挂起。
+	for i := 0; i < 3; i++ {
+		m.mutateRun(runA, auth, func(*BatchJob) {})
+	}
+	m.mu.Lock()
+	held := m.admissionHeld
+	pendRevA := m.pendingSaves["job_r9a"].rev
+	m.mu.Unlock()
+	if !held || pendRevA != 4 {
+		t.Fatalf("A pending save must hold admission: held=%v rev=%d", held, pendRevA)
+	}
+	// recoverPending 的分离语义：A 移入分离在途表，存储队列排空。
+	m.mu.Lock()
+	detached := m.pendingSaves["job_r9a"]
+	m.pendingSaves = make(map[string]jobPendingSave)
+	m.recoveringSaves["job_r9a"] = detached
+	m.mu.Unlock()
+	// 任务 B 落盘失败登记（准入保持挂起），随后取代性提交退役 B 的待恢复条目。
+	m.mutateRun(runB, auth, func(*BatchJob) {})
+	m.mu.Lock()
+	pendRevB := m.pendingSaves["job_r9b"].rev
+	m.mu.Unlock()
+	if pendRevB != 2 {
+		t.Fatalf("B pending save must register rev 2, got %d", pendRevB)
+	}
+	bFail.Store(false)
+	term := cloneBatchJob(runB.job)
+	term.Status = JobStatusSucceeded
+	term.FinishedAtUnix = time.Now().Unix()
+	recomputeJobProgress(&term)
+	if err := m.saveRunLocked(runB, term, 2, auth, ""); err != nil {
+		t.Fatal(err)
+	}
+	// R9-P1-01：pendingSaves 已排空（A 在分离在途），准入绝不在 A 未解决时恢复。
+	m.mu.Lock()
+	heldDuringRecovery := m.admissionHeld
+	recCount := len(m.recoveringSaves)
+	m.mu.Unlock()
+	if !heldDuringRecovery || recCount != 1 {
+		t.Fatalf("admission must stay held while detached recovery in flight: held=%v recovering=%d", heldDuringRecovery, recCount)
+	}
+	// A 重试失败重登记（recoverPending 的失败重登记语义）：准入保持挂起。
+	m.mu.Lock()
+	delete(m.recoveringSaves, "job_r9a")
+	m.requeuePendingSave("job_r9a", detached)
+	if len(m.pendingSaves) > 0 {
+		m.admissionHeld = true
+	}
+	heldAfter := m.admissionHeld
+	pendRevAfter := m.pendingSaves["job_r9a"].rev
+	recAfter := len(m.recoveringSaves)
+	m.mu.Unlock()
+	if !heldAfter || pendRevAfter != 4 || recAfter != 0 {
+		t.Fatalf("requeued obligation must keep admission held: held=%v rev=%d recovering=%d", heldAfter, pendRevAfter, recAfter)
+	}
+	// 存储恢复：真实 recoverPending 排空 A，准入归还。
+	aSucceed.Store(true)
+	m.recoverPending()
+	m.mu.Lock()
+	heldFinal := m.admissionHeld
+	pendFinal := len(m.pendingSaves)
+	m.mu.Unlock()
+	if heldFinal || pendFinal != 0 {
+		t.Fatalf("drained recovery must release admission: held=%v pending=%d", heldFinal, pendFinal)
+	}
+}
+
 // ---------------- P1-10：大小写/点号变体锁键归一 ----------------
 
 // TestJobServiceLockCaseAndDotVariants 验证 P1-10：共享规范化契约使大小写与
@@ -896,8 +1146,6 @@ func TestJobIdempotencyReservationRollbackOnPersistFailure(t *testing.T) {
 func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 	exec := newJobTestExecutor()
 	exec.block = make(chan struct{})
-	srv := jobTestServerWithNodes(t, exec,
-		NodeRecord{ID: "qcs1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "qcs"}})
 	// 落盘失败门控：填充阶段保存成功（执行器阻塞占槽），随后翻转使取消/
 	// 终态落盘全部失败。失败路径阻塞在 releaseSaves 上并在首次阻塞时发出
 	// saveBlocked 信号（R8-P2-03：确定性交错观测点）。
@@ -905,6 +1153,17 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 	saveBlocked := make(chan struct{})
 	releaseSaves := make(chan struct{})
 	var signalOnce sync.Once
+	var releaseOnce sync.Once
+	releaseSavesOnce := func() { releaseOnce.Do(func() { close(releaseSaves) }) }
+	var execBlockOnce sync.Once
+	releaseExec := func() { execBlockOnce.Do(func() { close(exec.block) }) }
+	srv := jobTestServerWithNodes(t, exec,
+		NodeRecord{ID: "qcs1", Status: graph.StatusOnline, Meta: NodeMeta{Group: "qcs"}})
+	// R8-P2-03：幂等清理在门构造后、服务器构造之后注册（t.Cleanup LIFO：
+	// srv.Close 之前先释放执行器门与持久化门），断言失败路径绝不挂在阻塞的
+	// 持久化钩子上。
+	t.Cleanup(releaseSavesOnce)
+	t.Cleanup(releaseExec)
 	srv.jobManager.store.saveErrFn = func(job BatchJob, rev int64) error {
 		if failSaves.Load() {
 			signalOnce.Do(func() { close(saveBlocked) })
@@ -966,9 +1225,9 @@ func TestJobQueuedCancelPersistFailureShutdown(t *testing.T) {
 		t.Fatal("shutdown never reached run.mu scan interleave while persist blocked")
 	}
 	// 放开执行器阻塞：worker 走到终态落盘（失败 → run.mu 下重登记）。
-	close(exec.block)
+	releaseExec()
 	// 放开被阻塞的持久化：全部失败并重登记。
-	close(releaseSaves)
+	releaseSavesOnce()
 	select {
 	case <-shutdownDone:
 	case <-time.After(10 * time.Second):
@@ -1440,20 +1699,24 @@ func TestJobStoreRetiredJobNotResurrectedByRecovery(t *testing.T) {
 	}
 }
 
-// TestJobStoreUpgradeMigrationMutationAudited 验证 P1-16（R8）：仅 v1 历史
-// 文档（升级前写入、mutation_audited 语义缺失）在加载时一次性迁移为已完成；
-// v2 及以后文档的 MutationAudited=false 是真实未完成义务，加载时绝不提升。
+// TestJobStoreUpgradeMigrationMutationAudited 验证 P1-16（R8/R9）：v1 历史
+// 文档升级时只升版本号，mutation_audited 保持持久化原值——e897098 排队取消
+// 路径写入的 FinalAudited=true 且 MutationAudited=false 是真实未完成义务，
+// 绝不盲目提升为已完成；v2 文档的 MutationAudited=false 同样保留。三类义务
+// 全部进入 PendingMutationAudit 由周期对账重建一次（AuditStore 按确定性
+// jsm_<job>_<node> ID 去重，已交付事件不重复）。
 func TestJobStoreUpgradeMigrationMutationAudited(t *testing.T) {
 	dir := t.TempDir()
 	st, err := newJobStore(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// v1 历史文档：FinalAudited=true、无 mutation_audited → 升级时点视为完成。
-	audited := BatchJob{ID: "job_legacy_a", Type: JobServiceControl, Group: "g", Status: JobStatusSucceeded,
+	// v1 历史文档：FinalAudited=true、无 mutation_audited（e897098 排队取消
+	// 落盘的真实未完成义务）→ 升级时保留为未完成义务，绝不静默提升。
+	audited := BatchJob{ID: "job_legacy_a", Type: JobServiceControl, Group: "g", Status: JobStatusCancelled,
 		CreatedAtUnix: time.Now().Unix(), FinishedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
 		Params:  JobParams{Unit: "x.service", Operation: "restart"},
-		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeSucceeded}}}
+		Results: []JobNodeResult{{NodeID: "n1", Status: JobNodeCancelled, ErrorCode: "not_dispatched"}}}
 	recomputeJobProgress(&audited)
 	if err := st.Create(&jobStoreDoc{Version: 1, Job: audited, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
 		t.Fatal(err)
@@ -1486,21 +1749,32 @@ func TestJobStoreUpgradeMigrationMutationAudited(t *testing.T) {
 	defer st2.Close()
 	st2.mu.Lock()
 	migrated := st2.jobs["job_legacy_a"].MutationAudited
+	v1Version := st2.jobs["job_legacy_a"].Version
 	v2Version := st2.jobs["job_v2_pending"].Version
 	st2.mu.Unlock()
-	if !migrated {
-		t.Fatal("pre-upgrade (v1) final-audited service job must migrate to mutation-audited")
+	if migrated {
+		t.Fatal("v1 final-audited service obligation must be preserved across upgrade, not silently promoted")
 	}
-	if v2Version != jobsDocVersion {
-		t.Fatalf("v2 doc version must be preserved, got %d", v2Version)
+	if v1Version != jobsDocVersion || v2Version != jobsDocVersion {
+		t.Fatalf("doc versions must migrate to v2: v1=%d v2=%d", v1Version, v2Version)
 	}
 	var pendingIDs []string
 	for _, job := range st2.PendingMutationAudit() {
 		pendingIDs = append(pendingIDs, job.ID)
 	}
 	sort.Strings(pendingIDs)
-	if len(pendingIDs) != 2 || pendingIDs[0] != "job_legacy_b" || pendingIDs[1] != "job_v2_pending" {
-		t.Fatalf("only v1 final-unaudited and v2 outstanding jobs must rebuild mutation audits: %v", pendingIDs)
+	if len(pendingIDs) != 3 || pendingIDs[0] != "job_legacy_a" || pendingIDs[1] != "job_legacy_b" || pendingIDs[2] != "job_v2_pending" {
+		t.Fatalf("v1 outstanding obligations must be preserved for reconciliation: %v", pendingIDs)
+	}
+	// 对账收敛：重建变更审计（确定性 ID 去重）后完成标记落盘，义务出队。
+	if err := st2.MarkMutationAudited("job_legacy_a"); err != nil {
+		t.Fatal(err)
+	}
+	st2.mu.Lock()
+	after := st2.jobs["job_legacy_a"].MutationAudited
+	st2.mu.Unlock()
+	if !after {
+		t.Fatal("reconciled obligation must be marked complete")
 	}
 }
 

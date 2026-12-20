@@ -143,9 +143,19 @@ type JobManager struct {
 	// P1-09：重试耗尽绝不丢弃条目——保留到持久化/恢复/被更新修订取代为止。
 	pendingSaves  map[string]jobPendingSave
 	pendingAudits map[string]AuditEvent // 落盘失败的逐目标变更审计（P1-16，有界）
-	rootCtx       context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	// recoveringSaves 是 recoverPending 分离（detach）后正在重试的待恢复迁移
+	// （R9-P1-01）：分离义务在处理完成前对准入决策可见——retireSupersededPendingSave
+	// 与 recoverPending 收尾只有在队列为空且无分离在途义务时才归还准入；重登记回
+	// pendingSaves 后准入保持挂起。
+	recoveringSaves map[string]jobPendingSave
+	// authGateMain / authGateRevalidate 是测试钩子（P0-02/R9）：派发终界一致
+	// 授权决策在节点快照预读与凭据复核之间阻塞，供确定性注入节点分组/凭据变更。
+	// 生产为 nil。
+	authGateMain       *jobsAuthGate
+	authGateRevalidate *jobsAuthGate
+	rootCtx            context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
 	// loopWg 跟踪调度/保留/恢复循环 goroutine（P1-12：Shutdown join 后才关闭
 	// 依赖存储，杜绝关停后循环触碰已关闭存储）。
 	loopWg sync.WaitGroup
@@ -194,6 +204,7 @@ func newJobManager(s *Server, store *JobStore) *JobManager {
 		runs:              make(map[string]*jobRunState),
 		audited:           make(map[string]bool),
 		pendingSaves:      make(map[string]jobPendingSave),
+		recoveringSaves:   make(map[string]jobPendingSave),
 		pendingAudits:     make(map[string]AuditEvent),
 		wake:              make(chan struct{}, 1),
 		idle:              make(chan struct{}, jobsGlobalConcurrency),
@@ -268,10 +279,16 @@ func (m *JobManager) recoveryLoop() {
 // P1-09：重试耗尽绝不丢弃条目（保留到持久化/恢复为止）；被更新修订取代的
 // 陈旧迁移（errJobStaleRevision）干净丢弃，绝不当作存储 I/O 失败无限重试；
 // 成功恢复的终态任务从运行表摘除。
+// R9-P1-01：分离（detach）到 recoveringSaves 的在途义务对准入决策可见——
+// retireSupersededPendingSave 与收尾判定只有在 pendingSaves 排空且无分离在途
+// 义务时才归还准入；重试失败重登记回 pendingSaves 时准入保持挂起。
 func (m *JobManager) recoverPending() {
 	m.mu.Lock()
 	pending := m.pendingSaves
 	m.pendingSaves = make(map[string]jobPendingSave)
+	for id, p := range pending {
+		m.recoveringSaves[id] = p
+	}
 	audits := m.pendingAudits
 	m.pendingAudits = make(map[string]AuditEvent)
 	m.mu.Unlock()
@@ -281,6 +298,9 @@ func (m *JobManager) recoverPending() {
 			if errors.Is(err, errJobStaleRevision) {
 				// 存储已持有更新修订：陈旧快照被取代，干净丢弃。
 				m.server.logger.Printf("info: 任务 %s 待恢复迁移 rev %d 已被更新修订取代，丢弃", id, p.rev)
+				m.mu.Lock()
+				delete(m.recoveringSaves, id)
+				m.mu.Unlock()
 				continue
 			}
 			if errors.Is(err, errJobNotFound) {
@@ -288,19 +308,30 @@ func (m *JobManager) recoverPending() {
 				// 中已无此任务——待恢复迁移绝不可能再落盘成功，干净退役，
 				// 绝不当作存储 I/O 失败无限重试挂起准入。
 				m.server.logger.Printf("info: 任务 %s 已被保留清理退役，待恢复迁移 rev %d 干净丢弃", id, p.rev)
+				m.mu.Lock()
+				delete(m.recoveringSaves, id)
+				m.mu.Unlock()
 				continue
 			}
-			m.requeuePendingSaveLocked(id, p)
+			m.mu.Lock()
+			delete(m.recoveringSaves, id)
+			m.requeuePendingSave(id, p)
+			// R9-P1-01：队列仍有待恢复迁移时准入保持挂起。
+			if len(m.pendingSaves) > 0 {
+				m.admissionHeld = true
+			}
+			m.mu.Unlock()
 			m.server.logger.Printf("warning: 任务 %s 待恢复迁移重试 %d 失败（rev %d）: %v", id, p.attempts, p.rev, err)
 			continue
 		}
 		// P1-09/P1-13：成功恢复的终态任务从运行表摘除（运行表只保留未结束
 		// 或落盘失败待接管的运行态）。
+		m.mu.Lock()
+		delete(m.recoveringSaves, id)
 		if isJobTerminalStatus(p.job.Status) {
-			m.mu.Lock()
 			delete(m.runs, id)
-			m.mu.Unlock()
 		}
+		m.mu.Unlock()
 		if p.finalAudit != "" {
 			m.auditJobFinal(p.auth, p.job, p.finalAudit)
 		}
@@ -320,8 +351,9 @@ func (m *JobManager) recoverPending() {
 	}
 	m.mu.Lock()
 	// P1-09：仅在待恢复队列经成功保存真实排空后才恢复服务变更准入；重试耗尽
-	// 留下的条目仍在队列中，准入保持挂起。
-	if len(m.pendingSaves) == 0 && m.admissionHeld {
+	// 留下的条目仍在队列中，准入保持挂起。R9-P1-01：分离在途的恢复义务也必须
+	// 全部处理完毕（recoveringSaves 为空）才归还准入。
+	if len(m.pendingSaves) == 0 && len(m.recoveringSaves) == 0 && m.admissionHeld {
 		m.admissionHeld = false
 	}
 	m.mu.Unlock()
@@ -335,6 +367,10 @@ func (m *JobManager) recoverPending() {
 func (m *JobManager) requeuePendingSaveLocked(id string, p jobPendingSave) {
 	m.mu.Lock()
 	m.requeuePendingSave(id, p)
+	// R9-P1-01：队列仍有待恢复迁移时准入保持挂起。
+	if len(m.pendingSaves) > 0 {
+		m.admissionHeld = true
+	}
 	m.mu.Unlock()
 }
 
@@ -348,14 +384,14 @@ func (m *JobManager) requeuePendingSave(id string, p jobPendingSave) {
 }
 
 // retireSupersededPendingSave 在更新修订成功提交存储后退役同一任务的陈旧待
-// 恢复迁移（R8-P1-01）：队列排空后恢复服务变更准入。可在 run.mu 下调用
-// （锁序 run.mu → m.mu 与既有失败登记路径一致）。
+// 恢复迁移（R8-P1-01）：队列排空且无分离在途恢复义务（R9-P1-01）时恢复服务
+// 变更准入。可在 run.mu 下调用（锁序 run.mu → m.mu 与既有失败登记路径一致）。
 func (m *JobManager) retireSupersededPendingSave(id string, rev int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if cur, ok := m.pendingSaves[id]; ok && cur.rev <= rev {
 		delete(m.pendingSaves, id)
-		if len(m.pendingSaves) == 0 {
+		if len(m.pendingSaves) == 0 && len(m.recoveringSaves) == 0 {
 			m.admissionHeld = false
 		}
 	}
@@ -712,13 +748,14 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 
 // runNodeWorker 执行单节点派发全流程：全局信号量 → 取消感知单元锁 → 取消与
 // admission 复查 → admission 持久化（阻塞准备）→ 可变状态获取（snapshot +
-// 节点/会话查找 + 阻塞会话查找后节点记录重读）→ 派发终界授权复核 → 执行 →
+// 会话查找）→ 一致终界授权决策（节点快照/凭据/节点快照重读同轮）→ 执行 →
 // 结果落盘 + 逐目标变更审计。
 // P0-02：全部阻塞的锁/IO 获取（单元锁等待、admission 持久化、snapshot、节点
-// 查找、会话查找）都在终界授权复核之前完成；复核与进入执行器之间无任何阻塞
-// 操作，已解析的节点直接传入执行器（执行器绝不重复 GetNode/HasSession）。
+// 查找、会话查找）都在终界授权复核之前完成；一致授权决策（jobsAuthCoherent
+// Decision）把节点快照与凭据复核绑定到同一轮，复核与进入执行器之间无任何
+// 阻塞操作，已解析的节点直接传入执行器（执行器绝不重复 GetNode/HasSession）。
 // 类型专属准备（AI 采集锁/节点/会话/手工端点）中的阻塞查找之后、Agent 执行
-// 器调用之前，通过 revalidate 回调重跑完整终界授权复核。
+// 器调用之前，通过 revalidate 回调重跑同一完整一致复核。
 // 返回本节点的变更审计义务是否已持久化（非服务任务恒为 true；P1-16：任何
 // 节点审计未持久化时任务绝不标记 MutationAudited）。
 func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth jobAuthMeta, running BatchJob, idx int) bool {
@@ -768,28 +805,20 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "节点索引越界", "node_missing")
 	}
 	target := job.Results[idx]
-	// P0-02：阻塞的节点/会话查找在终界授权复核之前完成，解析结果直接传入
-	// 执行器（执行器绝不重复查找）。
-	node, nodeOK := m.server.store.GetNode(target.NodeID)
-	var nodeRec NodeRecord
-	if node != nil {
-		nodeRec = *node
-	}
+	// P0-02：阻塞会话查找在终界授权复核之前完成，解析结果直接传入执行器
+	// （执行器绝不重复查找）。
 	sessionOK := m.server.executor != nil && m.server.executor.HasSession(target.NodeID)
-	// P0-02：阻塞会话查找完成后重读节点记录——等待期间分组归属可能已变更
-	// （prod → dev），终界复核必须看到当前成员资格。
-	if fresh, ok := m.server.store.GetNode(target.NodeID); ok {
-		node, nodeOK, nodeRec = fresh, true, *fresh
-	} else {
-		node, nodeOK = nil, false
-	}
-	// P0-02：派发终界集中复核置于全部阻塞准备之后、执行之前：凭据完整契约 +
-	// 目标实时资格 + 取消 + admission。复核后到 runNode 执行器之间无任何
-	// 阻塞锁/IO。revalidate 供类型专属准备（AI 采集）完成后、Agent 执行器
-	// 调用前重跑同一完整复核。
-	tok, err := m.server.jobsRevalidateCredential(auth, running.Type)
+	// P0-02/R9：一致终界授权决策——节点快照、凭据复核、节点快照重读在同一
+	// 决策内完成；凭据复核（可能阻塞在授权锁）期间节点分组/在线状态变化时
+	// 重跑完整凭据+节点读取（有界重试），目标复核使用与凭据复核同轮的最新
+	// 快照，绝不放行混合快照。
+	nodeRec, nodeOK, tok, err := m.jobsAuthCoherentDecision(auth, running.Type, job, target, m.authGateMain)
 	if err != nil {
-		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), "credential_revoked")
+		code := "credential_revoked"
+		if errors.Is(err, errJobsAuthSnapshotUnstable) {
+			code = "target_ineligible"
+		}
+		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), code)
 	}
 	if err := m.server.jobsRevalidateTarget(auth, job, target, nodeRec, nodeOK, tok); err != nil {
 		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), "target_ineligible")
@@ -808,23 +837,20 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 			return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, "任务状态持久化降级，服务变更准入已挂起", "persist_failed")
 		}
 	}
-	if !nodeOK || node.Status != graph.StatusOnline || !sessionOK {
+	if !nodeOK || nodeRec.Status != graph.StatusOnline || !sessionOK {
 		return m.failNodeWorker(run, auth, running, idx, JobNodeOffline, "Agent 未连接", "offline")
 	}
+	// P0-02/R9：类型专属准备（AI 采集）完成后的 revalidate 回调重跑同一完整
+	// 一致终界授权决策（凭据 + 目标 + admission），Agent 执行器调用前生效。
 	revalidate := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		tok, err := m.server.jobsRevalidateCredential(auth, running.Type)
+		rec, ok, tok, err := m.jobsAuthCoherentDecision(auth, running.Type, job, target, m.authGateRevalidate)
 		if err != nil {
 			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
 		}
-		// P0-02：类型专属准备完成后重读节点当前记录（分组可能已变更）。
-		fresh, freshOK := m.server.store.GetNode(target.NodeID)
-		if !freshOK {
-			return fmt.Errorf("%w: 目标节点已不存在", errJobsDispatchRevalidate)
-		}
-		if err := m.server.jobsRevalidateTarget(auth, job, target, *fresh, true, tok); err != nil {
+		if err := m.server.jobsRevalidateTarget(auth, job, target, rec, ok, tok); err != nil {
 			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
 		}
 		if running.Type == JobServiceControl {
@@ -851,6 +877,63 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		return m.auditJobNodeMutation(auth, running, res)
 	}
 	return true
+}
+
+// errJobsAuthSnapshotUnstable 标记派发终界凭据复核期间节点状态持续变化、
+// 一致快照无法建立（P0-02/R9）：fail closed。
+var errJobsAuthSnapshotUnstable = errors.New("派发终界授权快照不稳定")
+
+// jobsAuthCoherentAttempts 是一致终界授权决策的快照重跑次数上限（P0-02/R9）。
+const jobsAuthCoherentAttempts = 2
+
+// jobsAuthGate 是派发终界一致授权决策的确定性门（P0-02/R9 测试注入）：每次
+// 决策到达时向 entered 发信号（缓冲 1）并阻塞直到 gate 关闭。release 幂等
+// （sync.Once）。
+type jobsAuthGate struct {
+	entered chan struct{}
+	gate    chan struct{}
+	once    sync.Once
+}
+
+func (g *jobsAuthGate) release() { g.once.Do(func() { close(g.gate) }) }
+
+func (g *jobsAuthGate) wait() {
+	g.entered <- struct{}{}
+	<-g.gate
+}
+
+// jobsAuthCoherentDecision 是派发终界的一致授权决策（P0-02/R9）：节点快照
+// 预读、凭据复核与节点快照重读在同一决策内完成。凭据复核可能阻塞在授权锁
+// （Cookie 角色/账号读取、PAT 令牌查找）；该窗口内节点分组/在线状态变化时
+// 重跑完整凭据+节点读取（至多 jobsAuthCoherentAttempts 次），返回的快照与
+// 凭据复核同轮，供 jobsRevalidateTarget 立即使用（其后无任何阻塞操作）。
+// gate 为测试确定性门（生产为 nil）。
+func (m *JobManager) jobsAuthCoherentDecision(auth jobAuthMeta, jobType string, job BatchJob, target JobNodeResult, gate *jobsAuthGate) (NodeRecord, bool, *apiToken, error) {
+	for attempt := 0; attempt < jobsAuthCoherentAttempts; attempt++ {
+		before, beforeOK := m.server.store.GetNode(target.NodeID)
+		if gate != nil {
+			gate.wait()
+		}
+		tok, err := m.server.jobsRevalidateCredential(auth, jobType)
+		if err != nil {
+			return NodeRecord{}, false, nil, err
+		}
+		after, afterOK := m.server.store.GetNode(target.NodeID)
+		if beforeOK == afterOK && (!afterOK || jobsNodeSnapshotSame(*before, *after)) {
+			var rec NodeRecord
+			if afterOK {
+				rec = *after
+			}
+			return rec, afterOK, tok, nil
+		}
+		// 凭据复核窗口内节点分组/在线状态已变化：重跑完整决策。
+	}
+	return NodeRecord{}, false, nil, errJobsAuthSnapshotUnstable
+}
+
+// jobsNodeSnapshotSame 比较两份节点快照中影响派发授权的字段（P0-02/R9）。
+func jobsNodeSnapshotSame(a, b NodeRecord) bool {
+	return a.ID == b.ID && a.Status == b.Status && strings.TrimSpace(a.Meta.Group) == strings.TrimSpace(b.Meta.Group)
 }
 
 // idleNodeWorker 结束未派发节点（取消/关停中断路径）并记变更审计。
@@ -890,6 +973,9 @@ func (m *JobManager) finishJobAuthFailure(run *jobRunState, auth jobAuthMeta, er
 			run.job.Results[i].Status = JobNodeFailed
 			run.job.Results[i].Error = err.Error()
 			run.job.Results[i].ErrorCode = "credential_revoked"
+			// R8-P2-02：启动凭据失败路径的节点结果同样携带真实完成时间戳，
+			// 历史重建绝不回退到重建时刻。
+			run.job.Results[i].FinishedAtUnix = time.Now().Unix()
 		}
 	}
 	run.rev++
@@ -1199,6 +1285,9 @@ func (m *JobManager) runNode(ctx context.Context, job BatchJob, target JobNodeRe
 				Status:    JobNodeFailed,
 				Error:     "执行器内部错误",
 				ErrorCode: "panic",
+				// R8-P2-02：panic 恢复的终态节点结果同样携带真实完成时间戳，
+				// 历史重建绝不回退到重建时刻。
+				FinishedAtUnix: time.Now().Unix(),
 			}
 		}
 	}()
