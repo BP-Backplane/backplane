@@ -393,8 +393,10 @@ const (
 //     floor(lead/c) 折算前导缺失轮询（lead 恰为 c 时缺 1 次）。尾部 to 为排他
 //     边界，缺失槽位判定相位感知且锚定重复时序证据（P1-19 反例 E/F/G/H/I）：
 //     尾部节奏 run 有重复证据（n >= 3 或 run 自身 >= 2 个样本）时重建相位网格
-//     （run 相位 p 取 run 内全部样本 (ts-from) mod c 的中位数，相位聚在 0/c-1
-//     两侧时先映射 >c/2 为 v-c 再取中位、回绕 [0, c)，网格锚 k =
+//     （run 相位 p 取 run 内全部样本 (ts-from) mod c 的下中位数，相位聚在
+//     0/c-1 两侧时先映射 >c/2 为 v-c 再取下中位、回绕 [0, c)；完成时间戳只
+//     会延迟不会提前，相位在 p/p+1 对半分取下中位 p，避免上中位把整条网格
+//     前移 1s 丢掉调度槽位，P1-19 R15 反例 J），网格锚 k =
 //     round((lastTS-(from+p))/c)，gridLast = from+p+k×c），对严格落在
 //     (gridLast, to) 内的全部调度槽位逐个累加缺失（反例 I：27s 相位 2 尾部
 //     连丢 272/299 两槽，gridLast=245 → 2 次缺失，旧实现 trail >= 1.25×c 时
@@ -518,8 +520,8 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	// 尾部缺口是半开区间 (ts[n-1], to)。P1-19 R10 反例 E + 反例 F + R12 反例 G +
 	// R14 反例 I：尾部缺失槽位判定必须相位感知并锚定重复时序证据。尾部 run =
 	// 节奏等于 c = gapCad[n-2] 的最长间隔后缀（runStart 起共 n-1-runStart 个
-	// 间隔），其相位 p = run 内全部样本 (ts[k]-from) mod c 的中位数（相位聚在
-	// 0/c-1 两侧时先把 >c/2 的值映射为 v-c 再取中位，回绕到 [0, c)），网格锚
+	// 间隔），其相位 p = run 内全部样本 (ts[k]-from) mod c 的下中位数（相位聚在
+	// 0/c-1 两侧时先把 >c/2 的值映射为 v-c 再取下中位，回绕到 [0, c)），网格锚
 	// k = round((lastTS-(from+p))/c)，gridLast = from+p+k×c：
 	//   - 尾部节奏 run 有重复证据（n >= 3 或 run 自身 >= 2 个样本）：重建相位
 	//     网格后对严格落在 (gridLast, to) 内的全部调度槽位逐个累加缺失，跨越
@@ -563,7 +565,10 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 				phases = append(phases, medianPhase(k))
 			}
 			sort.Float64s(phases)
-			med := phases[len(phases)/2]
+			// 下中位数：完成时间戳只会延迟（>= 调度时刻），相位在 p/p+1 对半
+			// 分（如 5 个相位 2 + 5 个相位 3 的 1s 完成抖动）时真实调度相位是
+			// p，取上中位会把网格整体前移丢掉调度槽位（P1-19 R15 反例 J）。
+			med := phases[(len(phases)-1)/2]
 			p := math.Mod(med, float64(ci))
 			if p < 0 {
 				p += float64(ci)
