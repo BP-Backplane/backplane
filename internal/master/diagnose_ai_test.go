@@ -938,6 +938,64 @@ func TestAIGatewayCoverageMissedTrailingPollFloor(t *testing.T) {
 	}
 }
 
+// 验收（P1-19 反例 F）：尾部缺失槽位判定相位感知。27s 调度整体平移 phase 秒，
+// 窗口 [now-300, now) 归档 11 条 ts phase, phase+27, ..., phase+270：
+//   - phase 0/1/2：最后调度槽位 phase+297 严格在窗口内且完整错过 → 12 个机会，
+//     7/12 = 58.33% 拒绝，8/12 = 66.7% 接受。phase 1（反例 F 本体）trail=29，
+//     旧抖动守卫（超出 2 < max(2, 2.7)）漏计，7/11.1111 = 63.0% 错误越过门槛；
+//     相位网格 1+11×27 = 298 < 300 计 1 次缺失。
+//   - phase 3：273+27 = 300 为排他边界不在窗口内 → 11 个机会（分段期望
+//     10+3/27+1 = 11.1111），7/11.1111 = 63.0% 接受，6/11.1111 = 54.0% 拒绝。
+func TestAIGatewayCoverageShifted27sPhaseSweep(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	phase3Den := 10.0 + 3.0/27.0 + 1.0 // 分段期望：10 个间隔 + lead 3/27 + trail 27/27
+	cases := []struct {
+		name      string
+		phase     int64
+		validN    int
+		wantDen   float64
+		wantSpike bool
+	}{
+		{"phase 0: 7/12 = 58.3% 拒绝", 0, 7, 12, false},
+		{"phase 0: 8/12 = 66.7% 接受", 0, 8, 12, true},
+		{"phase 1: 7/12 = 58.3% 拒绝", 1, 7, 12, false},
+		{"phase 1: 8/12 = 66.7% 接受", 1, 8, 12, true},
+		{"phase 2: 7/12 = 58.3% 拒绝", 2, 7, 12, false},
+		{"phase 2: 8/12 = 66.7% 接受", 2, 8, 12, true},
+		{"phase 3: 7/11.1111 = 63.0% 接受", 3, 7, phase3Den, true},
+		{"phase 3: 6/11.1111 = 54.0% 拒绝", 3, 6, phase3Den, false},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, 11)
+		for i := 0; i < 11; i++ {
+			curFine = append(curFine, aiHistSample{T: now - 300 + c.phase + int64(i)*27, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, c.wantDen)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		if spike != c.wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, c.wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R7 反例 B）：有界抖动分组。20 条完整采样，ts 0,12,27,39,54,66,
 // 81,93,108,120,135,153,168,186,201,219,234,252,267,285，间隔序列 [12,15]×5 +
 // [18,15]×4 + [18]，尾部 15s 余量。锚定分段折算 = 18.1667 < 20，11/18.1667 =
