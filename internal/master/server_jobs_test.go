@@ -593,6 +593,248 @@ func TestJobIdempotencyStartupReconcile(t *testing.T) {
 	}
 }
 
+// jobsTestIdemBodyHash 计算与 handleJobCreate 一致的规范化请求体哈希。
+func jobsTestIdemBodyHash(t *testing.T) string {
+	t.Helper()
+	canon, err := json.Marshal(jobsCanonicalRequest{
+		Type: JobServiceControl, Group: "prod", Concurrency: jobsDefaultConcurrency, TimeoutSec: jobsDefaultTimeoutSec,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Confirm: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
+}
+
+const jobsTestIdemBody = `{"type":"service_control","group":"prod","params":{"unit":"x.service","operation":"restart"},"confirm":true}`
+
+// jobsTestNewDoc 构造已完成的 service_control 任务文档（终态 + 审计义务完成，
+// 保留清理不淘汰）。
+func jobsTestNewDoc(id string) *jobStoreDoc {
+	job := BatchJob{ID: id, Type: JobServiceControl, Group: "prod", Status: JobStatusSucceeded,
+		CreatedAtUnix: time.Now().Unix(), FinishedAtUnix: time.Now().Unix(),
+		Concurrency: jobsDefaultConcurrency, TimeoutSec: jobsDefaultTimeoutSec,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "j1", Hostname: "gpu-01", Status: JobStatusSucceeded}}}
+	recomputeJobProgress(&job)
+	return &jobStoreDoc{Version: jobsDocVersion, Revision: 1, Job: job, Auth: jobAuthMeta{Actor: "admin"},
+		FinalAudited: true, MutationAudited: true}
+}
+
+// TestJobIdempotencyStartupReadFailure 验证 R13-P1-02 反例 A：启动时
+// jobs/idempotency.json 瞬时读取失败（以目录占位制造确定性 EISDIR）→ 降级：
+// 幂等键准入 fail-closed（503），持久化拒绝以部分映射覆盖磁盘文件；存储恢复
+// 后惰性重载，同键重试返回既有任务，绝不派发重复变更。文件缺失（干净首启）
+// 不降级。
+func TestJobIdempotencyStartupReadFailure(t *testing.T) {
+	srv, ts, admin := jobHTTPTestServer(t, newJobTestExecutor())
+	if err := srv.jobManager.store.Create(jobsTestNewDoc("job_J")); err != nil {
+		t.Fatal(err)
+	}
+	acctID, ok := srv.cfg.ConsoleAuth.userAccountID("admin")
+	if !ok || acctID == "" {
+		t.Fatal("admin account id missing")
+	}
+	mapKey := "acc:" + acctID + "|k-restart"
+	hash := jobsTestIdemBodyHash(t)
+	idemPath := srv.jobsIdemPath()
+	writeIdem := func(doc string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(idemPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(idemPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resetIdem := func() {
+		t.Helper()
+		srv.jobsIdemMu.Lock()
+		srv.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+		srv.jobsIdemLoadFailed = false
+		srv.jobsIdemMu.Unlock()
+	}
+	writeIdem(`{"` + mapKey + `":{"body_hash":"` + hash + `","job_id":"job_J","principal":"` + mapKey + `","created_at_unix":1}}`)
+
+	// 重启模拟：映射文件瞬时不可读（目录占位，确定性读取失败，不依赖权限位）。
+	resetIdem()
+	if err := os.Remove(idemPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(idemPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv.jobsIdemLoad()
+	srv.jobsIdemMu.Lock()
+	degraded := srv.jobsIdemLoadFailed
+	n := len(srv.jobsIdempotency)
+	perr := srv.jobsIdemPersistLocked()
+	srv.jobsIdemMu.Unlock()
+	if !degraded || n != 0 {
+		t.Fatalf("transient read failure must degrade load: degraded=%v entries=%d", degraded, n)
+	}
+	if perr == nil {
+		t.Fatal("degraded persist must refuse to overwrite on-disk idempotency map")
+	}
+
+	// 降级期间幂等键准入 fail-closed：503 且不创建任务。
+	resp, _ := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp.StatusCode, http.StatusServiceUnavailable)
+	if got := len(srv.jobManager.store.List()); got != 1 {
+		t.Fatalf("degraded admission must not dispatch job, got %d jobs", got)
+	}
+
+	// 存储恢复：同键重试返回既有任务 job_J，绝不派发第二个任务。
+	if err := os.Remove(idemPath); err != nil {
+		t.Fatal(err)
+	}
+	writeIdem(`{"` + mapKey + `":{"body_hash":"` + hash + `","job_id":"job_J","principal":"` + mapKey + `","created_at_unix":1}}`)
+	resp, raw := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var out struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Job.ID != "job_J" {
+		t.Fatalf("same-key retry must return existing job: %s", raw)
+	}
+	if got := len(srv.jobManager.store.List()); got != 1 {
+		t.Fatalf("duplicate mutation dispatched: %d jobs", got)
+	}
+
+	// 文件确认缺失（干净首启）不降级：同键直接创建新任务。
+	resetIdem()
+	if err := os.Remove(idemPath); err != nil {
+		t.Fatal(err)
+	}
+	srv.jobsIdemLoad()
+	srv.jobsIdemMu.Lock()
+	degraded = srv.jobsIdemLoadFailed
+	srv.jobsIdemMu.Unlock()
+	if degraded {
+		t.Fatal("missing idempotency file must not degrade admission")
+	}
+	resp, raw = patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-fresh")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Job.ID == "" || out.Job.ID == "job_J" {
+		t.Fatalf("clean first run must create new job: %s", raw)
+	}
+}
+
+// TestJobStartupTransientDocumentReadFailure 验证 R13-P1-02 反例 B：启动时
+// 有效 job_*.json 文档瞬时读取失败（chmod 000）→ 不隔离（保留 jobs/ 原地），
+// 登记 unreadable；幂等对账保留引用该任务的映射；重放 fail-closed（503）绝不
+// 重建重复任务。存储恢复（重启重读）后同键重试返回既有任务。
+func TestJobStartupTransientDocumentReadFailure(t *testing.T) {
+	srv, ts, admin := jobHTTPTestServer(t, newJobTestExecutor())
+	dir := filepath.Join(srv.cfg.DataDir, "jobs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// pathFor 约定：任务 job_J 的文档为 jobs/job_job_J.json（启动读取失败时
+	// 按文件名提取任务 ID 登记 unreadable）。
+	docPath := filepath.Join(dir, "job_job_J.json")
+	raw, err := json.Marshal(jobsTestNewDoc("job_J"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(docPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(docPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(docPath); err == nil {
+		t.Skip("runner can read 0o000 files; transient read failure not reproducible")
+	}
+	st, err := newJobStore(srv.cfg.DataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.jobManager.store = st
+	if _, ok := st.Get("job_J"); ok {
+		t.Fatal("unreadable document must not load")
+	}
+	if !st.JobUnreadable("job_J") {
+		t.Fatal("unreadable document must be registered")
+	}
+	if _, err := os.Stat(docPath); err != nil {
+		t.Fatalf("unreadable document must stay in place: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "corrupt", "job_job_J.json")); err == nil {
+		t.Fatal("unreadable document must not be quarantined")
+	}
+
+	// 幂等对账：引用不可读任务的映射保留（幂等义务不丢）。
+	acctID, ok := srv.cfg.ConsoleAuth.userAccountID("admin")
+	if !ok || acctID == "" {
+		t.Fatal("admin account id missing")
+	}
+	mapKey := "acc:" + acctID + "|k-restart"
+	hash := jobsTestIdemBodyHash(t)
+	idemDoc := `{"` + mapKey + `":{"body_hash":"` + hash + `","job_id":"job_J","principal":"` + mapKey + `","created_at_unix":1}}`
+	if err := os.WriteFile(srv.jobsIdemPath(), []byte(idemDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	srv.jobsIdemLoadFailed = false
+	srv.jobsIdemMu.Unlock()
+	srv.jobsIdemLoad()
+	srv.jobsIdemMu.Lock()
+	e, ok := srv.jobsIdempotency[mapKey]
+	srv.jobsIdemMu.Unlock()
+	if !ok || e.JobID != "job_J" {
+		t.Fatalf("mapping for unreadable job must be preserved: %+v", e)
+	}
+
+	// 重放 fail-closed：503，绝不重建重复任务。
+	resp, _ := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp.StatusCode, http.StatusServiceUnavailable)
+	if got := len(st.List()); got != 0 {
+		t.Fatalf("uncertain job must not be re-dispatched, got %d jobs", got)
+	}
+
+	// 存储恢复（重启重读）：同键重试返回既有任务。
+	if err := os.Chmod(docPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := newJobStore(srv.cfg.DataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.jobManager.store = st2
+	if _, ok := st2.Get("job_J"); !ok {
+		t.Fatal("recovered document must load")
+	}
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	srv.jobsIdemLoadFailed = false
+	srv.jobsIdemMu.Unlock()
+	srv.jobsIdemLoad()
+	resp2, raw2 := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp2.StatusCode, http.StatusAccepted)
+	var out struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(raw2), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Job.ID != "job_J" {
+		t.Fatalf("recovered same-key retry must return existing job: %s", raw2)
+	}
+	if got := len(st2.List()); got != 1 {
+		t.Fatalf("duplicate mutation dispatched: %d jobs", got)
+	}
+}
+
 // TestJobIdempotencyEvictProtectsInflight 验证 P1-11：有界淘汰绝不淘汰
 // 在途预留（InFlight 标志，无论是否已预分配 JobID）。
 func TestJobIdempotencyEvictProtectsInflight(t *testing.T) {

@@ -119,6 +119,10 @@ type Server struct {
 	jobManager      *JobManager
 	jobsIdemMu      sync.Mutex
 	jobsIdempotency map[string]jobsIdempotencyEntry
+	// jobsIdemLoadFailed 标记 Idempotency 映射启动加载失败（瞬时 I/O 或解码失败，
+	// jobsIdemMu 保护）：降级期间幂等键准入 fail-closed（503），持久化拒绝覆盖
+	// 磁盘映射文件；键入请求可惰性重载恢复（R13-P1-02）。
+	jobsIdemLoadFailed bool
 
 	// migrationMu 保护 closing/migrationGen/migrationCancels 的读写；migrationWG
 	// 跟踪在途存储迁移（MigrateToSQLDatabase / MigrateActiveStoresToLocal，
