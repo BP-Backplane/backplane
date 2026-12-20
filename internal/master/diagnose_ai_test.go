@@ -4,6 +4,7 @@ package master
 // 全部使用注入时钟（固定 now）与预准备证据，无真实 I/O。
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1050,6 +1051,115 @@ func TestAIGatewayCoverage27sDelayedFirstObservation(t *testing.T) {
 		wantSpike := c.validN >= 8
 		if spike != wantSpike {
 			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
+// 验收（P1-19 R13 反例 H）：相位 2 且末条观测晚完成 2s。27s 调度窗口
+// [now-300, now) 归档 ts 2,29,...,245,274（11 条）：最后间隔 29 在抖动带内，
+// trail=26 < c=27，旧实现两个尾部分支都不进入，相位网格被跳过，期望分母
+// 11.1111，7/11.1111 = 63.0% 错误越过 60% 门槛。有界完成抖动（±25%）可把
+// 末条观测推到节奏阈值两侧：相位中位 2，k=round((274-2)/27)=10，网格
+// 2+270=272，下一槽位 299 < 300 → 1 次缺失 → 12 个机会：7/12 = 58.33%
+// 拒绝，8/12 = 66.7% 接受。
+func TestAIGatewayCoverage27sPhase2LateTwoSeconds(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{2, 29, 56, 83, 110, 137, 164, 191, 218, 245, 274}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"反例 H：7/12 = 58.3% 拒绝", 7},
+		{"反例 H：8/12 = 66.7% 接受", 8},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 8
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
+// 验收（P1-19 R13 反例 H）：27s 相位扫描叠加首/末条独立完成抖动 0..3s。
+// 首条晚 d0、末条晚 d1（其余按调度槽位 phase+27k）：分段期望恒为 300/27 =
+// 11.1111（lead+间隔和+trail = 300），内部间隔与 lead 均不触发缺失；尾部分支
+// 下界放宽到 0.75×c 后相位网格恒适用：phase 0/1/2 时网格下一槽位 phase+297
+// < 300 → 1 次缺失 → 12 个机会（7/12 = 58.33% 拒绝，8/12 = 66.7% 接受）；
+// phase 3 时下一槽位 300 为排他边界 → 0 次缺失 → 11.1111 个机会（7/11.1111 =
+// 63.0% 接受，6/11.1111 = 54.0% 拒绝）。
+func TestAIGatewayCoverage27sPhaseSweepJitteredEnds(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	phase3Den := 10.0 + 3.0/27.0 + 1.0 // 分段期望：10 个间隔 + lead 3/27 + trail 27/27
+	for phase := int64(0); phase <= 3; phase++ {
+		wantDen := 12.0
+		if phase == 3 {
+			wantDen = phase3Den
+		}
+		for d0 := int64(0); d0 <= 3; d0++ {
+			for d1 := int64(0); d1 <= 3; d1++ {
+				curTS := make([]int64, 11)
+				for i := range curTS {
+					curTS[i] = phase + int64(i)*27
+				}
+				curTS[0] += d0
+				curTS[10] += d1
+				name := fmt.Sprintf("phase %d 首条晚 %ds 末条晚 %ds", phase, d0, d1)
+				for _, validN := range []int{7, 8} {
+					st := newAIHistoryStore("")
+					curFine := make([]aiHistSample, 0, len(curTS))
+					for i, off := range curTS {
+						curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < validN, GatewayRequests: 10, GatewayErrors: 1})
+					}
+					st.data["n1|manual:gw-1"] = &aiHistorySeries{
+						NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+						Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+					}
+					evs := st.aiGatewayEvidenceForNode("n1", now)
+					if len(evs) != 1 {
+						t.Fatalf("%s: expected 1 evidence, got %+v", name, evs)
+					}
+					ev := evs[0]
+					cn := fmt.Sprintf("%s: %d 有效", name, validN)
+					wantPct := aiGatewayCoveragePct(validN, wantDen)
+					if ev.CoveragePct != wantPct {
+						t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", cn, ev.CoveragePct, wantPct, ev)
+					}
+					spike, _ := aiGatewayErrorSpike(ev, now)
+					wantSpike := aiGatewayCoveragePct(validN, wantDen) >= diagAIGatewayMinCoveragePct
+					if spike != wantSpike {
+						t.Fatalf("%s: spike = %v, want %v (%+v)", cn, spike, wantSpike, ev)
+					}
+				}
+			}
 		}
 	}
 }
