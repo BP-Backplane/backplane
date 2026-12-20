@@ -520,8 +520,9 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	// 尾部缺口是半开区间 (ts[n-1], to)。P1-19 R10 反例 E + 反例 F + R12 反例 G +
 	// R14 反例 I：尾部缺失槽位判定必须相位感知并锚定重复时序证据。尾部 run =
 	// 节奏等于 c = gapCad[n-2] 的最长间隔后缀（runStart 起共 n-1-runStart 个
-	// 间隔），其相位 p = run 内全部样本 (ts[k]-from) mod c 的下中位数（相位聚在
-	// 0/c-1 两侧时先把 >c/2 的值映射为 v-c 再取下中位，回绕到 [0, c)），网格锚
+	// 间隔），其相位 p = run 内全部样本 (ts[k]-from) mod c 锚定的最小相位（相位
+	// 聚在最小相位起 < c/4 有界完成抖动带内时；散布超出带时回退 c/2 映射下中位
+	// 数回绕到 [0, c)），网格锚
 	// k = round((lastTS-(from+p))/c)，gridLast = from+p+k×c：
 	//   - 尾部节奏 run 有重复证据（n >= 3 或 run 自身 >= 2 个样本）：重建相位
 	//     网格后对严格落在 (gridLast, to) 内的全部调度槽位逐个累加缺失，跨越
@@ -550,8 +551,11 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 			ci = 1
 		}
 		half := float64(ci) / 2
+		rawPhase := func(idx int) float64 {
+			return float64((ts[idx] - from) % ci)
+		}
 		medianPhase := func(idx int) float64 {
-			ph := float64((ts[idx] - from) % ci)
+			ph := rawPhase(idx)
 			if ph > half {
 				ph -= float64(ci)
 			}
@@ -559,19 +563,44 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 		}
 		switch {
 		case n >= 3 || n-runStart >= 2:
-			// 尾部节奏 run：相位中位锚定网格，逐槽位累加 (gridLast, to) 内缺失。
+			// 尾部节奏 run：相位锚定网格，逐槽位累加 (gridLast, to) 内缺失。
 			phases := make([]float64, 0, n-runStart)
 			for k := runStart; k <= n-1; k++ {
-				phases = append(phases, medianPhase(k))
+				phases = append(phases, rawPhase(k))
 			}
 			sort.Float64s(phases)
-			// 下中位数：完成时间戳只会延迟（>= 调度时刻），相位在 p/p+1 对半
-			// 分（如 5 个相位 2 + 5 个相位 3 的 1s 完成抖动）时真实调度相位是
-			// p，取上中位会把网格整体前移丢掉调度槽位（P1-19 R15 反例 J）。
-			med := phases[(len(phases)-1)/2]
-			p := math.Mod(med, float64(ci))
+			// 完成时间戳只会延迟（>= 调度时刻，有界完成抖动内不会提前）：run 相位
+			// 聚在最小相位起 < c/4 的有界抖动带内（如 0..3s 完成抖动）时，最小相位
+			// 即调度相位，且该判定与 c/2 回绕边界无关（P1-19 反例 K：26s 相位 13、
+			// 5 个内部 1s 延迟使相位 13/14 对半分，14 是 13 上方 +1 而非回绕 -12，
+			// 旧 c/2 映射下中位取 -12 回绕到 14；多数内部抖动：相位 2×4 + 3×6 时
+			// 下中位取 3，锚定最小相位取 2）。相位散布超出抖动带（如首样本晚完成
+			// 3s 且 run 横跨 c/2）时回退 c/2 映射下中位数。
+			anchor := phases[0]
+			p := anchor
+			for _, ph := range phases {
+				if ph-anchor >= float64(ci)/4 {
+					p = -1
+					break
+				}
+			}
 			if p < 0 {
-				p += float64(ci)
+				norm := make([]float64, 0, len(phases))
+				for _, ph := range phases {
+					if ph > half {
+						ph -= float64(ci)
+					}
+					norm = append(norm, ph)
+				}
+				sort.Float64s(norm)
+				// 下中位数：相位在 p/p+1 对半分（如 5 个相位 2 + 5 个相位 3 的
+				// 1s 完成抖动）时真实调度相位是 p，取上中位会把网格整体前移丢掉
+				// 调度槽位（P1-19 R15 反例 J）。
+				med := norm[(len(norm)-1)/2]
+				p = math.Mod(med, float64(ci))
+				if p < 0 {
+					p += float64(ci)
+				}
 			}
 			k := math.Round((float64(ts[n-1]-from) - p) / float64(ci))
 			gridLast := float64(from) + p + k*float64(ci)

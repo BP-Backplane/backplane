@@ -1294,6 +1294,109 @@ func TestAIGatewayCoverage27sPhaseSweepJitteredEnds(t *testing.T) {
 	}
 }
 
+// 验收（P1-19 R16 反例 K）：26s 相位 13 跨越 c/2 回绕边界的相位重建。26s 调度
+// 窗口 [now-300, now) 槽位 13,39,...,299：5 个内部槽位 117,143,169,195,221 各
+// 晚 1s 完成（118,144,170,196,222），槽位 273/299 整体缺失，归档 10 条
+// ts 13,39,65,91,118,144,170,196,222,247。相位 13×5 + 14×5 对半分且 14 在
+// c/2=13 之上：旧 c/2 映射把 14 变成 -12 < 13，下中位取 -12 回绕到 14，网格
+// 前移 1s：gridLast=248，槽位 274 计 1 次、300 为排他边界，分母
+// max(11.5385, 10+1) = 11.5385，7/11.5385 = 60.67% 错误越过门槛。完成时间戳
+// 只会延迟：相位聚在最小相位 13 起 < c/4=6.5 的抖动带内，锚定最小相位 13：
+// k=round((247-13)/26)=9，gridLast=247，槽位 273/299 均在窗口内 → 2 次缺失 →
+// 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.7% 接受。
+func TestAIGatewayCoverage26sPhase13WrapBoundaryInteriorJitter(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{13, 39, 65, 91, 118, 144, 170, 196, 222, 247}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"反例 K：7/12 = 58.3% 拒绝", 7},
+		{"反例 K：8/12 = 66.7% 接受", 8},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 8
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
+// 验收（P1-19 R16 多数内部抖动）：27s 相位 2 且 6 个内部槽位晚 1s 完成、尾部
+// 连丢 2 槽。槽位 2,29,...,299：槽位 83,110,137,164,191,218 各晚 1s 完成
+// （84,111,138,165,192,219），槽位 272/299 整体缺失，归档 10 条
+// ts 2,29,56,84,111,138,165,192,219,245。相位排序 2×4 + 3×6，下中位取 3，
+// 网格前移 1s：gridLast=246，槽位 273 计 1 次、300 为排他边界，分母
+// max(11.1111, 10+1) = 11.1111，7/11.1111 = 63.0% 错误越过门槛。完成时间戳
+// 只会延迟：相位聚在最小相位 2 起 < c/4=6.75 的抖动带内，锚定最小相位 2：
+// k=round((245-2)/27)=9，gridLast=245，槽位 272/299 均在窗口内 → 2 次缺失 →
+// 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.7% 接受。
+func TestAIGatewayCoverage27sPhase2MajorityInteriorJitter(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{2, 29, 56, 84, 111, 138, 165, 192, 219, 245}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"多数内部抖动：7/12 = 58.3% 拒绝", 7},
+		{"多数内部抖动：8/12 = 66.7% 接受", 8},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 8
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R7 反例 B）：有界抖动分组。20 条完整采样，ts 0,12,27,39,54,66,
 // 81,93,108,120,135,153,168,186,201,219,234,252,267,285，间隔序列 [12,15]×5 +
 // [18,15]×4 + [18]，尾部 15s 余量。锚定分段折算 = 18.1667 < 20，11/18.1667 =
