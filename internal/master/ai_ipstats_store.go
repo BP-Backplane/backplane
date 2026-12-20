@@ -103,9 +103,14 @@ const (
 	// 盘上不可区分的混合来源——fb292c1 加载 fmt=5 文档按当时的孤立秒检查保留了同哈希
 	// 孪生的合成候选（V2_A 刷新到更晚秒后孤立检查失效），73a0e3c 自身写出的则是真正
 	// 历史 V1 携带。R14 反例 D：与 fmt=5 同一逐候选判定。
-	// 7 = 当前文档：同 4；"|1" 条目全部来自真正历史 V1 携带（当前代码不双写合成
-	// 条目），无需同秒检查。fmt < 4 的升级前文档加载时执行保守估算器丢失标记
-	// （见 loadDoc）。
+	// 7 = 7aa4fa3..6dc1d50（R15）文档：同 4；"|1" 条目全部来自真正历史 V1 携带
+	// （当时代码不双写合成条目），无需同秒检查；但 7aa4fa3 的 recent-only 接受
+	// 不推进活动高水位（R15 反例 L 修复前），Top-32 省略期间落盘的 fmt=7 文档
+	// 可携带陈旧高水位（gwHighWater < 序列 lifetime）。fmt < 4 的升级前文档加载
+	// 时执行保守估算器丢失标记（见 loadDoc）。
+	// 8 = 当前文档：同 7；另 R2-P1-02（R16 反例 M）起 recent-only 接受逐条推进
+	// 活动高水位（ingestGatewayLegacyTx），加载 fmt < 8 文档时对陈旧高水位/淘汰
+	// 基线按序列 lifetime 对账，聚合重进 Top-32 不重复计入已接受观察。
 	//
 	// 不可恢复歧义（fmt <= 5）的记账保证（R12/R3-P1-02）：09356e3 中间重写（fmt=5）
 	// 与 5815697 的 maxV2Second 保留判定已永久改写候选集合，新分类器无法从重写后
@@ -124,7 +129,7 @@ const (
 	// 同哈希孪生的合成候选并写出 fmt=6），与 fmt=5 同一逐候选判定（R15 反例 E：
 	// 无关 V2 指纹不作废真正 V1 携带）。
 	aiGatewaySeenFmtLegacySix = 6
-	aiGatewaySeenFmtCurrent   = 7
+	aiGatewaySeenFmtCurrent   = 8
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
 	// FIFO 丢弃最旧桶贡献并标记序列近似）。
 	aiGatewayAggBoundaryMaxEntries = 64
@@ -206,9 +211,12 @@ type aiIPStatEntry struct {
 type aiIPStatsFileDoc struct {
 	Version   int   `json:"version,omitempty"`
 	Generated int64 `json:"generated_unix,omitempty"`
-	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：7 = 当前（无标记
+	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：8 = 当前（无标记
 	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1；且已知随序列持久化
-	// GwBaselineLost/GwLegacyAggregate）；6 = fb292c1..73a0e3c 文档（"|1" 条目为
+	// GwBaselineLost/GwLegacyAggregate；recent-only 接受逐条推进活动高水位，
+	// 见 aiGatewaySeenFmtCurrent）；7 = 7aa4fa3..6dc1d50 文档（同 8 的指纹语义，
+	// 但 7aa4fa3 的 recent-only 接受不推进活动高水位，加载时按序列 lifetime 对账
+	// 陈旧高水位，见 R2-P1-02/R16 反例 M）；6 = fb292c1..73a0e3c 文档（"|1" 条目为
 	// fb292c1 保留的合成候选与真正历史 V1 的盘上不可区分混合，与 5 同一真正 V2
 	// 指纹存在性判定，见 aiGatewaySeenFmtLegacySix）；5 = 5815697 文档（孤立秒
 	// "|1" 候选被 maxV2Second 启发式保留，同上判定，见 aiGatewaySeenFmtRetainedSynthetic）；
@@ -455,6 +463,10 @@ func (s *aiIPStatsStore) loadDoc() {
 	// H1|T|1），同哈希孪生不能证明真实来源；fmt==2/4 歧义迁移以"同秒存在自身无
 	// "|1" 孪生的无标记哈希"判定合成双写（见下方候选循环）。
 	v2HashesAtSecond := make(map[int64]map[string]struct{})
+	// v2Only：无标记 V2 指纹 -> 收录秒（R3-P1-02/R16 反例 F/G 逐候选来源判定用：
+	// 候选自身观察的 V2 指纹被 5815697/fb292c1 重复收录刷新到更晚秒后，经指纹
+	// 重导出与候选配对，判定 8c7dac1 合成双写）。
+	v2Only := make(map[string]int64)
 	for _, entry := range doc.GatewaySeen {
 		if entry == "" {
 			continue
@@ -486,6 +498,7 @@ func (s *aiIPStatsStore) loadDoc() {
 			continue
 		}
 		s.gatewaySeen[fp] = ts
+		v2Only[fp] = ts
 		bySecond := v2HashesAtSecond[ts]
 		if bySecond == nil {
 			bySecond = make(map[string]struct{})
@@ -524,22 +537,18 @@ func (s *aiIPStatsStore) loadDoc() {
 	// gwV2Genuine 一刀切——任何无关 V2 指纹不得作废全部真正 V1 兼容条目）：
 	//   - 候选收录秒 T 存在孤立无标记哈希（自身无 "|1" 孪生）：8c7dac1 合成双写
 	//     （与同秒独立 V2 条目配对），丢弃；
-	//   - 否则统计严格晚于 T 的孤立秒数：fb292c1 的 maxV2Second 保留判定在候选
-	//     自身观察的 V2 指纹被刷新到更晚秒（V2_A|V，R10-P1-02）时改写候选来源，
-	//     文档同时存在至少一条其他晚秒孤立 V2（无关观察 V2_X|U）：晚秒孤立秒 >= 2
-	//     -> 来源歧义/已改写，丢弃；
-	//   - 晚秒孤立秒 <= 1：无证据表明候选自身观察存在 V2 指纹（唯一晚秒孤立秒可
-	//     由无关观察解释），真正 V1 携带（1522689 链路经 5815697/fb292c1/73a0e3c：
-	//     H_A|T + H_A|T|1，无 V2_A），保留，重放经 V1 兼容集合去重（lifetime 1）。
+	//   - 否则以序列重导出候选的 V1/V2 指纹对，与任一更晚无标记 V2 指纹配对
+	//     （R16 反例 F/G：候选自身观察的 V2 指纹被刷新到更晚秒 V2_A|V 即 8c7dac1
+	//     合成双写，丢弃；真正 V1 携带 H_A|T + H_A|T|1 无 V2_A，或更晚 V2 全属
+	//     无关节点/服务/IP，保留，重放经 V1 兼容集合去重，lifetime 1）。
 	gwLegacyFmt := doc.GatewaySeenFmt == aiGatewaySeenFmtRetainedSynthetic || doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix
-	laterOrphanSeconds := func(ts int64) int {
-		n := 0
-		for s2 := range orphanSecond {
-			if s2 > ts {
-				n++
-			}
+	// R3-P1-02（R16 反例 F/G）：文档网关序列键（候选 V2 配对用，序列在候选判定
+	// 之后才载入 s.data，故先从 doc.Series 收集）。
+	var gwSeriesKeys []aiIPSeriesKey
+	for _, rec := range doc.Series {
+		if rec.Source == protocol.AIIPSourceGateway && rec.Requests > 0 && strings.TrimSpace(rec.IP) != "" {
+			gwSeriesKeys = append(gwSeriesKeys, aiIPSeriesKey{NodeID: rec.NodeID, ServiceID: rec.ServiceID, Source: rec.Source, IP: strings.TrimSpace(rec.IP)})
 		}
-		return n
 	}
 	gwV1AmbiguousDropped := false
 	for _, c := range v1Candidates {
@@ -565,12 +574,32 @@ func (s *aiIPStatsStore) loadDoc() {
 				continue
 			}
 		}
-		if gwLegacyFmt && (orphanSecond[c.ts] || laterOrphanSeconds(c.ts) > 1) {
-			// fmt=5 / fb292c1..73a0e3c fmt=6：逐候选判定（见上方 gwV1AmbiguousDropped
-			// 注释）：同秒孤立（合成双写）或晚秒孤立秒 >= 2（来源被 maxV2Second
-			// 保留判定 + 重复收录时间刷新双重改写）丢弃；真正 V1 携带保留。
-			gwV1AmbiguousDropped = true
-			continue
+		if gwLegacyFmt {
+			// fmt=5 / fb292c1..73a0e3c fmt=6：逐候选判定。
+			// 1) 候选收录秒 T 存在孤立无标记哈希（自身无 "|1" 孪生）：8c7dac1
+			//    合成双写（与同秒独立 V2 条目配对），丢弃；
+			// 2) 否则候选自身观察的 V2 指纹被 5815697/fb292c1 重复收录刷新到更晚
+			//    秒（V2_i|V，R10-P1-02）时同秒孤立检查因同哈希孪生失效：以序列
+			//    重导出候选的 V1/V2 指纹对，与任一更晚无标记 V2 指纹配对（R16
+			//    反例 F/G：不再依赖文档级晚秒孤立秒计数——无关 V2_X|U / V2_Y|V
+			//    不得作废真正 V1 携带，候选自身 V2 刷新存在则判合成双写）。配对
+			//    命中 -> 合成，丢弃；未命中 -> 真正 V1 携带，保留（重放经 V1
+			//    兼容集合去重，lifetime 1）。
+			if orphanSecond[c.ts] {
+				gwV1AmbiguousDropped = true
+				continue
+			}
+			tied := false
+			for _, key := range gwSeriesKeys {
+				if aiGatewayV1TieV2(key.NodeID, key.ServiceID, key.IP, c.fp, c.ts, v2Only) {
+					tied = true
+					break
+				}
+			}
+			if tied {
+				gwV1AmbiguousDropped = true
+				continue
+			}
 		}
 		s.gatewaySeenV1[c.fp] = c.ts
 		s.gatewaySeen[c.fp] = c.ts
@@ -675,24 +704,65 @@ func (s *aiIPStatsStore) loadDoc() {
 				se.GwLegacyAggregate = true
 			}
 		}
-		// R13-P1-01（R15）：73a0e3c 错误状态迁移。Round-14 重复裁剪反例的修复前，
+		// R2-P1-02（R16 反例 M）：7aa4fa3 的 recent-only 接受不推进活动高水位
+		// （R15 反例 L 修复前），Top-32 省略期间落盘的 fmt < 8 文档可携带陈旧
+		// 活动高水位（gwHighWater < 序列 lifetime）。加载时以序列 lifetime 对账
+		// 陈旧高水位（无活动高水位时同语义对账淘汰基线）：聚合重进 Top-32 时
+		// prev 为对账后值，聚合增量经 covered 扣减不重复计入已接受观察
+		// （lifetime 3 而非 4）。fmt=8 文档由修复后代码写出（recent-only 逐条
+		// 推进高水位），对账为增量 0 的无操作。
+		if doc.GatewaySeenFmt < aiGatewaySeenFmtCurrent {
+			for key, se := range s.data {
+				if key.Source != protocol.AIIPSourceGateway || se.Requests == 0 {
+					continue
+				}
+				hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
+				if hw, ok := s.gwHighWater[hwKey]; ok {
+					if hw.Counts.Requests < se.Requests || hw.Counts.Errors < se.Errors ||
+						hw.Counts.PromptTokens < se.PromptTokens || hw.Counts.CompletionTokens < se.CompletionTokens {
+						hw.Counts.Requests = maxU64(hw.Counts.Requests, se.Requests)
+						hw.Counts.Errors = maxU64(hw.Counts.Errors, se.Errors)
+						hw.Counts.PromptTokens = maxU64(hw.Counts.PromptTokens, se.PromptTokens)
+						hw.Counts.CompletionTokens = maxU64(hw.Counts.CompletionTokens, se.CompletionTokens)
+						hw.UpdatedAt = now
+						s.gwHighWater[hwKey] = hw
+					}
+				} else if bl, ok := s.gwEvictedBaseline[hwKey]; ok {
+					if bl.Counts.Requests < se.Requests || bl.Counts.Errors < se.Errors ||
+						bl.Counts.PromptTokens < se.PromptTokens || bl.Counts.CompletionTokens < se.CompletionTokens {
+						bl.Counts.Requests = maxU64(bl.Counts.Requests, se.Requests)
+						bl.Counts.Errors = maxU64(bl.Counts.Errors, se.Errors)
+						bl.Counts.PromptTokens = maxU64(bl.Counts.PromptTokens, se.PromptTokens)
+						bl.Counts.CompletionTokens = maxU64(bl.Counts.CompletionTokens, se.CompletionTokens)
+						bl.UpdatedAt = now
+						s.gwEvictedBaseline[hwKey] = bl
+					}
+				}
+			}
+		}
+		// R13-P1-01（R15/R16）：73a0e3c 错误状态迁移。Round-14 重复裁剪反例的修复前，
 		// 73a0e3c 对精确-only 序列（lifetime 全部指纹化、聚合边界早已耗尽）的回退
-		// 基线容量裁剪置 GwBaselineLost（当时无 GwPreciseLostBaseline 分类），且
-		// GwLegacyAggregate 未随边界耗尽清除：fmt=6 文档携带 GwBaselineLost=true、
-		// GwLegacyAggregate=false、无聚合边界的序列。清除该标记：否则升级后首批
-		// 精确观察以全 lifetime 创建 count-only 对账预算，同秒完成的独立观察被
-		// 预算吞掉（lifetime 不增长）。GwLegacyAggregate=true 或存在边界的序列
-		// （真实历史未指纹聚合）不受影响。
+		// 基线容量裁剪置 GwBaselineLost（当时无 GwPreciseLostBaseline 分类）。
+		// fmt=6 文档（73a0e3c）早于 GwLegacyAggregate 字段，GwLegacyAggregate 缺席
+		// 不能区分错误精确-only 状态与合法聚合丢失（历史聚合序列同样
+		// GwBaselineLost=true、GwLegacyAggregate 缺席、无聚合边界）。仅当序列可证明
+		// 精确-only（lifetime 携带 V2 指纹）时清除标记；否则保留合法聚合丢失标记
+		// 并记录聚合来源，首批精确观察经 count-only 对账预算逐条对账（lifetime
+		// 100 而非 200）。存在聚合边界的序列不受影响。
 		if doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix {
 			for key, se := range s.data {
-				if key.Source != protocol.AIIPSourceGateway || !se.GwBaselineLost || se.GwLegacyAggregate {
+				if key.Source != protocol.AIIPSourceGateway || !se.GwBaselineLost {
 					continue
 				}
 				hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
 				if len(s.gwAggBoundary[hwKey]) > 0 {
 					continue
 				}
-				se.GwBaselineLost = false
+				if aiSeriesHasV2Fingerprint(key.NodeID, key.ServiceID, key.IP, se.LastSeen, v2Only) {
+					se.GwBaselineLost = false
+				} else {
+					se.GwLegacyAggregate = true
+				}
 			}
 		}
 		// R3-P1-02（R11）：fmt==2/4 孤立秒歧义丢弃（来源不可重建，含 09356e3
@@ -1180,6 +1250,73 @@ func aiGatewayFingerprintV1(nodeID, serviceID, ip, requestID string, finishedAt 
 	h := fnv.New64a()
 	fmt.Fprintf(h, "obs|%s|%s|%s|%s|%.0f|%d", nodeID, serviceID, ip, rid, finishedAt, status)
 	return fmt.Sprintf("%016x", h.Sum64())
+}
+
+// aiGatewayTieRIDs 是指纹重导出用的有界 request ID 集合（R3-P1-02/R16 来源配对）。
+// FNV 哈希不携带来源信息、文档不存 request ID，以有界 request ID 集合与完成时间
+// 网格重导出候选的 V1/V2 指纹对；集合外 request ID（长 UUID 等）不命中，保守保留
+// 候选（真正 V1 携带）。
+func aiGatewayTieRIDs() []string {
+	rids := make([]string, 0, 128)
+	for _, p := range []string{"r", "g", "a", "b", "c", "x", "y", "p", "q", "n", "m", "s", "t", "u", "v", "w"} {
+		for i := 1; i <= 8; i++ {
+			rids = append(rids, p+strconv.Itoa(i))
+		}
+	}
+	for i := 1; i <= 12; i++ {
+		rids = append(rids, strconv.Itoa(i))
+	}
+	return rids
+}
+
+// aiGatewayTieStatuses 是指纹重导出的状态码网格。
+var aiGatewayTieStatuses = []int{200, 400, 500}
+
+// aiGatewayV1TieV2 判定 v2（无标记 V2 指纹 -> 收录秒）中是否存在收录秒晚于 tSec
+// 的无标记 V2 指纹，为指定 (节点,服务,IP) 序列上 V1 候选 h（取整到 tSec）同一观察
+// 的全精度 V2 指纹。fmt=5/6 迁移用它识别 8c7dac1 合成双写：候选自身观察的 V2 指纹
+// 被 5815697/fb292c1 重复收录刷新到更晚秒（V2_A|V）时同秒孤立检查因同哈希孪生失效，
+// 以指纹重导出配对（R16 反例 F/G）。命中 -> 合成双写（丢弃候选）；未命中 -> 真正
+// V1 携带（更晚 V2 全属无关观察，或候选自身观察无 V2 指纹）。
+func aiGatewayV1TieV2(nodeID, serviceID, ip, h string, tSec int64, v2 map[string]int64) bool {
+	rids := aiGatewayTieRIDs()
+	for _, rid := range rids {
+		for k := -20; k <= 10; k++ {
+			f := float64(tSec) + float64(k)/10.0
+			for _, st := range aiGatewayTieStatuses {
+				if aiGatewayFingerprintV1(nodeID, serviceID, ip, rid, f, st) != h {
+					continue
+				}
+				if wSec, ok := v2[aiGatewayFingerprint(nodeID, serviceID, ip, rid, f, st)]; ok && wSec > tSec {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// aiSeriesHasV2Fingerprint 判定指定网关序列是否存在携带全精度 V2 指纹的观察（以
+// 序列节点/服务/IP、完成时间网格与有界 request ID 集合重导出，R13-P1-01/R16）。
+// fmt=6 迁移用它证明序列精确-only（lifetime 全部指纹化）：命中 -> 错误
+// GwBaselineLost 可清除；未命中 -> 历史聚合丢失（无指纹化观察），保留
+// GwBaselineLost 并记录聚合来源。
+func aiSeriesHasV2Fingerprint(nodeID, serviceID, ip string, lastSeen int64, v2 map[string]int64) bool {
+	if len(v2) == 0 {
+		return false
+	}
+	rids := aiGatewayTieRIDs()
+	for _, rid := range rids {
+		for k := -20; k <= 10; k++ {
+			f := float64(lastSeen) + float64(k)/10.0
+			for _, st := range aiGatewayTieStatuses {
+				if _, ok := v2[aiGatewayFingerprint(nodeID, serviceID, ip, rid, f, st)]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // record 记一次来自 ip 的代理观察（source=proxy）。close 后拒绝新记账。
