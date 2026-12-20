@@ -69,6 +69,10 @@ const (
 	// 同哈希孪生只是 9215ad9 的复制，不能证明真实来源），丢弃（真实去重由其 V2
 	// 条目承担）；秒 T 全部无标记哈希都有各自的 "|1" 孪生（1522689 真正历史批次：
 	// 单次轮询的 H1、H2 各自双写，H1|T + H1|T|1 + H2|T + H2|T|1）时全部保留。
+	// R10 部分消费修正：秒 T 存在孤立无标记哈希且存在更晚秒 U > T 收录的 V2 条目
+	// 时，孤立者为被部分消费的真正兼容条目（9215ad9/e897098 在 U 消费 "|1" 并以
+	// V2 登记于 U，如 H_A|T + H_B|T + H_B|T|1 + V2_A|U），H_B|T|1 保留；来源不可
+	// 重建时对网关序列显式保留 Approximate 不确定性（R3-P1-02/R10-P2-04）。
 	// 残余歧义（真正 V1 收录秒恰与无 "|1" 孪生的无关 V2 条目碰撞）保守接受丢弃：
 	// 最多损失该条 #177 前观察的重放去重。兼容集合命中即消费、随 24h 保留期有界
 	// 淘汰，使升级后重放的 #177 前观察仍被去重而非整体重计。
@@ -417,29 +421,50 @@ func (s *aiIPStatsStore) loadDoc() {
 		}
 		m[c.fp] = struct{}{}
 	}
+	// R10-P2-04：同秒孤立 V2 判定按收录秒一次算成（O(N)），该秒全部候选复用，
+	// 不再对每个候选重复扫描同秒无标记哈希；maxV2Second 供来源歧义判定。
+	orphanSecond := make(map[int64]bool)
+	maxV2Second := int64(0)
+	for ts, hashes := range v2HashesAtSecond {
+		if ts > maxV2Second {
+			maxV2Second = ts
+		}
+		twins := v1TwinAtSecond[ts]
+		for h := range hashes {
+			if _, tw := twins[h]; !tw {
+				orphanSecond[ts] = true
+				break
+			}
+		}
+	}
+	// gwV1AmbiguousRetained：存在来源不可重建的兼容条目（秒 T 有孤立无标记哈希，
+	// 且存在严格更晚秒 U > T 收录的 V2 条目），序列加载后显式保留不确定性。
+	gwV1AmbiguousRetained := false
 	for _, c := range v1Candidates {
 		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite || doc.GatewaySeenFmt == aiGatewaySeenFmtRewritten {
-			// fmt==2/4 歧义迁移策略（R3-P1-02/R9，同秒孤立 V2 哈希判定）：
-			// 1) 秒 T 存在自身无 "|1" 孪生的无标记哈希 H_v2：8c7dac1 合成双写
-			//    （合成 H_i 与独立 V2 条目 H_v2 配对；H_i 的同哈希无标记孪生只是
-			//    9215ad9 的复制，不能证明真实来源），判定为合成并丢弃（真实去重由
-			//    其 V2 条目承担）；e897098 的孪生判定保留的合成条目（fmt=4 文档）
-			//    同此处理；
-			// 2) 秒 T 全部无标记哈希都有各自的 "|1" 孪生：1522689 真正历史批次
+			// fmt==2/4 歧义迁移策略（R3-P1-02/R9/R10，同秒孤立 V2 哈希判定）：
+			// 1) 秒 T 存在自身无 "|1" 孪生的无标记哈希 H_v2 且全部 V2 条目都在秒 T：
+			//    8c7dac1 合成双写（合成 H_i 与独立 V2 条目 H_v2 配对；H_i 的同哈希
+			//    无标记孪生只是 9215ad9 的复制，不能证明真实来源），判定为合成并
+			//    丢弃（真实去重由其 V2 条目承担）；e897098 的孪生判定保留的合成
+			//    条目（fmt=4 文档）同此处理；
+			// 2) 秒 T 存在孤立无标记哈希且存在更晚秒 U > T 收录的 V2 条目：孤立者
+			//    为被部分消费的真正兼容条目（9215ad9/e897098 在 U 消费 "|1" 并以
+			//    V2 登记于 U，原无标记取整指纹滞留 T，如 H_A|T + H_B|T + H_B|T|1 +
+			//    V2_A|U），标记候选保留；来源不可重建，置 gwV1AmbiguousRetained
+			//    （加载后对网关序列显式保留 Approximate 不确定性）；
+			// 3) 秒 T 全部无标记哈希都有各自的 "|1" 孪生：1522689 真正历史批次
 			//    （单次轮询多条观察各自双写，H1|T + H1|T|1 + H2|T + H2|T|1），
 			//    全部保留；
-			// 3) 无同秒无标记哈希：自更旧文档携带的真正历史 V1，保留。
-			// 残余歧义（真正 V1 收录秒恰与无 "|1" 孪生的无关 V2 条目碰撞）保守
-			// 接受丢弃：最多损失该条 #177 前观察的重放去重。
-			orphan := false
-			for h := range v2HashesAtSecond[c.ts] {
-				if _, tw := v1TwinAtSecond[c.ts][h]; !tw {
-					orphan = true
-					break
+			// 4) 无同秒无标记哈希：自更旧文档携带的真正历史 V1，保留。
+			// 残余歧义（真正 V1 收录秒恰与无 "|1" 孪生的无关 V2 条目碰撞，且 V2
+			// 全部同秒）保守接受丢弃：最多损失该条 #177 前观察的重放去重。
+			if orphanSecond[c.ts] {
+				if maxV2Second > c.ts {
+					gwV1AmbiguousRetained = true
+				} else {
+					continue
 				}
-			}
-			if orphan {
-				continue
 			}
 		}
 		s.gatewaySeenV1[c.fp] = c.ts
@@ -538,6 +563,15 @@ func (s *aiIPStatsStore) loadDoc() {
 				}
 				se.GwBaselineLost = true
 				se.Approximate = true
+			}
+		}
+		// R3-P1-02（R10）：来源歧义保留的兼容条目（fmt==2/4 孤立秒 + 更晚秒 V2
+		// 消费）：provenance 不可重建，对全部网关序列显式保留不确定性。
+		if gwV1AmbiguousRetained {
+			for key, se := range s.data {
+				if key.Source == protocol.AIIPSourceGateway {
+					se.Approximate = true
+				}
 			}
 		}
 		if len(doc.Series) == 0 {
@@ -995,6 +1029,61 @@ type aiGatewayRecentAcc struct {
 	reqs, errs, pt, ct uint64
 }
 
+// reconcileAggBoundaryLocked 对一条观察与键的聚合-only 迁移边界队列对账（精确
+// 路径与旧版 recent 路径共用，R2-P1-02/R10）：Count > 0、完成时间不晚于边界记录
+// 时间（CreatedAt）且落在回看窗口内的条目被对账：请求数抵消 1（不随精确观察
+// 增长），错误/token 按观察自身贡献与边界剩余有界扣减（LegacyCountOnly 边界无
+// 错误/token 维度，历史聚合已把重叠部分计入 lifetime，只抵消请求数 1，观察自身
+// 的桶贡献不再重复计入）；返回是否对账与是否抑制观察自身的桶贡献。队列随后
+// 紧凑（耗尽条目移除，空即删键）。调用方持 mu。
+func (s *aiIPStatsStore) reconcileAggBoundaryLocked(hwKey string, se *aiIPSeries, d aiIPBucketCounts, atUnix int64) (reconciled bool, bucketSuppressed bool) {
+	q := s.gwAggBoundary[hwKey]
+	if len(q) == 0 {
+		return false, false
+	}
+	for i := range q {
+		b := &q[i]
+		if b.Count == 0 || atUnix > b.CreatedAt || b.CreatedAt-atUnix > aiGatewayAggBoundaryReconcileWindowSec {
+			continue
+		}
+		b.Count--
+		se.Requests += d.Requests - 1
+		se.Approximate = true
+		if b.LegacyCountOnly {
+			bucketSuppressed = true
+		} else {
+			subErr := minU64(d.Errors, b.Errors)
+			subPT := minU64(d.PromptTokens, b.PromptTokens)
+			subCT := minU64(d.CompletionTokens, b.CompletionTokens)
+			b.Errors -= subErr
+			b.PromptTokens -= subPT
+			b.CompletionTokens -= subCT
+			se.Errors += d.Errors - subErr
+			se.PromptTokens += d.PromptTokens - subPT
+			se.CompletionTokens += d.CompletionTokens - subCT
+			sub := aiIPBucketCounts{Requests: 1, Errors: subErr, PromptTokens: subPT, CompletionTokens: subCT}
+			subBucket(se.Minute, b.MinuteAt, sub)
+			subBucket(se.Hour, b.HourAt, sub)
+		}
+		reconciled = true
+		break
+	}
+	// 紧凑队列：移除耗尽条目，队列空即删除键。
+	q = s.gwAggBoundary[hwKey]
+	kept := q[:0]
+	for _, b := range q {
+		if b.Count > 0 {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.gwAggBoundary, hwKey)
+	} else {
+		s.gwAggBoundary[hwKey] = kept
+	}
+	return reconciled, bucketSuppressed
+}
+
 // acceptGatewayObsTx 把去重指纹（V2 当前格式 + V1 旧格式兼容，R3-P1-02）、序列
 // 计数、稀疏桶、LastSeen 与代际递增作为一次事务在 store 锁内提交（P1-06：异步
 // 落盘快照不可能只捕获指纹而丢掉对应计数）。返回 false 表示指纹重复或 store
@@ -1006,6 +1095,10 @@ func (s *aiIPStatsStore) acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy 
 		return false
 	}
 	if _, dup := s.gatewaySeen[fp]; dup {
+		// R10-P1-02：持续被观察的指纹刷新收录时间（网关活跃队列中的请求不得
+		// 因 24h 保留期过期后被重新计数 2 -> 4 -> 6）；标脏由周期 flush 持久化。
+		s.gatewaySeen[fp] = now.Unix()
+		s.dirty = true
 		s.mu.Unlock()
 		return false
 	}
@@ -1036,71 +1129,29 @@ func (s *aiIPStatsStore) acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy 
 	//     自身的桶贡献照常累加，滚动窗口与 lifetime 均不重计；
 	//   - 不确定记账（边界剩余无法精确归属的部分）以序列 approximate 显式标记。
 	hwKey := aiStatsKey(nodeID, serviceID) + "|gw|" + ip
-	reconciled := false
-	obsBucketSuppressed := false
-	// R2-P1-02（R8/R9）：估算器/边界丢失的历史聚合序列（GwBaselineLost，fmt < 4
+	// R2-P1-02（R8/R9/R10）：估算器/边界丢失的历史聚合序列（GwBaselineLost，fmt < 4
 	// 文档加载补标或基线上限裁剪标记）且无迁移边界时，首批精确观察直接到达：
 	// 升级前聚合 lifetime（se.Requests）可能与首批精确观察（同一批近期请求）完全
 	// 重叠，且聚合边界已随旧版裁剪丢失、无对账目标。保守建立 count-only 对账
-	// 预算（LegacyCountOnly，以 se.Requests 为上限）：精确观察逐条对账，lifetime
-	// 不增长（100 保持 100，而非 200），Approximate 保持（历史聚合归因不确定）；
+	// 预算（LegacyCountOnly，以 se.Requests 为上限）：完成时间不晚于历史最后观察
+	// 时间（se.LastSeen）的精确观察逐条对账，lifetime 不增长（100 保持 100，而非
+	// 200），Approximate 保持（历史聚合归因不确定）；完成时间晚于 LastSeen 的是
+	// 真正的新流量（历史聚合未覆盖），正常计数不消耗历史预算（R10 反例 A：
+	// LastSeen = T 后 T+500..T+599 完成的 10 条新观察计为 110 而非被预算吞掉）。
 	// 预算耗尽后后续观察正常计数。若首批到达前先有未变化聚合轮询，
 	// ingestGatewayLegacyTx 的增量 0 保守重建已把 GwBaselineLost 转换为同语义的
 	// count-only 边界（R9），精确批次经该边界对账，不进入本路径。
 	if se.GwBaselineLost && len(s.gwAggBoundary[hwKey]) == 0 && se.Requests > 0 {
+		createdAt := se.LastSeen
+		if createdAt <= 0 {
+			createdAt = now.Unix()
+		}
 		s.gwAggBoundary[hwKey] = []aiGatewayAggBoundaryEntry{{
-			Count: se.Requests, CreatedAt: now.Unix(), LegacyCountOnly: true,
+			Count: se.Requests, CreatedAt: createdAt, LegacyCountOnly: true,
 		}}
 		se.GwBaselineLost = false
 	}
-	if q := s.gwAggBoundary[hwKey]; len(q) > 0 {
-		for i := range q {
-			b := &q[i]
-			if b.Count == 0 || atUnix > b.CreatedAt || b.CreatedAt-atUnix > aiGatewayAggBoundaryReconcileWindowSec {
-				continue
-			}
-			b.Count--
-			se.Requests += d.Requests - 1
-			se.Approximate = true
-			if b.LegacyCountOnly {
-				// 实际 f194b78 count-only 边界（仅 {k,c}，无错误/token 维度）：
-				// 历史聚合已把重叠请求的错误/token 计入序列 lifetime（b 中对应
-				// 维度不可重建），不得对重叠部分重复累加，只抵消请求数 1；超出
-				// b.Count 的后续观察不满足对账条件，正常整体计数。桶位置无法
-				// 重建，聚合贡献已覆盖对应滚动窗口，观察自身的桶贡献不再重复
-				// 计入（P1-04/R4/R5）。
-				obsBucketSuppressed = true
-			} else {
-				subErr := minU64(d.Errors, b.Errors)
-				subPT := minU64(d.PromptTokens, b.PromptTokens)
-				subCT := minU64(d.CompletionTokens, b.CompletionTokens)
-				b.Errors -= subErr
-				b.PromptTokens -= subPT
-				b.CompletionTokens -= subCT
-				se.Errors += d.Errors - subErr
-				se.PromptTokens += d.PromptTokens - subPT
-				se.CompletionTokens += d.CompletionTokens - subCT
-				sub := aiIPBucketCounts{Requests: 1, Errors: subErr, PromptTokens: subPT, CompletionTokens: subCT}
-				subBucket(se.Minute, b.MinuteAt, sub)
-				subBucket(se.Hour, b.HourAt, sub)
-			}
-			reconciled = true
-			break
-		}
-		// 紧凑队列：移除耗尽条目，队列空即删除键。
-		q := s.gwAggBoundary[hwKey]
-		kept := q[:0]
-		for _, b := range q {
-			if b.Count > 0 {
-				kept = append(kept, b)
-			}
-		}
-		if len(kept) == 0 {
-			delete(s.gwAggBoundary, hwKey)
-		} else {
-			s.gwAggBoundary[hwKey] = kept
-		}
-	}
+	reconciled, obsBucketSuppressed := s.reconcileAggBoundaryLocked(hwKey, se, d, atUnix)
 	if !reconciled {
 		se.Requests += d.Requests
 		se.Errors += d.Errors
@@ -1197,8 +1248,40 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 	changed := false
 	var acceptedReqs int
 	nowUnix := now.Unix()
+	// R2-P1-02（R10 反例 B）：GwBaselineLost 序列在 recent_requests 处理之前先
+	// 转换为 count-only 对账边界：时间界限 = 历史 LastSeen，完成时间晚于 LastSeen
+	// 的 recent 观察是真正的新流量（正常计数），不晚于的与历史聚合重叠，对账
+	// 消耗预算而不叠加在 lifetime 累加器之上。无任何估计器/基线可用时以当前
+	// 聚合保守重建基线（增量 0），不得把整个聚合重放为新流量（100 -> 200）。
+	lostConservative := make(map[string]bool)
+	for _, c := range cips {
+		gse := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: c.ip}]
+		if gse == nil || !gse.GwBaselineLost {
+			continue
+		}
+		hwKey := aiStatsKey(nodeID, serviceID) + "|gw|" + c.ip
+		_, hasHW := s.gwHighWater[hwKey]
+		_, hasBL := s.gwEvictedBaseline[hwKey]
+		gse.GwBaselineLost = false
+		if hasHW || hasBL {
+			continue
+		}
+		lostConservative[hwKey] = true
+		if len(s.gwAggBoundary[hwKey]) == 0 && gse.Requests > 0 {
+			createdAt := gse.LastSeen
+			if createdAt <= 0 {
+				createdAt = nowUnix
+			}
+			s.gwAggBoundary[hwKey] = []aiGatewayAggBoundaryEntry{{
+				Count: gse.Requests, CreatedAt: createdAt, LegacyCountOnly: true,
+			}}
+		}
+	}
 	for _, r := range recents {
 		if _, dup := s.gatewaySeen[r.fp]; dup {
+			// R10-P1-02：持续被观察的指纹刷新收录时间（不得因 24h 过期重计）。
+			s.gatewaySeen[r.fp] = nowUnix
+			s.dirty = true
 			continue
 		}
 		// R3-P1-02：V1 旧格式指纹在保留期内同样参与去重；命中即消费删除，
@@ -1213,27 +1296,37 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 		s.gatewaySeen[r.fp] = nowUnix
 		key := aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: r.ip}
 		se := s.seriesLocked(key, now)
-		se.Requests += r.d.Requests
-		se.Errors += r.d.Errors
-		se.PromptTokens += r.d.PromptTokens
-		se.CompletionTokens += r.d.CompletionTokens
+		// R2-P1-02（R10）：与迁移边界对账（历史聚合-only 预算），同精确路径。
+		reconciled, obsBucketSuppressed := s.reconcileAggBoundaryLocked(aiStatsKey(nodeID, serviceID)+"|gw|"+r.ip, se, r.d, r.at)
+		if !reconciled {
+			se.Requests += r.d.Requests
+			se.Errors += r.d.Errors
+			se.PromptTokens += r.d.PromptTokens
+			se.CompletionTokens += r.d.CompletionTokens
+		}
 		if r.at > se.LastSeen {
 			se.LastSeen = r.at
 		}
 		se.UpdatedAt = nowUnix
 		// 旧 Agent 回退路径整体为估算（spec §2.4：结果行标记 approximate=true）。
 		se.Approximate = true
-		addBucket(se.Minute, minuteKey(r.at), r.d)
-		addBucket(se.Hour, hourKey(r.at), r.d)
-		acc := covered[r.ip]
-		if acc == nil {
-			acc = &aiGatewayRecentAcc{}
-			covered[r.ip] = acc
+		if !obsBucketSuppressed {
+			addBucket(se.Minute, minuteKey(r.at), r.d)
+			addBucket(se.Hour, hourKey(r.at), r.d)
 		}
-		acc.reqs += r.d.Requests
-		acc.errs += r.d.Errors
-		acc.pt += r.d.PromptTokens
-		acc.ct += r.d.CompletionTokens
+		if !reconciled {
+			// 只有真正新观察参与聚合增量重叠扣减（P1-04）；对账观察属历史
+			// 聚合，不属于本次轮询的聚合增量。
+			acc := covered[r.ip]
+			if acc == nil {
+				acc = &aiGatewayRecentAcc{}
+				covered[r.ip] = acc
+			}
+			acc.reqs += r.d.Requests
+			acc.errs += r.d.Errors
+			acc.pt += r.d.PromptTokens
+			acc.ct += r.d.CompletionTokens
+		}
 		acceptedReqs += int(r.d.Requests)
 		changed = true
 	}
@@ -1249,37 +1342,12 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 			// 重建基线，未变化的后续聚合不得整体重放为新流量。
 			if bl, ok := s.gwEvictedBaseline[hwKey]; ok {
 				prevEntry = bl
-			}
-		}
-		// R2-P1-02（R6/R9）：估计器丢失且淘汰基线也被上限裁剪（序列仍存活）：
-		// 无任何 prev 可用时以当前聚合保守重建基线（增量 0），不得把整个聚合
-		// 重放为新流量（100 -> 100 保持 100，而非 200）。丢失窗口内增长的流量
-		// 保守丢弃（序列已标 approximate）。增量 0 的重建不得丢弃对账预算：
-		// 无既有迁移边界时把 GwBaselineLost 转换为 count-only 对账边界（以序列
-		// lifetime 为上限，时间界限 = max(序列 LastSeen, 本次轮询时间)），随
-		// 文档持久化、跨重启存活：后续到达的精确批次（同一批历史请求）逐条
-		// 对账，lifetime 保持 100 而非 200；晚于时间界限完成的新观察是真正
-		// 新流量，正常计数不消耗历史覆盖。
-		if gse := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: c.ip}]; gse != nil && gse.GwBaselineLost {
-			switch {
-			case hasHW:
-				gse.GwBaselineLost = false
-			default:
-				if _, hasBL := s.gwEvictedBaseline[hwKey]; hasBL {
-					gse.GwBaselineLost = false
-				} else {
-					prevEntry = aiGatewayHWEntry{Counts: c.cur, UpdatedAt: nowUnix}
-					gse.GwBaselineLost = false
-					if len(s.gwAggBoundary[hwKey]) == 0 && gse.Requests > 0 {
-						createdAt := gse.LastSeen
-						if createdAt < nowUnix {
-							createdAt = nowUnix
-						}
-						s.gwAggBoundary[hwKey] = []aiGatewayAggBoundaryEntry{{
-							Count: gse.Requests, CreatedAt: createdAt, LegacyCountOnly: true,
-						}}
-					}
-				}
+			} else if lostConservative[hwKey] {
+				// R2-P1-02（R6/R9/R10）：估计器丢失且无淘汰基线（前置 pass 已把
+				// GwBaselineLost 转换为对账边界/清除标记）：以当前聚合保守重建
+				// 基线（增量 0），不得把整个聚合重放为新流量（100 -> 200）。
+				// 丢失窗口内增长的流量保守丢弃（序列已标 approximate）。
+				prevEntry = aiGatewayHWEntry{Counts: c.cur, UpdatedAt: nowUnix}
 			}
 		}
 		prev := prevEntry.Counts
