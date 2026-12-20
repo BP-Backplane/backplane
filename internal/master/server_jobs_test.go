@@ -855,7 +855,118 @@ func TestJobIdempotencyEvictProtectsInflight(t *testing.T) {
 	if !inflight {
 		t.Fatal("in-flight reservation evicted")
 	}
-	if n != jobsIdempotencyMaxEntries+1 {
-		t.Fatalf("expected %d entries, got %d", jobsIdempotencyMaxEntries+1, n)
+	if n != jobsIdempotencyMaxEntries {
+		t.Fatalf("expected %d entries, got %d", jobsIdempotencyMaxEntries, n)
+	}
+}
+
+// TestJobIdempotencyEvictProtectsUnreadable 验证 R13-P1-02 反例 C：容量压力
+// （513 个完成映射 + 新在途预留 > 512 上限）下，指向不可读任务文档的最旧完成
+// 映射 K 绝不淘汰；新 keyed 准入只淘汰独立可淘汰（非在途、非不可读）映射。
+// K 重放返回 503 待恢复，绝不派发第二个任务。容量耗尽且无独立可淘汰映射时
+// fail-closed：新 keyed 准入 503 回滚，绝不淘汰受保护映射。
+func TestJobIdempotencyEvictProtectsUnreadable(t *testing.T) {
+	srv, ts, admin := jobHTTPTestServer(t, newJobTestExecutor())
+	dir := filepath.Join(srv.cfg.DataDir, "jobs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	docPath := filepath.Join(dir, "job_job_J.json")
+	raw, err := json.Marshal(jobsTestNewDoc("job_J"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(docPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(docPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(docPath); err == nil {
+		t.Skip("runner can read 0o000 files; transient read failure not reproducible")
+	}
+	st, err := newJobStore(srv.cfg.DataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.jobManager.store = st
+	if !st.JobUnreadable("job_J") {
+		t.Fatal("unreadable document must be registered")
+	}
+
+	acctID, ok := srv.cfg.ConsoleAuth.userAccountID("admin")
+	if !ok || acctID == "" {
+		t.Fatal("admin account id missing")
+	}
+	mapKey := "acc:" + acctID + "|k-restart"
+	hash := jobsTestIdemBodyHash(t)
+	// 513 个完成映射：K（最旧，绑定不可读 job_J）+ 512 个 filler。
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = map[string]jobsIdempotencyEntry{
+		mapKey: {BodyHash: hash, JobID: "job_J", Principal: mapKey, CreatedAtUnix: 1},
+	}
+	for i := 0; i < jobsIdempotencyMaxEntries; i++ {
+		srv.jobsIdempotency[fmt.Sprintf("admin|filler%d", i)] = jobsIdempotencyEntry{
+			BodyHash: "h", JobID: fmt.Sprintf("job_f%d", i), Principal: "admin", CreatedAtUnix: int64(i + 2),
+		}
+	}
+	srv.jobsIdemMu.Unlock()
+
+	// 第 14 个新 keyed 任务：插入在途预留后共 514 条，触发淘汰；只允许淘汰
+	// filler（K 受保护）。
+	resp, rawResp := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod"}`, admin, "Idempotency-Key", "k-14")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var out struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(rawResp), &out); err != nil {
+		t.Fatal(err)
+	}
+	srv.jobsIdemMu.Lock()
+	e, kOK := srv.jobsIdempotency[mapKey]
+	n := len(srv.jobsIdempotency)
+	_, filler0 := srv.jobsIdempotency["admin|filler0"]
+	srv.jobsIdemMu.Unlock()
+	if !kOK || e.JobID != "job_J" {
+		t.Fatalf("unreadable mapping K must survive capacity eviction: %+v", e)
+	}
+	if n != jobsIdempotencyMaxEntries {
+		t.Fatalf("expected %d entries after eviction, got %d", jobsIdempotencyMaxEntries, n)
+	}
+	if filler0 {
+		t.Fatal("oldest evictable fillers must be evicted")
+	}
+
+	// K 重放：503 待恢复，绝不派发第二个任务。
+	before := len(st.List())
+	resp, _ = patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp.StatusCode, http.StatusServiceUnavailable)
+	if got := len(st.List()); got != before {
+		t.Fatalf("retry of K must not dispatch a second job: %d != %d", got, before)
+	}
+
+	// 容量耗尽且无独立可淘汰映射：K + 512 在途预留，新 keyed 准入 fail-closed。
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = map[string]jobsIdempotencyEntry{
+		mapKey: {BodyHash: hash, JobID: "job_J", Principal: mapKey, CreatedAtUnix: 1},
+	}
+	for i := 0; i < jobsIdempotencyMaxEntries; i++ {
+		srv.jobsIdempotency[fmt.Sprintf("admin|inflight%d", i)] = jobsIdempotencyEntry{
+			BodyHash: "h", JobID: fmt.Sprintf("job_in%d", i), Principal: "admin",
+			CreatedAtUnix: int64(i + 2), InFlight: true, ReservationToken: fmt.Sprintf("tok%d", i),
+		}
+	}
+	srv.jobsIdemMu.Unlock()
+	before = len(st.List())
+	resp, _ = patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-15")
+	patRequireCode(t, resp.StatusCode, http.StatusServiceUnavailable)
+	if got := len(st.List()); got != before {
+		t.Fatalf("fail-closed admission must not dispatch job: %d != %d", got, before)
+	}
+	srv.jobsIdemMu.Lock()
+	e, kOK = srv.jobsIdempotency[mapKey]
+	srv.jobsIdemMu.Unlock()
+	if !kOK || e.JobID != "job_J" {
+		t.Fatalf("K must survive fail-closed admission: %+v", e)
 	}
 }
