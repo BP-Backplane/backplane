@@ -150,10 +150,11 @@ func (s *Server) jobsIdemApplyLocked(entries map[string]jobsIdempotencyEntry, de
 // jobsIdemEvictLocked 有界保留：超出上限时淘汰 CreatedAtUnix 最旧条目；
 // 在途预留（InFlight，无论是否已预分配 JobID）绝不淘汰（P1-11）；指向不可读
 // 任务文档的映射同样绝不淘汰（R13-P1-02 反例 C：容量压力下的不确定映射一旦
-// 被淘汰，同键重放会重建重复变更任务）；引用非终态（queued/running/cancelling）
-// 任务的映射绝不淘汰（R13-P1-02 反例 D：执行中变更任务的映射一旦被淘汰，
-// 同键重放会派发重复变更任务）。可淘汰条目不足以使映射回到上限时返回
-// false，调用方必须 fail-closed 拒绝本次准入。调用方持有 jobsIdemMu。
+// 被淘汰，同键重放会重建重复变更任务）；指向存储中仍保留任务文档（终态或非
+// 终态）的映射绝不淘汰（R13-P1-02 反例 D/E：保留期内变更任务的映射一旦被淘汰，
+// 同键重放会派发重复变更任务）。仅任务文档已被保留清理移除的映射可淘汰；
+// 可淘汰条目不足以使映射回到上限时返回 false，调用方必须 fail-closed 拒绝
+// 本次准入。调用方持有 jobsIdemMu。
 func (s *Server) jobsIdemEvictLocked() bool {
 	if len(s.jobsIdempotency) <= jobsIdempotencyMaxEntries {
 		return true
@@ -171,8 +172,9 @@ func (s *Server) jobsIdemEvictLocked() bool {
 			if s.jobManager.store.JobUnreadable(v.JobID) {
 				continue
 			}
-			// R13-P1-02 反例 D：非终态任务（执行/排队/取消中）的映射受保护。
-			if job, ok := s.jobManager.store.Get(v.JobID); ok && !isJobTerminalStatus(job.Status) {
+			// R13-P1-02 反例 D/E：任务文档仍在存储（保留期内，终态或非终态）
+			// 的映射受保护。
+			if _, ok := s.jobManager.store.Get(v.JobID); ok {
 				continue
 			}
 		}
@@ -423,12 +425,12 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		reservationToken = token
 		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, JobID: jobID, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix(), InFlight: true, ReservationToken: token}
 		if !s.jobsIdemEvictLocked() {
-			// R13-P1-02 反例 C/D：容量不足且其余条目全部受保护（在途/不可读/
-			// 执行中映射）：fail-closed 回滚占位并 503，绝不以淘汰受保护映射
-			// 换取准入。
+			// R13-P1-02 反例 C/D/E：容量不足且其余条目全部受保护（在途/不可读/
+			// 保留任务文档映射）：fail-closed 回滚占位并 503，绝不以淘汰受保护
+			// 映射换取准入。
 			delete(s.jobsIdempotency, idemMapKey)
 			s.jobsIdemMu.Unlock()
-			writeJSONError(w, http.StatusServiceUnavailable, "Idempotency 映射容量不足（在途/不可读/执行中映射受保护），请稍后重试")
+			writeJSONError(w, http.StatusServiceUnavailable, "Idempotency 映射容量不足（在途/不可读/保留任务映射受保护），请稍后重试")
 			return
 		}
 		if err := s.jobsIdemPersistLocked(); err != nil {
