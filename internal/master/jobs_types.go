@@ -63,9 +63,10 @@ const (
 	jobsRetentionDays      = 30
 	jobsRetentionTerminal  = 500
 	// jobsDocVersion 是任务文档落盘版本号。v2 起 mutation_audited 字段具备
-	// 明确语义（P1-16/R8）：v1 历史文档（无该字段或语义歧义）在加载时一次性
-	// 迁移；v2 及以后文档的 MutationAudited=false 是真实的未完成变更审计义务，
-	// 加载时绝不提升为 true（重启后仍受保留保护并由周期对账重建）。
+	// 明确语义（P1-16/R8/R9）：v1 历史文档在加载时只升版本号，MutationAudited
+	// 保持持久化原值（e897098 排队取消写入的 FinalAudited=true 且
+	// MutationAudited=false 是真实未完成义务，绝不盲目提升）；MutationAudited=
+	// false 的终态服务任务重启后仍受保留保护并由周期对账重建一次。
 	jobsDocVersion = 2
 	// jobsSaveRetries 是状态落盘的有界重试次数（P1-09：持久化失败不静默）。
 	jobsSaveRetries = 3

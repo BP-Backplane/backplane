@@ -102,16 +102,16 @@ func (st *JobStore) loadExisting() error {
 		if doc.Revision <= 0 {
 			doc.Revision = 1
 		}
-		// P1-16（R8）：仅 v1 历史文档（升级前写入、mutation_audited 语义缺失）
-		// 在加载时一次性迁移——终态审计已完成（FinalAudited）即视为变更审计
-		// 义务在升级时点完成，绝不每次启动重放已过期/已交付的历史变更审计事件。
-		// v2 及以后文档的 MutationAudited=false 是真实的未完成义务（排队取消/
-		// 启动凭据失败/审计未交付），绝不提升为 true：重启后仍受保留保护，
-		// 由周期对账（PendingMutationAudit → reconcileFinalAudits）重建。
+		// P1-16（R8/R9）：v1 历史文档只升版本号，mutation_audited 保持持久化
+		// 原值（通常为 false）。e897098 的排队取消路径写入的正是 FinalAudited=
+		// true 且 MutationAudited=false 的真实未完成义务——升级时绝不盲目提升
+		// 为 true（否则真实未完成义务被静默当作完成，PendingMutationAudit 永久
+		// 排除）。义务按持久化值保留，由周期对账（PendingMutationAudit →
+		// reconcileFinalAudits）重建一次：AuditStore 按确定性 jsm_<job>_<node>
+		// ID 去重，已交付事件绝不重复，对账完成后 MarkMutationAudited 标记 true。
+		// v2 及以后文档的 MutationAudited=false 同样是真实未完成义务，加载时
+		// 绝不提升为 true。
 		if doc.Version < jobsDocVersion {
-			if doc.Job.Type == JobServiceControl && isJobTerminalStatus(doc.Job.Status) && doc.FinalAudited && !doc.MutationAudited {
-				doc.MutationAudited = true
-			}
 			doc.Version = jobsDocVersion
 		}
 		if !isJobTerminalStatus(doc.Job.Status) {
@@ -187,15 +187,21 @@ func (st *JobStore) quarantineCorrupt(name string) {
 
 // markJobInterrupted 把非终态任务标记为 interrupted：未结束节点标 interrupted。
 func markJobInterrupted(job *BatchJob, reason string) {
+	now := time.Now().Unix()
 	for i := range job.Results {
 		if !isJobNodeTerminalStatus(job.Results[i].Status) {
 			job.Results[i].Status = JobNodeInterrupted
 			job.Results[i].Error = reason
+			// R8-P2-02：重启中断的节点结果携带真实完成时间戳，历史重建绝不
+			// 回退到对账时刻。
+			if job.Results[i].FinishedAtUnix == 0 {
+				job.Results[i].FinishedAtUnix = now
+			}
 		}
 	}
 	job.Status = JobStatusInterrupted
 	if job.FinishedAtUnix == 0 {
-		job.FinishedAtUnix = time.Now().Unix()
+		job.FinishedAtUnix = now
 	}
 	recomputeJobProgress(job)
 }
