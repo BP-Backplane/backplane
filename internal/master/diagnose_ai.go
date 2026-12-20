@@ -391,7 +391,10 @@ const (
 //   - 窗口 [from, to) 半开，from 本身是含首的轮询槽位（P1-19 反例 D）：首条
 //     观测在 from+lead 且 lead >= 边界节奏 c 时，from 槽位已完整错过，按
 //     floor(lead/c) 折算前导缺失轮询（lead 恰为 c 时缺 1 次）。尾部 to 为排他
-//     边界，trail 恰为 c 时无缺失槽位（ceil(trail/c)-1 = 0）；
+//     边界，缺失槽位判定相位感知（P1-19 反例 E/F）：trail >= 1.25×c 按
+//     ceil(trail/c)-1 折算；c < trail < 1.25×c 时按尾部 run 的相位网格下一槽位
+//     runStartTS+(runCount+1+run 内缺失)×c 是否 < to 计 1 次缺失（trail 恰为 c
+//     时无缺失槽位）。
 //   - 单采样无节奏证据：回退 diagAIGatewayDefaultCadenceSec；无采样返回 0
 //     （覆盖率记 0）。
 func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
@@ -504,17 +507,39 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 		lead >= gapCad[0] {
 		missed += math.Floor(lead / gapCad[0])
 	}
-	// 尾部缺口是半开区间 (ts[n-1], to)：缺失轮询数 = ceil(trail/c)-1（与
-	// floor(lead/c) 的左闭区间口径相差一个边界采样点，30s 节奏尾部 180s 缺口
-	// 为 5 次缺失而非 6 次）。
-	// P1-19 R10 反例 E：尾部缺口超出一个节奏即含完整调度槽位（lastTS+c < to），
-	// 超出量须排除边界抖动噪声（>= max(2, 0.1c)）：15s 网格末条 284（trail=16，
-	// 超出 1s）不计，27s 网格末条 270（trail=30，槽位 297 完整错过，超出 3s）
-	// 计 ceil(30/27)-1 = 1 次缺失。旧 1.25×c 检查（30 >= 33.75 false）漏掉该
-	// 缺口，7/11.1111 = 63.0% 错误越过门槛。
-	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 &&
-		trail > gapCad[n-2] && trail-gapCad[n-2] >= math.Max(2, 0.1*gapCad[n-2]) {
-		missed += math.Max(0, math.Ceil(trail/gapCad[n-2])-1)
+	// 尾部缺口是半开区间 (ts[n-1], to)。P1-19 R10 反例 E + 反例 F：尾部缺失槽位
+	// 判定必须相位感知。尾部 run = 节奏等于 c = gapCad[n-2] 的最长间隔后缀
+	// （runStart 起共 n-1-runStart 个间隔），其下一调度槽位 =
+	// runStartTS + (runCount+1+run 内缺失数)×c：
+	//   - trail >= 1.25×c（大尾部中断）：相位无关，缺失 = ceil(trail/c)-1
+	//     （与 floor(lead/c) 的左闭区间口径相差一个边界采样点，30s 节奏尾部
+	//     180s 缺口为 5 次缺失而非 6 次）；
+	//   - c < trail < 1.25×c：相位网格下一槽位严格落入窗口即计 1 次缺失。
+	//     27s 调度整体平移 1s（ts 1,28,...,271，trail=29，旧抖动守卫超出 2 <
+	//     max(2, 2.7) 漏计）：1+11×27 = 298 < 300 → 1 次缺失；27s 调度从 0 起
+	//     （ts 0,27,...,270，trail=30）：0+11×27 = 297 < 300 → 1 次缺失；
+	//     15s 网格末条 284（trail=16）：0+20×15 = 300 不 < 300 → 0 次缺失。
+	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 {
+		c := gapCad[n-2]
+		switch {
+		case trail >= c*diagAIGatewayCadenceJitterHi:
+			missed += math.Max(0, math.Ceil(trail/c)-1)
+		case trail > c:
+			runStart := n - 1
+			for runStart > 0 && gapCad[runStart-1] == c {
+				runStart--
+			}
+			missedInRun := 0.0
+			for i := runStart; i <= n-2; i++ {
+				if gaps[i] > c*diagAIGatewayCadenceJitterHi {
+					missedInRun += math.Max(0, math.Round(gaps[i]/c)-1)
+				}
+			}
+			nextSlot := float64(ts[runStart]) + float64(n-runStart+int(missedInRun))*c
+			if nextSlot < float64(to) {
+				missed++
+			}
+		}
 	}
 	if opp := float64(n) + missed; expected < opp {
 		expected = opp
