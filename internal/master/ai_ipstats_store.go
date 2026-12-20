@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -85,16 +86,39 @@ const (
 	// 4 = e897098..ba4b48c 文档：同 3；另随序列持久化 GwBaselineLost（R2-P1-02）。
 	// e897098 的同哈希孪生判定可把 8c7dac1 合成 H1|T|1 保留为真正（9215ad9 已复制
 	// 出无标记孪生 H1|T），加载时按 fmt==2 同一孤立 V2 哈希检查处理（R3-P1-02/R9）。
-	// 5 = 当前文档：同 4；"|1" 条目全部来自真正历史 V1 携带（当前代码不双写合成
+	// 5 = 5815697 文档：同 4，但该版本加载器以 maxV2Second > 收录秒 T 判定孤立秒
+	// "|1" 候选为"被部分消费的真正兼容条目"并保留（含 8c7dac1 合成双写被 9215ad9
+	// 复制出无标记孪生后的情形），随 fmt=5 文档序列化保留。当前分类器对 fmt=5 执行
+	// 与 fmt 2/4 相同的同秒孤立 V2 哈希检查（R12/R3-P1-02 反例 B）。
+	// 6 = 当前文档：同 4；"|1" 条目全部来自真正历史 V1 携带（当前代码不双写合成
 	// 条目），无需同秒检查。fmt < 4 的升级前文档加载时执行保守估算器丢失标记
 	// （见 loadDoc）。
+	//
+	// 不可恢复歧义（fmt <= 5）的记账保证（R12/R3-P1-02）：09356e3 中间重写（fmt=5）
+	// 与 5815697 的 maxV2Second 保留判定已永久改写候选集合，新分类器无法从重写后
+	// 文档恢复缺席证据。对秒 T 存在孤立无标记哈希的 fmt <= 5 文档，接受以下保证：
+	// 该秒全部 "|1" 候选丢弃（含真正历史条目，保守记账宁可接受重放去重损失），
+	// 网关序列标 Approximate=true；优先保证亚秒区分的独立新观察不被合成孪生误拒
+	// （lifetime 正确增长），而非维持不可重建的兼容去重。
 	aiGatewaySeenFmtDualWrite = 2
 	aiGatewaySeenFmtRewritten = 4
-	aiGatewaySeenFmtCurrent   = 5
+	// aiGatewaySeenFmtRetainedSynthetic = 5815697 落盘文档：孤立秒 "|1" 候选被
+	// maxV2Second 启发式保留（可能为 8c7dac1 合成双写），升级时按 fmt 2/4 同一
+	// 孤立秒规则处理。
+	aiGatewaySeenFmtRetainedSynthetic = 5
+	aiGatewaySeenFmtCurrent           = 6
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
 	// FIFO 丢弃最旧桶贡献并标记序列近似）。
 	aiGatewayAggBoundaryMaxEntries = 64
 )
+
+// aiIPStatsDefaultLogger 是 aiIPStatsStore 启动加载失败等 best-effort 错误的日志
+// 输出点（R12-P1-01），与 auditDefaultLogger 同款包级默认。
+var aiIPStatsDefaultLogger = log.Default()
+
+func aiIPStatsWarnf(format string, args ...any) {
+	aiIPStatsDefaultLogger.Printf("ai-ip-stats warning: "+format, args...)
+}
 
 // aiIPSeriesKey 是序列的存储身份（S2 §2.3）。
 type aiIPSeriesKey struct {
@@ -151,9 +175,11 @@ type aiIPStatEntry struct {
 type aiIPStatsFileDoc struct {
 	Version   int   `json:"version,omitempty"`
 	Generated int64 `json:"generated_unix,omitempty"`
-	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：5 = 当前（无标记
+	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：6 = 当前（无标记
 	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1；且已知随序列持久化
-	// GwBaselineLost）；4 = e897098..ba4b48c 文档（"|1" 条目可能为 e897098 孪生
+	// GwBaselineLost）；5 = 5815697 文档（孤立秒 "|1" 候选被 maxV2Second 启发式
+	// 保留，升级按 fmt 2/4 同一孤立秒规则处理，见 aiGatewaySeenFmtRetainedSynthetic）；
+	// 4 = e897098..ba4b48c 文档（"|1" 条目可能为 e897098 孪生
 	// 判定保留的 8c7dac1 合成双写，加载按同秒孤立 V2 哈希检查处理）；3 = 同 4 但
 	// 无 GwBaselineLost 持久化保证；2 = 8c7dac1/
 	// 9215ad9 文档（"|1" 条目来源歧义：收录秒存在自身无 "|1" 孪生的无标记 V2
@@ -303,9 +329,14 @@ type aiIPStatsStore struct {
 	lastSave      time.Time
 	unsavedReqs   int
 	legacyLoad    bool
-	closed        bool
-	tickerDone    chan struct{}
-	tickerWG      sync.WaitGroup
+	// loadFailed（R12-P1-01）：启动加载已存在的 ai-ip-stats.json 失败（读取错误或
+	// JSON 解码错误；首次运行文件缺席不算）。置 true 后周期 flush 与 Close 拒绝
+	// 覆盖既有文件（audit_store eventsLoadFailed 同语义）：内存中的空/部分状态
+	// 不得原子替换历史文档，原始盘上字节保留待事后恢复。
+	loadFailed bool
+	closed     bool
+	tickerDone chan struct{}
+	tickerWG   sync.WaitGroup
 }
 
 func newAIIPStatsStore(dataDir string) *aiIPStatsStore {
@@ -356,10 +387,19 @@ func (s *aiIPStatsStore) loadDoc() {
 	}
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return // 首次运行文件缺席：正常空库。
+		}
+		// R12-P1-01：真实读取失败（权限/IO）：保留既有文件，拒绝后续落盘覆盖。
+		s.loadFailed = true
+		aiIPStatsWarnf("failed to read %s: %v", s.path, err)
 		return
 	}
 	var doc aiIPStatsFileDoc
-	if json.Unmarshal(raw, &doc) != nil {
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		// R12-P1-01：不可解码文档：原始字节（诊断与恢复证据）保留，拒绝覆盖。
+		s.loadFailed = true
+		aiIPStatsWarnf("failed to parse %s: %v", s.path, err)
 		return
 	}
 	now := time.Now().Unix()
@@ -437,12 +477,13 @@ func (s *aiIPStatsStore) loadDoc() {
 			}
 		}
 	}
-	// gwV1AmbiguousDropped：fmt==2/4 文档存在来源不可重建的孤立秒（秒 T 有孤立
+	// gwV1AmbiguousDropped：fmt==2/4/5 文档存在来源不可重建的孤立秒（秒 T 有孤立
 	// 无标记哈希），该秒全部 "|1" 候选丢弃，加载后对网关序列显式保留不确定性。
 	gwV1AmbiguousDropped := false
 	for _, c := range v1Candidates {
-		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite || doc.GatewaySeenFmt == aiGatewaySeenFmtRewritten {
-			// fmt==2/4 歧义迁移策略（R3-P1-02/R9/R10/R11，同秒孤立 V2 哈希判定）：
+		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite || doc.GatewaySeenFmt == aiGatewaySeenFmtRewritten ||
+			doc.GatewaySeenFmt == aiGatewaySeenFmtRetainedSynthetic {
+			// fmt==2/4/5 歧义迁移策略（R3-P1-02/R9/R10/R11/R12，同秒孤立 V2 哈希判定）：
 			// 1) 秒 T 存在自身无 "|1" 孪生的无标记哈希 H_v2（孤立秒）：该秒全部
 			//    "|1" 候选来源不可逐哈希重建——既可能是 8c7dac1 合成双写（H_i|T|1
 			//    与独立 V2 条目 H_v2|T 配对；H_i 的同哈希无标记孪生只是 9215ad9
@@ -458,8 +499,10 @@ func (s *aiIPStatsStore) loadDoc() {
 			//    （单次轮询多条观察各自双写，H1|T + H1|T|1 + H2|T + H2|T|1），
 			//    全部保留；
 			// 3) 无同秒无标记哈希：自更旧文档携带的真正历史 V1，保留。
-			// 不可恢复歧义（fmt <= 4）：09356e3 中间重写（fmt=5）已永久丢失候选，
-			// 新分类器无法从重写后文档恢复缺席证据。
+			// 不可恢复歧义（fmt <= 5）：09356e3 中间重写（fmt=5）与 5815697 的
+			// maxV2Second 保留判定已永久改写候选集合，新分类器无法从重写后文档
+			// 恢复缺席证据（fmt=5 保留的合成候选按同一孤立秒规则丢弃，见
+			// aiGatewaySeenFmtRetainedSynthetic 的记账保证）。
 			if orphanSecond[c.ts] {
 				gwV1AmbiguousDropped = true
 				continue
@@ -1172,6 +1215,34 @@ func (s *aiIPStatsStore) acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy 
 		se.Errors += d.Errors
 		se.PromptTokens += d.PromptTokens
 		se.CompletionTokens += d.CompletionTokens
+		// R2-P1-02（R12 反例 F/G）：被接受的精确观察同步推进聚合回退基线
+		// （存活高水位 > 淘汰基线 > 以当前 lifetime 播种）。旧版聚合快照按
+		// 高水位/淘汰基线重建 prev：不同步时精确 lifetime 与聚合基线脱节，
+		// 未变化聚合一并重放为新流量（普通精确序列 100 -> 200；基线重建后
+		// 新增精确流量 110 -> 120）。对账观察不增长 lifetime，不同步基线。
+		if hw, ok := s.gwHighWater[hwKey]; ok {
+			hw.Counts.Requests += d.Requests
+			hw.Counts.Errors += d.Errors
+			hw.Counts.PromptTokens += d.PromptTokens
+			hw.Counts.CompletionTokens += d.CompletionTokens
+			hw.UpdatedAt = now.Unix()
+			s.gwHighWater[hwKey] = hw
+		} else if bl, ok := s.gwEvictedBaseline[hwKey]; ok {
+			bl.Counts.Requests += d.Requests
+			bl.Counts.Errors += d.Errors
+			bl.Counts.PromptTokens += d.PromptTokens
+			bl.Counts.CompletionTokens += d.CompletionTokens
+			bl.UpdatedAt = now.Unix()
+			s.gwEvictedBaseline[hwKey] = bl
+		} else {
+			s.gwEvictedBaseline[hwKey] = aiGatewayHWEntry{
+				Counts: aiIPBucketCounts{
+					Requests: se.Requests, Errors: se.Errors,
+					PromptTokens: se.PromptTokens, CompletionTokens: se.CompletionTokens,
+				},
+				UpdatedAt: now.Unix(),
+			}
+		}
 	}
 	if atUnix > se.LastSeen { // LastSeen 单调：较旧观察不得回拨。
 		se.LastSeen = atUnix
@@ -1273,6 +1344,7 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 	// 省略的 IP（internal/agent/ai_parsers.go 独立限长）；遗漏者跳过边界重建后
 	// 重叠 recent 观察直接 lifetime+1（100 -> 101）。
 	lostConservative := make(map[string]bool)
+	recentsByIP := make(map[string]bool, len(recents))
 	prepassIPs := make([]string, 0, len(cips)+len(recents))
 	prepassSeen := make(map[string]bool, len(cips)+len(recents))
 	for _, c := range cips {
@@ -1282,6 +1354,7 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 		}
 	}
 	for _, r := range recents {
+		recentsByIP[r.ip] = true
 		if !prepassSeen[r.ip] {
 			prepassSeen[r.ip] = true
 			prepassIPs = append(prepassIPs, r.ip)
@@ -1300,6 +1373,20 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 			continue
 		}
 		lostConservative[hwKey] = true
+		// R2-P1-02（R12 反例 E）：recent_requests 中出现的 IP（即使被 ClientIPs
+		// 省略）不会进入下方聚合循环，lostConservative 无从消费；重启后该 IP 以
+		// 未变化聚合返回时 prev 默认 0，整个聚合重放为新流量（100 -> 200）。
+		// 以当前聚合总量播种淘汰基线（同 acceptGatewayObsTx 的 R11 反例 C 播种）：
+		// 后续未变化聚合以该基线为 prev（增量 0），随文档持久化跨重启成立。
+		if recentsByIP[ip] {
+			s.gwEvictedBaseline[hwKey] = aiGatewayHWEntry{
+				Counts: aiIPBucketCounts{
+					Requests: gse.Requests, Errors: gse.Errors,
+					PromptTokens: gse.PromptTokens, CompletionTokens: gse.CompletionTokens,
+				},
+				UpdatedAt: nowUnix,
+			}
+		}
 		if len(s.gwAggBoundary[hwKey]) == 0 && gse.Requests > 0 {
 			createdAt := gse.LastSeen
 			if createdAt <= 0 {
@@ -1636,19 +1723,29 @@ func (s *aiIPStatsStore) writeSnapshot(gen uint64) {
 	// 本次磁盘写入。
 	s.mu.Lock()
 	s.trimExpiredLocked(time.Now())
+	loadFailed := s.loadFailed
 	doc := s.snapshotDocLocked()
 	path := s.path
 	s.mu.Unlock()
 
 	var writeErr error
-	raw, err := json.Marshal(doc)
-	if err == nil {
-		writeErr = writeFileAtomic(path, raw)
+	marshalOK := true
+	if loadFailed {
+		// R12-P1-01：启动加载失败（读取/解码错误），拒绝覆盖既有文件：
+		// dirty 保持置位，Flush/Close 报错，原始盘上字节保留待事后恢复。
+		writeErr = fmt.Errorf("ai-ip-stats 启动加载失败，拒绝覆盖 %s", path)
+	} else {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			marshalOK = false
+		} else {
+			writeErr = writeFileAtomic(path, raw)
+		}
 	}
 
 	s.mu.Lock()
 	s.flushing = false
-	if err == nil && writeErr == nil {
+	if marshalOK && writeErr == nil {
 		s.lastSave = time.Now()
 		if s.gen == gen {
 			s.dirty = false
@@ -1669,7 +1766,8 @@ func (s *aiIPStatsStore) persist() {
 }
 
 // Flush 供 Close 时强制落盘（同步执行）。先等待在途异步落盘（writers），再同步
-// 写当前快照：Close 返回后不再有任何写盘活动。
+// 写当前快照：Close 返回后不再有任何写盘活动。启动加载失败（loadFailed）时
+// writeSnapshot 拒绝覆盖既有文件，dirty 保持置位，本函数据此返回错误。
 func (s *aiIPStatsStore) Flush() error {
 	if s == nil {
 		return nil
