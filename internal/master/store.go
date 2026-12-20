@@ -439,6 +439,8 @@ func (s *FileStore) NodeCounts() (total, online int) {
 }
 
 // UpdateHeartbeat updates a node's liveness timestamp, status, and runtime heartbeat metrics.
+// An actual online-state transition (e.g. offline → online recovery) increments nodeMetaRev
+// (R11-P1-01).
 func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload) error {
 	s.mu.Lock()
 
@@ -448,7 +450,13 @@ func (s *FileStore) UpdateHeartbeat(nodeID string, hb protocol.HeartbeatPayload)
 		return fmt.Errorf("unknown node %q", nodeID)
 	}
 	now := time.Now().UTC()
+	// R11-P1-01：在线状态实际转换（如 offline → online 心跳恢复）递增
+	// nodeMetaRev，派发终界修订线性化覆盖心跳状态变更（含 ABA 回摆）。
+	prevStatus := rec.Status
 	rec.Status = graph.StatusOnline
+	if prevStatus != graph.StatusOnline {
+		s.nodeMetaRev++
+	}
 	rec.LastHeartbeat = hb
 	if hb.AgentVersion != "" {
 		rec.AgentVersion = hb.AgentVersion
@@ -1248,7 +1256,8 @@ func (s *FileStore) SetNodeStatus(nodeID string, status graph.NodeStatus) error 
 }
 
 // MarkOfflineIfExpired transitions online nodes whose LastSeen precedes cutoff to offline,
-// and advances minute-level status buckets for offline nodes.
+// and advances minute-level status buckets for offline nodes. Each online → offline
+// transition increments nodeMetaRev (R11-P1-01).
 func (s *FileStore) MarkOfflineIfExpired(cutoff time.Time) []string {
 	s.mu.Lock()
 
@@ -1258,6 +1267,9 @@ func (s *FileStore) MarkOfflineIfExpired(cutoff time.Time) []string {
 	for id, rec := range s.state.Nodes {
 		if rec.Status == graph.StatusOnline && rec.LastSeen.Before(cutoff) {
 			rec.Status = graph.StatusOffline
+			// R11-P1-01：online → offline 过期转换递增 nodeMetaRev，派发
+			// 终界修订线性化检出收割器造成的状态变化。
+			s.nodeMetaRev++
 			expired = append(expired, id)
 			if recordStatusBucketLocked(rec, now, false) {
 				changed = true

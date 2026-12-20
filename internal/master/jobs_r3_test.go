@@ -761,6 +761,10 @@ func TestJobDispatchCoherentAuthNodeABARevCheck(t *testing.T) {
 	if len(final.Results) != 1 || final.Results[0].Status != JobNodeSucceeded {
 		t.Fatalf("stable ABA re-evaluation must re-dispatch against the re-read snapshot: %+v", final.Results)
 	}
+	// R11-P2-03：重跑必须确实发生（值相等实现无法同时满足修订不等触发重跑）。
+	if gate.attempts.Load() < 2 {
+		t.Fatalf("ABA transition must re-run the coherent decision at least twice, got %d attempts", gate.attempts.Load())
+	}
 }
 
 // TestJobDispatchCoherentAuthAdmissionWaitRecheck 验证 P0-02/R10：服务变更在
@@ -805,6 +809,411 @@ func TestJobDispatchCoherentAuthAdmissionWaitRecheck(t *testing.T) {
 	final := waitForJobTerminal(t, srv, "job_admwait_r10")
 	if len(final.Results) != 1 || final.Results[0].ErrorCode != "target_ineligible" {
 		t.Fatalf("group change while waiting on admission lock must re-evaluate and reject: %+v", final.Results)
+	}
+}
+
+// ---------------- P0-02（R11）：PAT 自然过期跨越派发阻塞窗口 ----------------
+
+// patTokenIDByName 按名称返回 PAT 的 ID（自然过期注入用）。
+func patTokenIDByName(t *testing.T, ts *httptestServerAlias, admin *http.Cookie, name string) string {
+	t.Helper()
+	_, raw := patDoJSONBody(t, ts, http.MethodGet, "/api/v1/auth/tokens", "", admin)
+	var tokenList struct {
+		Tokens []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal([]byte(raw), &tokenList); err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range tokenList.Tokens {
+		if tok.Name == name {
+			return tok.ID
+		}
+	}
+	t.Fatalf("token %s not listed", name)
+	return ""
+}
+
+// setTokenExpiresAt 直接改写 PAT 的自然过期期限（不递增 authRev）：模拟派发
+// 阻塞窗口内的自然过期（P0-02/R11）。修订线性化覆盖不到墙钟期限，最终授权
+// 决策必须复核期限。
+func setTokenExpiresAt(t *testing.T, ca *ConsoleAuth, tokenID string, expiresAt int64) {
+	t.Helper()
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	for _, tok := range ca.tokens {
+		if tok.ID == tokenID {
+			tok.ExpiresAt = expiresAt
+			return
+		}
+	}
+	t.Fatalf("token %s not found in console auth", tokenID)
+}
+
+// waitUntilPastTokenExpiry 确定性等待墙钟严格越过给定过期期限（Unix 秒）：
+// 秒级对齐时短 sleep 不保证跨越（P0-02/R11 测试）。
+func waitUntilPastTokenExpiry(t *testing.T, expiresAt int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Unix() <= expiresAt {
+		if time.Now().After(deadline) {
+			t.Fatal("token expiry deadline never crossed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestJobDispatchNaturalPATExpiryDuringSecondRead 验证 P0-02/R11：凭据复核
+// 通过之后、第二次节点快照重读之前 PAT 自然过期（nodeMetaRev/authRev 均不
+// 变化）——最终授权决策复核凭据期限并拒绝派发（credential_revoked），绝不
+// 接受过期前的凭据快照。
+func TestJobDispatchNaturalPATExpiryDuringSecondRead(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	patCreateUser(t, ts, admin, "patexp1", "operator", "pat-exp-password-1")
+	patCreateToken(t, ts, admin, `{"name":"patexp2nd","role":"operator","ttl_days":1}`)
+	credID := patTokenIDByName(t, ts, admin, "patexp2nd")
+	gate := &jobsAuthGate{
+		entered: make(chan struct{}, 1), gate: make(chan struct{}),
+		entered2: make(chan struct{}, 1), gate2: make(chan struct{}),
+	}
+	srv.jobManager.authGateMain = gate
+	t.Cleanup(gate.release)
+	j := BatchJob{ID: "job_patexp_second", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "patexp1", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "patexp1", AuthMethod: "pat", CredentialID: credID}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached first coherent auth gate")
+	}
+	// 短期限（1s）：放行后凭据复核取有效快照，第二次读阻塞期间期限跨越。
+	expiresAt := time.Now().Unix() + 1
+	setTokenExpiresAt(t, srv.cfg.ConsoleAuth, credID, expiresAt)
+	gate.gate <- struct{}{}
+	select {
+	case <-gate.entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached second-read gate")
+	}
+	waitUntilPastTokenExpiry(t, expiresAt)
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_patexp_second")
+	if len(final.Results) != 1 || final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("natural PAT expiry between credential check and second node read must fail dispatch: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchNaturalPATExpiryDuringAdmissionWait 验证 P0-02/R11：服务变更
+// 等准入锁期间 PAT 自然过期（修订不变）——最终准入复核复核凭据期限并拒绝派发
+// （credential_revoked）。
+func TestJobDispatchNaturalPATExpiryDuringAdmissionWait(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	patCreateUser(t, ts, admin, "patexp2", "operator", "pat-exp-password-2")
+	patCreateToken(t, ts, admin, `{"name":"patexp3adm","role":"operator","ttl_days":1}`)
+	credID := patTokenIDByName(t, ts, admin, "patexp3adm")
+	srv.jobManager.admissionGate = make(chan struct{}, 1)
+	srv.jobManager.admissionRelease = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-srv.jobManager.admissionRelease:
+		default:
+			close(srv.jobManager.admissionRelease)
+		}
+	})
+	// 2s 期限在凭据快照获取前注入：worker 的一致决策与凭据复核立即完成，
+	// 快照携带近未来期限，准入等待期间跨越。
+	expiresAt := time.Now().Unix() + 2
+	setTokenExpiresAt(t, srv.cfg.ConsoleAuth, credID, expiresAt)
+	j := BatchJob{ID: "job_patexp_adm", Type: JobServiceControl, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "patexp2", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "patexp2", AuthMethod: "pat", CredentialID: credID}); err != nil {
+		t.Fatal(err)
+	}
+	// 确定性等待：worker 已越过一致授权决策，阻塞在准入复核点。
+	select {
+	case <-srv.jobManager.admissionGate:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached admission recheck gate")
+	}
+	// 等锁期间自然过期：修订不变，期限跨越后放行。
+	waitUntilPastTokenExpiry(t, expiresAt)
+	close(srv.jobManager.admissionRelease)
+	final := waitForJobTerminal(t, srv, "job_patexp_adm")
+	if len(final.Results) != 1 || final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("natural PAT expiry during admission wait must fail dispatch: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchNaturalPATExpiryAICallback 验证 P0-02/R11：AI 采集回调的
+// revalidate 决策中凭据复核通过后 PAT 自然过期（修订不变）——回调复核凭据
+// 期限并拒绝派发（credential_revoked）。
+func TestJobDispatchNaturalPATExpiryAICallback(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["j1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{CollectedAtUnix: 1}}}
+	collect := &gatedAICollectExec{jobTestExecutor: exec, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv, ts, admin := jobHTTPTestServer(t, collect)
+	t.Cleanup(collect.release)
+	patCreateUser(t, ts, admin, "patexp3", "operator", "pat-exp-password-3")
+	patCreateToken(t, ts, admin, `{"name":"patexp4ai","role":"operator","ttl_days":1}`)
+	credID := patTokenIDByName(t, ts, admin, "patexp4ai")
+	mainGate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	revalidateGate := &jobsAuthGate{
+		entered: make(chan struct{}, 1), gate: make(chan struct{}),
+		entered2: make(chan struct{}, 1), gate2: make(chan struct{}),
+	}
+	srv.jobManager.authGateMain = mainGate
+	srv.jobManager.authGateRevalidate = revalidateGate
+	t.Cleanup(mainGate.release)
+	t.Cleanup(revalidateGate.release)
+	// 2s 期限：主决策凭据复核立即取有效快照；revalidate 回调的凭据复核同样
+	// 取近未来期限快照，entered2 阻塞期间期限跨越。
+	expiresAt := time.Now().Unix() + 2
+	setTokenExpiresAt(t, srv.cfg.ConsoleAuth, credID, expiresAt)
+	j := BatchJob{ID: "job_patexp_ai", Type: JobAISnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "patexp3", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "patexp3", AuthMethod: "pat", CredentialID: credID}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-mainGate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached main coherent auth gate")
+	}
+	mainGate.release()
+	select {
+	case <-collect.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached AI collect-prep gate")
+	}
+	collect.release()
+	select {
+	case <-revalidateGate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached revalidate coherent auth gate")
+	}
+	revalidateGate.gate <- struct{}{}
+	select {
+	case <-revalidateGate.entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached revalidate second-read gate")
+	}
+	waitUntilPastTokenExpiry(t, expiresAt)
+	revalidateGate.release()
+	final := waitForJobTerminal(t, srv, "job_patexp_ai")
+	if len(final.Results) != 1 || final.Results[0].Status != JobNodeFailed || final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("natural PAT expiry during AI callback revalidation must fail dispatch: %+v", final.Results[0])
+	}
+}
+
+// ---------------- R11-P1-01：在线状态转换纳入 nodeMetaRev + AI 回调在线复核 ----------------
+
+// TestJobDispatchNodeOfflineExpiryRevCheck 验证 R11-P1-01：两次节点快照读取
+// 之间心跳收割器把节点标离线（MarkOfflineIfExpired 递增 nodeMetaRev）——一致
+// 决策检出修订变化并重跑，以离线快照拒绝派发（target_ineligible），绝不返回
+// 第一次读取的陈旧在线记录。
+func TestJobDispatchNodeOfflineExpiryRevCheck(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, _, _ := jobHTTPTestServer(t, exec)
+	gate := &jobsAuthGate{
+		entered: make(chan struct{}, 1), gate: make(chan struct{}),
+		entered2: make(chan struct{}, 1), gate2: make(chan struct{}),
+	}
+	srv.jobManager.authGateMain = gate
+	t.Cleanup(gate.release)
+	j := BatchJob{ID: "job_offexp", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached first coherent auth gate")
+	}
+	gate.gate <- struct{}{}
+	select {
+	case <-gate.entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached second-read gate")
+	}
+	// 两次节点读取之间收割 j1 为离线：nodeMetaRev 必须递增。
+	_, revBefore, _ := srv.store.GetNodeWithRev("j1")
+	ids := srv.store.MarkOfflineIfExpired(time.Now())
+	_, revAfter, _ := srv.store.GetNodeWithRev("j1")
+	if revAfter <= revBefore {
+		t.Fatalf("MarkOfflineIfExpired must increment nodeMetaRev: before=%d after=%d", revBefore, revAfter)
+	}
+	found := false
+	for _, id := range ids {
+		if id == "j1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("j1 must be expired offline, got %v", ids)
+	}
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_offexp")
+	if len(final.Results) != 1 {
+		t.Fatalf("offline transition between node reads must produce one result: %+v", final.Results)
+	}
+	// 陈旧在线记录绝不放行：重跑后的离线快照按离线路径拒绝（offline /
+	// target_ineligible 均可）。
+	r := final.Results[0]
+	if r.ErrorCode != "offline" && r.ErrorCode != "target_ineligible" {
+		t.Fatalf("offline transition between node reads must be re-evaluated and rejected: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchNodeHeartbeatRecoveryABARevCheck 验证 R11-P1-01：两次节点
+// 读取之间节点 offline → online 心跳恢复（值回摆但 nodeMetaRev 递增）——一致
+// 决策以修订检出 ABA 并重跑，以恢复后的稳定在线快照重新评估（本例派发成功）。
+func TestJobDispatchNodeHeartbeatRecoveryABARevCheck(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, _, _ := jobHTTPTestServer(t, exec)
+	gate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv.jobManager.authGateMain = gate
+	t.Cleanup(gate.release)
+	j := BatchJob{ID: "job_hbaba", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached coherent auth decision gate")
+	}
+	// ABA：收割离线 → 心跳恢复在线（两次状态转换，nodeMetaRev 递增两次）。
+	if ids := srv.store.MarkOfflineIfExpired(time.Now()); len(ids) == 0 {
+		t.Fatal("MarkOfflineIfExpired must expire online nodes")
+	}
+	if err := srv.store.UpdateHeartbeat("j1", protocol.HeartbeatPayload{}); err != nil {
+		t.Fatal(err)
+	}
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_hbaba")
+	if len(final.Results) != 1 || final.Results[0].Status != JobNodeSucceeded {
+		t.Fatalf("heartbeat ABA re-evaluation must re-dispatch against the re-read snapshot: %+v", final.Results)
+	}
+	if gate.attempts.Load() < 2 {
+		t.Fatalf("heartbeat ABA must re-run the coherent decision at least twice, got %d attempts", gate.attempts.Load())
+	}
+}
+
+// TestStoreNodeMetaRevOnlineStateTransitions 验证 R11-P1-01（存储层）：
+// UpdateHeartbeat 的 offline → online 恢复与 MarkOfflineIfExpired 的
+// online → offline 过期都递增 nodeMetaRev；无实际状态转换时不递增。
+func TestStoreNodeMetaRevOnlineStateTransitions(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SaveNode(&NodeRecord{ID: "hb1", Status: graph.StatusOffline, Meta: NodeMeta{Group: "prod"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, rev0, ok := st.GetNodeWithRev("hb1")
+	if !ok {
+		t.Fatal("hb1 missing")
+	}
+	// offline → online 心跳恢复：递增。
+	if err := st.UpdateHeartbeat("hb1", protocol.HeartbeatPayload{}); err != nil {
+		t.Fatal(err)
+	}
+	_, rev1, _ := st.GetNodeWithRev("hb1")
+	if rev1 != rev0+1 {
+		t.Fatalf("heartbeat offline→online recovery must increment nodeMetaRev: %d -> %d", rev0, rev1)
+	}
+	// 已在线重复心跳：不递增。
+	if err := st.UpdateHeartbeat("hb1", protocol.HeartbeatPayload{}); err != nil {
+		t.Fatal(err)
+	}
+	_, rev2, _ := st.GetNodeWithRev("hb1")
+	if rev2 != rev1 {
+		t.Fatalf("repeated heartbeat on online node must not increment nodeMetaRev: %d -> %d", rev1, rev2)
+	}
+	// online → offline 过期：递增。
+	if ids := st.MarkOfflineIfExpired(time.Now()); len(ids) != 1 || ids[0] != "hb1" {
+		t.Fatalf("MarkOfflineIfExpired must expire hb1, got %v", ids)
+	}
+	_, rev3, _ := st.GetNodeWithRev("hb1")
+	if rev3 != rev2+1 {
+		t.Fatalf("MarkOfflineIfExpired transition must increment nodeMetaRev: %d -> %d", rev2, rev3)
+	}
+	// 已离线重复收割：不递增。
+	st.MarkOfflineIfExpired(time.Now())
+	_, rev4, _ := st.GetNodeWithRev("hb1")
+	if rev4 != rev3 {
+		t.Fatalf("repeated expiry on offline node must not increment nodeMetaRev: %d -> %d", rev3, rev4)
+	}
+}
+
+// TestJobDispatchAICallbackRejectsOfflineNode 验证 R11-P1-01：AI 采集回调的
+// revalidate 决策中节点被收割为离线（nodeMetaRev 递增）——重跑后以离线快照
+// 拒绝派发（jobsRevalidateTarget 在线复核），绝不放行离线记录。
+func TestJobDispatchAICallbackRejectsOfflineNode(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.resp["j1"] = &protocol.CommandResponse{OK: true, Data: map[string]any{"ai_snapshot": protocol.AIServicesSnapshot{CollectedAtUnix: 1}}}
+	collect := &gatedAICollectExec{jobTestExecutor: exec, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv, _, _ := jobHTTPTestServer(t, collect)
+	t.Cleanup(collect.release)
+	mainGate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	revalidateGate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv.jobManager.authGateMain = mainGate
+	srv.jobManager.authGateRevalidate = revalidateGate
+	t.Cleanup(mainGate.release)
+	t.Cleanup(revalidateGate.release)
+	j := BatchJob{ID: "job_ai_offline", Type: JobAISnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-mainGate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached main coherent auth gate")
+	}
+	mainGate.release()
+	select {
+	case <-collect.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached AI collect-prep gate")
+	}
+	collect.release()
+	select {
+	case <-revalidateGate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached revalidate coherent auth gate")
+	}
+	// revalidate 决策的节点快照预读后、凭据复核前收割 j1 为离线。
+	if ids := srv.store.MarkOfflineIfExpired(time.Now()); len(ids) == 0 {
+		t.Fatal("MarkOfflineIfExpired must expire online nodes")
+	}
+	revalidateGate.release()
+	final := waitForJobTerminal(t, srv, "job_ai_offline")
+	if len(final.Results) != 1 || final.Results[0].Status != JobNodeFailed || final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("AI callback must reject a node that went offline: %+v", final.Results[0])
 	}
 }
 
@@ -1815,13 +2224,18 @@ func TestJobServiceControlPreDispatchOfflineAudited(t *testing.T) {
 	st := srv.readAuditStore()
 	q := st.Query(AuditQueryFilter{Q: "x.service", Limit: 10})
 	var outcome, op string
+	var auditTS int64
 	for _, ev := range q.Events {
 		if ev.Action == "job_service_mutation" {
-			outcome, op = ev.Detail["outcome"], ev.Detail["operation"]
+			outcome, op, auditTS = ev.Detail["outcome"], ev.Detail["operation"], ev.TimestampUnix
 		}
 	}
 	if !strings.Contains(outcome, "pre_dispatch_failed") || op != "restart" {
 		t.Fatalf("pre-dispatch offline node must audit pre_dispatch_failed: outcome=%q op=%q", outcome, op)
+	}
+	// R11-P2-02：变更审计时间戳复用落盘前盖章的节点完成时间戳（绝不晚于它）。
+	if auditTS != final.Results[0].FinishedAtUnix {
+		t.Fatalf("mutation audit timestamp must equal persisted node completion timestamp: audit=%d node=%d", auditTS, final.Results[0].FinishedAtUnix)
 	}
 	// 审计内联持久化交付：完成标记收敛。
 	deadline := time.Now().Add(10 * time.Second)
