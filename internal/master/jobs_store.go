@@ -90,7 +90,18 @@ func (st *JobStore) loadExisting() error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, "job_") || !strings.HasSuffix(name, ".json") {
+		if !strings.HasPrefix(name, "job_") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(name, "job_"), ".json")
+		if entry.IsDir() {
+			// R13-P1-02 反例 D：目录占据任务文档路径，读取必然失败（EISDIR，
+			// 与权限无关，特权 runner 同样成立）：按不可读登记（原地保留、
+			// 幂等映射保留、重放 fail-closed），绝不隔离。
+			if id != "" {
+				st.unreadable[id] = struct{}{}
+			}
+			st.logger.Printf("warning: 任务文档路径为目录（登记 unreadable，原地保留）: %s", name)
 			continue
 		}
 		path := filepath.Join(st.dir, name)
@@ -102,7 +113,6 @@ func (st *JobStore) loadExisting() error {
 			if os.IsNotExist(err) {
 				continue
 			}
-			id := strings.TrimSuffix(strings.TrimPrefix(name, "job_"), ".json")
 			if id != "" {
 				st.unreadable[id] = struct{}{}
 			}
