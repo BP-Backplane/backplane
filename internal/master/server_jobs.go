@@ -148,11 +148,13 @@ func (s *Server) jobsIdemApplyLocked(entries map[string]jobsIdempotencyEntry, de
 }
 
 // jobsIdemEvictLocked 有界保留：超出上限时淘汰 CreatedAtUnix 最旧条目；
-// 在途预留（InFlight，无论是否已预分配 JobID）绝不淘汰（P1-11）。
-// 调用方持有 jobsIdemMu。
-func (s *Server) jobsIdemEvictLocked() {
+// 在途预留（InFlight，无论是否已预分配 JobID）绝不淘汰（P1-11）；指向不可读
+// 任务文档的映射同样绝不淘汰（R13-P1-02 反例 C：容量压力下的不确定映射一旦
+// 被淘汰，同键重放会重建重复变更任务）。可淘汰条目不足以使映射回到上限时返回
+// false，调用方必须 fail-closed 拒绝本次准入。调用方持有 jobsIdemMu。
+func (s *Server) jobsIdemEvictLocked() bool {
 	if len(s.jobsIdempotency) <= jobsIdempotencyMaxEntries {
-		return
+		return true
 	}
 	type kv struct {
 		key string
@@ -163,6 +165,9 @@ func (s *Server) jobsIdemEvictLocked() {
 		if v.InFlight {
 			continue
 		}
+		if s.jobManager != nil && s.jobManager.store.JobUnreadable(v.JobID) {
+			continue
+		}
 		all = append(all, kv{k, v.CreatedAtUnix})
 	}
 	sort.Slice(all, func(i, j int) bool {
@@ -171,9 +176,14 @@ func (s *Server) jobsIdemEvictLocked() {
 		}
 		return all[i].key < all[j].key
 	})
-	for _, item := range all[:max(0, len(all)-(jobsIdempotencyMaxEntries))] {
+	need := len(s.jobsIdempotency) - jobsIdempotencyMaxEntries
+	if len(all) < need {
+		return false
+	}
+	for _, item := range all[:need] {
 		delete(s.jobsIdempotency, item.key)
 	}
+	return true
 }
 
 // jobsIdemPersistLocked 持久化映射，返回持久化错误（P1-11：绝不丢弃）。
@@ -404,7 +414,14 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		reservationToken = token
 		s.jobsIdempotency[idemMapKey] = jobsIdempotencyEntry{BodyHash: bodyHash, JobID: jobID, Principal: idemMapKey, CreatedAtUnix: time.Now().Unix(), InFlight: true, ReservationToken: token}
-		s.jobsIdemEvictLocked()
+		if !s.jobsIdemEvictLocked() {
+			// R13-P1-02 反例 C：容量不足且其余条目全部受保护（在途/不可读映射）：
+			// fail-closed 回滚占位并 503，绝不以淘汰不确定映射换取准入。
+			delete(s.jobsIdempotency, idemMapKey)
+			s.jobsIdemMu.Unlock()
+			writeJSONError(w, http.StatusServiceUnavailable, "Idempotency 映射容量不足（在途/不可读映射受保护），请稍后重试")
+			return
+		}
 		if err := s.jobsIdemPersistLocked(); err != nil {
 			// P1-11：预留持久化失败回滚内存占位，同键可立即重试。
 			delete(s.jobsIdempotency, idemMapKey)
