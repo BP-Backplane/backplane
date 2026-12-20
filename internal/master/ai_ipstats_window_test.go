@@ -3,6 +3,7 @@ package master
 // S2 滚动窗口与持久化验收测试（ai_ipstats_window_test.go）。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -176,6 +177,87 @@ func TestAIIPStatsFailedWriteRetried(t *testing.T) {
 		t.Fatalf("file missing after retry: %v", err)
 	}
 	st.Close()
+}
+
+// TestAIIPStatsStartupReadFailurePreservesHistory 验收 R12-P1-01：启动加载既有
+// ai-ip-stats.json 失败（读取错误 / JSON 解码错误；首次运行文件缺席不算）时，
+// 周期 flush 与 Close 拒绝覆盖既有文件：内存中的空/部分状态不得原子替换历史
+// 文档，原始盘上字节逐字节保留（诊断与恢复证据）。
+func TestAIIPStatsStartupReadFailurePreservesHistory(t *testing.T) {
+	// 情形 1：损坏 JSON 文档。
+	dir1 := t.TempDir()
+	path1 := filepath.Join(dir1, "ai-ip-stats.json")
+	corrupt := []byte(`{"version":2,"series":[{"node_id":"n1","service_id":"svc"`)
+	if err := os.WriteFile(path1, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st1 := newAIIPStatsStore(dir1)
+	st1.record("n1|svc", "10.0.0.1", time.Now())
+	st1.persistLocked(true) // 周期 ticker flush 同款路径（强制异步落盘）。
+	if err := st1.Flush(); err == nil {
+		st1.Close()
+		t.Fatal("expected flush failure on corrupt startup document")
+	}
+	got1, err := os.ReadFile(path1)
+	if err != nil {
+		st1.Close()
+		t.Fatalf("read back: %v", err)
+	}
+	if !bytes.Equal(got1, corrupt) {
+		st1.Close()
+		t.Fatalf("corrupt document must be preserved byte-for-byte: %q", got1)
+	}
+	_ = st1.Close() // Close 同样拒绝覆盖；报错属预期。
+	got1, err = os.ReadFile(path1)
+	if err != nil {
+		t.Fatalf("read back after close: %v", err)
+	}
+	if !bytes.Equal(got1, corrupt) {
+		t.Fatalf("close must preserve corrupt document: %q", got1)
+	}
+
+	// 情形 2：不可读文件（权限拒绝）。
+	dir2 := t.TempDir()
+	path2 := filepath.Join(dir2, "ai-ip-stats.json")
+	orig := []byte(`{"version":2,"services":{"n1|svc":{"10.0.0.9":{"requests":7,"last_seen_unix":1}}}}`)
+	if err := os.WriteFile(path2, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path2, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	st2 := newAIIPStatsStore(dir2)
+	st2.record("n1|svc", "10.0.0.8", time.Now())
+	st2.persistLocked(true)
+	if err := st2.Flush(); err == nil {
+		st2.Close()
+		t.Fatal("expected flush failure on unreadable startup document")
+	}
+	if err := os.Chmod(path2, 0o600); err != nil {
+		st2.Close()
+		t.Fatal(err)
+	}
+	got2, err := os.ReadFile(path2)
+	if err != nil {
+		st2.Close()
+		t.Fatalf("read back: %v", err)
+	}
+	if !bytes.Equal(got2, orig) {
+		st2.Close()
+		t.Fatalf("unreadable document must be preserved byte-for-byte: %q", got2)
+	}
+	_ = st2.Close()
+
+	// 情形 3：首次运行文件缺席不是加载失败：空库正常落盘。
+	dir3 := t.TempDir()
+	st3 := newAIIPStatsStore(dir3)
+	st3.record("n1|svc", "10.0.0.1", time.Now())
+	if err := st3.Close(); err != nil {
+		t.Fatalf("close first-run store: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir3, "ai-ip-stats.json")); err != nil {
+		t.Fatalf("first-run store must persist: %v", err)
+	}
 }
 
 // TestAIIPStatsGracefulShutdownLowVolume 验证低流量单条记录在 Close 后落盘存活。
