@@ -57,27 +57,32 @@ const (
 	// 为 V1 兼容条目（有界过渡：随 24h 保留期过期）。V1 兼容集合只收录升级前
 	// 以旧格式持久化的历史条目：命中即消费删除，新接受的 V2 观察不再写入。
 	aiGatewaySeenFmtV1 = 1
-	// R3-P1-02（R5/R6/R7/R8）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1/9215ad9
+	// R3-P1-02（R5/R6/R7/R8/R9）：文档格式版本（gw_seen_fmt）。2 = 8c7dac1/9215ad9
 	// 文档：无标记条目为 V2；"|1" 条目存在来源歧义——既可能是 8c7dac1 对每条 V2
 	// 观察双写的合成 V1 指纹（H_v1|T 与 H_v2|T：不同哈希、收录时间同秒 T），也
 	// 可能是自 1522689（#177 之前，%.0f 取整指纹）文档经 Round-5 携带而来的真正
 	// 历史 V1 条目（H1）。9215ad9 的加载把无标记 V1 条目同时写入 gatewaySeenV1
 	// 与 gatewaySeen，其写盘序列化两个 map：1522689 真正历史 V1 成为 H1|T（无标记）
 	// + H1|T|1（标记）双生；8c7dac1 合成 H1|T|1 亦被 9215ad9 复制出同哈希无标记
-	// 孪生 H1|T。迁移按收录秒的相异 V2 哈希判定：同秒存在 != H1 的 V2 哈希者为
-	// 8c7dac1 合成双写（同哈希孪生只是 9215ad9 的复制，不能证明真实来源），丢弃
-	// （真实去重由其 V2 条目承担）；否则保留（同哈希无标记孪生 = 1522689 真正
-	// 历史 V1；无同秒 V2 = 自更旧文档携带的真正历史 V1）。残余歧义（真正 V1 收录
-	// 秒恰与无关 V2 条目碰撞）保守接受丢弃：最多损失该条 #177 前观察的重放去重。
-	// 兼容集合命中即消费、随 24h 保留期有界淘汰，使升级后重放的 #177 前观察仍被
-	// 去重而非整体重计。
+	// 孪生 H1|T。迁移按收录秒的孤立 V2 哈希判定（R9）：秒 T 存在自身无 "|1" 孪生
+	// 的无标记哈希 H_v2 时，H_i|T|1 为 8c7dac1 合成双写（与独立 V2 条目 H_v2 配对，
+	// 同哈希孪生只是 9215ad9 的复制，不能证明真实来源），丢弃（真实去重由其 V2
+	// 条目承担）；秒 T 全部无标记哈希都有各自的 "|1" 孪生（1522689 真正历史批次：
+	// 单次轮询的 H1、H2 各自双写，H1|T + H1|T|1 + H2|T + H2|T|1）时全部保留。
+	// 残余歧义（真正 V1 收录秒恰与无 "|1" 孪生的无关 V2 条目碰撞）保守接受丢弃：
+	// 最多损失该条 #177 前观察的重放去重。兼容集合命中即消费、随 24h 保留期有界
+	// 淘汰，使升级后重放的 #177 前观察仍被去重而非整体重计。
 	// 3 = 8c7dac1..b2aab1d 文档："|1" 条目为真正的历史 V1 条目（自 #177 之前
 	// 文档加载，保留期内参与兼容去重），无歧义。
-	// 4 = 当前文档：同 3；另 gw_seen_fmt >= 4 的文档已知随序列持久化
-	// GwBaselineLost（R2-P1-02），fmt < 4 的升级前文档加载时执行保守估算器丢失
-	// 标记（见 loadDoc）。
+	// 4 = e897098..ba4b48c 文档：同 3；另随序列持久化 GwBaselineLost（R2-P1-02）。
+	// e897098 的同哈希孪生判定可把 8c7dac1 合成 H1|T|1 保留为真正（9215ad9 已复制
+	// 出无标记孪生 H1|T），加载时按 fmt==2 同一孤立 V2 哈希检查处理（R3-P1-02/R9）。
+	// 5 = 当前文档：同 4；"|1" 条目全部来自真正历史 V1 携带（当前代码不双写合成
+	// 条目），无需同秒检查。fmt < 4 的升级前文档加载时执行保守估算器丢失标记
+	// （见 loadDoc）。
 	aiGatewaySeenFmtDualWrite = 2
-	aiGatewaySeenFmtCurrent   = 4
+	aiGatewaySeenFmtRewritten = 4
+	aiGatewaySeenFmtCurrent   = 5
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
 	// FIFO 丢弃最旧桶贡献并标记序列近似）。
 	aiGatewayAggBoundaryMaxEntries = 64
@@ -138,12 +143,14 @@ type aiIPStatEntry struct {
 type aiIPStatsFileDoc struct {
 	Version   int   `json:"version,omitempty"`
 	Generated int64 `json:"generated_unix,omitempty"`
-	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：4 = 当前（无标记
+	// GatewaySeenFmt 为 gateway_seen 条目格式版本（R3-P1-02）：5 = 当前（无标记
 	// 条目为 V2 指纹，"|1" 条目为真正的历史 V1；且已知随序列持久化
-	// GwBaselineLost）；3 = 同上但无 GwBaselineLost 持久化保证；2 = 8c7dac1/
-	// 9215ad9 文档（"|1" 条目来源歧义：收录秒存在相异 V2 哈希者判定为 8c7dac1
-	// 合成双写并丢弃，否则保留，见 aiGatewaySeenFmtDualWrite 注释）；缺省/1 = 旧
-	// 文档（无标记条目为 V1 %.0f 格式指纹，加载进兼容去重集合）。
+	// GwBaselineLost）；4 = e897098..ba4b48c 文档（"|1" 条目可能为 e897098 孪生
+	// 判定保留的 8c7dac1 合成双写，加载按同秒孤立 V2 哈希检查处理）；3 = 同 4 但
+	// 无 GwBaselineLost 持久化保证；2 = 8c7dac1/
+	// 9215ad9 文档（"|1" 条目来源歧义：收录秒存在自身无 "|1" 孪生的无标记 V2
+	// 哈希者判定为 8c7dac1 合成双写并丢弃，否则保留，见 aiGatewaySeenFmtDualWrite
+	// 注释）；缺省/1 = 旧文档（无标记条目为 V1 %.0f 格式指纹，加载进兼容去重集合）。
 	GatewaySeenFmt    int                                 `json:"gw_seen_fmt,omitempty"`
 	Services          map[string]map[string]aiIPStatEntry `json:"services,omitempty"`
 	Series            []aiIPSeriesPersist                 `json:"series,omitempty"`
@@ -356,10 +363,10 @@ func (s *aiIPStatsStore) loadDoc() {
 		ts int64
 	}
 	var v1Candidates []seenCandidate
-	// R3-P1-02（R8）：按收录秒分组的 V2 哈希集合。9215ad9 把 8c7dac1 的合成
-	// H_v1|T|1 复制进 gatewaySeen 并序列化为同哈希无标记孪生（H1|T + H1|T|1），
-	// 同哈希孪生不能证明真实来源；fmt==2 歧义迁移以"同秒存在相异 V2 哈希"判定
-	// 合成双写（见下方候选循环）。
+	// R3-P1-02（R8/R9）：按收录秒分组的无标记 V2 哈希集合。9215ad9 把 8c7dac1
+	// 的合成 H_v1|T|1 复制进 gatewaySeen 并序列化为同哈希无标记孪生（H1|T +
+	// H1|T|1），同哈希孪生不能证明真实来源；fmt==2/4 歧义迁移以"同秒存在自身无
+	// "|1" 孪生的无标记哈希"判定合成双写（见下方候选循环）。
 	v2HashesAtSecond := make(map[int64]map[string]struct{})
 	for _, entry := range doc.GatewaySeen {
 		if entry == "" {
@@ -399,25 +406,39 @@ func (s *aiIPStatsStore) loadDoc() {
 		}
 		bySecond[fp] = struct{}{}
 	}
+	// R3-P1-02（R9）：按收录秒分组的 "|1" 候选集合（同秒孤立 V2 检查用：秒 T 的
+	// 无标记哈希自身是否也有 "|1" 孪生）。
+	v1TwinAtSecond := make(map[int64]map[string]struct{})
 	for _, c := range v1Candidates {
-		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite {
-			// fmt==2 歧义迁移策略（R3-P1-02/R8，同秒相异 V2 哈希判定）：
-			// 1) 收录秒 T 存在 != c.fp 的 V2 哈希：8c7dac1 合成双写（H_v1|T 与
-			//    H_v2|T 不同哈希、同秒 T）。9215ad9 其后把合成 H_v1 复制进
-			//    gatewaySeen 形成同哈希无标记孪生（H1|T + H1|T|1），孪生不能证明
-			//    真实来源，判定为合成并丢弃（真实去重由其 V2 条目承担）；
-			// 2) 否则保留：同哈希无标记孪生 = 1522689 真正历史 V1 经 9215ad9
-			//    携带（H1|T + H1|T|1，同秒无其他 V2）；无同秒 V2 = 自更旧文档
-			//    携带的真正历史 V1。残余歧义（真正 V1 收录秒恰与无关 V2 条目
-			//    碰撞）保守接受丢弃。
-			synth := false
+		m := v1TwinAtSecond[c.ts]
+		if m == nil {
+			m = make(map[string]struct{})
+			v1TwinAtSecond[c.ts] = m
+		}
+		m[c.fp] = struct{}{}
+	}
+	for _, c := range v1Candidates {
+		if doc.GatewaySeenFmt == aiGatewaySeenFmtDualWrite || doc.GatewaySeenFmt == aiGatewaySeenFmtRewritten {
+			// fmt==2/4 歧义迁移策略（R3-P1-02/R9，同秒孤立 V2 哈希判定）：
+			// 1) 秒 T 存在自身无 "|1" 孪生的无标记哈希 H_v2：8c7dac1 合成双写
+			//    （合成 H_i 与独立 V2 条目 H_v2 配对；H_i 的同哈希无标记孪生只是
+			//    9215ad9 的复制，不能证明真实来源），判定为合成并丢弃（真实去重由
+			//    其 V2 条目承担）；e897098 的孪生判定保留的合成条目（fmt=4 文档）
+			//    同此处理；
+			// 2) 秒 T 全部无标记哈希都有各自的 "|1" 孪生：1522689 真正历史批次
+			//    （单次轮询多条观察各自双写，H1|T + H1|T|1 + H2|T + H2|T|1），
+			//    全部保留；
+			// 3) 无同秒无标记哈希：自更旧文档携带的真正历史 V1，保留。
+			// 残余歧义（真正 V1 收录秒恰与无 "|1" 孪生的无关 V2 条目碰撞）保守
+			// 接受丢弃：最多损失该条 #177 前观察的重放去重。
+			orphan := false
 			for h := range v2HashesAtSecond[c.ts] {
-				if h != c.fp {
-					synth = true
+				if _, tw := v1TwinAtSecond[c.ts][h]; !tw {
+					orphan = true
 					break
 				}
 			}
-			if synth {
+			if orphan {
 				continue
 			}
 		}
@@ -497,13 +518,13 @@ func (s *aiIPStatsStore) loadDoc() {
 		// 幸存序列。加载时对既有 lifetime 计数、又无活动高水位亦无淘汰基线的网关
 		// 序列保守标记估算器丢失（GwBaselineLost + Approximate）：安装若在升级前
 		// 已发生基线淘汰，首次未变化聚合轮询（100 -> 100）以增量 0 保守重建基线，
-		// 不得整体重放为新流量（100 -> 200）。fmt >= 4 的文档已知正确持久化
-		// GwBaselineLost，无需补标。
+		// 不得整体重放为新流量（100 -> 200）。fmt >= 4（aiGatewaySeenFmtRewritten，
+		// e897098 起）的文档已知正确持久化 GwBaselineLost，无需补标。
 		// R8-P2-01：精确-only 历史序列（Approximate == false）天然既无高水位亦无
 		// 淘汰基线（估计器仅由旧版聚合路径建立，且该路径必标 Approximate），不得
 		// 标记估算器丢失，否则置信元数据回退为近似；只有历史聚合序列
 		// （Approximate == true）丢失了聚合估计器。
-		if doc.GatewaySeenFmt < aiGatewaySeenFmtCurrent {
+		if doc.GatewaySeenFmt < aiGatewaySeenFmtRewritten {
 			for key, se := range s.data {
 				if key.Source != protocol.AIIPSourceGateway || se.Requests == 0 || se.GwBaselineLost || !se.Approximate {
 					continue
@@ -1017,14 +1038,15 @@ func (s *aiIPStatsStore) acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy 
 	hwKey := aiStatsKey(nodeID, serviceID) + "|gw|" + ip
 	reconciled := false
 	obsBucketSuppressed := false
-	// R2-P1-02（R8）：估算器/边界丢失的历史聚合序列（GwBaselineLost，fmt < 4
+	// R2-P1-02（R8/R9）：估算器/边界丢失的历史聚合序列（GwBaselineLost，fmt < 4
 	// 文档加载补标或基线上限裁剪标记）且无迁移边界时，首批精确观察直接到达：
 	// 升级前聚合 lifetime（se.Requests）可能与首批精确观察（同一批近期请求）完全
 	// 重叠，且聚合边界已随旧版裁剪丢失、无对账目标。保守建立 count-only 对账
 	// 预算（LegacyCountOnly，以 se.Requests 为上限）：精确观察逐条对账，lifetime
 	// 不增长（100 保持 100，而非 200），Approximate 保持（历史聚合归因不确定）；
-	// 预算耗尽后后续观察正常计数。若首批到达前先有未变化聚合轮询，GwBaselineLost
-	// 由 ingestGatewayLegacyTx 以增量 0 保守重建消费，不进入本路径。
+	// 预算耗尽后后续观察正常计数。若首批到达前先有未变化聚合轮询，
+	// ingestGatewayLegacyTx 的增量 0 保守重建已把 GwBaselineLost 转换为同语义的
+	// count-only 边界（R9），精确批次经该边界对账，不进入本路径。
 	if se.GwBaselineLost && len(s.gwAggBoundary[hwKey]) == 0 && se.Requests > 0 {
 		s.gwAggBoundary[hwKey] = []aiGatewayAggBoundaryEntry{{
 			Count: se.Requests, CreatedAt: now.Unix(), LegacyCountOnly: true,
@@ -1229,10 +1251,15 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 				prevEntry = bl
 			}
 		}
-		// R2-P1-02（R6）：估计器丢失且淘汰基线也被上限裁剪（序列仍存活）：
+		// R2-P1-02（R6/R9）：估计器丢失且淘汰基线也被上限裁剪（序列仍存活）：
 		// 无任何 prev 可用时以当前聚合保守重建基线（增量 0），不得把整个聚合
 		// 重放为新流量（100 -> 100 保持 100，而非 200）。丢失窗口内增长的流量
-		// 保守丢弃（序列已标 approximate）。
+		// 保守丢弃（序列已标 approximate）。增量 0 的重建不得丢弃对账预算：
+		// 无既有迁移边界时把 GwBaselineLost 转换为 count-only 对账边界（以序列
+		// lifetime 为上限，时间界限 = max(序列 LastSeen, 本次轮询时间)），随
+		// 文档持久化、跨重启存活：后续到达的精确批次（同一批历史请求）逐条
+		// 对账，lifetime 保持 100 而非 200；晚于时间界限完成的新观察是真正
+		// 新流量，正常计数不消耗历史覆盖。
 		if gse := s.data[aiIPSeriesKey{NodeID: nodeID, ServiceID: serviceID, Source: protocol.AIIPSourceGateway, IP: c.ip}]; gse != nil && gse.GwBaselineLost {
 			switch {
 			case hasHW:
@@ -1243,6 +1270,15 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 				} else {
 					prevEntry = aiGatewayHWEntry{Counts: c.cur, UpdatedAt: nowUnix}
 					gse.GwBaselineLost = false
+					if len(s.gwAggBoundary[hwKey]) == 0 && gse.Requests > 0 {
+						createdAt := gse.LastSeen
+						if createdAt < nowUnix {
+							createdAt = nowUnix
+						}
+						s.gwAggBoundary[hwKey] = []aiGatewayAggBoundaryEntry{{
+							Count: gse.Requests, CreatedAt: createdAt, LegacyCountOnly: true,
+						}}
+					}
 				}
 			}
 		}
