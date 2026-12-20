@@ -28,6 +28,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"git.itouc.cn/Backplane/backplane/pkg/graph"
 )
 
 var jobsHardwarePATPerms = []string{PermInspectionsRun, PermNodesRead, PermTopologyRead, PermMetricsRead}
@@ -194,9 +196,16 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 // tok 为 jobsRevalidateCredential 返回的存活令牌（可能为 nil）：受限时优先用
 // 实时策略判定作用域，无实时策略时回退创建时快照。node/nodeOK 是派发终界
 // 已解析的节点记录（P0-02：终界复核不再重复阻塞的 GetNode 查找）。
-func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult, node NodeRecord, nodeOK bool, tok *apiToken) error {
+// requireOnline 强制在线资格（R11-P1-01）：AI 采集回调路径置真——节点在
+// 阻塞窗口内离线（心跳收割/恢复 ABA）时绝不放行；主派发路径与准入复核置假，
+// 离线分类保持既有 offline 错误码（分组/作用域复核先行，离线由显式 offline
+// 判定兜底）。
+func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult, node NodeRecord, nodeOK bool, tok *apiToken, requireOnline bool) error {
 	if !nodeOK {
 		return fmt.Errorf("目标节点已不存在")
+	}
+	if requireOnline && node.Status != graph.StatusOnline {
+		return fmt.Errorf("目标节点不在线")
 	}
 	if strings.TrimSpace(node.Meta.Group) != strings.TrimSpace(job.Group) {
 		return fmt.Errorf("节点已离开目标分组 %s", job.Group)
