@@ -1006,6 +1006,59 @@ func TestAIAlertRecoveryWithoutValidGatewayMetrics(t *testing.T) {
 	}
 }
 
+// TestAIAlertLegacyAgentGatewayRecovers R10-P1-01：旧 Agent（pre-S1，无
+// GatewayCountersValid 字段，SampleValid=true + 非零累计计数器）以累计计数器
+// 触发错误率告警后，持续旧格式健康流量：LastGwValidTS 经兼容性资格谓词正常
+// 推进，breach 样本滑出 5m 窗口后事件自动恢复（不得永久 firing）。显式无效
+// 遥测（SampleValid=false / 累计全零 / 无效增量）不推进 LastGwValidTS 的语义
+// 由 TestAIAlertRecoveryWithoutValidGatewayMetrics 独立覆盖。
+func TestAIAlertLegacyAgentGatewayRecovers(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, _, rec, mon, _ := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_error_rate_high")
+	aiOnlyErrorRateRule(t, st, 5, 20) // 默认 5m 窗口
+
+	// 旧 Agent 载荷：GatewayCountersValid 缺省（false），SampleValid=true。
+	legacy := func(req, errs float64) []protocol.AIServiceRecord {
+		return []protocol.AIServiceRecord{{
+			ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csvc-a",
+			Metrics: &protocol.AIMetricsSnapshot{
+				SampleValid: true, RequestsTotal: req, RequestErrorsTotal: errs,
+			},
+		}}
+	}
+
+	// 基线 1000/10 → 15s 后 1200/130：窗口内 200 请求 120 错误 = 60% ≥ 5% → 触发。
+	seedRawSnapshot(t, mon, "n1", base, legacy(1000, 10))
+	seedRawSnapshot(t, mon, "n1", base.Add(15*time.Second), legacy(1200, 130))
+	ev.nowFn = func() time.Time { return base.Add(20 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+
+	// 持续旧格式健康流量（每 60s 200 请求 3 错误），breach 样本逐步滑出窗口。
+	seedRawSnapshot(t, mon, "n1", base.Add(60*time.Second), legacy(1400, 133))
+	seedRawSnapshot(t, mon, "n1", base.Add(120*time.Second), legacy(1600, 136))
+	seedRawSnapshot(t, mon, "n1", base.Add(180*time.Second), legacy(1800, 139))
+	seedRawSnapshot(t, mon, "n1", base.Add(240*time.Second), legacy(2000, 142))
+
+	// t0+320s 评估：窗口 [t0+20, t0+320) 只含健康样本（800 请求 12 错误 = 1.5%），
+	// 且 LastGwValidTS 已被旧格式健康流量推进到 t0+240（80s ≤ 90s 新鲜度上限）
+	// → 自动恢复。
+	ev.nowFn = func() time.Time { return base.Add(320 * time.Second) }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("旧 Agent 持续健康流量后应自动 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("事件状态异常: %+v", events)
+	}
+}
+
 // TestAIAlertTerminalResolvePersistFailureKeepsAffected P1-01（R5）：空集终态
 // 恢复的 resolve 落盘失败时，内存受影响集合必须保留（事件 AIServices 同步保留）。
 // 否则内存 affectedServices 被提前清空后，aiRecoveryEvidenceComplete 对空集恒为
