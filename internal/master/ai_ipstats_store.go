@@ -92,15 +92,17 @@ const (
 	// 重复收录时间刷新（R10-P1-02 同款）可把观察的 V2 配对秒从 T 移到更晚秒 V
 	// （V2_A|T -> V2_A|V），同秒孤立检查因 H_A|T 存在同哈希 "|1" 孪生而失效，合成
 	// 候选被保留并压制亚秒区分的 B。R14 反例 D/真正兼容记录：fmt=5 与 fb292c1 旧
-	// fmt=6 文档盘上不可区分，统一按真正 V2 指纹存在性判定（见 aiGatewaySeenFmtLegacySix
-	// 注释）：文档存在真正 V2 指纹（无同秒 "|1" 孪生的无标记哈希，含刷新到更晚秒与
-	// 无关节点的 V2_X）→ 候选来源歧义/已改写，全部丢弃并标 Approximate；无任何真正
-	// V2 指纹（纯 V1 携带，如 1522689 链路经 5815697/fb292c1：H_A|T + H_A|T|1 无 V2）
-	// → 全部保留，重放历史观察经 V1 兼容集合继续去重。
+	// fmt=6 文档盘上不可区分，按候选逐条判定（R15 反例 E，见 aiGatewaySeenFmtLegacySix
+	// 与下方 gwV1AmbiguousDropped 注释）：候选收录秒 T 存在孤立无标记哈希（合成
+	// 双写同秒配对），或严格晚于 T 的孤立秒 >= 2（候选自身观察的 V2 指纹被刷新到
+	// 更晚秒 V2_A|V，另有无关 V2_X|U）-> 来源歧义/已改写，丢弃并标 Approximate；
+	// 晚秒孤立秒 <= 1 且同秒无孤立（真正 V1 携带，如 1522689 链路经 5815697/
+	// fb292c1/73a0e3c：H_A|T + H_A|T|1，至多一条无关 V2_X|U）-> 保留，重放历史
+	// 观察经 V1 兼容集合继续去重（lifetime 1）。
 	// 6 = fb292c1..73a0e3c 文档（aiGatewaySeenFmtCurrent=6 时代）：同 4；"|1" 条目为
 	// 盘上不可区分的混合来源——fb292c1 加载 fmt=5 文档按当时的孤立秒检查保留了同哈希
 	// 孪生的合成候选（V2_A 刷新到更晚秒后孤立检查失效），73a0e3c 自身写出的则是真正
-	// 历史 V1 携带。R14 反例 D：与 fmt=5 同一真正 V2 指纹存在性判定。
+	// 历史 V1 携带。R14 反例 D：与 fmt=5 同一逐候选判定。
 	// 7 = 当前文档：同 4；"|1" 条目全部来自真正历史 V1 携带（当前代码不双写合成
 	// 条目），无需同秒检查。fmt < 4 的升级前文档加载时执行保守估算器丢失标记
 	// （见 loadDoc）。
@@ -119,7 +121,8 @@ const (
 	aiGatewaySeenFmtRetainedSynthetic = 5
 	// aiGatewaySeenFmtLegacySix = fb292c1..73a0e3c（aiGatewaySeenFmtCurrent=6 时代）
 	// 落盘文档（R14 反例 D）：与 5815697 保留的合成候选盘上不可区分（fb292c1 保留
-	// 同哈希孪生的合成候选并写出 fmt=6），与 fmt=5 同一真正 V2 指纹存在性判定。
+	// 同哈希孪生的合成候选并写出 fmt=6），与 fmt=5 同一逐候选判定（R15 反例 E：
+	// 无关 V2 指纹不作废真正 V1 携带）。
 	aiGatewaySeenFmtLegacySix = 6
 	aiGatewaySeenFmtCurrent   = 7
 	// P1-04（R4）：单 IP 聚合迁移边界队列的条目上限（同分钟合并后仍超限即
@@ -514,29 +517,29 @@ func (s *aiIPStatsStore) loadDoc() {
 		}
 	}
 	// gwV1AmbiguousDropped：fmt==2/4 文档存在来源不可重建的孤立秒（秒 T 有孤立
-	// 无标记哈希），或 fmt==5/6（5815697 / fb292c1..73a0e3c）文档存在真正 V2 指纹
-	// 而候选来源歧义：该批 "|1" 候选丢弃，加载后对网关序列显式保留不确定性。
+	// 无标记哈希），或 fmt==5/6（5815697 / fb292c1..73a0e3c）文档候选来源被改写：
+	// 该批 "|1" 候选丢弃，加载后对网关序列显式保留不确定性。
 	// R14 反例 D：fmt=5 与 fb292c1..73a0e3c 旧 fmt=6 文档盘上不可区分（前驱写
-	// fmt=6 时保留两个指纹 map），统一按真正 V2 指纹存在性判定：文档存在无同秒
-	// "|1" 孪生的无标记哈希（真正 V2 指纹，含重复收录刷新到更晚秒的 V2_A 与无关
-	// 节点的 V2_X）时，"|1" 候选来源歧义/已被改写，全部丢弃并标 Approximate；无
-	// 任何真正 V2 指纹（纯 V1 携带，如 1522689 链路经 5815697/fb292c1：H_A|T +
-	// H_A|T|1 无 V2）时全部保留，重放历史观察经 V1 兼容集合继续去重（lifetime 1）。
+	// fmt=6 时保留两个指纹 map），按候选逐条判定（R15 反例 E：不再以文档级
+	// gwV2Genuine 一刀切——任何无关 V2 指纹不得作废全部真正 V1 兼容条目）：
+	//   - 候选收录秒 T 存在孤立无标记哈希（自身无 "|1" 孪生）：8c7dac1 合成双写
+	//     （与同秒独立 V2 条目配对），丢弃；
+	//   - 否则统计严格晚于 T 的孤立秒数：fb292c1 的 maxV2Second 保留判定在候选
+	//     自身观察的 V2 指纹被刷新到更晚秒（V2_A|V，R10-P1-02）时改写候选来源，
+	//     文档同时存在至少一条其他晚秒孤立 V2（无关观察 V2_X|U）：晚秒孤立秒 >= 2
+	//     -> 来源歧义/已改写，丢弃；
+	//   - 晚秒孤立秒 <= 1：无证据表明候选自身观察存在 V2 指纹（唯一晚秒孤立秒可
+	//     由无关观察解释），真正 V1 携带（1522689 链路经 5815697/fb292c1/73a0e3c：
+	//     H_A|T + H_A|T|1，无 V2_A），保留，重放经 V1 兼容集合去重（lifetime 1）。
 	gwLegacyFmt := doc.GatewaySeenFmt == aiGatewaySeenFmtRetainedSynthetic || doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix
-	gwV2Genuine := false
-	if gwLegacyFmt {
-		for ts, hashes := range v2HashesAtSecond {
-			twins := v1TwinAtSecond[ts]
-			for h := range hashes {
-				if _, tw := twins[h]; !tw {
-					gwV2Genuine = true
-					break
-				}
-			}
-			if gwV2Genuine {
-				break
+	laterOrphanSeconds := func(ts int64) int {
+		n := 0
+		for s2 := range orphanSecond {
+			if s2 > ts {
+				n++
 			}
 		}
+		return n
 	}
 	gwV1AmbiguousDropped := false
 	for _, c := range v1Candidates {
@@ -562,10 +565,10 @@ func (s *aiIPStatsStore) loadDoc() {
 				continue
 			}
 		}
-		if gwLegacyFmt && gwV2Genuine {
-			// fmt=5 / fb292c1..73a0e3c fmt=6：候选来源已被 maxV2Second 启发式、
-			// 重复收录时间刷新或双 map 复制改写，不可重建：全部丢弃（保守记账
-			// 宁可接受重放去重损失，不可让合成孪生误拒亚秒区分的新观察）。
+		if gwLegacyFmt && (orphanSecond[c.ts] || laterOrphanSeconds(c.ts) > 1) {
+			// fmt=5 / fb292c1..73a0e3c fmt=6：逐候选判定（见上方 gwV1AmbiguousDropped
+			// 注释）：同秒孤立（合成双写）或晚秒孤立秒 >= 2（来源被 maxV2Second
+			// 保留判定 + 重复收录时间刷新双重改写）丢弃；真正 V1 携带保留。
 			gwV1AmbiguousDropped = true
 			continue
 		}
@@ -670,6 +673,26 @@ func (s *aiIPStatsStore) loadDoc() {
 				// R13-P1-01/R14：升级前 approximate 网关序列的 lifetime 来自旧版
 				// 聚合路径（估计器仅由聚合路径建立），显式记录聚合来源。
 				se.GwLegacyAggregate = true
+			}
+		}
+		// R13-P1-01（R15）：73a0e3c 错误状态迁移。Round-14 重复裁剪反例的修复前，
+		// 73a0e3c 对精确-only 序列（lifetime 全部指纹化、聚合边界早已耗尽）的回退
+		// 基线容量裁剪置 GwBaselineLost（当时无 GwPreciseLostBaseline 分类），且
+		// GwLegacyAggregate 未随边界耗尽清除：fmt=6 文档携带 GwBaselineLost=true、
+		// GwLegacyAggregate=false、无聚合边界的序列。清除该标记：否则升级后首批
+		// 精确观察以全 lifetime 创建 count-only 对账预算，同秒完成的独立观察被
+		// 预算吞掉（lifetime 不增长）。GwLegacyAggregate=true 或存在边界的序列
+		// （真实历史未指纹聚合）不受影响。
+		if doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix {
+			for key, se := range s.data {
+				if key.Source != protocol.AIIPSourceGateway || !se.GwBaselineLost || se.GwLegacyAggregate {
+					continue
+				}
+				hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
+				if len(s.gwAggBoundary[hwKey]) > 0 {
+					continue
+				}
+				se.GwBaselineLost = false
 			}
 		}
 		// R3-P1-02（R11）：fmt==2/4 孤立秒歧义丢弃（来源不可重建，含 09356e3
@@ -1239,6 +1262,13 @@ func (s *aiIPStatsStore) reconcileAggBoundaryLocked(hwKey string, se *aiIPSeries
 	}
 	if len(kept) == 0 {
 		delete(s.gwAggBoundary, hwKey)
+		// R13-P1-01（R15）：边界全部耗尽（历史未指纹聚合请求已全部经精确观察
+		// 对账）：清除聚合来源标记。后续回退基线容量裁剪按精确-only 分类
+		// （GwPreciseLostBaseline），首批精确观察不再以全 lifetime 创建 count-only
+		// 对账预算（否则高水位过期后重进的同秒独立观察被预算吞掉，lifetime 不增长）。
+		if se.GwLegacyAggregate {
+			se.GwLegacyAggregate = false
+		}
 	} else {
 		s.gwAggBoundary[hwKey] = kept
 	}
@@ -1590,23 +1620,33 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 			// （无基线时播种，已有基线时同步增量），不只播种第一条：2+ 条 recent-only
 			// 观察后进入聚合 Top-32 时基线必须覆盖全部已接受观察，否则聚合增量重复
 			// 计入未覆盖部分（2 -> 4）。
+			// R2-P1-02（R15 反例 L）：存在活动高水位时同样逐条推进（requests/errors/
+			// 双 token 全维度，并刷新 UpdatedAt），与 !hasHW 时的回退基线记账一致：
+			// 否则 X 以聚合重进 Top-32 时 prev 停在陈旧值，聚合增量重复计入未被
+			// covered 覆盖的 recent 部分（covered 只扣本次轮询新接受观察，1 -> 2 后
+			// 聚合 3 只扣 1，lifetime 4）。
 			hwKey := aiStatsKey(nodeID, serviceID) + "|gw|" + r.ip
-			if _, hasHW := s.gwHighWater[hwKey]; !hasHW {
-				if bl, hasBL := s.gwEvictedBaseline[hwKey]; hasBL {
-					bl.Counts.Requests += r.d.Requests
-					bl.Counts.Errors += r.d.Errors
-					bl.Counts.PromptTokens += r.d.PromptTokens
-					bl.Counts.CompletionTokens += r.d.CompletionTokens
-					bl.UpdatedAt = nowUnix
-					s.gwEvictedBaseline[hwKey] = bl
-				} else {
-					s.gwEvictedBaseline[hwKey] = aiGatewayHWEntry{
-						Counts: aiIPBucketCounts{
-							Requests: se.Requests, Errors: se.Errors,
-							PromptTokens: se.PromptTokens, CompletionTokens: se.CompletionTokens,
-						},
-						UpdatedAt: nowUnix,
-					}
+			if hw, hasHW := s.gwHighWater[hwKey]; hasHW {
+				hw.Counts.Requests += r.d.Requests
+				hw.Counts.Errors += r.d.Errors
+				hw.Counts.PromptTokens += r.d.PromptTokens
+				hw.Counts.CompletionTokens += r.d.CompletionTokens
+				hw.UpdatedAt = nowUnix
+				s.gwHighWater[hwKey] = hw
+			} else if bl, hasBL := s.gwEvictedBaseline[hwKey]; hasBL {
+				bl.Counts.Requests += r.d.Requests
+				bl.Counts.Errors += r.d.Errors
+				bl.Counts.PromptTokens += r.d.PromptTokens
+				bl.Counts.CompletionTokens += r.d.CompletionTokens
+				bl.UpdatedAt = nowUnix
+				s.gwEvictedBaseline[hwKey] = bl
+			} else {
+				s.gwEvictedBaseline[hwKey] = aiGatewayHWEntry{
+					Counts: aiIPBucketCounts{
+						Requests: se.Requests, Errors: se.Errors,
+						PromptTokens: se.PromptTokens, CompletionTokens: se.CompletionTokens,
+					},
+					UpdatedAt: nowUnix,
 				}
 			}
 		}
