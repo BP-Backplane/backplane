@@ -1082,3 +1082,147 @@ func TestJobIdempotencyEvictProtectsExecutingJobs(t *testing.T) {
 		t.Fatalf("duplicate service restart dispatched: %d", restarts)
 	}
 }
+
+// TestJobIdempotencyEvictProtectsRetainedTerminalJobs 验证 R13-P1-02 反例 E
+// （Round-17 回归）：500 个不可读映射 + 已完成 restart K 与终态 L（任务文档
+// 仍在保留期内）+ 10 个执行中 keyed 任务 = 512 条映射；第 513 个 keyed 准入 N
+// fail-closed 503（K/L 映射绝不因容量淘汰被逐出），K 同键重试返回既有任务 K，
+// 服务重启恰好派发一次。不可读 fixture 使用目录占位（权限无关，特权 runner
+// 同样成立）。
+func TestJobIdempotencyEvictProtectsRetainedTerminalJobs(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	dir := filepath.Join(srv.cfg.DataDir, "jobs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 500 个终态任务文档以目录占位制造确定性读取失败（EISDIR，权限无关）。
+	for i := 0; i < 500; i++ {
+		if err := os.MkdirAll(filepath.Join(dir, fmt.Sprintf("job_job_u%d.json", i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := newJobStore(srv.cfg.DataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.jobManager.store = st
+	for i := 0; i < 500; i++ {
+		if !st.JobUnreadable(fmt.Sprintf("job_u%d", i)) {
+			t.Fatalf("unreadable fixture job_u%d not registered", i)
+		}
+	}
+
+	// 持久化 500 个幂等映射（指向不可读任务）并重启对账加载。
+	var sb strings.Builder
+	sb.WriteString("{")
+	for i := 0; i < 500; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `"admin|u%d":{"body_hash":"h","job_id":"job_u%d","principal":"admin|u%d","created_at_unix":%d}`, i, i, i, i+1)
+	}
+	sb.WriteString("}")
+	if err := os.WriteFile(srv.jobsIdemPath(), []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.jobsIdemMu.Lock()
+	srv.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+	srv.jobsIdemLoadFailed = false
+	srv.jobsIdemMu.Unlock()
+	srv.jobsIdemLoad()
+	srv.jobsIdemMu.Lock()
+	if len(srv.jobsIdempotency) != 500 {
+		t.Fatalf("expected 500 preserved unreadable mappings, got %d", len(srv.jobsIdempotency))
+	}
+	srv.jobsIdemMu.Unlock()
+
+	acctID, ok := srv.cfg.ConsoleAuth.userAccountID("admin")
+	if !ok || acctID == "" {
+		t.Fatal("admin account id missing")
+	}
+	mapKey := "acc:" + acctID + "|k-restart"
+
+	// 提交 K（service restart，key k-restart）并等待其进入终态（文档保留）。
+	resp, rawK := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var outK struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(rawK), &outK); err != nil {
+		t.Fatal(err)
+	}
+	jobK := waitForJobTerminal(t, srv, outK.Job.ID).ID
+	if jobK == "" {
+		t.Fatalf("K job missing: %s", rawK)
+	}
+
+	// 提交 L（创建时间晚于 K）并等待终态（文档保留）。
+	resp, rawL := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod"}`, admin, "Idempotency-Key", "k-extra")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var outL struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(rawL), &outL); err != nil {
+		t.Fatal(err)
+	}
+	waitForJobTerminal(t, srv, outL.Job.ID)
+
+	// 阻塞执行器，提交 10 个执行中 keyed 任务（500 不可读 + K + L + 10 = 512 条）。
+	exec.block = make(chan struct{})
+	for i := 0; i < 10; i++ {
+		resp, _ = patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod"}`, admin, "Idempotency-Key", fmt.Sprintf("k-e%d", i))
+		patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	}
+	srv.jobsIdemMu.Lock()
+	nMap := len(srv.jobsIdempotency)
+	srv.jobsIdemMu.Unlock()
+	if nMap != jobsIdempotencyMaxEntries {
+		t.Fatalf("expected %d mappings before N admission, got %d", jobsIdempotencyMaxEntries, nMap)
+	}
+
+	// 第 513 个 keyed 准入 N：全部受保护（500 不可读 + K/L 保留文档 + 10 执行中）
+	// → fail-closed 503，K/L 映射存活，不派发任务。
+	before := len(st.List())
+	resp, _ = patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", `{"type":"hardware_snapshot","group":"prod"}`, admin, "Idempotency-Key", "k-n")
+	patRequireCode(t, resp.StatusCode, http.StatusServiceUnavailable)
+	if got := len(st.List()); got != before {
+		t.Fatalf("fail-closed admission must not dispatch job: %d != %d", got, before)
+	}
+	srv.jobsIdemMu.Lock()
+	e, kOK := srv.jobsIdempotency[mapKey]
+	nMap = len(srv.jobsIdempotency)
+	srv.jobsIdemMu.Unlock()
+	if !kOK || e.JobID != jobK {
+		t.Fatalf("completed restart mapping K must survive capacity eviction: %+v", e)
+	}
+	if nMap != jobsIdempotencyMaxEntries {
+		t.Fatalf("expected %d entries after fail-closed admission, got %d", jobsIdempotencyMaxEntries, nMap)
+	}
+
+	// K 同键重试：返回既有任务 K，服务重启恰好派发一次。
+	resp, rawRetry := patDoJSONBodyHeader(t, ts, http.MethodPost, "/api/v1/jobs", jobsTestIdemBody, admin, "Idempotency-Key", "k-restart")
+	patRequireCode(t, resp.StatusCode, http.StatusAccepted)
+	var outRetry struct {
+		Job BatchJob `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(rawRetry), &outRetry); err != nil {
+		t.Fatal(err)
+	}
+	if outRetry.Job.ID != jobK {
+		t.Fatalf("K retry must return existing job %s, got %s", jobK, rawRetry)
+	}
+	jobs := st.List()
+	if len(jobs) != 12 {
+		t.Fatalf("expected 12 jobs, got %d", len(jobs))
+	}
+	restarts := 0
+	for _, j := range jobs {
+		if j.Type == JobServiceControl {
+			restarts++
+		}
+	}
+	if restarts != 1 {
+		t.Fatalf("duplicate service restart dispatched: %d", restarts)
+	}
+}
