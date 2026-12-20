@@ -127,6 +127,10 @@ type Store interface {
 	ValidateAndConsumeToken(token string) (bool, error)
 	SaveNode(rec *NodeRecord) error
 	GetNode(id string) (*NodeRecord, bool)
+	// GetNodeWithRev returns a copy of the node record together with the
+	// store's monotonic nodeMetaRev counter sampled in the same critical
+	// section (P0-02/R10 dispatch authorization linearization).
+	GetNodeWithRev(id string) (*NodeRecord, uint64, bool)
 	VerifyNodeSecret(id, secret string) bool
 	ListNodes() []NodeRecord
 	NodeCounts() (total, online int)
@@ -189,6 +193,11 @@ type FileStore struct {
 	metricArchive      map[string][]HostMetricSample
 	metricAcc          map[string]*metricAccumulator
 	kernelLogs         map[string][]protocol.DmesgEntry
+	// nodeMetaRev 是节点授权相关状态（存在性/分组/在线状态）的单调修订计数
+	// （P0-02/R10）：SaveNode、UpdateNodeMeta、SetNodeStatus、DeleteNode 在
+	// s.mu 下递增；GetNodeWithRev 与节点读取在同一临界区内返回。严格单调保证
+	// 值相等的两次读取之间绝无节点变更（含 prod → dev → prod 的 ABA 转换）。
+	nodeMetaRev uint64
 }
 
 // NewFileStore initializes a FileStore backed by dataDir/state.json (or memory if dataDir is empty).
@@ -350,6 +359,7 @@ func (s *FileStore) SaveNode(rec *NodeRecord) error {
 	s.mu.Lock()
 	copyRec := *rec
 	s.state.Nodes[rec.ID] = &copyRec
+	s.nodeMetaRev++
 	s.mu.Unlock()
 	return s.persistLocked()
 }
@@ -368,6 +378,25 @@ func (s *FileStore) GetNode(id string) (*NodeRecord, bool) {
 		copyRec.StatusHistory = append([]StatusBucket(nil), rec.StatusHistory...)
 	}
 	return &copyRec, true
+}
+
+// GetNodeWithRev fetches a copy of a NodeRecord by ID together with the
+// monotonic nodeMetaRev counter, sampled in the same read critical section
+// (P0-02/R10). Two observations with equal rev are guaranteed to have seen
+// no intervening node mutation, including ABA transitions.
+func (s *FileStore) GetNodeWithRev(id string) (*NodeRecord, uint64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rec, ok := s.state.Nodes[id]
+	if !ok {
+		return nil, s.nodeMetaRev, false
+	}
+	copyRec := *rec
+	if len(rec.StatusHistory) > 0 {
+		copyRec.StatusHistory = append([]StatusBucket(nil), rec.StatusHistory...)
+	}
+	return &copyRec, s.nodeMetaRev, true
 }
 
 // VerifyNodeSecret validates an agent's ID and secret in constant time.
@@ -512,6 +541,7 @@ func (s *FileStore) UpdateNodeMeta(nodeID string, meta NodeMeta) (*NodeRecord, e
 	if len(meta.Tags) > 0 {
 		rec.Meta.Tags = append([]string(nil), meta.Tags...)
 	}
+	s.nodeMetaRev++
 	view := rec.PublicView()
 	s.mu.Unlock()
 	if err := s.persistLocked(); err != nil {
@@ -556,6 +586,7 @@ func (s *FileStore) DeleteNode(nodeID string) error {
 
 	s.mu.Lock()
 	delete(s.state.Nodes, nodeID)
+	s.nodeMetaRev++
 	delete(s.state.Topologies, nodeID)
 	delete(s.state.Layouts, nodeID)
 	delete(s.sensorHistory, nodeID)
@@ -1210,6 +1241,7 @@ func (s *FileStore) SetNodeStatus(nodeID string, status graph.NodeStatus) error 
 	if status == graph.StatusOnline {
 		rec.LastSeen = now
 	}
+	s.nodeMetaRev++
 	recordStatusBucketLocked(rec, now, status == graph.StatusOnline)
 	s.mu.Unlock()
 	return s.persistLocked()

@@ -1111,6 +1111,11 @@ func (s *SQLStore) SaveNode(rec *NodeRecord) error {
 }
 
 func (s *SQLStore) GetNode(id string) (*NodeRecord, bool) { return s.mem.GetNode(id) }
+
+// GetNodeWithRev delegates to the in-memory FileStore (P0-02/R10).
+func (s *SQLStore) GetNodeWithRev(id string) (*NodeRecord, uint64, bool) {
+	return s.mem.GetNodeWithRev(id)
+}
 func (s *SQLStore) VerifyNodeSecret(id, secret string) bool {
 	return s.mem.VerifyNodeSecret(id, secret)
 }
