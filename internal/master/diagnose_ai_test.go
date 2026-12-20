@@ -890,6 +890,54 @@ func TestAIGatewayCoverageMissedLeadingPollFloor(t *testing.T) {
 	}
 }
 
+// 验收（P1-19 R10 反例 E）：尾部缺失轮询（末槽位严格在窗口内）。稳定 27s 节奏，
+// 窗口 [now-300, now) 归档 11 条 ts 0,27,...,270，调度槽位 0,27,...,297 共 12 个：
+// 槽位 297 严格在窗口内且完整错过。trail=30 > cad=27，超出 3 >= max(2, 2.7) →
+// 缺失 ceil(30/27)-1 = 1 次。旧 1.25×c 检查（30 >= 33.75 false）漏掉该缺口，
+// 7/11.1111 = 63.0% 错误越过门槛；离散机会数 max(11.1111, 11+1) = 12 后：
+// 7/12 = 58.33% 拒绝，8/12 = 66.7% 接受（60% 门槛两侧均覆盖）。
+func TestAIGatewayCoverageMissedTrailingPollFloor(t *testing.T) {
+	now := s5Now
+	stepTS := []int64{0, 27, 54, 81, 108, 135, 162, 189, 216, 243, 270}
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	cases := []struct {
+		name      string
+		validN    int
+		wantSpike bool
+	}{
+		{"7/12 = 58.3% 拒绝", 7, false},
+		{"8/12 = 66.7% 接受", 8, true},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(stepTS))
+		for i, off := range stepTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		if spike != c.wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, c.wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R7 反例 B）：有界抖动分组。20 条完整采样，ts 0,12,27,39,54,66,
 // 81,93,108,120,135,153,168,186,201,219,234,252,267,285，间隔序列 [12,15]×5 +
 // [18,15]×4 + [18]，尾部 15s 余量。锚定分段折算 = 18.1667 < 20，11/18.1667 =

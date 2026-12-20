@@ -507,8 +507,13 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	// 尾部缺口是半开区间 (ts[n-1], to)：缺失轮询数 = ceil(trail/c)-1（与
 	// floor(lead/c) 的左闭区间口径相差一个边界采样点，30s 节奏尾部 180s 缺口
 	// 为 5 次缺失而非 6 次）。
+	// P1-19 R10 反例 E：尾部缺口超出一个节奏即含完整调度槽位（lastTS+c < to），
+	// 超出量须排除边界抖动噪声（>= max(2, 0.1c)）：15s 网格末条 284（trail=16，
+	// 超出 1s）不计，27s 网格末条 270（trail=30，槽位 297 完整错过，超出 3s）
+	// 计 ceil(30/27)-1 = 1 次缺失。旧 1.25×c 检查（30 >= 33.75 false）漏掉该
+	// 缺口，7/11.1111 = 63.0% 错误越过门槛。
 	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 &&
-		trail >= gapCad[n-2]*diagAIGatewayCadenceJitterHi {
+		trail > gapCad[n-2] && trail-gapCad[n-2] >= math.Max(2, 0.1*gapCad[n-2]) {
 		missed += math.Max(0, math.Ceil(trail/gapCad[n-2])-1)
 	}
 	if opp := float64(n) + missed; expected < opp {
