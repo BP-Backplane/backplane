@@ -7,7 +7,8 @@ package master
 //   - 终态任务原样恢复；
 //   - 曾运行/曾排队/未完成的只读采集 → 标 interrupted，执行结果未知，需显式重提；
 //     恢复后的文档立即落盘（P1-13：先持久化再暴露存储）；
-//   - 损坏文件隔离（移入 jobs/corrupt/），不影响其他任务。
+//   - 确认损坏文件隔离（移入 jobs/corrupt/），不影响其他任务；瞬时读取失败
+//     （I/O/权限）绝不隔离：登记 unreadable，文档原地保留（R13-P1-02）。
 //
 // 修订语义（P1-09）：每次 Save 携带单调修订号；先落盘成功后才替换内存文档；
 // 旧修订（并发 worker 的陈旧快照）被拒绝，绝不覆盖新修订。
@@ -45,6 +46,10 @@ type JobStore struct {
 	// 内存已发布 interrupted 恢复态但磁盘仍是旧修订，恢复循环周期重试直到
 	// 落盘成功（JobManager.recoverPending 调用 RetryPendingRecovery 排空）。
 	pendingRecovery map[string]*jobStoreDoc
+	// unreadable 登记启动读取失败（瞬时 I/O/权限，非确认损坏）的任务文档 ID
+	// （R13-P1-02）：文档绝不隔离（保留在 jobs/ 原地），幂等对账保留引用这些
+	// ID 的映射，重放对不确定 ID fail-closed，直到重启后重新读取。
+	unreadable map[string]struct{}
 	// saveErrFn / persistErrFn / preCreateFn 是测试注入的故障/延迟钩子
 	// （P1-09/P1-11/P1-13 回归用）。
 	saveErrFn    func(job BatchJob, rev int64) error
@@ -62,6 +67,7 @@ func newJobStore(dir string, logger *log.Logger) (*JobStore, error) {
 		jobs:            make(map[string]*jobStoreDoc),
 		revs:            make(map[string]int64),
 		pendingRecovery: make(map[string]*jobStoreDoc),
+		unreadable:      make(map[string]struct{}),
 		nowFn:           time.Now,
 	}
 	if err := os.MkdirAll(st.dir, 0o700); err != nil {
@@ -90,7 +96,17 @@ func (st *JobStore) loadExisting() error {
 		path := filepath.Join(st.dir, name)
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			st.quarantineCorrupt(name)
+			// R13-P1-02：区分确认缺失与瞬时读取失败（I/O/权限）。瞬时失败绝不
+			// 隔离：登记为不可读（按文件名提取任务 ID），文档原地保留，幂等
+			// 对账保留引用该 ID 的映射。
+			if os.IsNotExist(err) {
+				continue
+			}
+			id := strings.TrimSuffix(strings.TrimPrefix(name, "job_"), ".json")
+			if id != "" {
+				st.unreadable[id] = struct{}{}
+			}
+			st.logger.Printf("warning: 任务文档暂时读取失败（不隔离，原地保留）: %s: %v", name, err)
 			continue
 		}
 		var doc jobStoreDoc
@@ -286,6 +302,15 @@ func (st *JobStore) Save(job BatchJob, rev int64) error {
 	return nil
 }
 
+// JobUnreadable 报告任务文档是否在启动时读取失败（瞬时 I/O/权限，未隔离，
+// R13-P1-02）：幂等重放对不确定任务 ID fail-closed。
+func (st *JobStore) JobUnreadable(id string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	_, ok := st.unreadable[id]
+	return ok
+}
+
 // Get 返回任务副本。
 func (st *JobStore) Get(id string) (BatchJob, bool) {
 	st.mu.Lock()
@@ -462,6 +487,7 @@ func (st *JobStore) enforceRetentionLocked() {
 	drop := func(id string) {
 		delete(st.jobs, id)
 		delete(st.revs, id)
+		delete(st.unreadable, id)
 		// R7-P2-01：任务退役时同步摘除启动恢复义务——RetryPendingRecovery
 		// 绝不把已删除的任务文档复活到磁盘。
 		delete(st.pendingRecovery, id)

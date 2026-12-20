@@ -72,29 +72,53 @@ func (s *Server) jobsIdemPath() string {
 	return filepath.Join(s.cfg.DataDir, "jobs", "idempotency.json")
 }
 
-// jobsIdemLoad 启动时加载持久化的 Idempotency 映射（缺失/损坏静默忽略）。
+// jobsIdemLoad 启动时加载持久化的 Idempotency 映射。R13-P1-02：区分文件缺失
+// （干净首启，非降级）与瞬时读取/解码失败（降级）：降级期间幂等键准入
+// fail-closed（503），持久化拒绝覆盖磁盘映射，同键重试绝不派发重复变更任务。
 // 启动对账（P1-11）：JobID 为空的在途预留无法恢复对应任务，直接丢弃；
 // JobID 对应任务已不在存储（保留清理淘汰/从未创建）的条目同样丢弃，
-// 同键请求将重建。R5-P2-01：任务文档仍存在的崩溃残留在途预留对账为完成
-// 映射——InFlight 是崩溃前的过期状态，保留会使重放无限 409 且排除出淘汰。
+// 同键请求将重建；任务文档存在但启动读取失败（瞬时 I/O/权限）的条目保留
+// 映射（幂等义务不丢），重放对不确定 JobID fail-closed。R5-P2-01：任务文档
+// 仍存在的崩溃残留在途预留对账为完成映射——InFlight 是崩溃前的过期状态，
+// 保留会使重放无限 409 且排除出淘汰。
 func (s *Server) jobsIdemLoad() {
+	s.jobsIdemApplyLocked(s.jobsIdemRead(), !s.jobsIdemFileMissing())
+}
+
+// jobsIdemFileMissing 报告幂等映射文件是否确认缺失（os.IsNotExist）。
+func (s *Server) jobsIdemFileMissing() bool {
+	_, err := os.Stat(s.jobsIdemPath())
+	return err != nil && os.IsNotExist(err)
+}
+
+// jobsIdemRead 读取并对账幂等映射，返回可对账的条目；读取或解码失败返回 nil
+// （调用方按降级处理）。任务文档启动读取失败（JobStore.unreadable）的条目保留。
+func (s *Server) jobsIdemRead() map[string]jobsIdempotencyEntry {
 	raw, err := os.ReadFile(s.jobsIdemPath())
 	if err != nil {
-		return
+		if !os.IsNotExist(err) {
+			s.logger.Printf("warning: Idempotency 映射读取失败（降级，暂停幂等键准入）: %v", err)
+		}
+		return nil
 	}
 	var entries map[string]jobsIdempotencyEntry
 	if json.Unmarshal(raw, &entries) != nil {
-		return
+		s.logger.Printf("warning: Idempotency 映射解码失败（降级，暂停幂等键准入）: %s", s.jobsIdemPath())
+		return nil
 	}
-	if s.jobsIdempotency == nil {
-		s.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
-	}
+	out := make(map[string]jobsIdempotencyEntry, len(entries))
 	for k, v := range entries {
 		if v.JobID == "" {
 			continue
 		}
 		if s.jobManager != nil {
 			if _, ok := s.jobManager.store.Get(v.JobID); !ok {
+				if s.jobManager.store.JobUnreadable(v.JobID) {
+					// R13-P1-02：文档存在但启动读取失败——保留映射（含崩溃残留
+					// 在途状态原样），重放对不确定 JobID fail-closed。
+					out[k] = v
+					continue
+				}
 				continue
 			}
 			if v.InFlight {
@@ -102,7 +126,24 @@ func (s *Server) jobsIdemLoad() {
 				v.ReservationToken = ""
 			}
 		}
-		s.jobsIdempotency[k] = v
+		out[k] = v
+	}
+	return out
+}
+
+// jobsIdemApplyLocked 应用加载结果（调用方持有 jobsIdemMu）：entries 非 nil 时
+// 整体替换内存映射；nil 表示读取/解码失败，置降级标志且绝不清空既有内存映射。
+func (s *Server) jobsIdemApplyLocked(entries map[string]jobsIdempotencyEntry, degrade bool) {
+	if entries != nil {
+		s.jobsIdempotency = entries
+		s.jobsIdemLoadFailed = false
+		return
+	}
+	if degrade {
+		if s.jobsIdempotency == nil {
+			s.jobsIdempotency = make(map[string]jobsIdempotencyEntry)
+		}
+		s.jobsIdemLoadFailed = true
 	}
 }
 
@@ -136,8 +177,12 @@ func (s *Server) jobsIdemEvictLocked() {
 }
 
 // jobsIdemPersistLocked 持久化映射，返回持久化错误（P1-11：绝不丢弃）。
-// 调用方持有 jobsIdemMu。
+// R13-P1-02：启动加载降级期间拒绝覆盖磁盘映射（内存映射不权威，绝不以部分
+// 映射替换历史文件）。调用方持有 jobsIdemMu。
 func (s *Server) jobsIdemPersistLocked() error {
+	if s.jobsIdemLoadFailed {
+		return fmt.Errorf("Idempotency 映射启动加载失败，拒绝覆盖 %s", s.jobsIdemPath())
+	}
 	raw, err := json.Marshal(s.jobsIdempotency)
 	if err != nil {
 		return err
@@ -272,6 +317,17 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		sum := sha256.Sum256(canon)
 		bodyHash = hex.EncodeToString(sum[:])
 		s.jobsIdemMu.Lock()
+		// R13-P1-02：启动加载降级（瞬时 I/O/解码失败）期间幂等键准入 fail-closed。
+		// 存储可能已恢复：惰性重载，仍失败则 503，绝不以空/部分映射派发新任务。
+		if s.jobsIdemLoadFailed {
+			if entries := s.jobsIdemRead(); entries != nil {
+				s.jobsIdemApplyLocked(entries, false)
+			} else {
+				s.jobsIdemMu.Unlock()
+				writeJSONError(w, http.StatusServiceUnavailable, "Idempotency 映射未就绪（启动加载失败），请稍后重试")
+				return
+			}
+		}
 		entry, existing := s.jobsIdempotency[idemMapKey]
 		if existing && entry.BodyHash != bodyHash {
 			s.jobsIdemMu.Unlock()
@@ -279,6 +335,13 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if existing && entry.JobID != "" {
+			// R13-P1-02：对应任务文档启动读取失败（存在但不确定）：fail-closed，
+			// 绝不重建同键新任务（否则已完成的变更可被重复派发）。
+			if s.jobManager != nil && s.jobManager.store.JobUnreadable(entry.JobID) {
+				s.jobsIdemMu.Unlock()
+				writeJSONError(w, http.StatusServiceUnavailable, "任务文档读取失败，幂等状态未就绪，请稍后重试")
+				return
+			}
 			// 重放：等待对应任务进入存储（创建可能仍在途，有界）。
 			var job BatchJob
 			var found bool
