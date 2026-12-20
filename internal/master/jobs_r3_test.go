@@ -653,6 +653,257 @@ func TestJobDispatchCoherentAuthSnapshotAIRevalidate(t *testing.T) {
 	}
 }
 
+// ---------------- P0-02（R10）：单调修订线性化（凭据窗口/ABA/准入等锁） ----------------
+
+// TestJobDispatchCoherentAuthCredentialChangeDuringSecondRead 验证 P0-02/R10：
+// 凭据复核通过之后、第二次节点快照重读之前令牌被撤销——authRev 单调计数
+// 检出授权状态变化，重跑完整决策后凭据复核看到已撤销令牌，拒绝派发
+// （credential_revoked），绝不接受第一次凭据复核的旧证据。
+func TestJobDispatchCoherentAuthCredentialChangeDuringSecondRead(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, ts, admin := jobHTTPTestServer(t, exec)
+	patCreateUser(t, ts, admin, "crevop", "operator", "crev-password-1")
+	secret := patCreateToken(t, ts, admin, `{"name":"crev2nd","role":"operator","ttl_days":1}`)
+	_ = secret
+	// 取令牌 ID（撤销用）。
+	_, raw := patDoJSONBody(t, ts, http.MethodGet, "/api/v1/auth/tokens", "", admin)
+	var tokenList struct {
+		Tokens []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal([]byte(raw), &tokenList); err != nil {
+		t.Fatal(err)
+	}
+	var credID string
+	for _, tok := range tokenList.Tokens {
+		if tok.Name == "crev2nd" {
+			credID = tok.ID
+		}
+	}
+	if credID == "" {
+		t.Fatal("crev2nd token not found")
+	}
+	gate := &jobsAuthGate{
+		entered: make(chan struct{}, 1), gate: make(chan struct{}),
+		entered2: make(chan struct{}, 1), gate2: make(chan struct{}),
+	}
+	srv.jobManager.authGateMain = gate
+	t.Cleanup(gate.release)
+	j := BatchJob{ID: "job_cred2nd", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "crevop", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "crevop", AuthMethod: "pat", CredentialID: credID}); err != nil {
+		t.Fatal(err)
+	}
+	// 第一道门：节点快照已预读，凭据复核尚未开始；放行后凭据复核通过
+	// （令牌仍有效），worker 阻塞在第二次节点重读前的第二道门。
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached first coherent auth gate")
+	}
+	gate.gate <- struct{}{}
+	select {
+	case <-gate.entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached second-read gate")
+	}
+	// 凭据复核与第二次节点重读之间撤销令牌：authRev 递增。
+	delResp, _ := patDoJSONBody(t, ts, http.MethodDelete, "/api/v1/auth/tokens/"+credID, "", admin)
+	patRequireCode(t, delResp.StatusCode, http.StatusNoContent)
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_cred2nd")
+	if len(final.Results) != 1 || final.Results[0].ErrorCode != "credential_revoked" {
+		t.Fatalf("credential revocation between credential check and second node read must fail dispatch: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchCoherentAuthNodeABARevCheck 验证 P0-02/R10：凭据复核阻塞窗口
+// 内节点分组 ABA 转换（prod → dev → prod）——值相等但 nodeMetaRev 不相等，
+// 一致决策必须重跑并以重读后的稳定快照重新评估（本例重跑后分组稳定为
+// prod，派发成功）；若重跑期间分组再次变化则 fail closed。
+func TestJobDispatchCoherentAuthNodeABARevCheck(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, _, _ := jobHTTPTestServer(t, exec)
+	gate := &jobsAuthGate{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	srv.jobManager.authGateMain = gate
+	t.Cleanup(gate.release)
+	j := BatchJob{ID: "job_aba", Type: JobHardwareSnapshot, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached coherent auth decision gate")
+	}
+	// ABA：prod → dev → prod（两次 SaveNode，nodeMetaRev 递增两次）。
+	n, ok := srv.store.GetNode("j1")
+	if !ok {
+		t.Fatal("j1 missing")
+	}
+	n.Meta.Group = "dev"
+	if err := srv.store.SaveNode(n); err != nil {
+		t.Fatal(err)
+	}
+	n.Meta.Group = "prod"
+	if err := srv.store.SaveNode(n); err != nil {
+		t.Fatal(err)
+	}
+	gate.release()
+	final := waitForJobTerminal(t, srv, "job_aba")
+	if len(final.Results) != 1 || final.Results[0].Status != JobNodeSucceeded {
+		t.Fatalf("stable ABA re-evaluation must re-dispatch against the re-read snapshot: %+v", final.Results)
+	}
+}
+
+// TestJobDispatchCoherentAuthAdmissionWaitRecheck 验证 P0-02/R10：服务变更在
+// m.mu 准入复核点阻塞期间节点被移出目标分组——等锁后修订复核检出不一致，
+// 释放锁重跑一致授权决策并以最新快照拒绝派发（target_ineligible）。
+func TestJobDispatchCoherentAuthAdmissionWaitRecheck(t *testing.T) {
+	exec := newJobTestExecutor()
+	srv, _, _ := jobHTTPTestServer(t, exec)
+	srv.jobManager.admissionGate = make(chan struct{}, 1)
+	srv.jobManager.admissionRelease = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-srv.jobManager.admissionRelease:
+		default:
+			close(srv.jobManager.admissionRelease)
+		}
+	})
+	j := BatchJob{ID: "job_admwait_r10", Type: JobServiceControl, Group: "prod", Status: JobStatusQueued,
+		CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+		Params:  JobParams{Unit: "x.service", Operation: "restart"},
+		Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+	recomputeJobProgress(&j)
+	if err := srv.jobManager.Submit(j, jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: mustAccountIDOf(t, srv, "admin")}); err != nil {
+		t.Fatal(err)
+	}
+	// 确定性等待：worker 已越过一致授权决策，阻塞在准入复核点。
+	select {
+	case <-srv.jobManager.admissionGate:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never reached admission recheck gate")
+	}
+	// 等锁期间节点移出目标分组：nodeMetaRev 递增。
+	n, ok := srv.store.GetNode("j1")
+	if !ok {
+		t.Fatal("j1 missing")
+	}
+	n.Meta.Group = "dev"
+	if err := srv.store.SaveNode(n); err != nil {
+		t.Fatal(err)
+	}
+	close(srv.jobManager.admissionRelease)
+	final := waitForJobTerminal(t, srv, "job_admwait_r10")
+	if len(final.Results) != 1 || final.Results[0].ErrorCode != "target_ineligible" {
+		t.Fatalf("group change while waiting on admission lock must re-evaluate and reject: %+v", final.Results)
+	}
+}
+
+// ---------------- R8-P2-02（R10）：排队取消节点完成时间戳 + 重启审计重建 ----------------
+
+// TestJobQueuedCancelNodeTimestampsSurviveRestart 验证 R8-P2-02：真实排队取消
+// 路径（活动槽位占满、任务未启动即取消）为任务与每个节点结果赋同一真实
+// 完成时间戳（无手工夹具注入），且跨重启（JobStore 重载 + 周期对账重建）
+// 保留：变更审计事件时间戳等于落盘的节点完成时间戳，绝不回退到重建时刻。
+func TestJobQueuedCancelNodeTimestampsSurviveRestart(t *testing.T) {
+	exec := newJobTestExecutor()
+	exec.block = make(chan struct{})
+	srv, _, _ := jobHTTPTestServer(t, exec)
+	dir := srv.cfg.DataDir
+	acct := mustAccountIDOf(t, srv, "admin")
+	mkJob := func(id, typ, unit string) BatchJob {
+		j := BatchJob{ID: id, Type: typ, Group: "prod", Status: JobStatusQueued,
+			CreatedBy: "admin", CreatedAtUnix: time.Now().Unix(), Concurrency: 1, TimeoutSec: 10,
+			Params:  JobParams{Unit: unit, Operation: "restart"},
+			Results: []JobNodeResult{{NodeID: "j1", Status: JobNodePending}}}
+		recomputeJobProgress(&j)
+		return j
+	}
+	// 占满全部活动槽位（hardware_snapshot + 阻塞执行器，绝不释放），job_qc
+	// 排队绝不启动。
+	for i := 0; i < jobsMaxActiveJobs; i++ {
+		if err := srv.jobManager.Submit(mkJob("fillqc"+itoa(i), JobHardwareSnapshot, ""), jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: acct}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForNodeStart(t, exec, jobsMaxActiveJobs)
+	if err := srv.jobManager.Submit(mkJob("job_qc", JobServiceControl, "x.service"), jobAuthMeta{Actor: "admin", AuthMethod: "cookie", AccountID: acct}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := srv.jobManager.Cancel("job_qc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != JobStatusCancelled {
+		t.Fatalf("queued cancel must return cancelled, got %+v", cancelled)
+	}
+	if cancelled.FinishedAtUnix <= 0 || len(cancelled.Results) != 1 || cancelled.Results[0].FinishedAtUnix <= 0 {
+		t.Fatalf("queued cancellation must stamp job and node completion timestamps: %+v", cancelled)
+	}
+	if cancelled.Results[0].FinishedAtUnix != cancelled.FinishedAtUnix {
+		t.Fatalf("queued cancellation must share one timestamp across job and nodes: %+v", cancelled)
+	}
+	if cancelled.Results[0].ErrorCode != "not_dispatched" {
+		t.Fatalf("queued cancellation must mark nodes not_dispatched: %+v", cancelled.Results[0])
+	}
+	cancelTS := cancelled.Results[0].FinishedAtUnix
+	// 重启：释放执行器阻塞 → 关停第一任 → 同目录重开第二任并对账。
+	close(exec.block)
+	_ = srv.Close()
+	time.Sleep(1200 * time.Millisecond) // 确保重建时刻与取消时刻可区分（秒粒度）
+	store2, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth2, _, err := NewConsoleAuth(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub2 := NewHub(store2, log.New(io.Discard, "", 0))
+	t.Cleanup(hub2.CloseAll)
+	srv2 := NewServer(Config{DataDir: dir, ConsoleAuth: auth2}, store2, hub2, log.New(io.Discard, "", 0))
+	t.Cleanup(func() { _ = srv2.Close() })
+	// 落盘文档跨重启保留节点完成时间戳。
+	reloaded, ok := srv2.jobManager.store.Get("job_qc")
+	if !ok {
+		t.Fatal("job_qc lost across restart")
+	}
+	if len(reloaded.Results) != 1 || reloaded.Results[0].FinishedAtUnix != cancelTS {
+		t.Fatalf("node completion timestamp must survive restart: %+v", reloaded.Results)
+	}
+	srv2.jobManager.reconcileFinalAudits()
+	st2 := srv2.readAuditStore()
+	if st2 == nil {
+		t.Fatal("audit store unavailable")
+	}
+	q := st2.Query(AuditQueryFilter{Q: "job_qc", Limit: 10})
+	var jsm *AuditEvent
+	for i := range q.Events {
+		if q.Events[i].ID == "jsm_job_qc_j1" {
+			ev := q.Events[i]
+			jsm = &ev
+		}
+	}
+	if jsm == nil {
+		t.Fatal("mutation audit event never rebuilt after restart")
+	}
+	if jsm.TimestampUnix != cancelTS {
+		t.Fatalf("rebuilt mutation audit must keep the queued-cancellation timestamp %d, got %d", cancelTS, jsm.TimestampUnix)
+	}
+	if jsm.TimestampUnix >= time.Now().Unix() {
+		t.Fatalf("rebuilt audit timestamp must not fall back to reconstruction time: %+v", jsm)
+	}
+}
+
 // ---------------- P0-03：重放/详情使用落盘授权元数据 + 当前作用域 ----------------
 
 // TestJobReplayScopeChangeProjected 验证 P0-03：幂等重放与详情加载落盘授权

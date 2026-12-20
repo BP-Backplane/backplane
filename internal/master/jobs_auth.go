@@ -128,6 +128,15 @@ func jobsResolveAccess(auth jobAuthMeta, user consoleUser, cred *apiToken) jobsA
 	return jobsAccessNone
 }
 
+// jobsAuthRev 返回当前授权状态单调修订计数（P0-02/R10）：派发终界一致授权
+// 决策用它线性化凭据观测——值相等的两次观测之间绝无账号/角色/密码/令牌变更。
+func (s *Server) jobsAuthRev() uint64 {
+	if s.cfg.ConsoleAuth == nil {
+		return 0
+	}
+	return s.cfg.ConsoleAuth.AuthRev()
+}
+
 // jobsRevalidateCredential 在任务启动与每次节点派发前复核完整当前授权契约
 // （P0-02）：PAT 未过期未撤销、令牌角色仍满足任务类型最低要求、受限令牌实时
 // 权限集仍覆盖该类型；Cookie 账号仍存在且角色未降级。返回存活令牌记录

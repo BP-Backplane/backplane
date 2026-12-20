@@ -123,6 +123,11 @@ type ConsoleAuth struct {
 	attempts   map[string]loginWindow
 	tokens     map[[32]byte]*apiToken
 	loginSlots chan struct{}
+	// authRev 是授权状态（账号存续/角色/密码/令牌存续与策略）的单调修订计数
+	// （P0-02/R10）：用户/角色/密码/删除与令牌创建/撤销/更新在 a.mu 下递增；
+	// AuthRev 与凭据读取共用 a.mu。严格单调保证值相等的两次观测之间绝无授权
+	// 状态变更（含角色降级后回降、账号删除重建等 ABA 转换）。
+	authRev uint64
 }
 
 // NewConsoleAuth loads accounts or creates the first administrator. The returned path is
@@ -327,6 +332,7 @@ func (a *ConsoleAuth) changeAccountLocked(username string, updated *consoleAccou
 		}
 	}
 	a.accounts = accounts
+	a.authRev++
 	for token, session := range a.sessions {
 		if session.Username == username {
 			session.cancel()
@@ -518,11 +524,13 @@ func (a *ConsoleAuth) createAPIToken(owner, name string, role consoleRole, ttlDa
 	}
 	a.mu.Lock()
 	a.tokens[token.Hash] = token
+	a.authRev++
 	err = a.persistAPITokens()
 	a.mu.Unlock()
 	if err != nil {
 		a.mu.Lock()
 		delete(a.tokens, token.Hash)
+		a.authRev++
 		a.mu.Unlock()
 		return nil, "", errors.New("保存 API 令牌失败")
 	}
@@ -555,6 +563,7 @@ func (a *ConsoleAuth) revokeAPIToken(id string) error {
 	for hash, token := range a.tokens {
 		if token.ID == id {
 			delete(a.tokens, hash)
+			a.authRev++
 			if err := a.persistAPITokens(); err != nil {
 				return errors.New("保存 API 令牌失败")
 			}
@@ -562,6 +571,16 @@ func (a *ConsoleAuth) revokeAPIToken(id string) error {
 		}
 	}
 	return errors.New("令牌不存在")
+}
+
+// AuthRev returns the monotonic authorization-state revision counter
+// (P0-02/R10): incremented under a.mu on every user/role/password/delete and
+// token create/revoke/update mutation. Dispatch authorization linearizes
+// credential observations against this counter.
+func (a *ConsoleAuth) AuthRev() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.authRev
 }
 
 // tokenByIDValid 报告指定 ID 的 PAT 是否仍存在（未撤销）且未过期（任务派发前复核用）。
