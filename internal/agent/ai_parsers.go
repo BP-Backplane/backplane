@@ -198,6 +198,11 @@ type PromRawMetrics struct {
 	KVOffloadTokens float64
 	// Preemptions is the sum of preemption counters (vllm:num_preemptions_total / sglang:num_preemptions).
 	Preemptions float64
+	// PreemptionsParsed is set whenever a preemption counter line was parsed,
+	// including an observed zero. Master's preemption regression recovery
+	// requires fresh preemption evidence; a disappearing counter (parsed=false)
+	// must not resolve an active alert.
+	PreemptionsParsed bool
 	// PrefillTimeSum/PrefillTimeCount come from vllm:request_prefill_time_seconds sum/count
 	// (IPL: input prefill latency). Engines without the histogram leave them at 0.
 	PrefillTimeSum   float64
@@ -294,6 +299,7 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 			m.MatchedAnyMetric = true
 		case "vllm:num_preemptions_total", "sglang:num_preemptions":
 			m.Preemptions += val
+			m.PreemptionsParsed = true
 			m.MatchedAnyMetric = true
 		case "vllm:request_prefill_time_seconds_sum":
 			m.PrefillTimeSum += val
@@ -381,6 +387,10 @@ func ParseVLLMPJHGatewayProm(body string) PromRawMetrics {
 			m.MatchedAnyMetric = true
 		case "gateway_completion_tokens_total":
 			m.GenTokens += val
+			// R22-P1-05：gateway 累计生成计数器同样携带在场标记，否则
+			// vllm-pjh 纯 gateway 服务的快照 GenToksValid=false，零速率区间
+			// 被吞吐分母剔除（50% 吞吐回归被摊薄为无发现）。
+			m.GenTokensParsed = true
 			m.MatchedAnyMetric = true
 		case "gateway_cached_tokens_total":
 			m.PrefixCacheHits += val
@@ -448,6 +458,9 @@ func MergeAIRawPromMetrics(dst *PromRawMetrics, src PromRawMetrics) {
 	}
 	if src.GenTokensParsed {
 		dst.GenTokensParsed = true
+	}
+	if src.PreemptionsParsed {
+		dst.PreemptionsParsed = true
 	}
 }
 

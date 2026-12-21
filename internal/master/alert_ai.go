@@ -144,6 +144,7 @@ func nodeRegressionTargetsFrom(se *aiHistorySeries, lastSnapGen uint64) aiRegres
 		key: se.Key, recordID: se.RecordID, node: se.NodeID, name: se.Name,
 		updatedAt: se.UpdatedAt, lastValid: se.LastValidTS,
 		lastTTFTValid: se.LastTTFTValidTS, lastTPOTValid: se.LastTPOTValidTS, lastGenValid: se.LastGenValidTS,
+		lastQueueValid: se.LastQueueValidTS, lastPreemptValid: se.LastPreemptValidTS,
 		present: lastSnapGen != 0 && se.LastSnapGen == lastSnapGen,
 	}
 }
@@ -316,11 +317,14 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		// R19-P1-04：当前窗口聚合与分指标最近有效观测时间，恢复证据按规则
 		// 目标指标核对。R20-P1-05：基线窗口聚合同样保留，ttft/tpot/throughput
 		// 规则要求基线窗口存在该指标正观测（可比基线）才可恢复。
-		cur           aiWindowAgg
-		base          aiWindowAgg
-		lastTTFTValid int64
-		lastTPOTValid int64
-		lastGenValid  int64
+		cur            aiWindowAgg
+		base           aiWindowAgg
+		lastTTFTValid  int64
+		lastTPOTValid  int64
+		lastGenValid   int64
+		lastQueueValid int64
+		// R22-P1-07：抢占计数器最近一次在场观测时间戳。
+		lastPreemptValid int64
 	}
 	var outcomes []svcOutcome
 	for _, t := range targets {
@@ -342,6 +346,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 			key: t.key, name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData,
 			present: t.present, lastValid: t.lastValid, cur: cur, base: base,
 			lastTTFTValid: t.lastTTFTValid, lastTPOTValid: t.lastTPOTValid, lastGenValid: t.lastGenValid,
+			lastQueueValid: t.lastQueueValid, lastPreemptValid: t.lastPreemptValid,
 		})
 	}
 
@@ -360,7 +365,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		if !o.sufficient || len(o.findings) > 0 || !o.present || o.lastValid <= 0 || nowUnix-o.lastValid > aiAlertServiceFreshSec {
 			continue
 		}
-		if !aiRegressionMetricFreshEvidence(rule.Metric, activeTriggers[o.key], o.cur, o.base, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, nowUnix) {
+		if !aiRegressionMetricFreshEvidence(rule.Metric, activeTriggers[o.key], o.cur, o.base, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, o.lastQueueValid, o.lastPreemptValid, nowUnix) {
 			continue
 		}
 		healthy = append(healthy, o.key)
@@ -446,19 +451,25 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 //     该指标有正观测（计数 >0、窗口均值 >0）且该指标最近一次有效正观测
 //     时间戳新鲜。
 //   - metric = queue：要求当前窗口排队 gauge 在场（queueCount >0，含观测到
-//     0 的 gauge）；gauge 缺失（存 0）不构成恢复证据（R21-P1-04）。
-//   - metric = preemption/cache_hit/telemetry：调用方已核对 sufficient +
+//     0 的 gauge）且最近一次在场观测新鲜（R21-P1-04 / R22-P1-04：gauge 消失
+//     后旧观测不得充当恢复证据）。
+//   - metric = preemption：要求当前窗口抢占计数器在场观测（preemptCount >0，
+//     含观测到 0）且最近一次在场观测新鲜（R22-P1-07：计数器消失不得恢复）。
+//   - metric = cache_hit/telemetry：调用方已核对 sufficient +
 //     present + lastValid 新鲜（调用处循环），通用观测即构成恢复证据，
 //     绝不要求无关的 TTFT/TPOT/吞吐正观测（R20-P1-06）。
 //   - metric = ""（全部指标规则）：先要求每个触发指标（triggers，事件
 //     AIMetricTriggers 持久化）在当前窗口有新鲜有效证据（R21-P1-01：基线
-//     滚动后触发指标从基线消失不得丢失该要求）；再要求基线出现过的每个
-//     核心指标（含排队 gauge）都在当前窗口有新鲜正观测证据（R20-P1-04）；
-//     基线核心指标计数全为 0（如 queue-only Prometheus 服务）时回退通用证据。
+//     滚动后触发指标从基线消失不得丢失该要求）；升级前事件（triggers 为空）
+//     保守要求序列上每个曾观测过的核心指标（分指标时间戳 >0，随
+//     ai_history.json 持久化）都有当前窗口新鲜正观测证据（R22-P1-01）；
+//     再要求基线出现过的每个核心指标（含排队 gauge）都在当前窗口有新鲜正观测
+//     证据（R20-P1-04）；基线核心指标计数全为 0（如 queue-only Prometheus
+//     服务）且从未观测过核心指标时回退通用证据。
 //
 // requests_running 等无关 Prometheus 指标的 SampleValid 不足以构成核心指标
 // 证据：目标指标整体消失（历史存 0）时计数为 0、分指标时间戳停更，不得误恢复。
-func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, base aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, nowUnix int64) bool {
+func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, base aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, lastQueueValid, lastPreemptValid, nowUnix int64) bool {
 	fresh := func(ts int64) bool { return ts > 0 && nowUnix-ts <= aiAlertServiceFreshSec }
 	metricOK := func(metric string) bool {
 		switch metric {
@@ -469,9 +480,11 @@ func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, 
 		case "throughput":
 			return cur.genCount > 0 && cur.genAvg() > 0 && fresh(lastGenValid)
 		case "queue":
-			return cur.queueCount > 0
+			return cur.queueCount > 0 && fresh(lastQueueValid)
+		case "preemption":
+			return cur.preemptCount > 0 && fresh(lastPreemptValid)
 		default:
-			// preemption/cache_hit/telemetry 等：通用有效观测即证据。
+			// cache_hit/telemetry 等：通用有效观测即证据。
 			return cur.valid > 0
 		}
 	}
@@ -483,8 +496,10 @@ func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, 
 	case "throughput":
 		return base.genCount > 0 && metricOK("throughput")
 	case "queue":
-		return cur.queueCount > 0
-	case "preemption", "cache_hit", "telemetry":
+		return cur.queueCount > 0 && fresh(lastQueueValid)
+	case "preemption":
+		return cur.preemptCount > 0 && fresh(lastPreemptValid)
+	case "cache_hit", "telemetry":
 		return true
 	}
 	// R21-P1-01：触发指标优先——基线滚动后触发指标可能从基线消失（base 计数
@@ -493,6 +508,26 @@ func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, 
 		if !metricOK(m) {
 			return false
 		}
+	}
+	// R22-P1-01：升级前事件（AIMetricTriggers 为空，触发身份未持久化）：
+	// 序列上每个曾观测过的核心指标（分指标时间戳 >0，随 ai_history.json
+	// 持久化，重启后仍有效）都要求当前窗口新鲜正观测证据；任一指标消失
+	// （计数 0、时间戳停更）即阻断恢复——触发身份丢失不得静默豁免要求
+	// （TTFT 消失而 TPOT 健康时旧逻辑凭 base.tpotCount>0 直接放行）。
+	if len(triggers) == 0 && (lastTTFTValid > 0 || lastTPOTValid > 0 || lastGenValid > 0 || lastQueueValid > 0) {
+		if lastTTFTValid > 0 && !metricOK("ttft") {
+			return false
+		}
+		if lastTPOTValid > 0 && !metricOK("tpot") {
+			return false
+		}
+		if lastGenValid > 0 && !metricOK("throughput") {
+			return false
+		}
+		if lastQueueValid > 0 && !metricOK("queue") {
+			return false
+		}
+		return true
 	}
 	if base.ttftCount == 0 && base.tpotCount == 0 && base.genCount == 0 && base.queueCount == 0 {
 		return true

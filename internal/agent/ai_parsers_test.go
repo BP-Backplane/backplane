@@ -234,3 +234,27 @@ func TestParseOllamaModelsAndClassifyAIProcess(t *testing.T) {
 		t.Fatalf("expected shell wrapper without GPU/port to be ignored, got %+v", c3)
 	}
 }
+
+// TestParseVLLMPJHGatewayGenTokensParsed R22-P1-05：gateway 累计生成计数器
+// （gateway_completion_tokens_total）解析后携带 GenTokensParsed 在场标记，
+// 经 MergeAIRawPromMetrics 传播，最终快照 GenToksValid=true（vllm-pjh 纯
+// gateway 服务的零速率区间不再被吞吐分母剔除）。
+func TestParseVLLMPJHGatewayGenTokensParsed(t *testing.T) {
+	raw := ParseVLLMPJHGatewayProm("gateway_active_requests 1\ngateway_completion_tokens_total 123\n")
+	if !raw.GenTokensParsed || raw.GenTokens != 123 {
+		t.Fatalf("gateway completion tokens must set GenTokensParsed: %+v", raw)
+	}
+	var dst PromRawMetrics
+	dst.MatchedAnyMetric = true
+	MergeAIRawPromMetrics(&dst, raw)
+	if !dst.GenTokensParsed {
+		t.Fatal("merge must propagate GenTokensParsed")
+	}
+	aiPromMu.Lock()
+	aiPromState = make(map[string]promSampleState)
+	aiPromMu.Unlock()
+	snap := computeAIMetricsFromProm("svc-gw-gen", raw, time.Now())
+	if snap == nil || !snap.GenToksValid {
+		t.Fatalf("gateway-only snapshot must carry GenToksValid: %+v", snap)
+	}
+}

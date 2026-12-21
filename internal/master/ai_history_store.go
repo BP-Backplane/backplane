@@ -71,6 +71,10 @@ type aiHistSample struct {
 	GatewayValid    bool    `json:"gwv,omitempty"`
 	GatewayRequests float64 `json:"gwr,omitempty"`
 	GatewayErrors   float64 `json:"gwe,omitempty"`
+	// PreemptObs（R22-P1-07）：抢占计数器本轮在场（Agent 显式 PreemptValid，
+	// 含观测到 0；legacy 采样回退正值即观测）。抢占告警恢复要求新鲜抢占
+	// 证据，计数器消失（PreemptObs=false）不得构成恢复证据。
+	PreemptObs bool `json:"pfo,omitempty"`
 	// ReqT/ErrT 是网关累计请求/错误计数器（如 vllm-pjh pd_proxy_requests_total）。
 	// S5 诊断据此做 5 分钟窗口错误率骤升评估；非网关服务恒为 0（omitempty 不入盘）。
 	ReqT float64 `json:"rt,omitempty"`
@@ -109,6 +113,12 @@ type aiHistBucket struct {
 	TPOTCount  int `json:"tpc,omitempty"`
 	GenCount   int `json:"gc,omitempty"`
 	QueueCount int `json:"qc,omitempty"`
+	// PreemptCount（R22-P1-07）：抢占计数器在场的观测数（含观测到 0）。
+	PreemptCount int `json:"pc,omitempty"`
+	// ObsVer（R22-P1-03）：分指标计数格式版本（1 = 携带精确分指标计数）。
+	// ObsVer>0 的桶在查询层绝不回退「和 >0 按 Valid 近似」的旧语义：
+	// 全 idle 桶（TTFTCount=0、SumTTFT>0）不得被误判为旧桶。
+	ObsVer int `json:"ov,omitempty"`
 	// S1 网关请求/错误窗口增量聚合：GwValid 为网关有效采样数，
 	// SumGwReq/SumGwErr 为窗口内请求/错误增量之和。
 	GwValid  int     `json:"gwv,omitempty"`
@@ -156,6 +166,12 @@ func (b *aiHistBucket) fold(s aiHistSample) {
 	if s.WaitObs {
 		b.QueueCount++
 	}
+	if s.PreemptObs {
+		b.PreemptCount++
+	}
+	if s.ObsVer > b.ObsVer {
+		b.ObsVer = s.ObsVer
+	}
 	if s.GatewayValid {
 		b.GwValid++
 		b.SumGwReq += s.GatewayRequests
@@ -190,6 +206,12 @@ type aiHistorySeries struct {
 	LastTTFTValidTS int64 `json:"last_ttft_valid_unix,omitempty"`
 	LastTPOTValidTS int64 `json:"last_tpot_valid_unix,omitempty"`
 	LastGenValidTS  int64 `json:"last_gen_valid_unix,omitempty"`
+	// LastQueueValidTS/LastPreemptValidTS（R22-P1-04/R22-P1-07）：排队 gauge /
+	// 抢占计数器各自最近一次在场观测（含观测到 0）的时间戳。queue/preemption
+	// 告警恢复要求对应指标新鲜在场证据：gauge/计数器消失（时间戳停更）时
+	// 无关指标的 SampleValid 不得充当恢复证据。
+	LastQueueValidTS   int64 `json:"last_queue_valid_unix,omitempty"`
+	LastPreemptValidTS int64 `json:"last_preempt_valid_unix,omitempty"`
 	// LastSnapGen（P1-01 R4）：最近一次出现在节点快照时的快照代号
 	// （store.snapGen[nodeID] 单调递增）。在场判定 = LastSnapGen ==
 	// store.snapGen[nodeID]：同一 Unix 秒内的两次快照代号不同，第一次快照
@@ -342,6 +364,10 @@ func mergeAIBuckets(dst *aiHistBucket, src aiHistBucket) {
 	dst.TPOTCount += src.TPOTCount
 	dst.GenCount += src.GenCount
 	dst.QueueCount += src.QueueCount
+	dst.PreemptCount += src.PreemptCount
+	if src.ObsVer > dst.ObsVer {
+		dst.ObsVer = src.ObsVer
+	}
 	dst.GwValid += src.GwValid
 	dst.SumGwReq += src.SumGwReq
 	dst.SumGwErr += src.SumGwErr
@@ -407,6 +433,17 @@ func aiSampleFromMetrics(ts int64, m *protocol.AIMetricsSnapshot) aiHistSample {
 		s.GenObs = m.GenToksValid || m.GenToksPerSec > 0
 		// R21-P1-04：排队 gauge 在场（WaitingValid，含观测到 0）或正值。
 		s.WaitObs = m.WaitingValid || m.RequestsWaiting > 0
+		// R22-P1-07：抢占计数器在场（PreemptValid，含观测到 0）或正值。
+		s.PreemptObs = m.PreemptValid || m.PreemptionTotal > 0
+		// R22-P1-03：显式窗口计数 0 的 idle 采样只报 lifetime 均值回退，
+		// 回退值不得进入 TTFT/TPOT 求和（否则 idle lifetime 值混入回归
+		// 分子：15×100 fresh + 15×100 idle fallback → 均值 200ms 伪回归）。
+		if m.TTFTSampleCount != nil && *m.TTFTSampleCount == 0 {
+			s.TTFT = 0
+		}
+		if m.TPOTSampleCount != nil && *m.TPOTSampleCount == 0 {
+			s.TPOT = 0
+		}
 	}
 	return s
 }
@@ -466,6 +503,14 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 				}
 				if samp.GenObs {
 					se.LastGenValidTS = nowUnix
+				}
+				// R22-P1-04 / R22-P1-07：排队 gauge / 抢占计数器各自最近
+				// 一次在场观测时间戳（含观测到 0）。
+				if samp.WaitObs {
+					se.LastQueueValidTS = nowUnix
+				}
+				if samp.PreemptObs {
+					se.LastPreemptValidTS = nowUnix
 				}
 			}
 			// R10-P1-01：恢复证据资格与网关聚合的兼容性谓词同口径：新 Agent
@@ -937,6 +982,12 @@ func aiHistClampCoverage(bT, dur, lo, hiExc int64) (int64, int64) {
 func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, to int64) aiHistBucket {
 	bEnd := bT + dur
 	var kept int
+	var sLo, sHi int64
+	// slotApprox 用窗口在桶内的时间占比近似采样槽位区间 [sLo, sHi)（无
+	// FirstTS/LastTS 的旧数据回退路径）。
+	slotApprox := func() (int64, int64) {
+		return int64(eff.N) * (from - bT) / dur, int64(eff.N) * (to - bT) / dur
+	}
 	if eff.FirstTS != 0 && eff.LastTS != 0 && eff.FirstTS <= eff.LastTS {
 		// cum 精确划分：eff（未覆盖 remainder）中 T < x 的计数。整桶保留（无
 		// subtract 扣减）时 FirstTS/LastTS 与样本集精确一致：N 条采样均匀占据
@@ -965,7 +1016,9 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 			return int64((int64(eff.N-1)*(x-eff.FirstTS) + span - 1) / span)
 		}
 		// 窗口内计数 = [from, to) 内未覆盖采样数 = cum(to) - cum(from)。
-		in := cum(to) - cum(from)
+		cumFrom, cumTo := cum(from), cum(to)
+		sLo, sHi = cumFrom, cumTo
+		in := cumTo - cumFrom
 		if in < 0 {
 			in = 0
 		}
@@ -1041,14 +1094,16 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 				kept = eff.N
 			}
 		}
+		sLo, sHi = slotApprox()
 	}
-	out := aiHistBucketScale(eff, kept)
+	out := aiHistBucketScale(eff, kept, sLo, sHi)
 	return out
 }
 
 // aiHistBucketScale 把桶 eff 按 kept/eff.N 的比例精确缩放到 kept 条采样：N 取
-// kept，各计数/加权和按 frac = kept/N 缩放（N==0 时全零）。
-func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
+// kept，各计数/加权和按 frac = kept/N 缩放（N==0 时全零）。sLo/sHi 是窗口覆盖
+// 的采样槽位区间 [sLo, sHi)（aiHistBucketProportionalOutside 的 cum 划分结果）。
+func aiHistBucketScale(eff aiHistBucket, kept int, sLo, sHi int64) aiHistBucket {
 	var out aiHistBucket
 	if eff.N <= 0 || kept <= 0 {
 		out.T = eff.T
@@ -1057,6 +1112,7 @@ func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
 	frac := float64(kept) / float64(eff.N)
 	out.T = eff.T
 	out.N = kept
+	out.ObsVer = eff.ObsVer
 	// Valid/Gaps 按 kept/eff.N 比例用同一 cum 确定性划分（round(k*V/N) 语义），
 	// 不再对两侧独立四舍五入（旧版各取 round(V*frac)，2 样本桶可两侧各得
 	// 1 valid + 1 gap → 合计超出 b.Valid/b.Gaps）。round 无偏，AGG 层面
@@ -1091,23 +1147,69 @@ func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
 	out.Gaps = keptGaps
 	out.MaxTTFT = eff.MaxTTFT
 	out.MaxGen = eff.MaxGen
-	out.SumGen = max0f(eff.SumGen * frac)
+	// R22-P1-02：分指标观测数用确定性槽位划分：观测视为占据桶尾部 eff.<m>Count
+	// 个采样槽位（槽位 i 均匀占据 [FirstTS, LastTS]），窗口取 [sLo, sHi) 内的
+	// 槽位。相邻窗口在同一边界拆分同一桶时计数严格守恒（left+right == eff 计数，
+	// 不再两侧独立 round 把 1 条观测双计成 2 条分母贡献），对应和按观测数占比
+	// 分配（sumW = sum × nW/cnt，cnt==0 时按 frac 比例）。
+	clampSlot := func(v int64) int64 {
+		if v < 0 {
+			return 0
+		}
+		if v > int64(eff.N) {
+			return int64(eff.N)
+		}
+		return v
+	}
+	sa, sb := clampSlot(sLo), clampSlot(sHi)
+	slotCnt := func(cnt int) int {
+		if cnt <= 0 {
+			return 0
+		}
+		if cnt > eff.N {
+			cnt = eff.N
+		}
+		lo := int64(eff.N) - int64(cnt)
+		if sa > lo {
+			lo = sa
+		}
+		v := sb - lo
+		if v < 0 {
+			v = 0
+		}
+		if v > int64(cnt) {
+			v = int64(cnt)
+		}
+		return int(v)
+	}
+	scaleMetric := func(cnt int, sum float64) (int, float64) {
+		n := slotCnt(cnt)
+		if cnt > 0 {
+			return n, sum * float64(n) / float64(cnt)
+		}
+		return n, sum * frac
+	}
+	ttftN, ttftSum := scaleMetric(eff.TTFTCount, eff.SumTTFT)
+	tpotN, tpotSum := scaleMetric(eff.TPOTCount, eff.SumTPOT)
+	genN, genSum := scaleMetric(eff.GenCount, eff.SumGen)
+	preN, preSum := scaleMetric(eff.PreemptCount, eff.SumPre)
+	out.SumGen = max0f(genSum)
 	out.SumPrompt = max0f(eff.SumPrompt * frac)
-	out.SumTTFT = max0f(eff.SumTTFT * frac)
-	out.SumTPOT = max0f(eff.SumTPOT * frac)
+	out.SumTTFT = max0f(ttftSum)
+	out.SumTPOT = max0f(tpotSum)
 	out.SumE2E = max0f(eff.SumE2E * frac)
 	out.SumQTime = max0f(eff.SumQTime * frac)
-	out.SumPre = max0f(eff.SumPre * frac)
+	out.SumPre = max0f(preSum)
 	out.SumPrefill = max0f(eff.SumPrefill * frac)
 	out.SumKV = max0f(eff.SumKV * frac)
 	out.SumPrefix = max0f(eff.SumPrefix * frac)
 	out.RunSum = max0i(int(float64(eff.RunSum)*frac + 0.5))
 	out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
-	// R21-P1-02：分指标观测数按同一 cum 确定性划分缩放（与 Valid/GwValid 同语义）。
-	out.TTFTCount = aiHistScaleMetricCount(cumCnt(kept, eff.TTFTCount, eff.N), kept)
-	out.TPOTCount = aiHistScaleMetricCount(cumCnt(kept, eff.TPOTCount, eff.N), kept)
-	out.GenCount = aiHistScaleMetricCount(cumCnt(kept, eff.GenCount, eff.N), kept)
-	out.QueueCount = aiHistScaleMetricCount(cumCnt(kept, eff.QueueCount, eff.N), kept)
+	out.TTFTCount = ttftN
+	out.TPOTCount = tpotN
+	out.GenCount = genN
+	out.QueueCount = slotCnt(eff.QueueCount)
+	out.PreemptCount = preN
 	// 网关有效采样数按同一 cum 确定性划分缩放（与 Valid/Gaps 同语义）。
 	keptGwValid := cumCnt(kept, eff.GwValid, eff.N)
 	if keptGwValid > kept {
@@ -1225,6 +1327,8 @@ func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
 	eff.TPOTCount = max0i(b.TPOTCount - sub.TPOTCount)
 	eff.GenCount = max0i(b.GenCount - sub.GenCount)
 	eff.QueueCount = max0i(b.QueueCount - sub.QueueCount)
+	eff.PreemptCount = max0i(b.PreemptCount - sub.PreemptCount)
+	eff.ObsVer = b.ObsVer
 	eff.GwValid = max0i(b.GwValid - sub.GwValid)
 	eff.SumGwReq = max0f(b.SumGwReq - sub.SumGwReq)
 	eff.SumGwErr = max0f(b.SumGwErr - sub.SumGwErr)
@@ -1234,17 +1338,6 @@ func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
 func max0i(v int) int {
 	if v < 0 {
 		return 0
-	}
-	return v
-}
-
-// aiHistScaleMetricCount clamp 缩放后的分指标观测数到 [0, kept]。
-func aiHistScaleMetricCount(v, kept int) int {
-	if v < 0 {
-		return 0
-	}
-	if v > kept {
-		return kept
 	}
 	return v
 }

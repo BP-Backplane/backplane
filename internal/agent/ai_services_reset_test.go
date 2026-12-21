@@ -93,3 +93,63 @@ func TestComputeAIMetricsFromPromPreemptionDelta(t *testing.T) {
 		t.Fatalf("reset must yield new value as delta + reset flag: %+v", snap4)
 	}
 }
+
+// TestComputeAIMetricsFromPromMissingGenCounterNoSpike R22-P1-06：scrape 缺失
+// generation 计数器时不得用 0 覆盖上一轮累计值；计数器回归后仅当前后两次
+// scrape 都在场才计算 delta（(276000-0)/60=4600 tok/s 的人为尖刺）。
+func TestComputeAIMetricsFromPromMissingGenCounterNoSpike(t *testing.T) {
+	aiPromMu.Lock()
+	aiPromState = make(map[string]promSampleState)
+	aiPromMu.Unlock()
+
+	t0 := time.Now()
+	raw1 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 1000\nvllm:num_requests_running 1\n")
+	snap1 := computeAIMetricsFromProm("svc-missgen", raw1, t0)
+	if snap1 == nil || !snap1.GenToksValid {
+		t.Fatalf("expected gen counter valid: %+v", snap1)
+	}
+	// 计数器缺失：GenTokensParsed=false，累计存 0。
+	raw2 := ParseAIPrometheusMetrics("vllm:num_requests_running 1\n")
+	snap2 := computeAIMetricsFromProm("svc-missgen", raw2, t0.Add(60*time.Second))
+	if snap2 == nil {
+		t.Fatal("expected snapshot")
+	}
+	if snap2.GenerationTokensTotal != 1000 {
+		t.Fatalf("R22-P1-06: missing scrape must keep previous cumulative, got %v", snap2.GenerationTokensTotal)
+	}
+	if snap2.GenToksValid {
+		t.Fatal("missing counter must not flag GenToksValid")
+	}
+	// 计数器回归：上一轮缺失 → 无 delta、无人为尖刺。
+	raw3 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 276000\nvllm:num_requests_running 1\n")
+	snap3 := computeAIMetricsFromProm("svc-missgen", raw3, t0.Add(120*time.Second))
+	if snap3 == nil || snap3.GenToksPerSec != 0 {
+		t.Fatalf("R22-P1-06: returning counter after missing scrape must not spike (276000-0)/60=4600, got %+v", snap3)
+	}
+	// 两侧都在场后恢复常规 delta：(279000-276000)/60 = 50 tok/s。
+	raw4 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 279000\nvllm:num_requests_running 1\n")
+	snap4 := computeAIMetricsFromProm("svc-missgen", raw4, t0.Add(180*time.Second))
+	if snap4 == nil || snap4.GenToksPerSec != 50 {
+		t.Fatalf("expected 50 tok/s after both scrapes parsed, got %+v", snap4)
+	}
+}
+
+// TestComputeAIMetricsFromPromPreemptValid R22-P1-07：抢占计数器在场标记随
+// 快照上报（解析到即 true，含观测到 0；缺失 false）。
+func TestComputeAIMetricsFromPromPreemptValid(t *testing.T) {
+	aiPromMu.Lock()
+	aiPromState = make(map[string]promSampleState)
+	aiPromMu.Unlock()
+
+	t0 := time.Now()
+	raw1 := ParseAIPrometheusMetrics("vllm:num_preemptions_total 0\n")
+	snap1 := computeAIMetricsFromProm("svc-preempt-valid", raw1, t0)
+	if snap1 == nil || !snap1.PreemptValid {
+		t.Fatalf("parsed zero preemption counter must flag PreemptValid: %+v", snap1)
+	}
+	raw2 := ParseAIPrometheusMetrics("vllm:num_requests_running 1\n")
+	snap2 := computeAIMetricsFromProm("svc-preempt-valid", raw2, t0.Add(10*time.Second))
+	if snap2 == nil || snap2.PreemptValid {
+		t.Fatalf("missing preemption counter must not flag PreemptValid: %+v", snap2)
+	}
+}

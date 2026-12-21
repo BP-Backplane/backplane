@@ -73,6 +73,8 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 		// GenToksValid。Master 据此区分「观测到 0」与「指标缺失存 0」。
 		WaitingValid: raw.RequestsWaitingParsed,
 		GenToksValid: raw.GenTokensParsed,
+		// R22-P1-07：抢占计数器在场标记随快照上报（含观测到 0）。
+		PreemptValid: raw.PreemptionsParsed,
 	}
 	if raw.KVCacheCount > 0 {
 		snap.KVCacheUsagePct = raw.KVCacheSum / float64(raw.KVCacheCount)
@@ -116,14 +118,28 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	aiPromState[serviceKey] = promSampleState{at: now, raw: raw}
 	aiPromMu.Unlock()
 
+	// R22-P1-06：本轮 scrape 缺失 generation 累计计数器时保留上一轮累计值，
+	// 绝不用 0 覆盖（下一次计数器回归时 (276000-0)/60=4600 tok/s 的人为尖刺）。
+	if !raw.GenTokensParsed && hadPrev {
+		snap.GenerationTokensTotal = prev.raw.GenTokens
+	}
+
 	if hadPrev {
 		dt := now.Sub(prev.at).Seconds()
 		if dt >= 1.0 && dt <= 300.0 {
-			dGen, genReset := aiPromCounterDelta(raw.GenTokens, prev.raw.GenTokens)
-			snap.GenToksPerSec = dGen / dt
+			// R22-P1-06：仅当前后两次 scrape 的 generation 计数器都在场才计算
+			// 速率区间：上一轮缺失（存 0）时本轮回归计数器会产生人为尖刺，
+			// 缺失区间不构成有效吞吐观测（GenToksValid=false 已排除分母）。
+			if raw.GenTokensParsed && prev.raw.GenTokensParsed {
+				dGen, genReset := aiPromCounterDelta(raw.GenTokens, prev.raw.GenTokens)
+				snap.GenToksPerSec = dGen / dt
+				if genReset {
+					snap.CounterResetDetected = true
+				}
+			}
 			dPrompt, promptReset := aiPromCounterDelta(raw.PromptTokens, prev.raw.PromptTokens)
 			snap.PromptToksPerSec = dPrompt / dt
-			if genReset || promptReset {
+			if promptReset {
 				snap.CounterResetDetected = true
 			}
 			// 抢占窗口增量：常量累计计数器 -> 0 新增抢占；计数器复位 -> 取新值，
@@ -853,6 +869,11 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 				}
 				if merged.GenTokens == 0 && gw.GenTokens > 0 {
 					merged.GenTokens = gw.GenTokens
+				}
+				// R22-P1-05：backend/gateway 混合合并同样传播 generation
+				// 计数器在场标记，否则 gateway 来源的计数器丢失 GenToksValid。
+				if gw.GenTokensParsed {
+					merged.GenTokensParsed = true
 				}
 				if merged.PrefixCacheQueries == 0 && merged.CacheHitRatioCount == 0 && gw.CacheHitRatioCount > 0 {
 					merged.CacheHitRatioSum = gw.CacheHitRatioSum

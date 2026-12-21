@@ -2153,3 +2153,341 @@ func TestAIAlertRegressionZeroRateThroughputDeclineFires(t *testing.T) {
 		t.Fatalf("R21-P1-05: 50%% measured throughput decline (15x100 + 15x0 = 50 tok/s) must trigger: triggered=%d", rec.count("alert_triggered"))
 	}
 }
+
+// TestAIAlertRegressionPreUpgradeEventNoTriggersNoRecovery R22-P1-01：升级前
+// （a5c923f）落盘的全指标事件没有 AIMetricTriggers，rehydrate 后触发身份为空。
+// TTFT 消失、TPOT 健康时不得凭 base.tpotCount>0 静默恢复；分指标时间戳
+// （LastTTFTValidTS，随 ai_history.json 持久化）>0 的指标必须持续有新鲜证据。
+func TestAIAlertRegressionPreUpgradeEventNoTriggersNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = ""
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min int, ttft, tpot float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1, AvgTPOTMs: tpot}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 100, 20)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 200, 20)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected TTFT fire, got %d", rec.count("alert_triggered"))
+	}
+	// 模拟升级前持久化事件：无触发指标身份（store 事件与评估器内存态同时清空）。
+	st.mu.Lock()
+	st.events[0].AIMetricTriggers = nil
+	st.mu.Unlock()
+	ev.state["n1"]["ar_ai_regression"].affectedMetrics = nil
+	// W2/W3：TTFT 完全消失，TPOT=20 持续健康。
+	for m := 60; m <= 120; m++ {
+		recSample(m, 0, 20)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	now3 := base.Add(121 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now3)
+	ev.nowFn = func() time.Time { return now3 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R22-P1-01: pre-upgrade all-metric event (no triggers) must NOT resolve while TTFT is missing and LastTTFTValidTS>0: resolved=%d", rec.count("alert_resolved"))
+	}
+	// TTFT 恢复新鲜正观测后可 resolve。
+	for m := 121; m <= 150; m++ {
+		recSample(m, 100, 20)
+	}
+	now4 := base.Add(151 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now4)
+	ev.nowFn = func() time.Time { return now4 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("R22-P1-01: TTFT recovery evidence should resolve: resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+// TestAIAlertRegressionPartialBucketSplitConservesCounts R22-P1-02：1h 窗口在
+// 120m30s 评估时，60m 起始的分钟桶（2 条采样：60m00s TTFT 缺失、60m30s 130ms，
+// TTFTCount=1、SumTTFT=130）被 base=[30s,60m30s) 与 cur=[60m30s,120m30s) 在
+// 60m30s 边界拆分。计数必须守恒（base 0 / cur 1，和 0/130），旧版两侧独立
+// round 各得 1 条 + 65ms：base 99.7 / cur 123.5，+30% 回归被摊薄为 +23.9% 假恢复。
+func TestAIAlertRegressionPartialBucketSplitConservesCounts(t *testing.T) {
+	base := time.Unix(1700000040, 0).Truncate(time.Minute)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "1h"
+	rule.Metric = "ttft"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recAt := func(sec int, ttft float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(sec)*time.Second))
+	}
+	for i := 0; i < 120; i++ {
+		recAt(i*30, 100) // [0,60m)：120 × 100ms
+	}
+	recAt(3600, 0)   // 60m00s：TTFT 缺失
+	recAt(3630, 130) // 60m30s：130ms（与 60m00s 同属 60m 分钟桶）
+	for s := 3660; s < 6960; s += 30 {
+		recAt(s, 0) // [61m,116m)：TTFT 缺失
+	}
+	for i := 0; i < 9; i++ {
+		recAt(6960+i*30, 130) // [116m,120m30s)：9 × 130ms
+	}
+	now := base.Add(120*time.Minute + 30*time.Second)
+	setAISnapshotFresh(mon, "n1", now)
+	ev.nowFn = func() time.Time { return now }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("R22-P1-02: partial minute bucket split must conserve TTFT count/sum (base 100ms / cur 130ms, +30%% fires): triggered=%d", rec.count("alert_triggered"))
+	}
+}
+
+// TestAIAlertRegressionIdleFallbackExcludedFromSums R22-P1-03：显式窗口计数 0
+// 的 idle 采样（lifetime 均值回退）不得进入 TTFT/TPOT 求和：15×100 fresh +
+// 15×100 idle fallback → 均值 200ms 伪回归（100% critical）。
+func TestAIAlertRegressionIdleFallbackExcludedFromSums(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	hist := newAIHistoryStore("")
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	one, zero := 1, 0
+	recSample := func(min int, ttft float64, cnt *int) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			AvgTTFTMs: ttft, TTFTSampleCount: cnt,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 100, &one)
+	}
+	for m := 30; m < 60; m++ {
+		if m%2 == 0 {
+			recSample(m, 100, &one) // fresh
+		} else {
+			recSample(m, 100, &zero) // idle lifetime fallback
+		}
+	}
+	key := "n1|docker:csp"
+	cur := hist.aggregateWindow(key, base.Add(30*time.Minute).Unix(), base.Add(60*time.Minute).Unix())
+	baseAgg := hist.aggregateWindow(key, base.Unix(), base.Add(30*time.Minute).Unix())
+	if cur.ttftCount != 15 {
+		t.Fatalf("R22-P1-03: cur ttftCount = %d, want 15", cur.ttftCount)
+	}
+	if cur.ttftAvg() != 100 {
+		t.Fatalf("R22-P1-03: cur ttftAvg = %v, want 100 (idle fallback excluded)", cur.ttftAvg())
+	}
+	res := evaluateAIRegressionTarget(aiRegressionTarget{key: key, name: "svc-p"}, cur, baseAgg)
+	if !res.Sufficient {
+		t.Fatal("R22-P1-03: expected sufficient windows")
+	}
+	for _, f := range res.Findings {
+		if f.Metric == "ttft" {
+			t.Fatalf("R22-P1-03: idle lifetime fallback must not create ttft regression: %+v", f)
+		}
+	}
+	// ObsVer>0 的新桶（TTFTCount=0、SumTTFT>0）绝不回退 Valid 计数。
+	agg := aiWindowAgg{}
+	foldAIBucket(&agg, aiHistBucket{ObsVer: 1, Valid: 5, TTFTCount: 0, SumTTFT: 100})
+	if agg.ttftCount != 0 {
+		t.Fatalf("R22-P1-03: ObsVer>0 bucket must not fall back to Valid: ttftCount=%d", agg.ttftCount)
+	}
+	legacy := aiWindowAgg{}
+	foldAIBucket(&legacy, aiHistBucket{Valid: 5, TTFTCount: 0, SumTTFT: 100})
+	if legacy.ttftCount != 5 {
+		t.Fatalf("R22-P1-03: legacy bucket fallback broken: ttftCount=%d", legacy.ttftCount)
+	}
+}
+
+// TestAIAlertRegressionMissingQueueGaugeMidWindowNoRecovery R22-P1-04：queue
+// gauge 在窗口中途消失（60m 起 WaitingValid=false）时，70m 的中间评估不得因
+// 均值按 n 摊薄（20×4/30=2.667 < 3）而假恢复；queue 均值必须按 queueCount 除。
+func TestAIAlertRegressionMissingQueueGaugeMidWindowNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "queue"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min, wait int, waitValid bool) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			RequestsWaiting: wait, WaitingValid: waitValid,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 1, true)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 4, true)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected queue fire at W1, got %d", rec.count("alert_triggered"))
+	}
+	// 60m 起 queue gauge 消失（WaitingValid=false，存 0），running gauge 持续。
+	for m := 60; m <= 70; m++ {
+		recSample(m, 0, false)
+	}
+	now2 := base.Add(70 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R22-P1-04: mid-window queue gauge disappearance must NOT resolve at 70m: resolved=%d", rec.count("alert_resolved"))
+	}
+	for m := 71; m <= 90; m++ {
+		recSample(m, 0, false)
+	}
+	now3 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now3)
+	ev.nowFn = func() time.Time { return now3 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R22-P1-04: stale queue evidence must NOT resolve: resolved=%d", rec.count("alert_resolved"))
+	}
+	// queueAvg 分母 = queueCount（gauge 部分缺失时不按 n 摊薄）。
+	agg := aiWindowAgg{waitSum: 80, queueCount: 20, n: 30}
+	if agg.queueAvg() != 4 {
+		t.Fatalf("R22-P1-04: queueAvg = %v, want 4", agg.queueAvg())
+	}
+	legacyAgg := aiWindowAgg{waitSum: 60, queueCount: 0, n: 30}
+	if legacyAgg.queueAvg() != 2 {
+		t.Fatalf("R22-P1-04: queueAvg fallback = %v, want 2", legacyAgg.queueAvg())
+	}
+}
+
+// TestAIAlertPreemptionTelemetryDisappearsNoRecovery R22-P1-07：抢占计数器
+// （num_preemptions_total）消失后不得凭无关的 running gauge 恢复抢占告警。
+func TestAIAlertPreemptionTelemetryDisappearsNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "preemption"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min int, total float64, delta float64, valid bool) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			PreemptionTotal: total, PreemptionsDelta: delta, PreemptValid: valid,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 100, 0, true)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 101+float64(m-30), 1, true)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected preemption fire at W1, got %d", rec.count("alert_triggered"))
+	}
+	// W2：抢占计数器消失（PreemptValid=false、累计存 0），running gauge 持续。
+	for m := 60; m <= 90; m++ {
+		recSample(m, 0, 0, false)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R22-P1-07: disappeared preemption counter must NOT resolve alert: resolved=%d", rec.count("alert_resolved"))
+	}
+	// W3：计数器回归且恒定（delta 0，无新发现）→ 新鲜抢占观测恢复。
+	for m := 91; m <= 120; m++ {
+		recSample(m, 130, 0, true)
+	}
+	now3 := base.Add(121 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now3)
+	ev.nowFn = func() time.Time { return now3 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("R22-P1-07: fresh preemption observations should resolve: resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+// TestAIRegressionMissingGenCounterNoFalseThroughputRegression R22-P1-06：
+// 当前窗口 generation 计数器观测数为 0（计数器整体消失存 0）证据不足，
+// 不得产生 100% 吞吐伪回归；真实下降（cur.genCount>0）仍须触发。
+func TestAIRegressionMissingGenCounterNoFalseThroughputRegression(t *testing.T) {
+	tgt := aiRegressionTarget{key: "n1|docker:c1", name: "svc"}
+	missing := aiWindowAgg{n: 30, valid: 30, runSum: 30, genCount: 0, genSum: 0}
+	full := aiWindowAgg{n: 30, valid: 30, runSum: 30, genCount: 30, genSum: 3000}
+	res := evaluateAIRegressionTarget(tgt, missing, full)
+	for _, f := range res.Findings {
+		if f.Metric == "throughput" {
+			t.Fatalf("R22-P1-06: missing gen counter must not produce throughput regression: %+v", f)
+		}
+	}
+	dropped := aiWindowAgg{n: 30, valid: 30, runSum: 30, genCount: 30, genSum: 1500}
+	res2 := evaluateAIRegressionTarget(tgt, dropped, full)
+	found := false
+	for _, f := range res2.Findings {
+		if f.Metric == "throughput" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("R22-P1-06: real 50% throughput decline must still fire")
+	}
+}
