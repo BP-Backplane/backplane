@@ -514,7 +514,7 @@ func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, 
 	// 持久化，重启后仍有效）都要求当前窗口新鲜正观测证据；任一指标消失
 	// （计数 0、时间戳停更）即阻断恢复——触发身份丢失不得静默豁免要求
 	// （TTFT 消失而 TPOT 健康时旧逻辑凭 base.tpotCount>0 直接放行）。
-	if len(triggers) == 0 && (lastTTFTValid > 0 || lastTPOTValid > 0 || lastGenValid > 0 || lastQueueValid > 0) {
+	if len(triggers) == 0 && (lastTTFTValid > 0 || lastTPOTValid > 0 || lastGenValid > 0 || lastQueueValid > 0 || lastPreemptValid > 0) {
 		if lastTTFTValid > 0 && !metricOK("ttft") {
 			return false
 		}
@@ -527,9 +527,12 @@ func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, 
 		if lastQueueValid > 0 && !metricOK("queue") {
 			return false
 		}
+		if lastPreemptValid > 0 && !metricOK("preemption") {
+			return false
+		}
 		return true
 	}
-	if base.ttftCount == 0 && base.tpotCount == 0 && base.genCount == 0 && base.queueCount == 0 {
+	if base.ttftCount == 0 && base.tpotCount == 0 && base.genCount == 0 && base.queueCount == 0 && base.preemptCount == 0 {
 		return true
 	}
 	if base.ttftCount > 0 && !metricOK("ttft") {
@@ -542,6 +545,9 @@ func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, 
 		return false
 	}
 	if base.queueCount > 0 && !metricOK("queue") {
+		return false
+	}
+	if base.preemptCount > 0 && !metricOK("preemption") {
 		return false
 	}
 	return true

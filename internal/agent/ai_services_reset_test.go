@@ -105,10 +105,10 @@ func TestComputeAIMetricsFromPromMissingGenCounterNoSpike(t *testing.T) {
 	t0 := time.Now()
 	raw1 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 1000\nvllm:num_requests_running 1\n")
 	snap1 := computeAIMetricsFromProm("svc-missgen", raw1, t0)
-	if snap1 == nil || !snap1.GenToksValid {
-		t.Fatalf("expected gen counter valid: %+v", snap1)
+	if snap1 == nil || snap1.GenToksValid {
+		t.Fatalf("R23-P1-03: first scrape without delta interval must not flag GenToksValid: %+v", snap1)
 	}
-	// 计数器缺失：GenTokensParsed=false，累计存 0。
+	// 计数器缺失：GenTokensParsed=false，累计保留上一轮值。
 	raw2 := ParseAIPrometheusMetrics("vllm:num_requests_running 1\n")
 	snap2 := computeAIMetricsFromProm("svc-missgen", raw2, t0.Add(60*time.Second))
 	if snap2 == nil {
@@ -120,36 +120,51 @@ func TestComputeAIMetricsFromPromMissingGenCounterNoSpike(t *testing.T) {
 	if snap2.GenToksValid {
 		t.Fatal("missing counter must not flag GenToksValid")
 	}
-	// 计数器回归：上一轮缺失 → 无 delta、无人为尖刺。
+	// 计数器回归：上一轮缺失 → 无 delta、无人为尖刺，且 GenToksValid=false。
 	raw3 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 276000\nvllm:num_requests_running 1\n")
 	snap3 := computeAIMetricsFromProm("svc-missgen", raw3, t0.Add(120*time.Second))
-	if snap3 == nil || snap3.GenToksPerSec != 0 {
-		t.Fatalf("R22-P1-06: returning counter after missing scrape must not spike (276000-0)/60=4600, got %+v", snap3)
+	if snap3 == nil || snap3.GenToksPerSec != 0 || snap3.GenToksValid {
+		t.Fatalf("R23-P1-03: returning counter after missing scrape must not spike or set GenToksValid, got %+v", snap3)
 	}
-	// 两侧都在场后恢复常规 delta：(279000-276000)/60 = 50 tok/s。
+	// 两侧都在场后恢复常规 delta：(279000-276000)/60 = 50 tok/s，GenToksValid=true。
 	raw4 := ParseAIPrometheusMetrics("vllm:generation_tokens_total 279000\nvllm:num_requests_running 1\n")
 	snap4 := computeAIMetricsFromProm("svc-missgen", raw4, t0.Add(180*time.Second))
-	if snap4 == nil || snap4.GenToksPerSec != 50 {
-		t.Fatalf("expected 50 tok/s after both scrapes parsed, got %+v", snap4)
+	if snap4 == nil || snap4.GenToksPerSec != 50 || !snap4.GenToksValid {
+		t.Fatalf("expected 50 tok/s and GenToksValid=true after both scrapes parsed, got %+v", snap4)
 	}
 }
 
-// TestComputeAIMetricsFromPromPreemptValid R22-P1-07：抢占计数器在场标记随
-// 快照上报（解析到即 true，含观测到 0；缺失 false）。
+// TestComputeAIMetricsFromPromPreemptValid R22-P1-07 / R23-P1-04：抢占计数器在场
+// 标记仅当完成合法前后增量计算时随快照上报（首轮、缺失或回归首轮为 false）。
 func TestComputeAIMetricsFromPromPreemptValid(t *testing.T) {
 	aiPromMu.Lock()
 	aiPromState = make(map[string]promSampleState)
 	aiPromMu.Unlock()
 
 	t0 := time.Now()
-	raw1 := ParseAIPrometheusMetrics("vllm:num_preemptions_total 0\n")
+	raw1 := ParseAIPrometheusMetrics("vllm:num_preemptions_total 100\nvllm:num_requests_running 1\n")
 	snap1 := computeAIMetricsFromProm("svc-preempt-valid", raw1, t0)
-	if snap1 == nil || !snap1.PreemptValid {
-		t.Fatalf("parsed zero preemption counter must flag PreemptValid: %+v", snap1)
+	if snap1 == nil || snap1.PreemptValid {
+		t.Fatalf("R23-P1-04: first scrape without delta must not flag PreemptValid: %+v", snap1)
+	}
+	raw1b := ParseAIPrometheusMetrics("vllm:num_preemptions_total 100\nvllm:num_requests_running 1\n")
+	snap1b := computeAIMetricsFromProm("svc-preempt-valid", raw1b, t0.Add(60*time.Second))
+	if snap1b == nil || !snap1b.PreemptValid || snap1b.PreemptionsDelta != 0 {
+		t.Fatalf("two consecutive scrapes with 0 delta must flag PreemptValid: %+v", snap1b)
 	}
 	raw2 := ParseAIPrometheusMetrics("vllm:num_requests_running 1\n")
-	snap2 := computeAIMetricsFromProm("svc-preempt-valid", raw2, t0.Add(10*time.Second))
+	snap2 := computeAIMetricsFromProm("svc-preempt-valid", raw2, t0.Add(120*time.Second))
 	if snap2 == nil || snap2.PreemptValid {
 		t.Fatalf("missing preemption counter must not flag PreemptValid: %+v", snap2)
+	}
+	raw3 := ParseAIPrometheusMetrics("vllm:num_preemptions_total 100\nvllm:num_requests_running 1\n")
+	snap3 := computeAIMetricsFromProm("svc-preempt-valid", raw3, t0.Add(180*time.Second))
+	if snap3 == nil || snap3.PreemptValid || snap3.PreemptionsDelta != 0 {
+		t.Fatalf("R23-P1-04: returning unchanged preemption counter after missing scrape must not spike 100 or flag PreemptValid: %+v", snap3)
+	}
+	raw4 := ParseAIPrometheusMetrics("vllm:num_preemptions_total 102\nvllm:num_requests_running 1\n")
+	snap4 := computeAIMetricsFromProm("svc-preempt-valid", raw4, t0.Add(240*time.Second))
+	if snap4 == nil || !snap4.PreemptValid || snap4.PreemptionsDelta != 2 {
+		t.Fatalf("expected PreemptValid=true and delta=2 after both scrapes parsed: %+v", snap4)
 	}
 }
