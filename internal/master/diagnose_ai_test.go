@@ -1397,6 +1397,56 @@ func TestAIGatewayCoverage26sOutlierPlusWrapInteriorJitter(t *testing.T) {
 	}
 }
 
+// 验收（R19-P1-03，与 L3 对称的末样本迟到）：26s 相位 13，末条采样 ts=280 孤立
+// 晚 7s 完成（gaps[9]=33 > 1.25×26=32.5，槽位 273 晚完成、299 缺失），runStart
+// 截断在 n-1，尾部 run 只剩单样本。旧实现单样本相位 280 mod 26 = 20，
+// gridLast=280、下一槽位 306，丢失槽位 299，分母 11.5385，7/11.5385 = 60.67%
+// 错误越过门槛。新实现由前段 26s 抖动带 run（ts 13..247，10 个样本相位全 13）
+// 重建相位 p=13，锚定 <= ts[n-1] 的调度槽位 k=round((280-13)/26)=10，
+// gridLast=273，槽位 299 计 1 次缺失 → 12 个机会：7/12 = 58.33% 拒绝，
+// 8/12 = 66.67% 接受。
+func TestAIGatewayCoverage26sLateFinalSample(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{13, 39, 65, 91, 117, 143, 169, 195, 221, 247, 280}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"R19-P1-03：7/12 = 58.3% 拒绝", 7},
+		{"R19-P1-03：8/12 = 66.7% 接受", 8},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 8
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R16 多数内部抖动）：27s 相位 2 且 6 个内部槽位晚 1s 完成、尾部
 // 连丢 2 槽。槽位 2,29,...,299：槽位 83,110,137,164,191,218 各晚 1s 完成
 // （84,111,138,165,192,219），槽位 272/299 整体缺失，归档 10 条

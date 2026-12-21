@@ -541,6 +541,12 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	//     0.75×c <= trail < 1.25×c 用单样本相位网格，下一槽位严格落入窗口即计
 	//     1 次缺失（有界完成抖动 ±25% 可把末条观测时间戳推到节奏阈值两侧，
 	//     P1-19 R13 反例 H：ts ...,245,274，trail=26 < c=27）。
+	//   - 末条孤立迟到（runStart == n-1 且 n >= 3，前段节奏 c 抖动带 run 有
+	//     >= 2 个样本）：单样本相位集合退化为 ts[n-1] mod c，改由前段 run 重建
+	//     相位并锚定 <= ts[n-1] 的调度槽位（R19-P1-03：26s 相位 13 末条 280 晚
+	//     7s，p=13、gridLast=273、槽位 299 计 1 次缺失 → 12 个机会，
+	//     7/12 = 58.33% 拒绝；旧单样本 p=20、gridLast=280 丢槽位 299，
+	//     7/11.5385 = 60.67% 错误越过门槛）。
 	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 {
 		c := gapCad[n-2]
 		// run = 节奏等于 c 且自身落在 c 抖动带 [0.75c, 1.25c] 内的最长间隔后缀。
@@ -570,26 +576,25 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 			}
 			return ph
 		}
-		switch {
-		case n >= 3 || n-runStart >= 2:
-			// 尾部节奏 run：相位锚定网格，逐槽位累加 (gridLast, to) 内缺失。
-			phases := make([]float64, 0, n-runStart)
-			for k := runStart; k <= n-1; k++ {
-				phases = append(phases, rawPhase(k))
-			}
+		// 相位锚定：完成时间戳只会延迟（>= 调度时刻，有界完成抖动内不会提前）：
+		// 相位聚在最小覆盖圆弧内（span <= c/4，与 <= 1.25×c 段抖动带一致即完成
+		// 延迟 <= c/4）时，圆弧起点即调度相位，且该判定与 c/2 回绕边界无关
+		// （P1-19 反例 K：26s 相位 13、5 个内部 1s 延迟使相位 13/14 对半分，
+		// 14 是 13 上方 +1 而非回绕 -12，旧 c/2 映射下中位取 -12 回绕到 14；
+		// 多数内部抖动：相位 2×4 + 3×6 时下中位取 3，锚定最小相位取 2）。相位
+		// 散布超出抖动带（如首样本晚完成 3s 且 run 横跨 c/2）时回退圆环展开下
+		// 中位偏移：以最大圆间隙后的相位 arcStart 为圆弧起点，把全部相位映射到
+		// [0, c) 的偏移量，取偏移的下中位再回加 arcStart。该口径对 Z/cZ 旋转不
+		// 变，绝不会像旧 c/2 映射那样把相邻相位（如 13 与 14）撕到 norm 两端：
+		// 旧实现下中位取到回绕侧相位，网格前移丢调度槽位（P1-19 R18 反例 L3：
+		// phases=[13×5,14×4,20] 旧 p=20 丢槽位 299，7/11.5385=60.67% 错误越过
+		// 门槛）。最大圆间隙法同时处理相位跨 0/c-1 回绕边界的圆弧（P1-19 R17
+		// 反例 L1：25s 相位弧 [24, 0]，旧线性 phases[0] 起检查 24-0=24 >= 6.25
+		// 回退中位数丢槽位 299）与 span 恰为 c/4 的边界（反例 L2：c=36 相位
+		// 11/20，span=9 = c/4，旧 < c/4 严格口径回退中位数）。下中位数保留反例
+		// J 语义（相位对半分时真实调度相位是较小者）。
+		anchorPhase := func(phases []float64) float64 {
 			sort.Float64s(phases)
-			// 完成时间戳只会延迟（>= 调度时刻，有界完成抖动内不会提前）：run 相位
-			// 聚在最小覆盖圆弧内（span <= c/4，与 <= 1.25×c 段抖动带一致即完成
-			// 延迟 <= c/4）时，圆弧起点即调度相位，且该判定与 c/2 回绕边界无关
-			// （P1-19 反例 K：26s 相位 13、5 个内部 1s 延迟使相位 13/14 对半分，
-			// 14 是 13 上方 +1 而非回绕 -12，旧 c/2 映射下中位取 -12 回绕到 14；
-			// 多数内部抖动：相位 2×4 + 3×6 时下中位取 3，锚定最小相位取 2）。
-			// 相位散布超出抖动带（如首样本晚完成 3s 且 run 横跨 c/2）时回退
-			// 圆环展开下中位偏移（见下方 p<0 分支）。最大圆间隙法同时处理相位对跨 0/c-1 回绕边界的
-			// 圆弧（P1-19 R17 反例 L1：25s 相位弧 [24, 0]，旧线性 phases[0] 起
-			// 检查 24-0=24 >= 6.25 回退中位数丢槽位 299）与 span 恰为 c/4 的
-			// 边界（反例 L2：c=36 相位 11/20，span=9 = c/4，旧 < c/4 严格口径
-			// 回退中位数）。
 			m := len(phases)
 			maxGap := -1.0
 			maxGapIdx := 0
@@ -603,29 +608,59 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 				maxGap = g
 				maxGapIdx = m - 1
 			}
-			p := -1.0
 			if span := float64(ci) - maxGap; span <= float64(ci)/4 {
-				p = phases[(maxGapIdx+1)%m]
+				return phases[(maxGapIdx+1)%m]
 			}
-			if p < 0 {
-				// 回退：相位散布超出抖动带时圆环展开取下中位偏移。以最大圆间隙
-				// 后的相位 arcStart 为圆弧起点，把全部相位映射到 [0, c) 的偏移量，
-				// 取偏移的下中位再回加 arcStart。该口径对 Z/cZ 旋转不变，绝不会
-				// 像旧 c/2 映射那样把相邻相位（如 13 与 14）撕到 norm 两端：旧实现
-				// 下中位取到回绕侧相位，网格前移丢调度槽位（P1-19 R18 反例 L3：
-				// phases=[13×5,14×4,20] 旧 p=20 丢槽位 299，7/11.5385=60.67% 错误
-				// 越过门槛）。下中位数保留反例 J 语义（相位对半分时真实调度相位
-				// 是较小者）。
-				arcStart := phases[(maxGapIdx+1)%m]
-				unwrapped := make([]float64, 0, m)
-				for _, ph := range phases {
-					off := math.Mod(ph-arcStart+float64(ci), float64(ci))
-					unwrapped = append(unwrapped, off)
-				}
-				sort.Float64s(unwrapped)
-				medOff := unwrapped[(len(unwrapped)-1)/2]
-				p = math.Mod(arcStart+medOff, float64(ci))
+			arcStart := phases[(maxGapIdx+1)%m]
+			unwrapped := make([]float64, 0, m)
+			for _, ph := range phases {
+				off := math.Mod(ph-arcStart+float64(ci), float64(ci))
+				unwrapped = append(unwrapped, off)
 			}
+			sort.Float64s(unwrapped)
+			medOff := unwrapped[(len(unwrapped)-1)/2]
+			return math.Mod(arcStart+medOff, float64(ci))
+		}
+		// R19-P1-03：末条采样孤立迟到时尾部 run 只剩 1 个样本（runStart == n-1），
+		// 单样本相位集合退化为 ts[n-1] mod c（280 mod 26 = 20），gridLast=280，
+		// 丢失真实槽位 299，分母 11.5385，7/11.5385 = 60.67% 错误越过门槛。前段
+		// 节奏 c 抖动带 run（ts[prevRunStart..runStart-1]）有 >= 2 个样本时由其
+		// 重建相位，网格锚定到 <= ts[n-1] 的调度槽位。
+		prevRunStart := -1
+		if runStart == n-1 && n >= 3 && gapCad[runStart-1] == c {
+			j := runStart - 2
+			for j >= 0 && gapCad[j] == c &&
+				float64(gaps[j]) >= c*diagAIGatewayCadenceJitterLo &&
+				float64(gaps[j]) <= c*diagAIGatewayCadenceJitterHi {
+				j--
+			}
+			if runStart-1-j >= 2 {
+				prevRunStart = j + 1
+			}
+		}
+		switch {
+		case prevRunStart >= 0:
+			// 前段节奏 c 抖动带 run 重建相位，锚定 <= ts[n-1] 的调度槽位
+			// （k = round((ts[n-1]-from-p)/c)），逐槽位累加 (gridLast, to) 内
+			// 缺失。R19-P1-03：p=13，k=round(267/26)=10，gridLast=273，槽位
+			// 299 计 1 次缺失 → 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.67% 接受。
+			phases := make([]float64, 0, runStart-prevRunStart)
+			for k := prevRunStart; k <= runStart-1; k++ {
+				phases = append(phases, rawPhase(k))
+			}
+			p := anchorPhase(phases)
+			k := math.Round((float64(ts[n-1]-from) - p) / float64(ci))
+			gridLast := float64(from) + p + k*float64(ci)
+			for slot := gridLast + float64(ci); slot < float64(to); slot += float64(ci) {
+				missed++
+			}
+		case n >= 3 || n-runStart >= 2:
+			// 尾部节奏 run：相位锚定网格，逐槽位累加 (gridLast, to) 内缺失。
+			phases := make([]float64, 0, n-runStart)
+			for k := runStart; k <= n-1; k++ {
+				phases = append(phases, rawPhase(k))
+			}
+			p := anchorPhase(phases)
 			k := math.Round((float64(ts[n-1]-from) - p) / float64(ci))
 			gridLast := float64(from) + p + k*float64(ci)
 			for slot := gridLast + float64(ci); slot < float64(to); slot += float64(ci) {
