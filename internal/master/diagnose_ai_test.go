@@ -1346,6 +1346,57 @@ func TestAIGatewayCoverage26sPhase13WrapBoundaryInteriorJitter(t *testing.T) {
 	}
 }
 
+// 验收（P1-19 R18 反例 L3）：26s 相位 13，首条观测 ts=20 是孤立 +7s 迟到缺口
+// （gaps[0]=19 < 0.75×26=19.5），其后 8 个间隔全在 26s 抖动带内。run 相位
+// [13×5, 14×4]（k=1..9），ts[0]=20 相位 20 单独成孤立缺口被 runStart 抖动带
+// 检查拦在 run 外。k=round((247-13)/26)=9，gridLast=247，槽位 273/299 均在窗口
+// 内 → 2 次缺失 → 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.67% 接受。旧实现
+// runStart 只比较 gapCad==c，把孤立 19s 缺口连同相位 20 样本拉进 run，相位
+// [13×5,14×4,20] span=7 > c/4=6.5，p<0 回退 c/2 映射把相邻相位 13(+13)/14(-12)
+// 撕到 norm 两端，下中位取 -6 回绕 p=20，网格前移 gridLast=254 仅计槽位 280，
+// 分母 max(11.5385, 11) = 11.5385，7/11.5385 = 60.67% 错误越过门槛。
+func TestAIGatewayCoverage26sOutlierPlusWrapInteriorJitter(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{20, 39, 65, 91, 118, 144, 170, 196, 221, 247}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"反例 L3：7/12 = 58.3% 拒绝", 7},
+		{"反例 L3：8/12 = 66.7% 接受", 8},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 12)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 8
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R16 多数内部抖动）：27s 相位 2 且 6 个内部槽位晚 1s 完成、尾部
 // 连丢 2 槽。槽位 2,29,...,299：槽位 83,110,137,164,191,218 各晚 1s 完成
 // （84,111,138,165,192,219），槽位 272/299 整体缺失，归档 10 条
