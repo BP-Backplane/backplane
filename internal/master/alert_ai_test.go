@@ -1683,3 +1683,222 @@ func TestAIAlertRegressionMissingMetricNoFalseRecovery(t *testing.T) {
 		t.Fatalf("恢复后事件应 resolved: %+v", events)
 	}
 }
+
+// TestAIAlertRegressionAllMetricsTriggerVanishNoRecovery R20-P1-04：metric=""
+// 全部指标规则（内置 ar_ai_regression）触发后触发指标整体消失：基线出现过
+// TTFT（baseTTFTCount>0），当前窗口 TTFT 全部缺失（存 0）而 TPOT 持续健康，
+// 不得因 tpotOK 误判 healthy——事件必须保持 firing，直到 TTFT 回归健康证据。
+func TestAIAlertRegressionAllMetricsTriggerVanishNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "" // 全部指标选择器
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+
+	svc := protocol.AIServiceRecord{ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csa"}
+	record := func(minute int, ttft, tpot float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1, AvgTPOTMs: tpot}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(minute)*time.Minute))
+	}
+	// m=0..29 TTFT 100 / TPOT 20；m=30..59 TTFT 200（100% 回归触发）。
+	for m := 0; m < 30; m++ {
+		record(m, 100, 20)
+	}
+	for m := 30; m < 60; m++ {
+		record(m, 200, 20)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("回归告警触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].AIServices[0] != "n1|docker:csa" {
+		t.Fatalf("事件/受影响服务异常: %+v", events)
+	}
+
+	// W2：m=60..90 TTFT 完全消失（仅 TPOT=20 健康）。基线窗口 [31m,61m) 有
+	// TTFT 正观测（m=31..59），当前窗口 ttftCount=0 → ttftOK=false；
+	// baseTTFTCount>0 必须要求 ttftOK，不得凭 tpotOK 恢复。
+	for m := 60; m <= 90; m++ {
+		record(m, 0, 20)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("触发指标消失不得误恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("TTFT 消失、TPOT 健康时事件应保持 firing: %+v", events)
+	}
+
+	// m=91..150 TTFT 恢复 100ms：基线 [91m,121m) 与当前窗口 [121m,151m) 均
+	// 有 TTFT/TPOT 健康证据 → resolve。
+	for m := 91; m <= 150; m++ {
+		record(m, 100, 20)
+	}
+	now3 := base.Add(151 * time.Minute)
+	record(151, 100, 20)
+	setAISnapshotFresh(mon, "n1", now3)
+	ev.nowFn = func() time.Time { return now3 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("TTFT 恢复健康后应 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("恢复后事件应 resolved: %+v", events)
+	}
+}
+
+// TestAIAlertRegressionTTFTMissingSampleNoDilution R20-P1-05：metric=ttft 显式
+// 规则，当前窗口 59 条 TTFT=127ms + 1 条 TTFT 缺失（SampleValid=true、其他
+// 指标有效）。TTFT 均值必须除以 ttftCount（59）得 127ms（+27% > 25% 触发），
+// 不得被缺失样本稀释为 124.883ms（+24.88% < 25% 假恢复）。
+func TestAIAlertRegressionTTFTMissingSampleNoDilution(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "ttft"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+
+	svc := protocol.AIServiceRecord{ID: "svc-q", NodeID: "n1", Name: "svc-q", ContainerID: "csq"}
+	record := func(sec int, ttft float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(sec)*time.Second))
+	}
+	// [0,30m)：60 条 TTFT=100ms；[30m,60m)：59 条 127ms + 最后一条 TTFT 缺失。
+	for s := 0; s < 1800; s += 30 {
+		record(s, 100)
+	}
+	for s := 1800; s < 3600; s += 30 {
+		ttft := 127.0
+		if s == 3570 {
+			ttft = 0 // TTFT 缺失，其余指标有效
+		}
+		record(s, ttft)
+	}
+	now1 := base.Add(3600 * time.Second)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("缺失 TTFT 样本稀释后触发次数 = %d, 期望 1（127 vs 100 = +27%%）", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("事件应 firing: %+v", events)
+	}
+
+	// [60m,120m+) TTFT 回归 100ms：基线与当前窗口均有可比 TTFT 证据 → resolve。
+	for s := 3600; s < 7200; s += 30 {
+		record(s, 100)
+	}
+	now2 := base.Add(7230 * time.Second)
+	record(7220, 100)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("TTFT 恢复健康后应 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("恢复后事件应 resolved: %+v", events)
+	}
+}
+
+// TestAIAlertRegressionQueueOnlyRecovery R20-P1-06：metric=queue 的 Prometheus
+// 服务（仅 RequestsWaiting 计数，无 TTFT/TPOT/吞吐）：排队 1→4 触发，回到 1
+// 后必须能 resolve（旧实现要求无关的 TTFT/TPOT/吞吐正观测，queue-only 服务
+// 永远无法恢复）。
+func TestAIAlertRegressionQueueOnlyRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "queue"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	record := func(minute int, waiting int) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1, RequestsWaiting: waiting,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(minute)*time.Minute))
+	}
+	// W0：waiting=1；W1：waiting=4（均值 ≥2 且较基线升 >50% 触发）。
+	for m := 0; m < 30; m++ {
+		record(m, 1)
+	}
+	for m := 30; m < 60; m++ {
+		record(m, 4)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("queue 回归触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].AIServices[0] != "n1|docker:csp" {
+		t.Fatalf("事件/受影响服务异常: %+v", events)
+	}
+
+	// W2：waiting 回到 1（30 条健康观测，无 queue 发现）→ queue-only 服务凭
+	// 通用有效观测恢复。
+	for m := 60; m <= 90; m++ {
+		record(m, 1)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("queue-only 服务健康窗口后应 resolve: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("恢复后事件应 resolved: %+v", events)
+	}
+}

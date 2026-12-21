@@ -62,25 +62,28 @@ type aiWindowAgg struct {
 	gwReq, gwErr                        float64
 }
 
+// 分指标均值一律除以各自正值观测数（R20-P1-05）：TTFT/TPOT 缺失（存 0）的
+// valid 样本只抬高 valid/gen 分母、稀释均值，会把真实回归摊薄到阈值之下
+// （59×127ms + 1 缺失 / 60 → 124.883ms，+24.32% < 25% 假恢复）。
 func (a aiWindowAgg) ttftAvg() float64 {
-	if a.valid == 0 {
+	if a.ttftCount == 0 {
 		return 0
 	}
-	return a.ttftSum / float64(a.valid)
+	return a.ttftSum / float64(a.ttftCount)
 }
 
 func (a aiWindowAgg) tpotAvg() float64 {
-	if a.valid == 0 {
+	if a.tpotCount == 0 {
 		return 0
 	}
-	return a.tpotSum / float64(a.valid)
+	return a.tpotSum / float64(a.tpotCount)
 }
 
 func (a aiWindowAgg) genAvg() float64 {
-	if a.n == 0 {
+	if a.genCount == 0 {
 		return 0
 	}
-	return a.genSum / float64(a.n)
+	return a.genSum / float64(a.genCount)
 }
 
 func (a aiWindowAgg) prefixAvg() float64 {
