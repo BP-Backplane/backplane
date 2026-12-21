@@ -414,6 +414,10 @@ function TerminalPane({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // 拦截 DA2（CSI > c / Vim t_RV）：xterm.js 默认应答 \x1b[>0;276;0c 会触发
+    // vim.basic（TERM=xterm-256color）启用高版本 xterm 扩展模式并在 WebSocket 异步链路下
+    // 导致方向键与 Esc/: 无响应；拦截后退回稳健的 xterm-256color 行为。
+    const da2Sub = term.parser?.registerCsiHandler?.({ prefix: ">", final: "c" }, () => true);
     term.open(el);
     try {
       fit.fit();
@@ -507,6 +511,7 @@ function TerminalPane({
 
     return () => {
       ro?.disconnect();
+      da2Sub?.dispose();
       dataSub.dispose();
       resizeSub.dispose();
       ws.close();

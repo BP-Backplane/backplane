@@ -8,7 +8,8 @@ import { NodeTerminalView } from "./NodeTerminalView";
 // React 19 的 act 需要该环境标记，否则 react-dom 会告警。
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const { termInstances, MockTerminal } = vi.hoisted(() => {
+const { termInstances, MockTerminal, da2DisposeSpy } = vi.hoisted(() => {
+  const da2DisposeSpy = vi.fn();
   class MockTerminal {
     cols = 100;
     rows = 30;
@@ -17,6 +18,13 @@ const { termInstances, MockTerminal } = vi.hoisted(() => {
     blurCalls = 0;
     openEl: HTMLElement | null = null;
     writeCalls: unknown[] = [];
+    csiHandlers: Array<{ id: unknown; cb: () => boolean }> = [];
+    parser = {
+      registerCsiHandler: (id: unknown, cb: () => boolean) => {
+        this.csiHandlers.push({ id, cb });
+        return { dispose: da2DisposeSpy };
+      },
+    };
 
     constructor() {
       termInstances.push(this);
@@ -45,7 +53,7 @@ const { termInstances, MockTerminal } = vi.hoisted(() => {
     }
   }
   const termInstances: InstanceType<typeof MockTerminal>[] = [];
-  return { termInstances, MockTerminal };
+  return { termInstances, MockTerminal, da2DisposeSpy };
 });
 
 vi.mock("@xterm/xterm", () => ({ Terminal: MockTerminal }));
@@ -226,5 +234,18 @@ describe("NodeTerminalView 后台标签焦点归属", () => {
       termInstances[0].openEl!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
     expect(termInstances[0].focusCalls).toBe(before + 2);
+  });
+
+  it("注册 DA2（CSI > c）拦截处理器以兼容 vim.basic 交互，并在卸载时释放", async () => {
+    da2DisposeSpy.mockClear();
+    await renderView();
+    const handlers = termInstances[0].csiHandlers;
+    expect(handlers).toHaveLength(1);
+    expect(handlers[0].id).toEqual({ prefix: ">", final: "c" });
+    expect(handlers[0].cb()).toBe(true);
+
+    act(() => root!.unmount());
+    root = null;
+    expect(da2DisposeSpy).toHaveBeenCalledTimes(1);
   });
 });
