@@ -1596,3 +1596,90 @@ func TestAIAlertLegacyAmbiguousNameMigration(t *testing.T) {
 		t.Fatalf("全部恢复后应 resolve: resolved = %d", rec2.count("alert_resolved"))
 	}
 }
+
+// TestAIAlertRegressionMissingMetricNoFalseRecovery R19-P1-04：metric=ttft 的
+// 回归告警活跃期间，ttft 指标整体消失（requests_running 仍正常，SampleValid=
+// true，LastValidTS 持续前进）时事件必须保持 firing，不得误 resolved；有效
+// ttft（~100ms）返回且基线窗口覆盖恢复样本后才恢复。
+func TestAIAlertRegressionMissingMetricNoFalseRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "ttft"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+
+	// 每分钟一采样。m=0..29 基线 TTFT 100ms；m=30..59 TTFT 200ms（100% 回归）；
+	// m=60..90 ttft 指标完全消失（仅 requests_running=1）；m=91..160 恢复 100ms。
+	svc := protocol.AIServiceRecord{ID: "svc-a", NodeID: "n1", Name: "svc-a", ContainerID: "csa"}
+	record := func(minute int, ttft float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(minute)*time.Minute))
+	}
+	for m := 0; m < 60; m++ {
+		ttft := 100.0
+		if m >= 30 {
+			ttft = 200.0
+		}
+		record(m, ttft)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("回归告警触发次数 = %d, 期望 1", rec.count("alert_triggered"))
+	}
+	events, _ := st.ListEvents("")
+	if len(events) != 1 || events[0].AIServices[0] != "n1|docker:csa" {
+		t.Fatalf("事件/受影响服务异常: %+v", events)
+	}
+
+	// W2：ttft 消失（m=60..90）。now2=base+91m：当前窗口 [61m,91m) 无任何
+	// ttft 正观测（ttftCount=0，LastTTFTValidTS 停更），仅 requests_running
+	// 健康 → 必须保持 firing。
+	for m := 60; m <= 90; m++ {
+		record(m, 0)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("ttft 指标消失不得误恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusFiring {
+		t.Fatalf("ttft 指标消失后事件应保持 firing: %+v", events)
+	}
+
+	// 有效 ttft（~100ms）返回：m=91..160 持续采样，基线窗口 [101m,131m) 与当前
+	// 窗口 [131m,161m) 均为 100ms（无回归发现）→ 恢复证据齐备，resolve。
+	for m := 91; m <= 160; m++ {
+		record(m, 100)
+	}
+	now3 := base.Add(161 * time.Minute)
+	hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, now3.Add(-30*time.Second))
+	setAISnapshotFresh(mon, "n1", now3)
+	ev.nowFn = func() time.Time { return now3 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 1 {
+		t.Fatalf("有效 ttft 返回后应恢复: resolved = %d", rec.count("alert_resolved"))
+	}
+	events, _ = st.ListEvents("")
+	if len(events) != 1 || events[0].Status != AlertStatusResolved {
+		t.Fatalf("恢复后事件应 resolved: %+v", events)
+	}
+}

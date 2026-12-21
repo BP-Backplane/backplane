@@ -49,7 +49,11 @@ type aiRegressionsAPIResponse struct {
 
 // aiWindowAgg 是一个窗口内的聚合统计（仅对 valid 样本计算延迟均值；吞吐/队列含全部样本）。
 type aiWindowAgg struct {
-	n, valid, gaps                      int
+	n, valid, gaps int
+	// ttftCount/tpotCount/genCount（R19-P1-04）：TTFT/TPOT/Decode 吞吐的正值
+	// 有效观测数。指标整体消失（存 0）时计数为 0，回归告警恢复据此排除
+	// 「仅 requests_running 等无关指标有效」的伪健康证据。
+	ttftCount, tpotCount, genCount      int
 	ttftSum, tpotSum, e2eSum, qtimeSum  float64
 	genSum, promptSum, kvSum, prefixSum float64
 	preemptSum                          float64
@@ -96,6 +100,11 @@ type aiRegressionTarget struct {
 	// 有效指标观测时间。恢复证据要求 present 且 lastValid 新鲜。
 	present   bool
 	lastValid int64
+	// lastTTFTValid/lastTPOTValid/lastGenValid（R19-P1-04）：TTFT/TPOT/吞吐各自
+	// 最近一次有效正观测时间，回归告警恢复的分指标新鲜证据。
+	lastTTFTValid int64
+	lastTPOTValid int64
+	lastGenValid  int64
 }
 
 // evaluateAIRegressions 构建回归检测响应。allowedNode（非 nil 时）在目标选择阶段
@@ -133,6 +142,7 @@ func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID
 		targets = append(targets, aiRegressionTarget{
 			key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name,
 			updatedAt: se.UpdatedAt, lastValid: se.LastValidTS,
+			lastTTFTValid: se.LastTTFTValidTS, lastTPOTValid: se.LastTPOTValidTS, lastGenValid: se.LastGenValidTS,
 			present: s.aiMonitor.history.seriesPresent(se),
 		})
 	}
@@ -407,6 +417,17 @@ func foldAIBucket(agg *aiWindowAgg, b aiHistBucket) {
 	agg.gwValid += b.GwValid
 	agg.gwReq += b.SumGwReq
 	agg.gwErr += b.SumGwErr
+	// 桶层分指标正值观测数近似：和 >0 即桶内存在该指标正观测，按桶 valid 数计
+	//（缺失指标存 0 不贡献和）。R19-P1-04 恢复证据用。
+	if b.SumTTFT > 0 {
+		agg.ttftCount += b.Valid
+	}
+	if b.SumTPOT > 0 {
+		agg.tpotCount += b.Valid
+	}
+	if b.SumGen > 0 {
+		agg.genCount += b.Valid
+	}
 }
 
 func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
@@ -417,6 +438,15 @@ func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
 	}
 	if samp.Valid {
 		agg.valid++
+		if samp.TTFT > 0 {
+			agg.ttftCount++
+		}
+		if samp.TPOT > 0 {
+			agg.tpotCount++
+		}
+		if samp.Gen > 0 {
+			agg.genCount++
+		}
 	}
 	agg.genSum += samp.Gen
 	agg.promptSum += samp.Prompt
