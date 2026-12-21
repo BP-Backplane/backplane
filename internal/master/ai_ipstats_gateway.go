@@ -76,6 +76,9 @@ func (s *aiIPStatsStore) ingestGatewayObservations(nodeID, serviceID string, obs
 			continue
 		}
 		fp := aiGatewayFingerprint(nodeID, serviceID, ip, o.RequestID, o.FinishedAtUnix, o.Status)
+		// R22-P1-12：fmt < 9 文档持久化的旧 V2 格式指纹（状态码无条件计入）兼容
+		// 期继续参与去重。
+		fpPreStatus := aiGatewayFingerprintPreStatus(nodeID, serviceID, ip, o.RequestID, o.FinishedAtUnix, o.Status)
 		// R3-P1-02：同时计算旧格式（%.0f）指纹，升级后旧收录指纹仍参与去重。
 		fpLegacy := aiGatewayFingerprintV1(nodeID, serviceID, ip, o.RequestID, o.FinishedAtUnix, o.Status)
 		// 缺 request ID 用秒级 best-effort 指纹、完成时间缺失被开始时间顶替：
@@ -87,7 +90,7 @@ func (s *aiIPStatsStore) ingestGatewayObservations(nodeID, serviceID string, obs
 			PromptTokens:     uint64(max64(int64(o.PromptTokens), 0)),
 			CompletionTokens: uint64(max64(int64(o.CompletionTokens), 0)),
 		}
-		if s.acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpLegacy, d, finished, approx, now) {
+		if s.acceptGatewayObsTx(nodeID, serviceID, ip, fp, fpPreStatus, fpLegacy, d, finished, approx, now) {
 			accepted++
 		}
 	}

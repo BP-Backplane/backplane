@@ -537,3 +537,27 @@ func TestAIGatewayMonitorIngestionWiring(t *testing.T) {
 		t.Fatalf("monitor ingestion wiring: %+v", res)
 	}
 }
+
+// TestAIIPStatsLegacyServicesCanonicalIPMerge 验收 R22-P1-10：旧版 services
+// 导入路径的规范化 IP 碰撞（展开/压缩 IPv6 同键）经合并累加保留双方 lifetime
+// （7 + 11 = 18），不得直接赋值互相覆盖（Go map 迭代序不定，保留结果随机的
+// 7 或 11）。
+func TestAIIPStatsLegacyServicesCanonicalIPMerge(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().Unix()
+	legacy := fmt.Sprintf(`{"services":{"n1|svc":{"2001:0db8:0000:0000:0000:0000:0000:0001":{"requests":7,"last_seen_unix":%d},"2001:db8::1":{"requests":11,"last_seen_unix":%d}}}}`, now-100, now-90)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
+	if res.TotalReqs != 18 || len(res.Rows) != 1 {
+		st.Close()
+		t.Fatalf("colliding legacy canonical IP forms must merge (18, not 7/11): %+v", res)
+	}
+	if res.Rows[0].Requests != 18 || res.Rows[0].Source != protocol.AIIPSourceProxy {
+		st.Close()
+		t.Fatalf("merged legacy proxy row: %+v", res.Rows)
+	}
+}
