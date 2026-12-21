@@ -718,8 +718,10 @@ func (s *aiIPStatsStore) loadDoc() {
 		//     （R19 反例 R19-P1-02：pre == HW 证明 HW 在 hw.UpdatedAt 时完全来自
 		//     pre，curMin 全部为 hw.UpdatedAt 之后增量；pre > HW 时 curMin + post
 		//     为未吸收增量上界），curMin 随 post 一并吸收；se.LastSeen ==
-		//     hw.UpdatedAt 时 curMin 已被 HW 更新时吸收（聚合快照覆盖至该时刻），
-		//     不重复吸收；
+		//     hw.UpdatedAt 时 pre <= HW（HW 未重置到 pre 之下）则 hwMin 分钟桶仍
+		//     全部为 hw.UpdatedAt 之后的 recent-only 流量（R20 反例 R20-P1-02：
+		//     a2 完成于 M+5.75 截断为与 hw.UpdatedAt 同秒），curMin 随 post 吸收；
+		//     pre > HW（N1'/N2'）时 curMin 与重置/轮转前历史混合，不吸收；
 		//   - 否则（无早于 hwMin 的桶，lifetime 与 hwMin 分钟桶一致）：以序列
 		//     lifetime 对账（反例 M/M'：recent-only 接受的 a2 与 HW 同秒/同分钟，
 		//     M' 的 se.LastSeen == hw.UpdatedAt 使严格大于判定失效，分钟桶无法区分
@@ -737,12 +739,16 @@ func (s *aiIPStatsStore) loadDoc() {
 						return
 					}
 					hwMin := entry.UpdatedAt - entry.UpdatedAt%60
-					var post, curMin aiIPBucketCounts
+					var post, curMin, pre aiIPBucketCounts
 					hasPre := false
 					for m, b := range se.Minute {
 						switch {
 						case m < hwMin:
 							hasPre = true
+							pre.Requests += b.Requests
+							pre.Errors += b.Errors
+							pre.PromptTokens += b.PromptTokens
+							pre.CompletionTokens += b.CompletionTokens
 						case m > hwMin:
 							post.Requests += b.Requests
 							post.Errors += b.Errors
@@ -758,12 +764,19 @@ func (s *aiIPStatsStore) loadDoc() {
 						next.Errors += post.Errors
 						next.PromptTokens += post.PromptTokens
 						next.CompletionTokens += post.CompletionTokens
-						if se.LastSeen > entry.UpdatedAt {
+						if se.LastSeen > entry.UpdatedAt ||
+							(pre.Requests > 0 && pre.Requests <= entry.Counts.Requests) {
 							// R19-P1-02：hw.UpdatedAt 之后仍有观察（recent-only 接受不
 							// 推进活动高水位），hwMin 分钟桶包含 hw.UpdatedAt 之后的流量：
 							// pre == hw 时 HW 在 hw.UpdatedAt 完全来自 pre，curMin 全部为
 							// 其后增量；pre > hw（计数器归零重置/队列轮转）时 curMin + post
 							// 为未吸收增量上界。统一以 curMin + post 推进，上限 se lifetime。
+							// R20-P1-02：se.LastSeen == hw.UpdatedAt 时若 pre <= hw（HW 未
+							// 重置到 pre 之下，hw.UpdatedAt 的 HW 完全来自 pre 或更晚），
+							// hwMin 分钟桶全部为 hw.UpdatedAt 之后的 recent-only 流量
+							// （a2 完成于 M+5.75，int64 截断为与 hw.UpdatedAt 同秒 M+5），
+							// curMin 同样随 post 吸收；pre > hw（N1'/N2'）时 curMin 与重置/
+							// 轮转前历史混合，维持不吸收。
 							next.Requests += curMin.Requests
 							next.Errors += curMin.Errors
 							next.PromptTokens += curMin.PromptTokens
@@ -815,9 +828,13 @@ func (s *aiIPStatsStore) loadDoc() {
 		//     首批精确观察经 count-only 对账预算逐条对账（lifetime 100 而非
 		//     200）。存在聚合边界的序列不受影响。
 		genuineV2Count := 0
+		maxV2Second := int64(0)
 		for fp, ts := range v2Only {
 			if _, hasTwin := v1TwinAtSecond[ts][fp]; !hasTwin {
 				genuineV2Count++
+				if ts > maxV2Second {
+					maxV2Second = ts
+				}
 			}
 		}
 		var totalGatewayRequests uint64
@@ -845,7 +862,14 @@ func (s *aiIPStatsStore) loadDoc() {
 				// V2 指纹（反例：服务 B H1(b1)|T + H2(b1)|T+15 使 genuineV2Count(2)
 				// >= totalGatewayRequests(2)）误清服务 A 的标记，重放 A 已计入历史的
 				// 精确观察直接 lifetime+1。仅单序列文档可用全局指纹计数证明精确-only。
-				if gwSeriesCount == 1 && uint64(genuineV2Count) >= totalGatewayRequests {
+				// R20-P1-01：单序列文档中已消费 V1 残留同样使哈希基数失真——b1 一个
+				// 请求留下 H1(b1)|T 与消费登记的 H2(b1)|T+15 两个无标记哈希
+				// （genuineV2Count(2) == totalGatewayRequests(2)，而 a1 为聚合-only）。
+				// H2 收录秒晚于序列最后观察（maxV2Second > se.LastSeen）说明 V1 残留
+				// 在聚合快照之后被刷新/消费，基数相等不能证明逐请求归属：保留标记并
+				// 记录聚合来源（重放经 count-only 对账预算，lifetime 保持 2）；全部
+				// V2 指纹收录秒不晚于 se.LastSeen 时基数证明成立，正常清除。
+				if gwSeriesCount == 1 && uint64(genuineV2Count) >= totalGatewayRequests && maxV2Second <= se.LastSeen {
 					se.GwBaselineLost = false
 				} else {
 					se.GwLegacyAggregate = true
