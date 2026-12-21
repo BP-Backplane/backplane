@@ -62,7 +62,9 @@ func (s *aiIPStatsStore) ingestGatewayObservations(nodeID, serviceID string, obs
 		if accepted >= maxAIGatewayObsPerPoll {
 			break
 		}
-		ip := strings.TrimSpace(o.ClientIP)
+		// R21-P1-08：规范形态入库（序列键/指纹同口径，展开 IPv6 与压缩形态
+		// 的同一 request ID 重放去重成立）。
+		ip := aiIPNormalizeIP(o.ClientIP)
 		if ip == "" || net.ParseIP(ip) == nil {
 			continue
 		}
