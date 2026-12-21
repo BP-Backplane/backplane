@@ -212,4 +212,19 @@ describe("NodeTerminalView 后台标签焦点归属", () => {
     expect(pane1.hasAttribute("inert")).toBe(true); // 后台 pane inert，键盘/鼠标不可达
     expect(document.activeElement).not.toBe(clearBtn); // 滞留焦点被 blur 移出
   });
+
+  it("点击清屏或终端容器区域后将键盘焦点交还给终端", async () => {
+    const v = await renderView();
+    const pane1 = v.paneRoot(0);
+    const clearBtn = pane1.querySelector("button") as HTMLButtonElement;
+    const before = termInstances[0].focusCalls;
+
+    act(() => clearBtn.click());
+    expect(termInstances[0].focusCalls).toBe(before + 1);
+
+    act(() => {
+      termInstances[0].openEl!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(termInstances[0].focusCalls).toBe(before + 2);
+  });
 });

@@ -197,6 +197,7 @@ export function FileEditorModal({
   const [savedSnapshot, setSavedSnapshot] = useState(file.content);
 
   const cmHostRef = useRef<HTMLDivElement | null>(null);
+  const plainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const compartmentsRef = useRef<{
     lang: Compartment;
@@ -340,6 +341,10 @@ export function FileEditorModal({
 
   // Dynamically reconfigure CodeMirror extensions without losing cursor/undo history
   useEffect(() => {
+    if (editorMode === "plain") {
+      plainTextareaRef.current?.focus();
+      return;
+    }
     const view = viewRef.current;
     const comps = compartmentsRef.current;
     if (!view || !comps) return;
@@ -354,22 +359,34 @@ export function FileEditorModal({
         comps.readOnly.reconfigure(EditorState.readOnly.of(Boolean(file.truncated))),
       ],
     });
+    // 切换常规/Vim 模式时主动把焦点交还给编辑器，避免停留在模式切换按钮上导致方向键/指令无响应。
+    view.focus();
   }, [effectiveLang, editorMode, wordWrap, file.truncated]);
 
   const titleId = useId();
 
-  // Escape 关闭弹窗；保存进行中时忽略，避免请求返回后状态错乱。
+  // Escape 关闭弹窗；保存进行中或 Vim 模式下焦点位于编辑器内时忽略，
+  // 避免 Vim 普通模式按 Esc（如退出插入/清除选区/习惯性连按）直接误关弹窗。
   useEffect(() => {
     if (saving) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
+      if (e.key !== "Escape") return;
+      if (editorMode === "vim") {
+        const target = e.target;
+        const active = document.activeElement;
+        if (
+          (target instanceof Node && cmHostRef.current?.contains(target)) ||
+          (active instanceof Node && cmHostRef.current?.contains(active))
+        ) {
+          return;
+        }
       }
+      e.preventDefault();
+      onClose();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [saving, onClose]);
+  }, [saving, editorMode, onClose]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
@@ -525,6 +542,7 @@ export function FileEditorModal({
         <div className="mt-3 min-h-0 flex-1 overflow-hidden rounded-xl border border-zinc-800 bg-[#0b0b0f]">
           {editorMode === "plain" ? (
             <textarea
+              ref={plainTextareaRef}
               value={draft}
               readOnly={Boolean(file.truncated)}
               wrap={wordWrap ? "soft" : "off"}

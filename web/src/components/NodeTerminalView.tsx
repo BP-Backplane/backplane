@@ -568,7 +568,10 @@ function TerminalPane({
       <div className="mb-1 flex items-center justify-end gap-1.5">
         <button
           type="button"
-          onClick={() => termRef.current?.clear()}
+          onClick={() => {
+            termRef.current?.clear();
+            termRef.current?.focus();
+          }}
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
           title="清屏"
         >
@@ -576,7 +579,11 @@ function TerminalPane({
           清屏
         </button>
       </div>
-      <div ref={containerRef} className="min-h-0 flex-1 overflow-hidden" />
+      <div
+        ref={containerRef}
+        onMouseDown={() => termRef.current?.focus()}
+        className="min-h-0 flex-1 overflow-hidden"
+      />
     </div>
   );
 }
