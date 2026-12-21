@@ -607,13 +607,19 @@ func (s *aiIPStatsStore) loadDoc() {
 			if ts <= 0 {
 				ts = now // 旧版无更新时间：以加载时间补录（R2-P1-02）。
 			}
-			s.gwHighWater[hw.Key] = aiGatewayHWEntry{
+			// R21-P1-08：遗留文档高水位键的 IP 段规范化（非规范 IPv6 形态）。
+			k := aiIPCanonicalHWKey(hw.Key)
+			entry := aiGatewayHWEntry{
 				Counts: aiIPBucketCounts{
 					Requests: hw.Requests, Errors: hw.Errors,
 					PromptTokens: hw.PromptTokens, CompletionTokens: hw.CompletionTokens,
 				},
 				UpdatedAt: ts,
 			}
+			if existing, ok := s.gwHighWater[k]; ok && existing.UpdatedAt >= ts {
+				continue // 同键重复（规范化碰撞）：保留较新条目。
+			}
+			s.gwHighWater[k] = entry
 		}
 	}
 	for _, hw := range doc.GwEvictedBaseline {
@@ -622,13 +628,19 @@ func (s *aiIPStatsStore) loadDoc() {
 			if ts <= 0 {
 				ts = now
 			}
-			s.gwEvictedBaseline[hw.Key] = aiGatewayHWEntry{
+			// R21-P1-08：同上规范化淘汰基线键。
+			k := aiIPCanonicalHWKey(hw.Key)
+			entry := aiGatewayHWEntry{
 				Counts: aiIPBucketCounts{
 					Requests: hw.Requests, Errors: hw.Errors,
 					PromptTokens: hw.PromptTokens, CompletionTokens: hw.CompletionTokens,
 				},
 				UpdatedAt: ts,
 			}
+			if existing, ok := s.gwEvictedBaseline[k]; ok && existing.UpdatedAt >= ts {
+				continue
+			}
+			s.gwEvictedBaseline[k] = entry
 		}
 	}
 	for _, b := range doc.GwAggBoundary {
@@ -640,7 +652,9 @@ func (s *aiIPStatsStore) loadDoc() {
 			if createdAt <= 0 {
 				createdAt = now // 以加载时间为时间界限。
 			}
-			s.gwAggBoundary[b.Key] = append(s.gwAggBoundary[b.Key], aiGatewayAggBoundaryEntry{
+			// R21-P1-08：同上规范化迁移边界键（同键追加为同一队列）。
+			bk := aiIPCanonicalHWKey(b.Key)
+			s.gwAggBoundary[bk] = append(s.gwAggBoundary[bk], aiGatewayAggBoundaryEntry{
 				Count: b.Count, Errors: b.Errors,
 				PromptTokens: b.PromptTokens, CompletionTokens: b.CompletionTokens,
 				MinuteAt: b.MinuteAt, HourAt: b.HourAt, CreatedAt: createdAt,
@@ -650,7 +664,8 @@ func (s *aiIPStatsStore) loadDoc() {
 	}
 	if doc.Version >= 2 {
 		for _, rec := range doc.Series {
-			key := aiIPSeriesKey{NodeID: rec.NodeID, ServiceID: rec.ServiceID, Source: rec.Source, IP: strings.TrimSpace(rec.IP)}
+			// R21-P1-08：序列键 IP 规范化（展开 IPv6 与压缩形态同键合并）。
+			key := aiIPSeriesKey{NodeID: rec.NodeID, ServiceID: rec.ServiceID, Source: rec.Source, IP: aiIPNormalizeIP(rec.IP)}
 			if key.IP == "" || rec.Requests == 0 {
 				continue
 			}
@@ -668,6 +683,10 @@ func (s *aiIPStatsStore) loadDoc() {
 			}
 			if se.Hour == nil {
 				se.Hour = map[int64]aiIPBucketCounts{}
+			}
+			if existing, ok := s.data[key]; ok {
+				aiIPMergeSeriesLocked(existing, se)
+				continue
 			}
 			s.data[key] = se
 		}
@@ -718,10 +737,19 @@ func (s *aiIPStatsStore) loadDoc() {
 		//     （R19 反例 R19-P1-02：pre == HW 证明 HW 在 hw.UpdatedAt 时完全来自
 		//     pre，curMin 全部为 hw.UpdatedAt 之后增量；pre > HW 时 curMin + post
 		//     为未吸收增量上界），curMin 随 post 一并吸收；se.LastSeen ==
-		//     hw.UpdatedAt 时 pre <= HW（HW 未重置到 pre 之下）则 hwMin 分钟桶仍
-		//     全部为 hw.UpdatedAt 之后的 recent-only 流量（R20 反例 R20-P1-02：
-		//     a2 完成于 M+5.75 截断为与 hw.UpdatedAt 同秒），curMin 随 post 吸收；
-		//     pre > HW（N1'/N2'）时 curMin 与重置/轮转前历史混合，不吸收；
+		//     hw.UpdatedAt 时 pre <= HW（HW 未重置到 pre 之下）则 hwMin 分钟桶
+		//     是否全部为 hw.UpdatedAt 之后的 recent-only 流量以指纹收录秒判定
+		//     （R20 反例 R20-P1-02 / R21 反例 R21-P1-07）：存在收录秒严格晚于
+		//     hw.UpdatedAt 的指纹（R20-P1-02：a2 完成于 M+5.75 截断为与
+		//     hw.UpdatedAt 同秒 M+5，recent-only 接受登记于 M+20）时 curMin 随
+		//     post 吸收；无任何晚秒指纹（R21-P1-07：重置后聚合 M+15 恰为更新
+		//     HW 的同一秒，GatewaySeen 为空，Minute[hwMin] 桶即该聚合自身贡献、
+		//     已被 HW 吸收）时 pre <= HW 不能证明桶内是未吸收增量，curMin 不吸
+		//     收，否则 HW 过度推进（10+10=20）吞掉重置后聚合增量（20-20=0，
+		//     lifetime 停在 20 而非 30）。指纹收录秒为全文档全局集合（FNV 哈希
+		//     无序列归属），晚秒指纹属其他序列时本序列 curMin 被误吸收，保守
+		//     代价仅为少计 curMin 的后续聚合增量；pre > HW（N1'/N2'）时 curMin
+		//     与重置/轮转前历史混合，不吸收；
 		//   - 否则（无早于 hwMin 的桶，lifetime 与 hwMin 分钟桶一致）：以序列
 		//     lifetime 对账（反例 M/M'：recent-only 接受的 a2 与 HW 同秒/同分钟，
 		//     M' 的 se.LastSeen == hw.UpdatedAt 使严格大于判定失效，分钟桶无法区分
@@ -729,6 +757,13 @@ func (s *aiIPStatsStore) loadDoc() {
 		// fmt=8 文档由修复后代码写出（recent-only 逐条推进高水位），对账为增量 0
 		// 的无操作。
 		if doc.GatewaySeenFmt < aiGatewaySeenFmtCurrent {
+			// R21-P1-07：全文档最大指纹收录秒（含保留的 V1 兼容条目）。
+			var maxSeenSecond int64
+			for _, ts := range s.gatewaySeen {
+				if ts > maxSeenSecond {
+					maxSeenSecond = ts
+				}
+			}
 			for key, se := range s.data {
 				if key.Source != protocol.AIIPSourceGateway || se.Requests == 0 {
 					continue
@@ -765,18 +800,18 @@ func (s *aiIPStatsStore) loadDoc() {
 						next.PromptTokens += post.PromptTokens
 						next.CompletionTokens += post.CompletionTokens
 						if se.LastSeen > entry.UpdatedAt ||
-							(pre.Requests > 0 && pre.Requests <= entry.Counts.Requests) {
+							(pre.Requests > 0 && pre.Requests <= entry.Counts.Requests && maxSeenSecond > entry.UpdatedAt) {
 							// R19-P1-02：hw.UpdatedAt 之后仍有观察（recent-only 接受不
 							// 推进活动高水位），hwMin 分钟桶包含 hw.UpdatedAt 之后的流量：
 							// pre == hw 时 HW 在 hw.UpdatedAt 完全来自 pre，curMin 全部为
 							// 其后增量；pre > hw（计数器归零重置/队列轮转）时 curMin + post
 							// 为未吸收增量上界。统一以 curMin + post 推进，上限 se lifetime。
-							// R20-P1-02：se.LastSeen == hw.UpdatedAt 时若 pre <= hw（HW 未
-							// 重置到 pre 之下，hw.UpdatedAt 的 HW 完全来自 pre 或更晚），
-							// hwMin 分钟桶全部为 hw.UpdatedAt 之后的 recent-only 流量
-							// （a2 完成于 M+5.75，int64 截断为与 hw.UpdatedAt 同秒 M+5），
-							// curMin 同样随 post 吸收；pre > hw（N1'/N2'）时 curMin 与重置/
-							// 轮转前历史混合，维持不吸收。
+							// R20-P1-02/R21-P1-07：se.LastSeen == hw.UpdatedAt 时 pre <= hw
+							// 且存在严格晚于 hw.UpdatedAt 的指纹收录秒（recent-only 接受
+							// 证据）时 hwMin 分钟桶全部为 hw.UpdatedAt 之后的流量，curMin
+							// 同样随 post 吸收；无晚秒指纹（纯聚合 absorbed 进 HW）或
+							// pre > hw（N1'/N2'）时 curMin 与重置/轮转前历史混合，维持
+							// 不吸收。
 							next.Requests += curMin.Requests
 							next.Errors += curMin.Errors
 							next.PromptTokens += curMin.PromptTokens
@@ -814,37 +849,10 @@ func (s *aiIPStatsStore) loadDoc() {
 		// 字段，GwLegacyAggregate 缺席不能区分错误精确-only 状态与合法聚合丢失
 		// （历史聚合序列同样 GwBaselineLost=true、GwLegacyAggregate 缺席、无聚合
 		// 边界）。结构性判定（R18，无 request ID 不可逐指纹归属序列）：
-		//   - genuineV2Count：文档孤立无标记 V2 指纹数（同秒 "|1" 孪生的无标记
-		//     条目只是 9215ad9 复制的真正 V1，反例 Q2 不得计为指纹化证据）；
-		//   - totalGatewayRequests：文档全部网关序列 lifetime 之和（多服务文档中
-		//     其他服务的 V2 指纹不得为本序列的精确-only 证明背书，反例 Q1）；
 		//   - 非 approximate 序列可证明精确-only（lifetime 全部指纹化），清除标记；
-		//   - approximate 序列仅当单网关序列文档（gwSeriesCount == 1）且
-		//     genuineV2Count >= totalGatewayRequests（单序列文档即 >= se.Requests）
-		//     时 lifetime 可证明在 24h 窗口内被全量指纹化，清除标记；否则
-		//     （多网关序列共存时 fmt=6 无逐序列指纹归属，其他序列的指纹——含已
-		//     消费 V1 兼容条目残留的无标记哈希——不能为本序列背书；或 V2 指纹
-		//     不足，含 24h 过期后指纹缺席）保留合法聚合丢失标记并记录聚合来源，
-		//     首批精确观察经 count-only 对账预算逐条对账（lifetime 100 而非
-		//     200）。存在聚合边界的序列不受影响。
-		genuineV2Count := 0
-		maxV2Second := int64(0)
-		for fp, ts := range v2Only {
-			if _, hasTwin := v1TwinAtSecond[ts][fp]; !hasTwin {
-				genuineV2Count++
-				if ts > maxV2Second {
-					maxV2Second = ts
-				}
-			}
-		}
-		var totalGatewayRequests uint64
-		gwSeriesCount := 0
-		for key, se := range s.data {
-			if key.Source == protocol.AIIPSourceGateway {
-				totalGatewayRequests += se.Requests
-				gwSeriesCount++
-			}
-		}
+		//   - approximate 序列一律保留标记并记录聚合来源（R21-P1-06），首批精确
+		//     观察经 count-only 对账预算逐条对账（lifetime 100 而非 200）。
+		// 存在聚合边界的序列不受影响。
 		if doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix {
 			for key, se := range s.data {
 				if key.Source != protocol.AIIPSourceGateway || !se.GwBaselineLost {
@@ -859,21 +867,16 @@ func (s *aiIPStatsStore) loadDoc() {
 					continue
 				}
 				// R19-P1-01：多网关序列文档中另一序列已消费 V1 残留的无标记哈希与
-				// V2 指纹（反例：服务 B H1(b1)|T + H2(b1)|T+15 使 genuineV2Count(2)
-				// >= totalGatewayRequests(2)）误清服务 A 的标记，重放 A 已计入历史的
-				// 精确观察直接 lifetime+1。仅单序列文档可用全局指纹计数证明精确-only。
-				// R20-P1-01：单序列文档中已消费 V1 残留同样使哈希基数失真——b1 一个
-				// 请求留下 H1(b1)|T 与消费登记的 H2(b1)|T+15 两个无标记哈希
-				// （genuineV2Count(2) == totalGatewayRequests(2)，而 a1 为聚合-only）。
-				// H2 收录秒晚于序列最后观察（maxV2Second > se.LastSeen）说明 V1 残留
-				// 在聚合快照之后被刷新/消费，基数相等不能证明逐请求归属：保留标记并
-				// 记录聚合来源（重放经 count-only 对账预算，lifetime 保持 2）；全部
-				// V2 指纹收录秒不晚于 se.LastSeen 时基数证明成立，正常清除。
-				if gwSeriesCount == 1 && uint64(genuineV2Count) >= totalGatewayRequests && maxV2Second <= se.LastSeen {
-					se.GwBaselineLost = false
-				} else {
-					se.GwLegacyAggregate = true
-				}
+				// V2 指纹误清本序列标记。R20-P1-01：单序列文档中 b1 一个请求留下
+				// H1(b1)|T 与消费登记的 H2(b1)|T+15 两个无标记哈希，收录秒晚于
+				// LastSeen 时基数相等不能证明逐请求归属。R21-P1-06：同秒变体
+				// （H1(b1)|T + H2(b1)|T，maxV2Second == LastSeen == T）同样不可
+				// 区分——一个请求经 V1 兼容路径消费留下 2 个无标记哈希，与 2 个
+				// 独立请求各 1 个哈希在盘上同形，指纹基数（genuineV2Count >=
+				// totalGatewayRequests）对 approximate 序列永远不能证明逐请求归属。
+				// 一律保留 GwBaselineLost 并记录聚合来源：重放经 count-only 对账
+				// 预算对账（lifetime 保持），首批精确观察不直接 lifetime+1。
+				se.GwLegacyAggregate = true
 			}
 		}
 		// R3-P1-02（R11）：fmt==2/4 孤立秒歧义丢弃（来源不可重建，含 09356e3
@@ -936,7 +939,8 @@ func (s *aiIPStatsStore) loadDoc() {
 		}
 		nodeID, serviceID, _ := splitAIStatsKey(svc)
 		for ip, e := range ips {
-			ip = strings.TrimSpace(ip)
+			// R21-P1-08：遗留导入键同样规范化。
+			ip = aiIPNormalizeIP(ip)
 			if ip == "" || e.Requests == 0 {
 				continue
 			}
@@ -1335,6 +1339,67 @@ func subU64(a, b uint64) uint64 {
 	return a - b
 }
 
+// aiIPNormalizeIP 规范化 IP 地址字符串（R21-P1-08）：net.ParseIP 解析成功后取
+// String() 规范形态（与 ai_ipstats.go 查询过滤器的规范化同口径），展开 IPv6
+// "2001:0db8:0000:0000:0000:0000:0000:0001" -> "2001:db8::1"，IPv4-mapped IPv6
+// -> 点分 IPv4。解析失败返回去空格的原串（调用方自行过滤非法值）。序列键、
+// 去重指纹与高水位键必须使用同一规范形态，否则同一地址的精确 IP 查询与
+// request ID 重放去重全部失效。
+func aiIPNormalizeIP(ip string) string {
+	trimmed := strings.TrimSpace(ip)
+	if parsed := net.ParseIP(trimmed); parsed != nil {
+		return parsed.String()
+	}
+	return trimmed
+}
+
+// aiIPCanonicalHWKey 规范化网关高水位键 serviceKey|gw|ip 中的 IP 段（R21-P1-08：
+// 旧文档可能以非规范 IPv6 形态持久化）。键不含 "|gw|" 或 IP 非法时原样返回。
+func aiIPCanonicalHWKey(key string) string {
+	nodeID, serviceID, ip, ok := parseAIGatewayHWKey(key)
+	if !ok {
+		return key
+	}
+	cip := aiIPNormalizeIP(ip)
+	if net.ParseIP(cip) == nil {
+		return key
+	}
+	return aiStatsKey(nodeID, serviceID) + "|gw|" + cip
+}
+
+// aiIPMergeSeriesLocked 把 src 合并进 dst（R21-P1-08：loadDoc 中非规范遗留键
+// 规范化后与既有序列同键时的合并）。计数与桶逐维相加（两形态记录的是不相交
+// 观察），LastSeen/UpdatedAt 取较大者，来源/置信标记取或。调用方持 mu。
+func aiIPMergeSeriesLocked(dst, src *aiIPSeries) {
+	dst.Requests += src.Requests
+	dst.Errors += src.Errors
+	dst.PromptTokens += src.PromptTokens
+	dst.CompletionTokens += src.CompletionTokens
+	if src.LastSeen > dst.LastSeen {
+		dst.LastSeen = src.LastSeen
+	}
+	if src.UpdatedAt > dst.UpdatedAt {
+		dst.UpdatedAt = src.UpdatedAt
+	}
+	dst.Approximate = dst.Approximate || src.Approximate
+	dst.Legacy = dst.Legacy || src.Legacy
+	dst.GwBaselineLost = dst.GwBaselineLost || src.GwBaselineLost
+	dst.GwPreciseLostBaseline = dst.GwPreciseLostBaseline || src.GwPreciseLostBaseline
+	dst.GwLegacyAggregate = dst.GwLegacyAggregate || src.GwLegacyAggregate
+	if dst.Minute == nil {
+		dst.Minute = map[int64]aiIPBucketCounts{}
+	}
+	if dst.Hour == nil {
+		dst.Hour = map[int64]aiIPBucketCounts{}
+	}
+	for ts, b := range src.Minute {
+		addBucket(dst.Minute, ts, b)
+	}
+	for ts, b := range src.Hour {
+		addBucket(dst.Hour, ts, b)
+	}
+}
+
 // aiGatewayFingerprint 构造去重指纹 V2（当前格式，哈希后入库/持久化，不存原始
 // request ID）。缺 request ID 时采用文档化的 best-effort 指纹：IP + 完成时间 +
 // 状态码。完成时间保留完整精度（%g 可往返表示 float64，P1-06）：同一 request
@@ -1368,6 +1433,8 @@ func (s *aiIPStatsStore) record(serviceKey, ip string, now time.Time) {
 	if s == nil || serviceKey == "" || ip == "" {
 		return
 	}
+	// R21-P1-08：规范形态入库（与查询过滤器/网关注入同口径）。
+	ip = aiIPNormalizeIP(ip)
 	nodeID, serviceID, _ := splitAIStatsKey(serviceKey)
 	s.mu.Lock()
 	if s.closed {
@@ -1620,7 +1687,8 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 	}
 	var recents []recentItem
 	for _, rr := range gw.RecentRequests {
-		ip := strings.TrimSpace(rr.ClientIP)
+		// R21-P1-08：规范形态入库（序列键/指纹/高水位键同口径）。
+		ip := aiIPNormalizeIP(rr.ClientIP)
 		if ip == "" || net.ParseIP(ip) == nil {
 			continue
 		}
@@ -1651,7 +1719,8 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 	var cips []cipItem
 	cipsByIP := make(map[string]bool, len(gw.ClientIPs))
 	for _, cip := range gw.ClientIPs {
-		ip := strings.TrimSpace(cip.IP)
+		// R21-P1-08：同上规范化。
+		ip := aiIPNormalizeIP(cip.IP)
 		if ip == "" || net.ParseIP(ip) == nil {
 			continue
 		}
