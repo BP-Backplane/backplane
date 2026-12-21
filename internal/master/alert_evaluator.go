@@ -66,6 +66,10 @@ type alertRuleState struct {
 	// 服务都必须在本轮观测中有新鲜健康证据（alertCheckResult.healthy）才允许
 	// 自动 resolve；任一受影响服务消失/证据不足时保持活跃事件。非 AI 规则恒为空。
 	affectedServices []string
+	// affectedMetrics（R21-P1-01）：受影响服务的触发指标（服务 history key →
+	// 指标列表，与事件 AIMetricTriggers 同步：触发/活跃刷新写入，rehydrate 还原）。
+	// 全指标规则恢复时触发指标必须持续给出新鲜有效证据，基线滚动不得丢失该要求。
+	affectedMetrics map[string][]string
 	// affectedLegacy 标记 affectedServices 为遗留显示名身份（R3-P1-01：事件
 	// AIServicesVer 低于 aiAIServicesIdentityVer，Round-2 持久化的是显示名而非
 	// history key）。经 aiKeyResolver 全部解析为稳定 key 后清除；启动早期历史
@@ -216,6 +220,13 @@ func (ev *AlertEvaluator) rehydrateFromStoreLocked(alerts *AlertStore) {
 		// S1 AI 告警（P1-01）：受影响服务身份随事件持久化，rehydrate 必须还原，
 		// 否则重启后「先前受影响服务消失」的恢复证据核对失去基准。
 		st.affectedServices = append([]string(nil), e.AIServices...)
+		// R21-P1-01：触发指标身份同样还原（全指标规则恢复按触发指标核对）。
+		if len(e.AIMetricTriggers) > 0 {
+			st.affectedMetrics = make(map[string][]string, len(e.AIMetricTriggers))
+			for k, ms := range e.AIMetricTriggers {
+				st.affectedMetrics[k] = append([]string(nil), ms...)
+			}
+		}
 		// R3-P1-01：Round-2 遗留事件持久化的是显示名，与 Round-3 的 history key
 		// 不可直接比较；标记后由首个 AI 评估 tick 经 aiKeyResolver 迁移。
 		st.affectedLegacy = isAIAlertRule(e.RuleType) && len(e.AIServices) > 0 && e.AIServicesVer < aiAIServicesIdentityVer
@@ -489,8 +500,10 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 			// 仅移除本轮已有新鲜健康证据者，再并入新超阈身份。Detail 未变但
 			// 受影响集合变化时同样刷新元数据（事件 AIServices 同步）。
 			merged := aiMergeAffectedServices(st.affectedServices, res.services, res.healthy)
-			if (res.detail != "" && res.detail != st.lastDetail) || !aiSameServiceSet(merged, st.affectedServices) {
-				ev.refreshActiveLocked(rule, node, hostname, res, merged, nowTS)
+			// R21-P1-01：触发指标随受影响集合同步跨刷新合并。
+			mergedMetrics := aiMergeAffectedMetrics(st.affectedMetrics, res.metricTriggers, st.affectedServices, res.services, res.healthy)
+			if (res.detail != "" && res.detail != st.lastDetail) || !aiSameServiceSet(merged, st.affectedServices) || !aiSameTriggerMetricMap(mergedMetrics, st.affectedMetrics) {
+				ev.refreshActiveLocked(rule, node, hostname, res, merged, mergedMetrics, nowTS)
 			}
 			return
 		}
@@ -531,9 +544,11 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 			// 成功后前移（R4）：写盘失败时保留原受影响集合，下一轮 tick 重试，
 			// 避免重启后增量恢复进度丢失。
 			pruned := aiMergeAffectedServices(st.affectedServices, nil, res.healthy)
+			prunedMetrics := aiMergeAffectedMetrics(st.affectedMetrics, nil, st.affectedServices, nil, res.healthy)
 			if len(pruned) != len(st.affectedServices) && len(pruned) > 0 {
-				if ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, nowTS) {
+				if ev.refreshActiveLocked(rule, node, hostname, alertCheckResult{detail: st.lastDetail}, pruned, prunedMetrics, nowTS) {
 					st.affectedServices = pruned
+					st.affectedMetrics = prunedMetrics
 				}
 			}
 			if !aiRecoveryEvidenceComplete(st.affectedServices, res.healthy) {
@@ -547,6 +562,7 @@ func (ev *AlertEvaluator) advanceRuleLocked(node NodeRecord, rule AlertRule, st 
 			if len(pruned) == 0 {
 				if ev.resolveActiveLocked(rule, node, st, nowTS) {
 					st.affectedServices = nil
+					st.affectedMetrics = nil
 				}
 				return
 			}
@@ -618,6 +634,75 @@ func aiSameServiceSet(a, b []string) bool {
 	return true
 }
 
+// aiMergeAffectedMetrics 合并活跃刷新后的受影响服务触发指标（R21-P1-01）：
+// 与 aiMergeAffectedServices 同口径——既有 affected 中本轮已有新鲜健康证据
+// （healthy）的身份移除，其余保留既有触发指标；再并入本轮新超阈身份（services）
+// 的触发指标（metricTriggers，同身份已有条目时追加去重，保持确定性顺序）。
+func aiMergeAffectedMetrics(existing, fresh map[string][]string, affected, services, healthy []string) map[string][]string {
+	healthySet := make(map[string]bool, len(healthy))
+	for _, h := range healthy {
+		healthySet[h] = true
+	}
+	out := make(map[string][]string, len(affected)+len(services))
+	seen := make(map[string]bool, len(affected)+len(services))
+	for _, a := range affected {
+		if healthySet[a] || seen[a] {
+			continue
+		}
+		seen[a] = true
+		if ms := existing[a]; len(ms) > 0 {
+			out[a] = append([]string(nil), ms...)
+		}
+	}
+	for _, s := range services {
+		if seen[s] {
+			if ms := fresh[s]; len(ms) > 0 {
+				out[s] = aiMergeStringSlices(out[s], ms)
+			}
+			continue
+		}
+		seen[s] = true
+		if ms := fresh[s]; len(ms) > 0 {
+			out[s] = append([]string(nil), ms...)
+		}
+	}
+	return out
+}
+
+// aiMergeStringSlices 合并两个字符串切片（a 顺序优先，b 追加去重）。
+func aiMergeStringSlices(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]bool, len(a)+len(b))
+	for _, x := range a {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	for _, x := range b {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// aiSameTriggerMetricMap 报告两个触发指标映射是否相同（服务集合与各自指标
+// 列表顺序无关比较）。
+func aiSameTriggerMetricMap(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, am := range a {
+		bm, ok := b[k]
+		if !ok || !aiSameServiceSet(am, bm) {
+			return false
+		}
+	}
+	return true
+}
+
 // alertCheckResult 单规则判定结果。
 type alertCheckResult struct {
 	dataOK             bool     // 数据可得且完成判定（false 时无样本/无拓扑）
@@ -627,6 +712,10 @@ type alertCheckResult struct {
 	recoverWithoutData bool     // 数据不可得但仍视为恢复（仅 node_offline 上线）
 	services           []string // S1 AI 规则：受影响服务身份（持久化到事件 AIServices，供恢复证据与 rehydrate）
 	healthy            []string // S1 AI 规则恢复路径：本轮全部新鲜健康服务身份（P1-01 恢复证据核对）
+	// metricTriggers（R21-P1-01）：ai_regression 全指标规则（Metric==""）下
+	// 每个受影响服务的触发指标（服务 history key → 指标列表，确定性），随事件
+	// AIMetricTriggers 持久化；rehydrate 还原后恢复证据按触发指标核对。
+	metricTriggers map[string][]string
 }
 
 // isAIAlertRule 报告规则类型是否为 S1 AI 告警。
@@ -877,7 +966,7 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	if w := ev.matchingSilenceLocked(node, rule.Type, nowTS); w != nil {
 		window = w
 	}
-	event, created, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, title, res.detail, window, res.services, nowTS)
+	event, created, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, title, res.detail, window, res.services, res.metricTriggers, nowTS)
 	if err != nil {
 		fmt.Printf("alert evaluator: 触发事件持久化失败 rule=%s node=%s: %v\n", rule.ID, node.ID, err)
 		return
@@ -887,6 +976,14 @@ func (ev *AlertEvaluator) fireRuleLocked(rule AlertRule, node NodeRecord, hostna
 	st.lastDetail = res.detail
 	// S1 AI 告警（P1-01）：记录受影响服务身份供恢复证据核对（与事件 AIServices 同步）。
 	st.affectedServices = append([]string(nil), res.services...)
+	// R21-P1-01：触发指标身份同步记录（与事件 AIMetricTriggers 同步）。
+	st.affectedMetrics = nil
+	if len(res.metricTriggers) > 0 {
+		st.affectedMetrics = make(map[string][]string, len(res.metricTriggers))
+		for k, ms := range res.metricTriggers {
+			st.affectedMetrics[k] = append([]string(nil), ms...)
+		}
+	}
 	// 补投递待办按投递凭据落盘结果消费（P1-05）：DispatchAlert 确认发件箱记录
 	// 已持久化（返回 true 或事件已有投递记录）才清除；Ensure 落盘失败时保留待办，
 	// 由后续 runTick 重试补投递。
@@ -1001,14 +1098,15 @@ func (ev *AlertEvaluator) markFiringReconcileLocked(nodeID, ruleID string) {
 // S1 AI 告警（P1-01）：services 为跨刷新合并后的受影响身份（aiMergeAffected
 // Services），同步刷新事件 AIServices 与内存态 affectedServices——旧实现走无
 // 服务的 TriggerEventWithSilence，受影响身份在活跃刷新后丢失，恢复证据核对
-// 失去最新基准。返回值报告持久化是否成功（P1-01 R4）：失败时内存态不得前移，
-// 调用方据此决定是否采用 services。
-func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, services []string, nowTS int64) bool {
+// 失去最新基准。R21-P1-01：metricTriggers 为跨刷新合并后的触发指标身份，
+// 同步刷新事件 AIMetricTriggers 与内存态 affectedMetrics。返回值报告持久化
+// 是否成功（P1-01 R4）：失败时内存态不得前移，调用方据此决定是否采用 services。
+func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, hostname string, res alertCheckResult, services []string, metricTriggers map[string][]string, nowTS int64) bool {
 	var window *AlertSilenceWindow
 	if w := ev.matchingSilenceLocked(node, rule.Type, nowTS); w != nil {
 		window = w
 	}
-	event, _, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, rule.Name, res.detail, window, services, nowTS)
+	event, _, err := ev.alerts.TriggerEventWithSilenceAndServices(rule, node.ID, hostname, rule.Name, res.detail, window, services, metricTriggers, nowTS)
 	if err != nil {
 		return false
 	}
@@ -1017,6 +1115,12 @@ func (ev *AlertEvaluator) refreshActiveLocked(rule AlertRule, node NodeRecord, h
 		st.lastDetail = res.detail
 		if len(services) > 0 {
 			st.affectedServices = append([]string(nil), services...)
+		}
+		if len(metricTriggers) > 0 {
+			st.affectedMetrics = make(map[string][]string, len(metricTriggers))
+			for k, ms := range metricTriggers {
+				st.affectedMetrics[k] = append([]string(nil), ms...)
+			}
 		}
 	}
 	_ = event

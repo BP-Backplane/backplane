@@ -372,6 +372,8 @@ func (st *AlertStore) UpsertRule(rule AlertRule) (AlertRule, error) {
 
 // cloneAlertEvent 返回事件深副本：ResolvedAtUnix/AckedAtUnix 是指针字段，
 // 浅拷贝会让副本与内部状态共享同一指针，外部改动会污染内部快照，必须重新分配。
+// AIServices/AIMetricTriggers 与内部状态共享底层数组/映射（与既有 AIServices
+// 浅拷贝语义一致：调用方只读消费，触发/刷新路径整体替换而非原地修改）。
 func cloneAlertEvent(e AlertEvent) AlertEvent {
 	out := e
 	if e.ResolvedAtUnix != nil {
@@ -407,7 +409,7 @@ func cloneAlertEvents(list []AlertEvent) []AlertEvent {
 // （1000）上限，全量重写成本可接受，可靠性优先（旧版「未满上限延迟落盘」会在
 // 进程异常退出时丢失新触发事件，已移除）。落盘失败时回滚内存到变更前状态。
 func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, detail string, now int64) (AlertEvent, bool, error) {
-	return st.triggerEvent(rule, nodeID, hostname, title, detail, nil, nil, now)
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, nil, nil, nil, now)
 }
 
 // TriggerEventWithSilence 与 TriggerEvent 语义一致，额外支持把静默标记与命中窗口
@@ -418,18 +420,19 @@ func (st *AlertStore) TriggerEvent(rule AlertRule, nodeID, hostname, title, deta
 //   - silence 为 nil：新建事件不带标记；去重路径保留既有标记（不清除，
 //     标记清除由 UnsilenceEventIfFiring 在窗口过期补发路径完成）。
 func (st *AlertStore) TriggerEventWithSilence(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, now int64) (AlertEvent, bool, error) {
-	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, nil, now)
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, nil, nil, now)
 }
 
 // TriggerEventWithSilenceAndServices 在 TriggerEventWithSilence 基础上携带受影响
 // AI 服务身份列表（S1 AI 告警）：新建事件写入 AIServices，去重刷新路径在非空时
-// 同步更新。多服务恢复证据与重启 rehydrate 依赖该列表。
-func (st *AlertStore) TriggerEventWithSilenceAndServices(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, services []string, now int64) (AlertEvent, bool, error) {
-	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, services, now)
+// 同步更新。多服务恢复证据与重启 rehydrate 依赖该列表。metricTriggers（R21-P1-01）
+// 为全指标回归规则的受影响服务触发指标，随事件 AIMetricTriggers 同路径持久化。
+func (st *AlertStore) TriggerEventWithSilenceAndServices(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, services []string, metricTriggers map[string][]string, now int64) (AlertEvent, bool, error) {
+	return st.triggerEvent(rule, nodeID, hostname, title, detail, silence, services, metricTriggers, now)
 }
 
 // triggerEvent 两个 Trigger 入口的共享实现，调用方持有 st.mu 写锁前进入。
-func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, services []string, now int64) (AlertEvent, bool, error) {
+func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, detail string, silence *AlertSilenceWindow, services []string, metricTriggers map[string][]string, now int64) (AlertEvent, bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -460,6 +463,15 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 				e.AIServicesVer = aiAIServicesIdentityVer
 			} else {
 				e.AIServicesVer = 0
+			}
+			// R21-P1-01：触发指标随受影响集合同步整体替换（与 AIServices 同口径）。
+			if len(metricTriggers) > 0 {
+				e.AIMetricTriggers = make(map[string][]string, len(metricTriggers))
+				for k, ms := range metricTriggers {
+					e.AIMetricTriggers[k] = append([]string(nil), ms...)
+				}
+			} else {
+				e.AIMetricTriggers = nil
 			}
 			if silence != nil {
 				e.Silenced = true
@@ -497,6 +509,13 @@ func (st *AlertStore) triggerEvent(rule AlertRule, nodeID, hostname, title, deta
 		// 当前版本；混有遗留显示名时保持版本 0 待后续迁移。
 		if aiAllStableIdentities(nodeID, services) {
 			ev.AIServicesVer = aiAIServicesIdentityVer
+		}
+	}
+	// R21-P1-01：全指标回归规则的触发指标身份随事件持久化。
+	if len(metricTriggers) > 0 {
+		ev.AIMetricTriggers = make(map[string][]string, len(metricTriggers))
+		for k, ms := range metricTriggers {
+			ev.AIMetricTriggers[k] = append([]string(nil), ms...)
 		}
 	}
 	if silence != nil {

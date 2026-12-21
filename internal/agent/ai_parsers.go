@@ -173,6 +173,16 @@ type PromRawMetrics struct {
 	SpecAccepted     float64
 	SpecDrafted      float64
 	MatchedAnyMetric bool
+	// RequestsWaitingParsed is set whenever a queue-waiting gauge line
+	// (num_requests_waiting / num_queue_reqs / requests_deferred) was parsed,
+	// including when its value is zero. Master distinguishes "waiting observed
+	// at zero" from "gauge absent, RequestsWaiting is an unverifiable default 0".
+	RequestsWaitingParsed bool
+	// GenTokensParsed is set whenever a cumulative generation-token counter
+	// (generation_tokens_total / tokens_predicted_total) was parsed, including
+	// zero values. An unchanged counter yields a measured 0 tok/s rate, which
+	// Master's throughput denominator counts as an observed interval.
+	GenTokensParsed bool
 	// TPOTSum/TPOTCount come from time_per_output_token_seconds sum/count (vLLM/SGLang).
 	TPOTSum   float64
 	TPOTCount float64
@@ -228,6 +238,7 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 			m.MatchedAnyMetric = true
 		case "vllm:num_requests_waiting", "sglang:num_queue_reqs", "llamacpp:requests_deferred":
 			m.RequestsWaiting += val
+			m.RequestsWaitingParsed = true
 			m.MatchedAnyMetric = true
 		case "vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc", "sglang:token_usage", "llamacpp:kv_cache_usage_ratio":
 			// vLLM/SGLang/llama.cpp expose ratio in [0, 1]; normalize to percentage [0, 100].
@@ -243,6 +254,7 @@ func ParseAIPrometheusMetrics(body string) PromRawMetrics {
 			m.MatchedAnyMetric = true
 		case "vllm:generation_tokens_total", "sglang:generation_tokens_total", "llamacpp:tokens_predicted_total":
 			m.GenTokens += val
+			m.GenTokensParsed = true
 			m.MatchedAnyMetric = true
 		case "vllm:time_to_first_token_seconds_sum", "sglang:time_to_first_token_seconds_sum":
 			m.TTFTSum += val
@@ -430,6 +442,12 @@ func MergeAIRawPromMetrics(dst *PromRawMetrics, src PromRawMetrics) {
 	dst.KVOffloadTokens += src.KVOffloadTokens
 	if src.GatewayCountersParsed {
 		dst.GatewayCountersParsed = true
+	}
+	if src.RequestsWaitingParsed {
+		dst.RequestsWaitingParsed = true
+	}
+	if src.GenTokensParsed {
+		dst.GenTokensParsed = true
 	}
 }
 

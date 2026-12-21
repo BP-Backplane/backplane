@@ -52,14 +52,18 @@ type aiWindowAgg struct {
 	n, valid, gaps int
 	// ttftCount/tpotCount/genCount（R19-P1-04）：TTFT/TPOT/Decode 吞吐的正值
 	// 有效观测数。指标整体消失（存 0）时计数为 0，回归告警恢复据此排除
-	// 「仅 requests_running 等无关指标有效」的伪健康证据。
-	ttftCount, tpotCount, genCount      int
-	ttftSum, tpotSum, e2eSum, qtimeSum  float64
-	genSum, promptSum, kvSum, prefixSum float64
-	preemptSum                          float64
-	runSum, waitSum                     int
-	gwValid                             int
-	gwReq, gwErr                        float64
+	// 「仅 requests_running 等无关指标有效」的伪健康证据。R21-P1-02/03/05：
+	// 计数按采样/桶的分指标观测标记精确累计——idle 窗口（显式计数 0）的
+	// lifetime 均值回退不计，测得 0 速率的 generation 停滞区间计入。
+	// queueCount（R21-P1-04）：排队 gauge 在场（含观测到 0）的 valid 采样数，
+	// gauge 缺失（存 0）不计，queue 规则恢复据此阻断伪健康证据。
+	ttftCount, tpotCount, genCount, queueCount int
+	ttftSum, tpotSum, e2eSum, qtimeSum         float64
+	genSum, promptSum, kvSum, prefixSum        float64
+	preemptSum                                 float64
+	runSum, waitSum                            int
+	gwValid                                    int
+	gwReq, gwErr                               float64
 }
 
 // 分指标均值一律除以各自正值观测数（R20-P1-05）：TTFT/TPOT 缺失（存 0）的
@@ -420,17 +424,24 @@ func foldAIBucket(agg *aiWindowAgg, b aiHistBucket) {
 	agg.gwValid += b.GwValid
 	agg.gwReq += b.SumGwReq
 	agg.gwErr += b.SumGwErr
-	// 桶层分指标正值观测数近似：和 >0 即桶内存在该指标正观测，按桶 valid 数计
-	//（缺失指标存 0 不贡献和）。R19-P1-04 恢复证据用。
-	if b.SumTTFT > 0 {
-		agg.ttftCount += b.Valid
+	// 桶层分指标观测数（R21-P1-02）：新桶携带精确计数；升级前落盘的旧桶
+	//（计数为 0）回退「和 >0 按桶 valid 数近似」的旧语义（缺失指标存 0 不贡献和）。
+	agg.ttftCount += aiFoldBucketMetricCount(b.TTFTCount, b.Valid, b.SumTTFT > 0)
+	agg.tpotCount += aiFoldBucketMetricCount(b.TPOTCount, b.Valid, b.SumTPOT > 0)
+	agg.genCount += aiFoldBucketMetricCount(b.GenCount, b.Valid, b.SumGen > 0)
+	agg.queueCount += aiFoldBucketMetricCount(b.QueueCount, b.Valid, b.WaitSum > 0)
+}
+
+// aiFoldBucketMetricCount 返回桶折叠进窗口聚合时的分指标观测数：新桶用精确
+// 计数；旧桶（计数 0）在对应和 >0 时按桶 valid 数近似（旧行为）。
+func aiFoldBucketMetricCount(count, valid int, sumPositive bool) int {
+	if count > 0 {
+		return count
 	}
-	if b.SumTPOT > 0 {
-		agg.tpotCount += b.Valid
+	if sumPositive {
+		return valid
 	}
-	if b.SumGen > 0 {
-		agg.genCount += b.Valid
-	}
+	return 0
 }
 
 func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
@@ -441,14 +452,22 @@ func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
 	}
 	if samp.Valid {
 		agg.valid++
-		if samp.TTFT > 0 {
+		// R21-P1-02/03/04/05：分指标观测数按采样标记精确累计；ObsVer==0 的
+		// 升级前旧采样回退旧语义（正值即观测）。idle 窗口（显式计数 0）的
+		// lifetime 均值回退不计 TTFT/TPOT 观测；测得 0 速率的 generation
+		// 停滞区间计入 genCount；排队 gauge 在场（含观测 0）计入 queueCount。
+		legacy := samp.ObsVer == 0
+		if samp.TTFTObs || (legacy && samp.TTFT > 0) {
 			agg.ttftCount++
 		}
-		if samp.TPOT > 0 {
+		if samp.TPOTObs || (legacy && samp.TPOT > 0) {
 			agg.tpotCount++
 		}
-		if samp.Gen > 0 {
+		if samp.GenObs || (legacy && samp.Gen > 0) {
 			agg.genCount++
+		}
+		if samp.WaitObs || (legacy && samp.Wait > 0) {
+			agg.queueCount++
 		}
 	}
 	agg.genSum += samp.Gen

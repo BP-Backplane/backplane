@@ -99,6 +99,11 @@ type AlertEvent struct {
 	// AIServices 记录触发该事件的受影响 AI 服务名（S1 AI 告警）：多服务恢复
 	// 判定与重启 rehydrate 依赖该身份列表；仅 AI 规则填充，omitempty。
 	AIServices []string `json:"ai_services,omitempty"`
+	// AIMetricTriggers（R21-P1-01）记录 ai_regression 全指标规则（Metric==""）
+	// 下每个受影响服务的触发指标（服务 history key → 指标列表）。恢复证据按
+	// 触发指标核对：基线滚动后触发指标从基线消失仍要求当前窗口新鲜有效证据。
+	// 仅全指标回归规则填充，omitempty。
+	AIMetricTriggers map[string][]string `json:"ai_metric_triggers,omitempty"`
 	// AIServicesVer 为 AIServices 身份格式版本（R3-P1-01）：0 = Round-2 遗留
 	// 显示名，2 = 稳定 history key（aiAIServicesIdentityVer）。rehydrate 对
 	// 低版本身份经评估器 aiKeyResolver 迁移后再做恢复证据核对。
