@@ -827,9 +827,10 @@ func enrichVLLMPJHFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord, b
 			if gwMon.Mode == "" {
 				gwMon.Mode = mode
 			}
-			if mode == "pd" {
+			switch mode {
+			case "pd":
 				svc.Role = "router"
-			} else if mode == "single" {
+			case "single":
 				svc.Role = "inference"
 			}
 			if len(backends) > 0 && gwMon.BackendsReady == nil {

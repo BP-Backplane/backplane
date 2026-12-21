@@ -154,7 +154,7 @@ func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
 		Auth: jobAuthMeta{Actor: "ops4s3", AuthMethod: "cookie", Role: "operator"}}); err != nil {
 		t.Fatal(err)
 	}
-	st0.Close()
+	_ = st0.Close()
 	// 伪造升级前状态：抹掉全部 account_id（独立重读-改写-重开）。
 	usersPath := filepath.Join(dir, "console-users.json")
 	raw, err := os.ReadFile(usersPath)
@@ -198,7 +198,7 @@ func TestJobPreUpgradeAccountIDMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	auth, ok := st.GetAuth("job_legacy_r6")
 	if !ok || auth.AccountID != "" || auth.AuthMethod != "cookie" {
 		t.Fatalf("legacy job doc must load without account id: ok=%v %+v", ok, auth)
@@ -1127,7 +1127,7 @@ func TestStoreNodeMetaRevOnlineStateTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	if err := st.SaveNode(&NodeRecord{ID: "hb1", Status: graph.StatusOffline, Meta: NodeMeta{Group: "prod"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -2261,7 +2261,7 @@ func TestJobRetentionProtectsOutstandingMutationAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.mu.Lock()
 	st.nowFn = func() time.Time { return now }
@@ -2329,7 +2329,7 @@ func TestJobStoreRetiredJobNotResurrectedByRecovery(t *testing.T) {
 	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: running, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	_ = st.Close()
 	st2 := &JobStore{
 		dir:          filepath.Join(dir, "jobs"),
 		logger:       log.New(io.Discard, "", 0),
@@ -2405,13 +2405,13 @@ func TestJobStoreUpgradeMigrationMutationAudited(t *testing.T) {
 	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: current, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	_ = st.Close()
 	// 重开触发升级迁移。
 	st2, err := newJobStore(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	migrated := st2.jobs["job_legacy_a"].MutationAudited
 	v1Version := st2.jobs["job_legacy_a"].Version
@@ -2463,7 +2463,7 @@ func TestJobMutationAuditSurvivesRestartWhenPending(t *testing.T) {
 	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: job, Auth: jobAuthMeta{Actor: "admin"}, FinalAudited: true}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	_ = st.Close()
 	// 原始磁盘 JSON：version>=2、final_audited=true、mutation_audited 缺席。
 	raw, err := os.ReadFile(filepath.Join(dir, "jobs", "job_job_restart_pend.json"))
 	if err != nil {
@@ -2492,7 +2492,7 @@ func TestJobMutationAuditSurvivesRestartWhenPending(t *testing.T) {
 			found = true
 		}
 	}
-	stR.Close()
+	_ = stR.Close()
 	if !found {
 		t.Fatalf("outstanding mutation obligation lost across restart: %+v", pending)
 	}

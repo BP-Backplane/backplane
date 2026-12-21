@@ -84,7 +84,7 @@ func TestAIIPStatsLegacyFileImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 100 || len(res.Rows) != 1 || res.Rows[0].Source != protocol.AIIPSourceProxy {
@@ -132,7 +132,7 @@ func TestAIIPStatsRestartPreservesCountsAndDedup(t *testing.T) {
 	}
 
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	// 重复同一批观察：去重指纹从盘恢复，不得重计。
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now.Add(time.Minute))
 	res := st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
@@ -176,7 +176,7 @@ func TestAIIPStatsFailedWriteRetried(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "ai-ip-stats.json")); err != nil {
 		t.Fatalf("file missing after retry: %v", err)
 	}
-	st.Close()
+	_ = st.Close()
 }
 
 // TestAIIPStatsStartupReadFailurePreservesHistory 验收 R12-P1-01：启动加载既有
@@ -195,16 +195,16 @@ func TestAIIPStatsStartupReadFailurePreservesHistory(t *testing.T) {
 	st1.record("n1|svc", "10.0.0.1", time.Now())
 	st1.persistLocked(true) // 周期 ticker flush 同款路径（强制异步落盘）。
 	if err := st1.Flush(); err == nil {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatal("expected flush failure on corrupt startup document")
 	}
 	got1, err := os.ReadFile(path1)
 	if err != nil {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("read back: %v", err)
 	}
 	if !bytes.Equal(got1, corrupt) {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("corrupt document must be preserved byte-for-byte: %q", got1)
 	}
 	_ = st1.Close() // Close 同样拒绝覆盖；报错属预期。
@@ -234,21 +234,21 @@ func TestAIIPStatsStartupReadFailurePreservesHistory(t *testing.T) {
 	lf := st2.loadFailed
 	st2.mu.Unlock()
 	if !lf {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatal("directory at file path must deterministically fail startup read")
 	}
 	st2.record("n1|svc", "10.0.0.8", time.Now())
 	if err := st2.Flush(); err == nil {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatal("expected flush failure on unreadable startup document")
 	}
 	got2, err := os.ReadFile(filepath.Join(path2, "payload.json"))
 	if err != nil {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("read back: %v", err)
 	}
 	if !bytes.Equal(got2, orig) {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("unreadable document must be preserved byte-for-byte: %q", got2)
 	}
 	_ = st2.Close()
@@ -278,7 +278,7 @@ func TestAIIPStatsStartupFailureCloseWithoutTraffic(t *testing.T) {
 	st := newAIIPStatsStore(dir)
 	res := st.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
 	if !res.Partial {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("degraded store (load failed) must report partial query completeness")
 	}
 	if err := st.Close(); err == nil {
@@ -302,7 +302,7 @@ func TestAIIPStatsGracefulShutdownLowVolume(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	res := st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 1 {
 		t.Fatalf("low-volume record lost across shutdown: %+v", res)
@@ -332,7 +332,7 @@ func TestAIIPStatsConcurrentRecordQueryFlushClose(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for j := 0; j < 20; j++ {
-			st.Flush()
+			_ = st.Flush()
 		}
 	}()
 	wg.Wait()
@@ -340,7 +340,7 @@ func TestAIIPStatsConcurrentRecordQueryFlushClose(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	res := st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs == 0 {
 		t.Fatal("expected persisted counts after concurrent close")
@@ -550,14 +550,14 @@ func TestAIIPStatsLegacyServicesCanonicalIPMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
 	if res.TotalReqs != 18 || len(res.Rows) != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("colliding legacy canonical IP forms must merge (18, not 7/11): %+v", res)
 	}
 	if res.Rows[0].Requests != 18 || res.Rows[0].Source != protocol.AIIPSourceProxy {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("merged legacy proxy row: %+v", res.Rows)
 	}
 }

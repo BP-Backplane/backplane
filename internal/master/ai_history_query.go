@@ -111,30 +111,7 @@ func (s *Server) handleAIHistory(w http.ResponseWriter, r *http.Request) {
 	pts := s.aiMonitor.history.queryAIHistory(nodeID, serviceID, from, now, stepSec)
 	out := make([]aiHistoryPointResponse, 0, len(pts))
 	for _, p := range pts {
-		out = append(out, aiHistoryPointResponse{
-			TimestampUnix:       p.TimestampUnix,
-			SampleCount:         p.SampleCount,
-			ValidSamples:        p.ValidSamples,
-			CoveragePct:         p.CoveragePct,
-			Gap:                 p.Gap,
-			AvgTTFTMs:           p.AvgTTFTMs,
-			MaxTTFTMs:           p.MaxTTFTMs,
-			AvgTPOTMs:           p.AvgTPOTMs,
-			AvgE2EMs:            p.AvgE2EMs,
-			AvgPrefillMs:        p.AvgPrefillMs,
-			AvgQueueMs:          p.AvgQueueMs,
-			GenToksPerSec:       p.GenToksPerSec,
-			PromptToksSec:       p.PromptToksSec,
-			RunAvg:              p.RunAvg,
-			WaitAvg:             p.WaitAvg,
-			KVCachePct:          p.KVCachePct,
-			PrefixHitPct:        p.PrefixHitPct,
-			PreemptTotal:        p.PreemptTotal,
-			GatewayValidSamples: p.GatewayValidSamples,
-			RequestsDelta:       p.RequestsDelta,
-			RequestErrorsDelta:  p.RequestErrorsDelta,
-			ErrorRatePct:        p.ErrorRatePct,
-		})
+		out = append(out, aiHistoryPointResponse(p))
 	}
 	writeJSON(w, http.StatusOK, aiHistoryAPIResponse{
 		NodeID:    nodeID,

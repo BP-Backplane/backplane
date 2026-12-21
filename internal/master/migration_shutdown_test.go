@@ -107,7 +107,7 @@ func (c *blockingStubConn) Prepare(query string) (driver.Stmt, error) {
 
 func (c *blockingStubConn) Close() error { return c.inner.Close() }
 
-func (c *blockingStubConn) Begin() (driver.Tx, error) { return c.inner.Begin() }
+func (c *blockingStubConn) Begin() (driver.Tx, error) { return c.inner.Begin() } //nolint:staticcheck // SA1019: 测试驱动桩有意实现旧版接口
 
 type blockingStubStmt struct {
 	inner   driver.Stmt
@@ -126,11 +126,11 @@ func (s *blockingStubStmt) Exec(args []driver.Value) (driver.Result, error) {
 		s.once.Do(func() { close(s.blocked) })
 		<-s.release
 	}
-	return s.inner.Exec(args)
+	return s.inner.Exec(args) //nolint:staticcheck // SA1019: 测试驱动桩有意实现旧版接口
 }
 
 func (s *blockingStubStmt) Query(args []driver.Value) (driver.Rows, error) {
-	return s.inner.Query(args)
+	return s.inner.Query(args) //nolint:staticcheck // SA1019: 测试驱动桩有意实现旧版接口
 }
 
 // TestMigrationShutdownDuringAlertExport 验证核心 P1-03 场景：迁移暂停在告警

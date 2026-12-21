@@ -28,8 +28,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"git.itouc.cn/Backplane/backplane/pkg/graph"
 )
 
 // jobsIdempotencyEntry 绑定 Idempotency-Key 到发起主体与规范化请求体。
@@ -207,7 +205,7 @@ func (s *Server) jobsIdemEvictLocked() bool {
 // 映射替换历史文件）。调用方持有 jobsIdemMu。
 func (s *Server) jobsIdemPersistLocked() error {
 	if s.jobsIdemLoadFailed {
-		return fmt.Errorf("Idempotency 映射启动加载失败，拒绝覆盖 %s", s.jobsIdemPath())
+		return fmt.Errorf("Idempotency 映射启动加载失败，拒绝覆盖 %s", s.jobsIdemPath()) //nolint:staticcheck // ST1005: 保留专有名词 Idempotency 开头
 	}
 	raw, err := json.Marshal(s.jobsIdempotency)
 	if err != nil {
@@ -320,7 +318,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	// P0-01：Cookie 主体的幂等键绑定账号生成身份（账号删除重建不继承预留）；
 	// 账号记录缺失生成身份时 fail-closed（与归属裁决/执行复核同一契约）。
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	idemMapKey := user.Username
+	var idemMapKey string
 	if cred == nil {
 		if user.AccountID == "" {
 			writeJSONError(w, http.StatusForbidden, "账号缺少生成身份，无法建立幂等所有权")
@@ -660,15 +658,4 @@ func (s *Server) registerJobRoutes() {
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/nodes/{node_id}", wrap(s.handleJobNodeGet))
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", wrap(s.handleJobCancel))
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/export", wrap(s.handleJobExport))
-}
-
-// jobTargetsOnlineCount 统计任务目标中在线节点数（创建预览用）。
-func jobTargetsOnlineCount(job BatchJob, s *Server) int {
-	n := 0
-	for _, res := range job.Results {
-		if rec, ok := s.store.GetNode(res.NodeID); ok && rec.Status == graph.StatusOnline {
-			n++
-		}
-	}
-	return n
 }

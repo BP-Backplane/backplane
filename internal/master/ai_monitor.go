@@ -462,7 +462,7 @@ func (m *AIMonitor) CollectNodeWithRevalidate(ctx context.Context, nodeID string
 		}
 	}
 	if !hasSnap {
-		return protocol.AIServicesSnapshot{}, errors.New("Agent 未返回 AI 快照载荷（ai_snapshot 缺失）")
+		return protocol.AIServicesSnapshot{}, errors.New("Agent 未返回 AI 快照载荷（ai_snapshot 缺失）") //nolint:staticcheck // ST1005: 保留专有名词 Agent 开头
 	}
 	if snap.CollectedAtUnix == 0 {
 		snap.CollectedAtUnix = time.Now().Unix()

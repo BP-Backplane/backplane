@@ -278,7 +278,7 @@ func TestPerfAnalysisOfflineNoCacheConcurrentWaiters(t *testing.T) {
 				results <- res{err: err}
 				return
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			results <- res{status: resp.StatusCode}
 		}()
 	}

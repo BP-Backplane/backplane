@@ -64,7 +64,7 @@ func (e bmcRecoveryEnv) dispatchCycle(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("post cycle: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	var out struct {
 		OperationID string `json:"operation_id"`
@@ -81,7 +81,7 @@ func (e bmcRecoveryEnv) inspect(t *testing.T, opID string) protocol.BmcOperation
 	if err != nil {
 		t.Fatalf("get op: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var out protocol.BmcOperationInspect
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatalf("decode op: %v", err)
@@ -232,7 +232,7 @@ func TestBMCCycleTimeoutPreservesVerified(t *testing.T) {
 		t.Fatalf("post cycle: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 等待物理迁移 verified（Off->On）。恢复追踪保持 waiting（主机无重启证据）。
 	deadline := time.Now().Add(20 * time.Second)
@@ -243,7 +243,7 @@ func TestBMCCycleTimeoutPreservesVerified(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "verified" {
 			break
 		}
@@ -265,7 +265,7 @@ func TestBMCCycleTimeoutPreservesVerified(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "timed_out" {
 			break
 		}
@@ -284,7 +284,7 @@ func TestBMCCycleTimeoutPreservesVerified(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post2: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode == http.StatusConflict {
 		t.Fatalf("lock must be released after terminal state, got 409")
 	}
@@ -316,7 +316,7 @@ func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
 		t.Fatalf("post cycle: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	deadline := time.Now().Add(15 * time.Second)
 	var got protocol.BmcOperationInspect
@@ -326,7 +326,7 @@ func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "indeterminate" {
 			break
 		}
@@ -353,7 +353,7 @@ func TestBMCPowerUnknownProbeReleasesLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post2: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode == http.StatusConflict {
 		t.Fatalf("lock must be released after indeterminate, got 409")
 	}
@@ -398,7 +398,7 @@ func TestBMCPowerCycleImmediateVerifySingleAudit(t *testing.T) {
 		t.Fatalf("post cycle: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 等 markDispatched 完成（preUptimeSec=500000 已抓取），然后模拟重启：
 	// 心跳刷新到当前 + uptime 回落到 120。120 < 500000 => recovered。
@@ -422,7 +422,7 @@ func TestBMCPowerCycleImmediateVerifySingleAudit(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "verified" && got.AgentRecovery == "recovered" {
 			break
 		}
@@ -518,7 +518,7 @@ func TestBMCCycleShutdownReleasesTargetLocks(t *testing.T) {
 	// 关闭后的 srv 本身 closed=true 拒绝 acquire，故用重启路径验证锁状态）。
 	hub2 := master.NewHub(store, log.New(io.Discard, "", 0))
 	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub2, fake, log.New(io.Discard, "", 0))
-	defer srv2.Close()
+	defer func() { _ = srv2.Close() }()
 	_, conflictID, conflict, acquireErr := srv2.BmcAcquireForTest("10.0.0.9", "off", "admin", "s3cret")
 	if acquireErr != nil {
 		t.Fatalf("re-acquire after restart: %v", acquireErr)
@@ -591,7 +591,7 @@ func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
 			gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
 			if err == nil {
 				got := decodeOp(t, gresp)
-				gresp.Body.Close()
+				_ = gresp.Body.Close()
 				if got.LastPowerState == "Off" {
 					sawOffAccepted = true
 					break
@@ -627,7 +627,8 @@ func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
 		t.Fatal("expected timed_out set by cancelAll before gate release")
 	}
 	select {
-	case <-closed:
+	case e := <-closed:
+		_ = e
 		t.Fatal("Close returned before gate release: cancelAll did not wait for the blocked probe")
 	default:
 	}
@@ -684,7 +685,7 @@ func TestBMCCycleLateVerifiedProbeAfterShutdown(t *testing.T) {
 	// m.locks 为空：同 DataDir 重启后同 BMC acquire 无冲突放行。
 	hub2 := master.NewHub(store, log.New(io.Discard, "", 0))
 	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub2, fake, log.New(io.Discard, "", 0))
-	defer srv2.Close()
+	defer func() { _ = srv2.Close() }()
 	_, conflictID, conflict, acquireErr := srv2.BmcAcquireForTest("10.0.0.9", "off", "admin", "s3cret")
 	if acquireErr != nil {
 		t.Fatalf("re-acquire after shutdown: %v", acquireErr)
@@ -741,7 +742,7 @@ func TestBMCCycleRestartIndeterminateNormalizesRecovery(t *testing.T) {
 
 	hub2 := master.NewHub(store, log.New(io.Discard, "", 0))
 	srv2 := master.NewServerWithExecutor(master.Config{DataDir: dir}, store, hub2, fake, log.New(io.Discard, "", 0))
-	defer srv2.Close()
+	defer func() { _ = srv2.Close() }()
 	ts2 := httptest.NewServer(srv2.Handler())
 	defer ts2.Close()
 
@@ -768,6 +769,6 @@ func envInspectOp(t *testing.T, ts *httptest.Server, opID string) protocol.BmcOp
 	if err != nil {
 		t.Fatalf("get op: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return decodeOp(t, resp)
 }

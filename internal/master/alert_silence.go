@@ -53,9 +53,6 @@ const (
 	AlertSilenceStateExpired   = "expired"   // 已结束：now >= ends_at_unix（仅一次性窗口）
 )
 
-// alertSilenceWeekSec 每周重复周期（秒）。
-const alertSilenceWeekSec = 7 * 24 * 3600
-
 // alertSilenceMaxLookbackDays weekly occurrence 判定回溯上限（天）。
 // 窗口时长恒小于一周，候选起点只可能落在 [now-1周-dur, now] 内；
 // 回溯上限远大于任何合法 dur（StartsAtUnix>0 约束下 dur < 2^63 秒的
