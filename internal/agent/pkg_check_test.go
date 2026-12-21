@@ -476,7 +476,7 @@ func TestHandlePkgCheckUpdatesUnsupportedManager(t *testing.T) {
 // TestBoundedBufferOverflowRecorded 验证 P1-15：超出上限的输出显式记录溢出
 // 状态，绝不静默丢弃。
 func TestBoundedBufferOverflowRecorded(t *testing.T) {
-	var b boundedBuffer = boundedBuffer{max: 8}
+	var b = boundedBuffer{max: 8}
 	if _, err := b.Write([]byte("12345678")); err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,7 @@ func TestBoundedBufferOverflowRecorded(t *testing.T) {
 		t.Fatalf("buffer corrupted: %q", b.String())
 	}
 	// 满缓冲后继续写入同样记溢出。
-	var c boundedBuffer = boundedBuffer{max: 4}
+	var c = boundedBuffer{max: 4}
 	_, _ = c.Write([]byte("abcd"))
 	_, _ = c.Write([]byte("efgh"))
 	if !c.overflowed {

@@ -41,7 +41,7 @@ func TestJobStorePersistsAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	got, ok := st2.Get("job_run1")
 	if !ok {
 		t.Fatal("running job not recovered")
@@ -68,7 +68,7 @@ func TestJobStoreCorruptFileIsolated(t *testing.T) {
 	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: job, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	_ = st.Close()
 	jobsDir := filepath.Join(dir, "jobs")
 	if err := os.WriteFile(filepath.Join(jobsDir, "job_bad.json"), []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func TestJobStoreCorruptFileIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	if _, ok := st2.Get("job_good"); !ok {
 		t.Fatal("healthy job lost after corrupt file")
 	}
@@ -108,10 +108,10 @@ func TestJobStoreRetention(t *testing.T) {
 	// 活动任务（running）绝不清理。
 	active := BatchJob{ID: "job_active", Type: JobAISnapshot, Group: "g", Status: JobStatusRunning, CreatedAtUnix: now.Add(-100 * 24 * time.Hour).Unix()}
 	_ = st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: active, Auth: jobAuthMeta{}})
-	st.Close()
+	_ = st.Close()
 
 	st2, _ := newJobStore(dir, nil)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	if _, ok := st2.Get("job_old"); ok {
 		t.Fatal("expired terminal job not pruned")
 	}

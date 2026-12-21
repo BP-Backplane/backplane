@@ -40,17 +40,17 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	bs := st1.gwAggBoundary["n1|svc|gw|10.0.0.1"]
 	st1.mu.Unlock()
 	if len(bs) != 1 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("boundary must be a single bucket entry: %+v", bs)
 	}
 	b := bs[0]
 	if b.Count != 8 || b.Errors != 1 || b.PromptTokens != 50 || b.CompletionTokens != 35 || b.CreatedAt != now.Unix() {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("boundary must carry all aggregate-only dimensions: %+v", b)
 	}
 	res := st1.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("legacy aggregate lifetime: %+v", res.Rows)
 	}
 	if err := st1.Close(); err != nil {
@@ -62,12 +62,12 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	bs2 := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"]
 	st2.mu.Unlock()
 	if len(bs2) != 1 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("boundary must persist as single entry: %+v", bs2)
 	}
 	b2 := bs2[0]
 	if b2.Count != 8 || b2.Errors != 1 || b2.PromptTokens != 50 || b2.CompletionTokens != 35 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("boundary must persist all dimensions across restart: %+v", b2)
 	}
 	// 精确批次第一部分（r3..r8，部分重叠后重启）：r1/r2 指纹去重，r3..r8 对账边界。
@@ -85,12 +85,12 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: batch1}, now.Add(time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("partial reconcile lifetime must stay 10/2/100/50: %+v", res.Rows)
 	}
 	res = st2.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
 	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("partial reconcile rolling window must not double-count: %+v", res.Rows)
 	}
 	if err := st2.Close(); err != nil {
@@ -99,7 +99,7 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	// 重启后收尾（r9/r10 耗尽边界）+ 时间界限外的真正新流量（r11 完成时间晚于
 	// 边界记录时间，不得消耗历史覆盖，正常计数）。
 	st3 := newAIIPStatsStore(dir)
-	defer st3.Close()
+	defer func() { _ = st3.Close() }()
 	st3.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		mkObs("r9", 200, 5, 5, now.Unix()-1),
 		mkObs("r10", 200, 0, 0, now.Unix()),
@@ -139,7 +139,7 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	qA := stA.gwAggBoundary["n1|svc|gw|10.0.0.9"]
 	stA.mu.Unlock()
 	if len(qA) != 1 || !qA[0].LegacyCountOnly || qA[0].Count != 8 {
-		stA.Close()
+		_ = stA.Close()
 		t.Fatalf("f194b78 count-only boundary must load as legacy: %+v", qA)
 	}
 	// 8 条精确观察：合计 1 错误（a3）/ 50 pt / 35 ct。
@@ -157,12 +157,12 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	stA.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obsA}, now)
 	res = stA.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
-		stA.Close()
+		_ = stA.Close()
 		t.Fatalf("count-only reconcile lifetime must stay 10/2/100/50 (not 10/3/150/85): %+v", res.Rows)
 	}
 	res = stA.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
 	if res.TotalReqs != 10 {
-		stA.Close()
+		_ = stA.Close()
 		t.Fatalf("count-only reconcile must not inflate rolling window (18 = double-count): %+v", res.Rows)
 	}
 	if err := stA.Close(); err != nil {
@@ -170,7 +170,7 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	}
 	// 重启：全维度与耗尽的边界从盘恢复，lifetime 不重计。
 	stA2 := newAIIPStatsStore(dirA)
-	defer stA2.Close()
+	defer func() { _ = stA2.Close() }()
 	res = stA2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 10 || res.Rows[0].Errors != 2 || res.Rows[0].PromptTokens != 100 || res.Rows[0].CompletionTokens != 50 {
 		t.Fatalf("count-only dimensions must persist across restart: %+v", res.Rows)
@@ -192,7 +192,7 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	qB := stB.gwAggBoundary["n1|svc|gw|10.0.0.2"]
 	stB.mu.Unlock()
 	if len(qB) != 2 || qB[0].Count != 5 || qB[0].MinuteAt != minA || qB[1].Count != 1 || qB[1].MinuteAt != minB {
-		stB.Close()
+		_ = stB.Close()
 		t.Fatalf("aggregate buckets must be tracked per minute: %+v", qB)
 	}
 	if err := stB.Close(); err != nil {
@@ -204,7 +204,7 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	qB = stB.gwAggBoundary["n1|svc|gw|10.0.0.2"]
 	stB.mu.Unlock()
 	if len(qB) != 2 || qB[0].Count != 5 || qB[0].MinuteAt != minA || qB[1].Count != 1 || qB[1].MinuteAt != minB {
-		stB.Close()
+		_ = stB.Close()
 		t.Fatalf("multi-bucket FIFO order must survive restart deterministically: %+v", qB)
 	}
 	var obsB []protocol.AIGatewayIPObservation
@@ -222,17 +222,17 @@ func TestAIGatewayBoundaryReconcilesAllDimensions(t *testing.T) {
 	leftB := len(stB.gwAggBoundary["n1|svc|gw|10.0.0.2"])
 	stB.mu.Unlock()
 	if leftB != 0 {
-		stB.Close()
+		_ = stB.Close()
 		t.Fatalf("both bucket entries must be exhausted: %d", leftB)
 	}
 	res = stB.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 6 {
-		stB.Close()
+		_ = stB.Close()
 		t.Fatalf("multi-bucket lifetime must be 6: %+v", res.Rows)
 	}
 	res = stB.query(nil, aiIPQueryFilter{Window: "1h"}, 0)
 	if res.TotalReqs != 6 {
-		stB.Close()
+		_ = stB.Close()
 		t.Fatalf("multi-bucket rolling total must be 6 (not 10): %+v", res.Rows)
 	}
 }
@@ -244,7 +244,7 @@ func TestAIGatewayEstimatorRetentionR3(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	for i := 0; i < maxAIIPStatsPerService; i++ {
 		st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceProxy, IP: aiHWTestIP(i)}] =
@@ -318,7 +318,7 @@ func TestAIGatewayFingerprintV1UpgradeCompat(t *testing.T) {
 	st1.mu.Lock()
 	if len(st1.gatewaySeenV1) != 2 {
 		st1.mu.Unlock()
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("legacy fingerprints must load into V1 compat set: %+v", st1.gatewaySeenV1)
 	}
 	st1.mu.Unlock()
@@ -327,14 +327,14 @@ func TestAIGatewayFingerprintV1UpgradeCompat(t *testing.T) {
 	st1.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{o1, o2}}, now)
 	res := st1.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("legacy fingerprints must dedup after format change: %+v", res.Rows)
 	}
 	st1.mu.Lock()
 	v1Left := len(st1.gatewaySeenV1)
 	st1.mu.Unlock()
 	if v1Left != 0 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("historical V1 entries must be consumed on match: %d", v1Left)
 	}
 	// 亚秒区分不丢失：同 request ID 不同亚秒完成时间是两条观察。
@@ -351,7 +351,7 @@ func TestAIGatewayFingerprintV1UpgradeCompat(t *testing.T) {
 	}}, now)
 	res = st1.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 6 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("same-second-rounded V2 observations must both be accepted: %+v", res.Rows)
 	}
 	if err := st1.Close(); err != nil {
@@ -360,7 +360,7 @@ func TestAIGatewayFingerprintV1UpgradeCompat(t *testing.T) {
 	// 再次重启：V1 兼容集合只保留升级前的历史条目（两条 fixture 条目已命中
 	// 消费，新接受观察不写入）。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	if len(st2.gatewaySeenV1) != 0 {
 		st2.mu.Unlock()
@@ -397,7 +397,7 @@ func TestAIGatewayEvictedBaselinePreventsReplay(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now)
@@ -461,7 +461,7 @@ func TestAIGatewayHWExpiryBaselineSurvivesForSeries(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now)
@@ -538,7 +538,7 @@ func TestAIGatewayDualWriteV1UpgradeAcceptsSubSecond(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2OK := st.gatewaySeen[fpV2]
@@ -567,7 +567,7 @@ func TestAIGatewayDualWriteV1UpgradeAcceptsSubSecond(t *testing.T) {
 		t.Fatal(err)
 	}
 	st2 := newAIIPStatsStore(dir2)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	_, v1OK := st2.gatewaySeenV1[fpV1b]
 	st2.mu.Unlock()
@@ -591,7 +591,7 @@ func TestAIGatewayBaselineCapEvictionReestablishesConservatively(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now)
@@ -682,7 +682,7 @@ func TestAIGatewayFingerprintChainedLegacyRound5Round6(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	_, v1OK := st.gatewaySeenV1[fpV1]
 	_, v2OK := st.gatewaySeen[fpV2]
@@ -735,11 +735,11 @@ func TestAIGatewayPreUpgradeSnapshotConservativeBaseline(t *testing.T) {
 	se2 := st1.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.2"}]
 	st1.mu.Unlock()
 	if se1 == nil || !se1.GwBaselineLost || !se1.Approximate {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("pre-upgrade surviving series without estimator/baseline must be marked baseline-lost: %+v", se1)
 	}
 	if se2 == nil || se2.GwBaselineLost {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("series with active high-water must not be marked: %+v", se2)
 	}
 	if err := st1.Close(); err != nil {
@@ -747,7 +747,7 @@ func TestAIGatewayPreUpgradeSnapshotConservativeBaseline(t *testing.T) {
 	}
 	// 真实重启：丢失标记随文档持久化恢复；未变化聚合（100 -> 100）增量 0。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now.Add(time.Minute))
@@ -811,7 +811,7 @@ func TestAIGatewayAggBoundarySurvivesHWCcapEviction(t *testing.T) {
 	}
 	// 真实重启：边界从文档恢复，切换精确归因。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	bq2 := st2.gwAggBoundary["n1|svc|gw|10.0.0.1"]
 	st2.mu.Unlock()
@@ -859,7 +859,7 @@ func TestAIGatewayPreUpgradePreciseBatchReconcileBudget(t *testing.T) {
 	se1 := st1.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st1.mu.Unlock()
 	if se1 == nil || !se1.GwBaselineLost || !se1.Approximate {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("pre-upgrade aggregate series must be marked baseline-lost: %+v", se1)
 	}
 	if err := st1.Close(); err != nil {
@@ -867,7 +867,7 @@ func TestAIGatewayPreUpgradePreciseBatchReconcileBudget(t *testing.T) {
 	}
 	// 真实重启：标记随文档恢复；首批精确观察直接到达。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	var obs []protocol.AIGatewayIPObservation
 	for i := 0; i < 100; i++ {
 		obs = append(obs, protocol.AIGatewayIPObservation{
@@ -916,7 +916,7 @@ func TestAIGatewayPreUpgradePreciseOnlyStaysPrecise(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.2"}]
 	st.mu.Unlock()
@@ -956,7 +956,7 @@ func TestAIGatewayFingerprintChainedDualWriteRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2OK := st.gatewaySeen[fpV2]
@@ -1001,7 +1001,7 @@ func TestAIGatewayFingerprintChainedR1GenuineRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	_, v1OK := st.gatewaySeenV1[fpV1]
 	_, twinOK := st.gatewaySeen[fpV1]
@@ -1047,7 +1047,7 @@ func TestAIGatewayInterveningAggregatePollRetainsReconcileBudget(t *testing.T) {
 	se1 := st1.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st1.mu.Unlock()
 	if se1 == nil || !se1.GwBaselineLost || !se1.Approximate {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("pre-upgrade aggregate series must be marked baseline-lost: %+v", se1)
 	}
 	if err := st1.Close(); err != nil {
@@ -1064,11 +1064,11 @@ func TestAIGatewayInterveningAggregatePollRetainsReconcileBudget(t *testing.T) {
 	se2 := st2.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st2.mu.Unlock()
 	if len(bq) != 1 || bq[0].Count != 100 || !bq[0].LegacyCountOnly {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("delta-0 rebuild must retain the reconciliation budget: %+v", bq)
 	}
 	if se2 == nil || se2.GwBaselineLost {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("baseline-lost flag must clear on conservative rebuild: %+v", se2)
 	}
 	if err := st2.Close(); err != nil {
@@ -1076,7 +1076,7 @@ func TestAIGatewayInterveningAggregatePollRetainsReconcileBudget(t *testing.T) {
 	}
 	// 重启 2：预算跨重启存活；精确批次（同一批 100 条近期请求）对账保留边界。
 	st3 := newAIIPStatsStore(dir)
-	defer st3.Close()
+	defer func() { _ = st3.Close() }()
 	var obs []protocol.AIGatewayIPObservation
 	for i := 0; i < 100; i++ {
 		obs = append(obs, protocol.AIGatewayIPObservation{
@@ -1139,7 +1139,7 @@ func TestAIGatewayFingerprintChainedMultiObsHistoricalBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	_, v1aOK := st.gatewaySeenV1[fpV1a]
 	_, v1bOK := st.gatewaySeenV1[fpV1b]
@@ -1192,7 +1192,7 @@ func TestAIGatewayFingerprintFmt4RewrittenSyntheticDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2OK := st.gatewaySeen[fpV2]
@@ -1223,7 +1223,7 @@ func TestAIGatewayFingerprintFmt4RewrittenSyntheticDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	st2 := newAIIPStatsStore(dir2)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	_, v1OK := st2.gatewaySeenV1[fpV1b]
 	st2.mu.Unlock()
@@ -1254,12 +1254,12 @@ func TestAIGatewayBaselineLostNewTrafficCountsNormally(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pre-upgrade aggregate series must be marked baseline-lost: %+v", se)
 	}
 	// 批次 1：10 条真正新请求完成于 T+500..T+599（晚于 LastSeen）。
@@ -1273,11 +1273,11 @@ func TestAIGatewayBaselineLostNewTrafficCountsNormally(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs1}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 110 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("new traffic after historical LastSeen must count normally (110, not 100): %+v", res.Rows)
 	}
 	if !res.Rows[0].Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("reconciled historical aggregate series must stay approximate: %+v", res.Rows[0])
 	}
 	// 批次 2：混合到达顺序——旧观察（<= T）对账预算，新观察（> T）正常计数。
@@ -1291,7 +1291,7 @@ func TestAIGatewayBaselineLostNewTrafficCountsNormally(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs2}, now.Add(time.Minute))
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 113 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("mixed batch: old reconciles (110 unchanged) + new counts (+3 = 113): %+v", res.Rows)
 	}
 	st.mu.Lock()
@@ -1301,7 +1301,7 @@ func TestAIGatewayBaselineLostNewTrafficCountsNormally(t *testing.T) {
 	}
 	st.mu.Unlock()
 	if bCount != 98 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("historical budget must retain 98 after 2 reconciliations: %d", bCount)
 	}
 }
@@ -1321,7 +1321,7 @@ func TestAIGatewayInterveningLegacyRecentRequestsReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	// 未变化聚合 + 10 条重叠 recent（obsTS <= T）。
 	var rr []protocol.AIGatewayRequestSample
 	for i := 0; i < 10; i++ {
@@ -1336,7 +1336,7 @@ func TestAIGatewayInterveningLegacyRecentRequestsReconcile(t *testing.T) {
 	}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("overlapping recent requests must reconcile, not stack on lifetime (100, not 110): %+v", res.Rows)
 	}
 	st.mu.Lock()
@@ -1347,11 +1347,11 @@ func TestAIGatewayInterveningLegacyRecentRequestsReconcile(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if bCount != 90 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent overlap must consume historical budget (90 left, got %d)", bCount)
 	}
 	if se == nil || se.GwBaselineLost || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("series must stay approximate with flag cleared: %+v", se)
 	}
 	// 剩余 90 条精确历史观察（obsTS <= T）对账保留预算。
@@ -1365,14 +1365,14 @@ func TestAIGatewayInterveningLegacyRecentRequestsReconcile(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now.Add(time.Minute))
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("remaining historical observations must reconcile to 100: %+v", res.Rows)
 	}
 	st.mu.Lock()
 	left := len(st.gwAggBoundary["n1|svc|gw|10.0.0.1"])
 	st.mu.Unlock()
 	if left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("budget must be exhausted by the historical batch: %d", left)
 	}
 	// 混合到达顺序：新观察（> T）先于旧观察（<= T）到达，同样正确。
@@ -1381,7 +1381,7 @@ func TestAIGatewayInterveningLegacyRecentRequestsReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	st2 := newAIIPStatsStore(dir2)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	var rr2 []protocol.AIGatewayRequestSample
 	rr2 = append(rr2, protocol.AIGatewayRequestSample{
 		RequestID: "w1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(tHist + 10),
@@ -1398,7 +1398,7 @@ func TestAIGatewayInterveningLegacyRecentRequestsReconcile(t *testing.T) {
 	}, now)
 	res = st2.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 101 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("mixed recent order: new (>T) counts (+1 = 101), old (<=T) reconciles: %+v", res.Rows)
 	}
 }
@@ -1429,7 +1429,7 @@ func TestAIGatewayFingerprintPartialConsumptionOrphanSecondDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Left := len(st.gatewaySeenV1)
 	_, haTwinOK := st.gatewaySeen[fpV1a]
@@ -1437,15 +1437,15 @@ func TestAIGatewayFingerprintPartialConsumptionOrphanSecondDrop(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
 	st.mu.Unlock()
 	if v1Left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("orphan-second ambiguous H_B|T|1 must be dropped on load: %d", v1Left)
 	}
 	if !haTwinOK || !v2aOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("untagged H_A and consumed V2_A must survive upgrade")
 	}
 	if se == nil || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("irrecoverable provenance ambiguity must mark series approximate: %+v", se)
 	}
 	// 重放观察 B（全精度 V2 指纹与取整 H_B 不同）：V1 兼容保护已丢失，正常接受。
@@ -1454,7 +1454,7 @@ func TestAIGatewayFingerprintPartialConsumptionOrphanSecondDrop(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("orphan-second drop loses V1 compat protection: B must be accepted (2 -> 3): %+v", res.Rows)
 	}
 	// fmt=2 变体（9215ad9 部分消费，e897098 未运行）：同规则。
@@ -1465,7 +1465,7 @@ func TestAIGatewayFingerprintPartialConsumptionOrphanSecondDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	st2 := newAIIPStatsStore(dir2)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	v1Left2 := len(st2.gatewaySeenV1)
 	se2 := st2.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
@@ -1510,7 +1510,7 @@ func TestAIGatewayFingerprintUnrelatedLaterV2DoesNotPreserveSynthetic(t *testing
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2aOK := st.gatewaySeen[fpV2a]
@@ -1564,17 +1564,17 @@ func TestAIGatewayFingerprintMixedSyntheticGenuineOrphanSecondDrop(t *testing.T)
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Left := len(st.gatewaySeenV1)
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if v1Left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("orphan second T must drop all |1 candidates (synthetic + genuine): %d", v1Left)
 	}
 	if se == nil || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("mixed-doc ambiguity must mark series approximate: %+v", se)
 	}
 	// 重放 A（V2_A 去重）+ C（V1 兼容保护已丢失，正常接受）。
@@ -1584,7 +1584,7 @@ func TestAIGatewayFingerprintMixedSyntheticGenuineOrphanSecondDrop(t *testing.T)
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("mixed orphan-second doc: A dedups, C accepted (2 -> 3): %+v", res.Rows)
 	}
 }
@@ -1610,7 +1610,7 @@ func TestAIGatewayFingerprintFmt5IntermediateRewriteIrrecoverable(t *testing.T) 
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, twinOK := st.gatewaySeen[fpV1a]
@@ -1647,7 +1647,7 @@ func TestAIGatewayPreciseFallbackLegacyNoDoubleCount(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pre-upgrade aggregate series must be marked baseline-lost: %+v", se)
 	}
 	// 精确批次：同一批 100 条历史观察（完成时间 <= T）对账保留预算。
@@ -1661,7 +1661,7 @@ func TestAIGatewayPreciseFallbackLegacyNoDoubleCount(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("precise reconciliation of unchanged historical batch must keep 100: %+v", res.Rows)
 	}
 	if err := st.Close(); err != nil {
@@ -1669,17 +1669,17 @@ func TestAIGatewayPreciseFallbackLegacyNoDoubleCount(t *testing.T) {
 	}
 	// 重启后旧版聚合快照回退（聚合不变 100）：播种基线为 prev，增量 0。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now.Add(time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("unchanged legacy fallback after precise reconciliation must keep 100 (200 forbidden): %+v", res.Rows)
 	}
 	if !res.Rows[0].Approximate {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("series must stay approximate: %+v", res.Rows[0])
 	}
 }
@@ -1698,12 +1698,12 @@ func TestAIGatewayLegacyRecentOnlyIPReconciles(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pre-upgrade aggregate series must be marked baseline-lost: %+v", se)
 	}
 	// 10 条重叠 recent 观察（<= T）；ClientIPs 省略 10.0.0.1（仅含无关 IP）。
@@ -1720,7 +1720,7 @@ func TestAIGatewayLegacyRecentOnlyIPReconciles(t *testing.T) {
 	}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent-only IP overlapping historical aggregate must reconcile (100, not 101): %+v", res.Rows)
 	}
 	st.mu.Lock()
@@ -1731,11 +1731,11 @@ func TestAIGatewayLegacyRecentOnlyIPReconciles(t *testing.T) {
 	se = st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if bCount != 90 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent-only overlap must consume historical budget (90 left, got %d)", bCount)
 	}
 	if se == nil || se.GwBaselineLost || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("series must stay approximate with flag cleared: %+v", se)
 	}
 }
@@ -1765,16 +1765,16 @@ func TestAIGatewayContinuousSnapshotFingerprintRefresh(t *testing.T) {
 	_, survived := st.gatewaySeen[fpA]
 	st.mu.Unlock()
 	if gotTS != t0.Add(24*time.Hour).Unix() {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("continuously observed fingerprint must refresh recorded time: want %d got %d", t0.Add(24*time.Hour).Unix(), gotTS)
 	}
 	if !survived {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("refreshed fingerprint must survive retention trimming")
 	}
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("continuous polling must not inflate lifetime: %+v", res.Rows)
 	}
 	if err := st.Close(); err != nil {
@@ -1782,7 +1782,7 @@ func TestAIGatewayContinuousSnapshotFingerprintRefresh(t *testing.T) {
 	}
 	// 重启后再轮询：经持久化指纹去重，lifetime 保持 2。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", gw, t0.Add(25*time.Hour))
 	res = st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
@@ -1810,7 +1810,7 @@ func TestAIGatewayRecentOnlyThenAggregateAfterRestart(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pre-upgrade aggregate series must be marked baseline-lost: %+v", se)
 	}
 	// 轮询 1：10 条重叠 recent 观察（<= T）；ClientIPs 省略 10.0.0.1（仅含无关 IP）。
@@ -1827,14 +1827,14 @@ func TestAIGatewayRecentOnlyThenAggregateAfterRestart(t *testing.T) {
 	}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent-only IP overlapping historical aggregate must reconcile (100, not 101): %+v", res.Rows)
 	}
 	st.mu.Lock()
 	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
 	st.mu.Unlock()
 	if !blOK || bl.Counts.Requests != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent-only IP must seed the evicted baseline with the aggregate total: %+v", bl)
 	}
 	if err := st.Close(); err != nil {
@@ -1842,13 +1842,13 @@ func TestAIGatewayRecentOnlyThenAggregateAfterRestart(t *testing.T) {
 	}
 	// 重启：同一 IP 以未变化聚合（100）返回 ClientIPs：播种基线为 prev，增量 0。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 100}},
 	}, now.Add(time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("unchanged aggregate after recent-only reconciliation must keep 100 (200 forbidden): %+v", res.Rows)
 	}
 	st2.mu.Lock()
@@ -1858,7 +1858,7 @@ func TestAIGatewayRecentOnlyThenAggregateAfterRestart(t *testing.T) {
 	}
 	st2.mu.Unlock()
 	if bCount != 90 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("remaining reconcile budget must survive restart (90 left, got %d)", bCount)
 	}
 }
@@ -1872,7 +1872,7 @@ func TestAIGatewayRecentOnlyThenAggregateAfterRestart(t *testing.T) {
 func TestAIGatewayPreciseOnlyThenLegacySameSnapshot(t *testing.T) {
 	now := time.Now()
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	var obs []protocol.AIGatewayIPObservation
 	for i := 0; i < 100; i++ {
 		obs = append(obs, protocol.AIGatewayIPObservation{
@@ -1883,11 +1883,11 @@ func TestAIGatewayPreciseOnlyThenLegacySameSnapshot(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("precise-only lifetime: %+v", res.Rows)
 	}
 	if res.Rows[0].Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("precise-only series must stay precise: %+v", res.Rows[0])
 	}
 	// 旧版快照：同样 100 累计 + 10 条已指纹化 recent 请求（p0..p9 去重）。
@@ -1904,7 +1904,7 @@ func TestAIGatewayPreciseOnlyThenLegacySameSnapshot(t *testing.T) {
 	}, now.Add(time.Minute))
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("unchanged legacy snapshot after precise-only series must keep 100 (200 forbidden): %+v", res.Rows)
 	}
 }
@@ -1944,7 +1944,7 @@ func TestAIGatewayPreciseNewTrafficThenLegacyFallback(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs2}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 110 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("historical reconcile + new precise traffic must reach 110: %+v", res.Rows)
 	}
 	if err := st.Close(); err != nil {
@@ -1952,13 +1952,13 @@ func TestAIGatewayPreciseNewTrafficThenLegacyFallback(t *testing.T) {
 	}
 	// 重启后旧版聚合快照报告同样 110：推进后的基线为 prev，增量 0。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 110}},
 	}, now.Add(2*time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 110 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("legacy fallback after new precise traffic must keep 110 (120 forbidden): %+v", res.Rows)
 	}
 }
@@ -1989,7 +1989,7 @@ func TestAIGatewayFingerprintFmt5RetainedSyntheticFrom5815697(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2aOK := st.gatewaySeen[fpV2a]
@@ -1997,15 +1997,15 @@ func TestAIGatewayFingerprintFmt5RetainedSyntheticFrom5815697(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if v1Len != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("5815697-retained synthetic H_A|T|1 must be dropped on fmt=5 upgrade: %d", v1Len)
 	}
 	if !v2aOK || !v2xOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("V2_A and unrelated V2_X must survive upgrade")
 	}
 	if se == nil || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("irrecoverable fmt=5 ambiguity must mark series approximate: %+v", se)
 	}
 	// 重放 A（T+0.10，V2_A 去重）+ 亚秒区分的 B（T+0.20，取整指纹仍 H_A，兼容
@@ -2016,7 +2016,7 @@ func TestAIGatewayFingerprintFmt5RetainedSyntheticFrom5815697(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=5 retained synthetic must not suppress B (lifetime 2, not 1): %+v", res.Rows)
 	}
 }
@@ -2050,11 +2050,11 @@ func TestAIGatewayFmt5PreciseOnlyUpgradeThenLegacy(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if !blOK || bl.Counts.Requests != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("precise-only upgrade must seed the evicted baseline with the lifetime total: %+v", bl)
 	}
 	if se == nil || se.Approximate || se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("precise-only series must stay precise with no baseline-lost flag: %+v", se)
 	}
 	// 重放不变精确快照（全部去重）后干净关闭：播种基线随 fmt=6 文档持久化。
@@ -2063,12 +2063,12 @@ func TestAIGatewayFmt5PreciseOnlyUpgradeThenLegacy(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	bl2, bl2OK := st2.gwEvictedBaseline["n1|svc|gw|10.0.0.1"]
 	st2.mu.Unlock()
 	if !bl2OK || bl2.Counts.Requests != 100 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("seeded baseline must survive clean shutdown before any legacy snapshot: %+v", bl2)
 	}
 	// 旧版聚合回退：相同 100 累计 + 10 条已指纹化 recent（p0..p9 去重）。
@@ -2085,7 +2085,7 @@ func TestAIGatewayFmt5PreciseOnlyUpgradeThenLegacy(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st2.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("unchanged legacy aggregate after precise-only upgrade must keep 100 (200 forbidden): %+v", res.Rows)
 	}
 }
@@ -2108,14 +2108,14 @@ func TestAIGatewayNewRecentOnlyThenAggregate(t *testing.T) {
 	}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent-only first poll lifetime: %+v", res.Rows)
 	}
 	st.mu.Lock()
 	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if !blOK || bl.Counts.Requests != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("accepted recent-only IP must seed the evicted baseline: %+v", bl)
 	}
 	if err := st.Close(); err != nil {
@@ -2123,7 +2123,7 @@ func TestAIGatewayNewRecentOnlyThenAggregate(t *testing.T) {
 	}
 	// 轮询 2（重启）：X 重进 Top 32（聚合 2）；recent a1 去重 + a2 新接受。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		RecentRequests: []protocol.AIGatewayRequestSample{
 			{RequestID: "a1", ClientIP: "10.0.0.8", Status: 200, FinishedAtUnix: float64(now.Unix() - 5)},
@@ -2136,7 +2136,7 @@ func TestAIGatewayNewRecentOnlyThenAggregate(t *testing.T) {
 	}, now.Add(time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("recent-only IP re-entering aggregate Top-N must not double-count overlap (2, not 3): %+v", res.Rows)
 	}
 }
@@ -2152,7 +2152,7 @@ func TestAIGatewayPreciseBaselineEvictionSameSecond(t *testing.T) {
 	tSec := now.Unix() - 60
 	dir := t.TempDir()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "a1", ClientIP: "10.0.0.8", Status: 200, FinishedAtUnix: float64(tSec)},
 	}}, now)
@@ -2195,7 +2195,7 @@ func TestAIGatewayPreciseBaselineEvictionSameSecond(t *testing.T) {
 	// 历史聚合序列（approximate=true）的基线裁剪仍置 GwBaselineLost（对账预算路径）。
 	dir2 := t.TempDir()
 	st2 := newAIIPStatsStore(dir2)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.9", Requests: 50}},
 	}, now)
@@ -2219,11 +2219,11 @@ func TestAIGatewayPreciseBaselineEvictionSameSecond(t *testing.T) {
 	se3 := st2.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.9"}]
 	st2.mu.Unlock()
 	if blOK2 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatal("aggregate-history baseline must be capacity-evicted")
 	}
 	if se3 == nil || !se3.GwBaselineLost || se3.GwPreciseLostBaseline {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("aggregate-history baseline eviction must use the GwBaselineLost budget path: %+v", se3)
 	}
 }
@@ -2254,7 +2254,7 @@ func TestAIGatewayFingerprintFmt5RefreshedV2Synthetic(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	v2aTS := st.gatewaySeen[fpV2a]
@@ -2301,14 +2301,14 @@ func TestAIGatewayRecentOnlyTwoObsThenAggregate(t *testing.T) {
 	}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("recent-only first poll lifetime: %+v", res.Rows)
 	}
 	st.mu.Lock()
 	bl, blOK := st.gwEvictedBaseline["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if !blOK || bl.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fallback baseline must advance for every accepted recent-only observation (2, not 1): %+v", bl)
 	}
 	if err := st.Close(); err != nil {
@@ -2316,7 +2316,7 @@ func TestAIGatewayRecentOnlyTwoObsThenAggregate(t *testing.T) {
 	}
 	// 轮询 2（重启）：X 以聚合 3 重进 Top-32；a1/a2 去重、a3 新接受。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		RecentRequests: []protocol.AIGatewayRequestSample{
 			{RequestID: "a1", ClientIP: "10.0.0.8", Status: 200, FinishedAtUnix: float64(now.Unix() - 6)},
@@ -2345,7 +2345,6 @@ func TestAIGatewayFmt5ApproximateFingerprintOnlyUpgrade(t *testing.T) {
 	dir := t.TempDir()
 	tBase := now.Unix() - 600
 	var fps []string
-	var obs []protocol.AIGatewayIPObservation
 	for i := 0; i < 100; i++ {
 		fin := float64(tBase - 200 + int64(i))
 		rid := fmt.Sprintf("p%d", i)
@@ -2353,7 +2352,6 @@ func TestAIGatewayFmt5ApproximateFingerprintOnlyUpgrade(t *testing.T) {
 			rid = "" // 缺 request ID：best-effort 指纹（nf|完成时间|状态）。
 		}
 		fps = append(fps, fmt.Sprintf(`"%s|%d"`, aiGatewayFingerprint("n1", "svc", "10.0.0.1", rid, fin, 200), tBase))
-		obs = append(obs, protocol.AIGatewayIPObservation{RequestID: rid, ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: fin})
 	}
 	// 无关歧义 fmt=5 候选：H_X|T + H_X|T|1（孤立秒 V2_X|U 触发全局 Approximate 标记）。
 	hx := aiGatewayFingerprintV1("n2", "other", "10.9.9.9", "x9", float64(tBase)+0.5, 200)
@@ -2372,11 +2370,11 @@ func TestAIGatewayFmt5ApproximateFingerprintOnlyUpgrade(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if !blOK || bl.Counts.Requests != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("approximate fingerprint-only series must seed the fallback baseline with the lifetime total: %+v", bl)
 	}
 	if se == nil || !se.Approximate || se.GwLegacyAggregate || se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("series must stay approximate with no aggregate provenance: %+v", se)
 	}
 	if err := st.Close(); err != nil {
@@ -2384,7 +2382,7 @@ func TestAIGatewayFmt5ApproximateFingerprintOnlyUpgrade(t *testing.T) {
 	}
 	// 重启后未变化旧版聚合并 10 条已指纹化 recent：播种基线为 prev，增量 0。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	var rr []protocol.AIGatewayRequestSample
 	for i := 0; i < 10; i++ {
 		rr = append(rr, protocol.AIGatewayRequestSample{
@@ -2398,7 +2396,7 @@ func TestAIGatewayFmt5ApproximateFingerprintOnlyUpgrade(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st2.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("unchanged legacy aggregate after approximate fingerprint-only upgrade must keep 100 (200 forbidden): %+v", res.Rows)
 	}
 }
@@ -2431,22 +2429,22 @@ func TestAIGatewayFmt6LegacyChainDistinctBAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2aOK := st.gatewaySeen[fpV2a]
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if v1Len != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fb292c1-retained synthetic H_A|T|1 must be dropped on legacy fmt=6 load: %d", v1Len)
 	}
 	if !v2aOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("V2_A must survive the chained migration")
 	}
 	if se == nil || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("legacy fmt=6 provenance ambiguity must mark series approximate: %+v", se)
 	}
 	// 重放 A（T+0.10，V2_A 去重）+ 亚秒区分的 B（T+0.20，取整指纹仍 H_A，兼容
@@ -2457,7 +2455,7 @@ func TestAIGatewayFmt6LegacyChainDistinctBAccepted(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("chained fmt5 -> fmt6 -> current must accept distinct B (lifetime 2, not 1): %+v", res.Rows)
 	}
 }
@@ -2479,18 +2477,18 @@ func TestAIGatewayFmt5GenuineV1OnlyReplayDeduped(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	_, v1OK := st.gatewaySeenV1[fpV1]
 	_, twinOK := st.gatewaySeen[fpV1]
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
 	st.mu.Unlock()
 	if !v1OK || !twinOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("genuine V1-only fmt=5 carryover must survive upgrade: v1=%v twin=%v", v1OK, twinOK)
 	}
 	if se != nil && se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("unambiguous V1-only provenance must not mark the series approximate: %+v", se)
 	}
 	// 重放原观察（全精度 V2 指纹与取整 V1 哈希不同）：经 V1 兼容集合去重，
@@ -2500,14 +2498,14 @@ func TestAIGatewayFmt5GenuineV1OnlyReplayDeduped(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("genuine V1-only history must stay deduplicated on replay (1, not 2): %+v", res.Rows)
 	}
 	st.mu.Lock()
 	v1Left := len(st.gatewaySeenV1)
 	st.mu.Unlock()
 	if v1Left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("historical V1 entry must be consumed on match")
 	}
 }
@@ -2523,7 +2521,7 @@ func TestAIGatewayPreciseBaselineRepeatedEviction(t *testing.T) {
 	tSec := now.Unix() - 60
 	dir := t.TempDir()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	// 接受 A：精确-only，lifetime 1，回退基线以 lifetime 播种。
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "a1", ClientIP: "10.0.0.8", Status: 200, FinishedAtUnix: float64(tSec)},
@@ -2543,7 +2541,7 @@ func TestAIGatewayPreciseBaselineRepeatedEviction(t *testing.T) {
 		t.Fatal("first eviction must remove the target fallback baseline")
 	}
 	if se1 == nil || se1.GwBaselineLost || !se1.GwPreciseLostBaseline || se1.GwLegacyAggregate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("first eviction: precise-only series must use GwPreciseLostBaseline: %+v", se1)
 	}
 	// 接受 B（同完成秒、不同 request ID）：正常计数，基线重新播种，标记清除。
@@ -2552,7 +2550,7 @@ func TestAIGatewayPreciseBaselineRepeatedEviction(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("B must count normally after the first eviction: %+v", res.Rows)
 	}
 	// 第二次裁剪：新一轮占位条目（键不重叠）再次填满并触发上限裁剪。
@@ -2570,7 +2568,7 @@ func TestAIGatewayPreciseBaselineRepeatedEviction(t *testing.T) {
 		t.Fatal("second eviction must remove the reseeded target baseline")
 	}
 	if se2 == nil || se2.GwBaselineLost || !se2.GwPreciseLostBaseline || se2.GwLegacyAggregate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("repeated eviction must stay on the precise-only path (no GwBaselineLost budget): %+v", se2)
 	}
 	// 接受独立观察 C（完成于 B 的同一 Unix 秒）：必须正常计数且桶贡献存在。
@@ -2579,24 +2577,24 @@ func TestAIGatewayPreciseBaselineRepeatedEviction(t *testing.T) {
 	}}, now)
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("C must count normally after repeated evictions (3, not 2): %+v", res.Rows)
 	}
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "1h"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("C bucket contribution must be present in the rolling window: %+v", res.Rows)
 	}
 	st.mu.Lock()
 	se3 := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.8"}]
 	st.mu.Unlock()
 	if se3 != nil && se3.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("repeated precise-only evictions must never set GwBaselineLost")
 	}
 	boundTotal := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.8")
 	if boundTotal != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("repeated precise-only evictions must never create a reconcile budget: %d", boundTotal)
 	}
 }
@@ -2625,7 +2623,7 @@ func TestAIGatewayHighWaterRecentOnlyOmissionReentry(t *testing.T) {
 	hw1 := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw1.Counts.Requests != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("poll 1 high-water must be 1: %+v", hw1)
 	}
 	// 轮询 2：X 新增请求 a2；ClientIPs 省略 X（聚合 Top-32 截断，旧 Agent 独立
@@ -2641,14 +2639,14 @@ func TestAIGatewayHighWaterRecentOnlyOmissionReentry(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("poll 2 recent-only acceptance lifetime: %+v", res.Rows)
 	}
 	st.mu.Lock()
 	hw2 := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw2.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("accepted recent-only observation must advance the active high-water mark (2, not 1): %+v", hw2)
 	}
 	if err := st.Close(); err != nil {
@@ -2656,7 +2654,7 @@ func TestAIGatewayHighWaterRecentOnlyOmissionReentry(t *testing.T) {
 	}
 	// 轮询 3（重启）：X 以聚合 3 重进 Top-32；a1/a2 去重、a3 新接受。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		RecentRequests: []protocol.AIGatewayRequestSample{
 			{RequestID: "a1", ClientIP: "10.0.0.8", Status: 200, FinishedAtUnix: float64(tSec)},
@@ -2670,7 +2668,7 @@ func TestAIGatewayHighWaterRecentOnlyOmissionReentry(t *testing.T) {
 	}, now.Add(2*time.Minute))
 	res = st2.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("high-water re-entry after Top-32 omission must yield lifetime 3 (not 4): %+v", res.Rows)
 	}
 }
@@ -2701,7 +2699,7 @@ func TestAIGatewayFmt6GenuineV1WithUnrelatedV2ReplayDeduped(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, twinOK := st.gatewaySeen[fpV1]
@@ -2709,15 +2707,15 @@ func TestAIGatewayFmt6GenuineV1WithUnrelatedV2ReplayDeduped(t *testing.T) {
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
 	st.mu.Unlock()
 	if v1Len != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 genuine V1 with any later V2 second must be conservatively dropped: %d", v1Len)
 	}
 	if !twinOK || !v2xOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("unmarked twin and unrelated V2_X must survive upgrade")
 	}
 	if se == nil || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 later-V2 ambiguity must mark series approximate: %+v", se)
 	}
 	// 重放 A（g1，T+0.20）：全精度 V2 指纹不在集合，V1 兼容条目已丢弃 -> 接受。
@@ -2726,7 +2724,7 @@ func TestAIGatewayFmt6GenuineV1WithUnrelatedV2ReplayDeduped(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("dropped V1 compat entry must let replay A count (2, not 1): %+v", res.Rows)
 	}
 }
@@ -2769,7 +2767,7 @@ func TestAIGatewayReconciledAggregateBaselineEvictionCountsNormally(t *testing.T
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.8"}]
 	st.mu.Unlock()
 	if se == nil || se.Requests != 1 || !se.GwLegacyAggregate || boundTotal != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("legacy aggregate seed: series=%+v boundary=%d", se, boundTotal)
 	}
 	// 重放 A（精确，完成于边界记录时间内）：对账耗尽边界，GwLegacyAggregate 清除。
@@ -2780,11 +2778,11 @@ func TestAIGatewayReconciledAggregateBaselineEvictionCountsNormally(t *testing.T
 	se = st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.8"}]
 	st.mu.Unlock()
 	if se == nil || se.Requests != 1 || se.GwLegacyAggregate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("reconciled aggregate must clear aggregate provenance: %+v", se)
 	}
 	if left := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.8"); left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("boundary must be exhausted: %d", left)
 	}
 	// 7 天过期：高水位时间戳回拨，期间精确重放 A 仅刷新指纹（不刷新高水位）。
@@ -2815,7 +2813,7 @@ func TestAIGatewayReconciledAggregateBaselineEvictionCountsNormally(t *testing.T
 	}}, now.Add(2*time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("B must count normally after high-water expiry: %+v", res.Rows)
 	}
 	// 加入 1 条无关基线并执行容量裁剪：X 基线时间戳回拨为最旧（B 的接受已把它
@@ -2832,11 +2830,11 @@ func TestAIGatewayReconciledAggregateBaselineEvictionCountsNormally(t *testing.T
 	se = st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.8"}]
 	st.mu.Unlock()
 	if blOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("target fallback baseline must be capacity-evicted")
 	}
 	if se == nil || se.GwBaselineLost || !se.GwPreciseLostBaseline || se.GwLegacyAggregate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fully reconciled aggregate history must classify as precise-only: %+v", se)
 	}
 	// 接受独立观察 C（完成于 B 的同一 Unix 秒）：必须正常计数且桶贡献存在。
@@ -2845,12 +2843,12 @@ func TestAIGatewayReconciledAggregateBaselineEvictionCountsNormally(t *testing.T
 	}}, now.Add(3*time.Minute))
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("C must count normally after reconciled-history eviction (3, not 2): %+v", res.Rows)
 	}
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "1h"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("C bucket contribution must be present in the rolling window: %+v", res.Rows)
 	}
 	st.mu.Lock()
@@ -2859,11 +2857,11 @@ func TestAIGatewayReconciledAggregateBaselineEvictionCountsNormally(t *testing.T
 	// C 的接受以当前 lifetime 重新播种回退基线并清除 GwPreciseLostBaseline；
 	// 关键断言：GwBaselineLost 不得重建（count-only 预算路径）。
 	if se == nil || se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("reconciled history must never recreate the baseline-lost budget: %+v", se)
 	}
 	if left := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.8"); left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("no count-only budget must be created: %d", left)
 	}
 }
@@ -2886,12 +2884,12 @@ func TestAIGatewayFmt6ErroneousBaselineLostMigrated(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.8"}]
 	st.mu.Unlock()
 	if se == nil || se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 erroneous precise-only baseline-lost marker must be migrated: %+v", se)
 	}
 	// 同秒完成的独立观察 C：正常计数且桶贡献存在。
@@ -2900,12 +2898,12 @@ func TestAIGatewayFmt6ErroneousBaselineLostMigrated(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("migrated series must count same-second C normally (3, not 2): %+v", res.Rows)
 	}
 	res = st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "1h"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("C bucket contribution must be present: %+v", res.Rows)
 	}
 }
@@ -2929,12 +2927,12 @@ func TestAIGatewayFmt6LegitimateAggregateLossPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost || !se.GwLegacyAggregate || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("legitimate fmt=6 aggregate loss must keep baseline-lost + aggregate provenance: %+v", se)
 	}
 	// 重放 100 条历史精确观察（完成时间 T-99..T，均不晚于历史最后观察时间）：
@@ -2949,11 +2947,11 @@ func TestAIGatewayFmt6LegitimateAggregateLossPreserved(t *testing.T) {
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("legitimate fmt=6 aggregate loss must reconcile 100 historical observations (100, not 200): %+v", res.Rows)
 	}
 	if left := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.1"); left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("conservative budget must be exhausted by the batch: %d", left)
 	}
 }
@@ -2979,18 +2977,18 @@ func TestAIGatewayFmt6GenuineV1TwoUnrelatedLaterV2ReplayDeduped(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	_, v1OK := st.gatewaySeenV1[fpV1]
 	_, twinOK := st.gatewaySeen[fpV1]
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
 	st.mu.Unlock()
 	if !v1OK || !twinOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("genuine V1 carryover without any later V2 must survive fmt=6 load: v1=%v twin=%v", v1OK, twinOK)
 	}
 	if se == nil || se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("unambiguous genuine V1 provenance must not mark the series approximate: %+v", se)
 	}
 	// 重放 A（g1，T+0.20）：全精度 V2 指纹不在 V2 集合，经 V1 兼容集合去重，
@@ -3000,14 +2998,14 @@ func TestAIGatewayFmt6GenuineV1TwoUnrelatedLaterV2ReplayDeduped(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("genuine V1-only fmt=6 history must stay deduplicated (1, not 2): %+v", res.Rows)
 	}
 	st.mu.Lock()
 	v1Left := len(st.gatewaySeenV1)
 	st.mu.Unlock()
 	if v1Left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("historical V1 entry must be consumed on match")
 	}
 }
@@ -3038,7 +3036,7 @@ func TestAIGatewayFmt6SyntheticV1SameSecondRefreshedV2DistinctBAccepted(t *testi
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	v1Len := len(st.gatewaySeenV1)
 	_, v2aOK := st.gatewaySeen[fpV2a]
@@ -3046,15 +3044,15 @@ func TestAIGatewayFmt6SyntheticV1SameSecondRefreshedV2DistinctBAccepted(t *testi
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
 	st.mu.Unlock()
 	if v1Len != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("synthetic H_A|T|1 with same-second refreshed V2 must be dropped on fmt=6 load: %d", v1Len)
 	}
 	if !v2aOK || !v2xOK {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("V2_A and same-second V2_X must survive upgrade")
 	}
 	if se == nil || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 synthetic provenance ambiguity must mark series approximate: %+v", se)
 	}
 	// 重放 A（T+0.15，V2_A 去重）+ 亚秒区分的 B（T+0.25，取整指纹仍 H_A，兼容条目
@@ -3065,7 +3063,7 @@ func TestAIGatewayFmt6SyntheticV1SameSecondRefreshedV2DistinctBAccepted(t *testi
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("same-second refreshed V2 must not suppress distinct B (lifetime 2, not 1): %+v", res.Rows)
 	}
 }
@@ -3090,12 +3088,12 @@ func TestAIGatewayStaleHighWaterUpgradeReentry(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("stale high-water mark must be reconciled to series lifetime on load (2, not 1): %+v", hw)
 	}
 	// 轮询 3：X 以聚合 3 重进 Top-32；a1/a2 去重、a3 新接受。
@@ -3112,7 +3110,7 @@ func TestAIGatewayStaleHighWaterUpgradeReentry(t *testing.T) {
 	}, now.Add(2*time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("stale high-water re-entry after upgrade must yield lifetime 3 (not 4): %+v", res.Rows)
 	}
 }
@@ -3135,12 +3133,12 @@ func TestAIGatewayCounterResetStaleHighWaterNoUpgradeReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("counter-reset high-water (LastSeen <= UpdatedAt) must NOT be reconciled to lifetime (0, not 50): %+v", hw)
 	}
 	// 重置后 40 条聚合请求以纯聚合重进 Top-32（无 recent 重叠）。
@@ -3149,7 +3147,7 @@ func TestAIGatewayCounterResetStaleHighWaterNoUpgradeReconcile(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 90 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("counter-reset stale high-water must count post-reset aggregate (90, not 50): %+v", res.Rows)
 	}
 }
@@ -3170,12 +3168,12 @@ func TestAIGatewayQueueTurnoverStaleHighWaterNoUpgradeReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("queue-turnover high-water (LastSeen <= UpdatedAt) must NOT be reconciled to lifetime (1, not 20): %+v", hw)
 	}
 	// 聚合以 cur=20 重进 Top-32（无 recent 重叠）：增量 19。
@@ -3184,7 +3182,7 @@ func TestAIGatewayQueueTurnoverStaleHighWaterNoUpgradeReconcile(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 39 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("queue-turnover stale high-water must count the post-turnover aggregate delta (39, not 20): %+v", res.Rows)
 	}
 }
@@ -3212,12 +3210,12 @@ func TestAIGatewayFmt6PreciseOnlyRealRidFingerprintClearsBaselineLost(t *testing
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.8"}]
 	st.mu.Unlock()
 	if se == nil || se.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 precise-only (V2 count >= lifetime) must clear baseline-lost: %+v", se)
 	}
 	// 重放 3 条历史观察（全部去重）+ 第 4 条独立观察（正常计数）。
@@ -3229,7 +3227,7 @@ func TestAIGatewayFmt6PreciseOnlyRealRidFingerprintClearsBaselineLost(t *testing
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 4 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("precise-only replay must dedup 3 and count the 4th (4, not 3): %+v", res.Rows)
 	}
 }
@@ -3251,12 +3249,12 @@ func TestAIGatewayFmt6SingleFingerprintHundredRequestsKeepsBaselineLost(t *testi
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost || !se.GwLegacyAggregate || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 single-fingerprint 100-request aggregate loss must keep baseline-lost + aggregate provenance: %+v", se)
 	}
 	// 重放 100 条历史精确观察（T-99..T，均不晚于历史最后观察时间）：count-only 对账
@@ -3271,11 +3269,11 @@ func TestAIGatewayFmt6SingleFingerprintHundredRequestsKeepsBaselineLost(t *testi
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("fmt=6 single-fingerprint aggregate loss must reconcile 100 historical observations (100, not 200): %+v", res.Rows)
 	}
 	if left := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.1"); left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("conservative budget must be exhausted by the batch: %d", left)
 	}
 }
@@ -3303,17 +3301,17 @@ func TestAIGatewayFmt6MultiServiceAggregateLossNotClearedByOtherServiceV2(t *tes
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	seA := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	seB := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.2"}]
 	st.mu.Unlock()
 	if seA == nil || !seA.GwBaselineLost || !seA.GwLegacyAggregate || !seA.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("multi-service fmt=6: service A aggregate loss must keep baseline-lost + aggregate provenance: %+v", seA)
 	}
 	if seB == nil || seB.GwBaselineLost {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("service B must stay unaffected: %+v", seB)
 	}
 	// 重放服务 A 的 100 条历史精确观察（T-99..T）：count-only 对账预算逐条对账，
@@ -3328,11 +3326,11 @@ func TestAIGatewayFmt6MultiServiceAggregateLossNotClearedByOtherServiceV2(t *tes
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: obs}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 100 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("service A must reconcile 100 historical observations (100, not 200): %+v", res.Rows)
 	}
 	if left := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.1"); left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("conservative budget must be exhausted by the batch: %d", left)
 	}
 }
@@ -3358,17 +3356,17 @@ func TestAIGatewayFmt6PureV1TwinsNotCountedAsPreciseFingerprints(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	seA := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	v1Len := len(st.gatewaySeenV1)
 	st.mu.Unlock()
 	if seA == nil || !seA.GwBaselineLost || !seA.GwLegacyAggregate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pure-V1 twins must not clear service A baseline-lost: %+v", seA)
 	}
 	if v1Len != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("service B pure V1 carryover must survive: %d", v1Len)
 	}
 	// 重放服务 A 的 3 条历史精确观察：count-only 对账预算逐条对账，lifetime 保持 3。
@@ -3379,7 +3377,7 @@ func TestAIGatewayFmt6PureV1TwinsNotCountedAsPreciseFingerprints(t *testing.T) {
 	}}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("service A must reconcile 3 historical observations (3, not 6): %+v", res.Rows)
 	}
 }
@@ -3407,18 +3405,18 @@ func TestAIGatewayFmt6PureV1MultiPollCarryoverSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	_, v1a := st.gatewaySeenV1[fp1]
 	_, v1b := st.gatewaySeenV1[fp2]
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.7"}]
 	st.mu.Unlock()
 	if !v1a || !v1b {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pure V1 multi-poll carryover must survive fmt=6 load: g1=%v g2=%v", v1a, v1b)
 	}
 	if se == nil || se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pure V1 multi-poll carryover must not mark the series approximate: %+v", se)
 	}
 	// 重放两条历史观察（g1@T1+0.20、g2@T2+0.20）：V1 兼容集合去重，lifetime 保持 2。
@@ -3428,14 +3426,14 @@ func TestAIGatewayFmt6PureV1MultiPollCarryoverSurvives(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.7", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("pure V1 multi-poll carryover must stay deduplicated (2, not 3): %+v", res.Rows)
 	}
 	st.mu.Lock()
 	v1Left := len(st.gatewaySeenV1)
 	st.mu.Unlock()
 	if v1Left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("historical V1 entries must be consumed on match")
 	}
 }
@@ -3460,12 +3458,12 @@ func TestAIGatewayCounterResetRecentOnlyStaleHighWaterNoAbsorb(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("counter-reset high-water with pre-reset minute buckets must advance only by post-hwMin buckets (1, not 51): %+v", hw)
 	}
 	// 重置后 40 条聚合请求以纯聚合重进 Top-32（无 recent 重叠）：增量 39。
@@ -3474,7 +3472,7 @@ func TestAIGatewayCounterResetRecentOnlyStaleHighWaterNoAbsorb(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 90 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("counter-reset recent-only stale high-water must count post-reset aggregate (90, not 51): %+v", res.Rows)
 	}
 }
@@ -3499,12 +3497,12 @@ func TestAIGatewayQueueTurnoverRecentOnlyStaleHighWaterNoAbsorb(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("queue-turnover high-water with pre-turnover minute buckets must advance only by post-hwMin buckets (2, not 21): %+v", hw)
 	}
 	// 聚合以 cur=20 重进 Top-32（无 recent 重叠）：增量 18。
@@ -3513,7 +3511,7 @@ func TestAIGatewayQueueTurnoverRecentOnlyStaleHighWaterNoAbsorb(t *testing.T) {
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 39 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("queue-turnover recent-only stale high-water must count the post-turnover aggregate delta (39, not 21): %+v", res.Rows)
 	}
 }
@@ -3542,12 +3540,12 @@ func TestAIGatewayStaleHighWaterUpgradeReentrySameSecond(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.8"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("same-second stale high-water must be reconciled to series lifetime (2, not 1): %+v", hw)
 	}
 	// 轮询 3：X 以聚合 3 重进 Top-32；a1/a2 去重、a3 新接受。
@@ -3563,7 +3561,7 @@ func TestAIGatewayStaleHighWaterUpgradeReentrySameSecond(t *testing.T) {
 	}, now.Add(2*time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.8", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("same-second stale high-water re-entry after upgrade must yield lifetime 3 (not 4): %+v", res.Rows)
 	}
 }
@@ -3593,17 +3591,17 @@ func TestAIGatewayFmt6ConsumedV1LeftoverCrossSeriesKeepsBaselineLost(t *testing.
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	seA := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	seB := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.2"}]
 	st.mu.Unlock()
 	if seA == nil || !seA.GwBaselineLost || !seA.GwLegacyAggregate || !seA.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("multi-series fmt=6 consumed-V1 leftover must not clear service A baseline-lost: %+v", seA)
 	}
 	if seB == nil || seB.GwBaselineLost || seB.Requests != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("service B must stay unaffected: %+v", seB)
 	}
 	// 重放 A 已计入历史的精确观察 a1@T：count-only 对账预算逐条对账，lifetime 保持 1。
@@ -3612,11 +3610,11 @@ func TestAIGatewayFmt6ConsumedV1LeftoverCrossSeriesKeepsBaselineLost(t *testing.
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("service A replay of its own historical observation must reconcile (1, not 2): %+v", res.Rows)
 	}
 	if left := aiAggBoundaryTotal(st, "n1|svc|gw|10.0.0.1"); left != 0 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("conservative budget must be exhausted by the replay: %d", left)
 	}
 }
@@ -3649,12 +3647,12 @@ func TestAIGatewayStaleHighWaterUpgradeReentryPreMinuteBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.1"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("stale high-water with pre-hwMin bucket must absorb the hwMin minute bucket when LastSeen > UpdatedAt (2, not 1): %+v", hw)
 	}
 	// 轮询 3：X 以聚合 3 重进 Top-32；a2 去重、a3 新接受。
@@ -3669,7 +3667,7 @@ func TestAIGatewayStaleHighWaterUpgradeReentryPreMinuteBucket(t *testing.T) {
 	}, now.Add(2*time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("stale high-water re-entry with pre-hwMin bucket must yield lifetime 3 (not 4): %+v", res.Rows)
 	}
 }
@@ -3701,12 +3699,12 @@ func TestAIGatewayFmt6SingleSeriesConsumedV1LeftoverKeepsBaselineLost(t *testing
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost || !se.GwLegacyAggregate || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("single-series fmt=6 consumed-V1 leftover registered after LastSeen must keep baseline-lost + aggregate provenance: %+v", se)
 	}
 	// 重放 a1@T（聚合-only 历史请求，无自身指纹）：count-only 对账预算对账，
@@ -3716,7 +3714,7 @@ func TestAIGatewayFmt6SingleSeriesConsumedV1LeftoverKeepsBaselineLost(t *testing
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("single-series replay of aggregate-only observation must reconcile (2, not 3): %+v", res.Rows)
 	}
 }
@@ -3753,12 +3751,12 @@ func TestAIGatewayStaleHighWaterUpgradeReentrySameSecondPreMinuteBucket(t *testi
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.1"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("stale high-water with pre-hwMin bucket and equal LastSeen must absorb the hwMin minute bucket when pre <= HW (2, not 1): %+v", hw)
 	}
 	// 轮询 3（M+35）：X 以聚合 3 重进 Top-32；a2 去重、a3 新接受。
@@ -3773,7 +3771,7 @@ func TestAIGatewayStaleHighWaterUpgradeReentrySameSecondPreMinuteBucket(t *testi
 	}, now.Add(2*time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 3 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("stale high-water re-entry with equal LastSeen and pre-hwMin bucket must yield lifetime 3 (not 4): %+v", res.Rows)
 	}
 }
@@ -3806,12 +3804,12 @@ func TestAIGatewayFmt6SameSecondConsumedV1LeftoverKeepsBaselineLost(t *testing.T
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "10.0.0.1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwBaselineLost || !se.GwLegacyAggregate || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("same-second fmt=6 consumed-V1 leftover must keep baseline-lost + aggregate provenance: %+v", se)
 	}
 	// 重放 a1@T（聚合-only 历史请求，无自身指纹）：count-only 对账预算对账，
@@ -3821,7 +3819,7 @@ func TestAIGatewayFmt6SameSecondConsumedV1LeftoverKeepsBaselineLost(t *testing.T
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("same-second replay of aggregate-only observation must reconcile (2, not 3): %+v", res.Rows)
 	}
 }
@@ -3847,12 +3845,12 @@ func TestAIGatewayCounterResetEqualAggregateStaleHighWaterNoOverAdvance(t *testi
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.1"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 10 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("reset-then-equal-aggregate high-water must not absorb the already-absorbed hwMin bucket (10, not 20): %+v", hw)
 	}
 	// M+30 重置后聚合增长到 20：增量 10。
@@ -3861,7 +3859,7 @@ func TestAIGatewayCounterResetEqualAggregateStaleHighWaterNoOverAdvance(t *testi
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 30 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("reset-then-equal-aggregate must count the post-reset delta (30, not 20): %+v", res.Rows)
 	}
 }
@@ -3875,7 +3873,7 @@ func TestAIGatewayIPv6CanonicalIngestQueryDedup(t *testing.T) {
 	tSec := now.Unix() - 30
 	dir := t.TempDir()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	expanded := "2001:0db8:0000:0000:0000:0000:0000:0001"
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		IPObservations: []protocol.AIGatewayIPObservation{
@@ -3886,12 +3884,12 @@ func TestAIGatewayIPv6CanonicalIngestQueryDedup(t *testing.T) {
 	_, ok := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "2001:db8::1"}]
 	st.mu.Unlock()
 	if !ok {
-		st.Close()
+		_ = st.Close()
 		t.Fatal("expanded IPv6 must be canonicalized into the series key")
 	}
 	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("canonical IP query must match the expanded-ingest series (1, not 0): %+v", res.Rows)
 	}
 	// 同 request_id 以压缩形态重放：指纹一致，去重，合并 lifetime 保持 1。
@@ -3902,7 +3900,7 @@ func TestAIGatewayIPv6CanonicalIngestQueryDedup(t *testing.T) {
 	}, now)
 	res = st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("replay with compressed form must deduplicate (1, not 2): %+v", res.Rows)
 	}
 }
@@ -3920,7 +3918,7 @@ func TestAIGatewayLegacyNonCanonicalIPSeriesMerged(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	merged := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "2001:db8::1"}]
 	hw := st.gwHighWater["n1|svc|gw|2001:db8::1"]
@@ -3932,20 +3930,20 @@ func TestAIGatewayLegacyNonCanonicalIPSeriesMerged(t *testing.T) {
 	}
 	st.mu.Unlock()
 	if merged == nil || merged.Requests != 5 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("noncanonical legacy series must merge into one canonical series (5, not 2/3): %+v", merged)
 	}
 	if nSeries != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("merged forms must collapse into a single series key: %d", nSeries)
 	}
 	if hw.Counts.Requests != 2 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("high-water key must be canonicalized: %+v", hw)
 	}
 	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
 	if res.TotalReqs != 5 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("merged series must be queryable by canonical IP (5): %+v", res.Rows)
 	}
 }
@@ -3974,12 +3972,12 @@ func TestAIGatewayStaleHighWaterUnrelatedSeriesFingerprintNoOverAdvance(t *testi
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	hw := st.gwHighWater["n1|svc|gw|10.0.0.1"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 10 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("unrelated series fingerprint must not absorb this series' curMin (10, not 20): %+v", hw)
 	}
 	// M+30 重置后聚合增长到 20：增量 10。
@@ -3988,7 +3986,7 @@ func TestAIGatewayStaleHighWaterUnrelatedSeriesFingerprintNoOverAdvance(t *testi
 	}, now.Add(time.Minute))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 30 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("unrelated series fingerprint must not swallow the post-reset delta (30, not 20): %+v", res.Rows)
 	}
 }
@@ -4012,12 +4010,12 @@ func TestAIGatewayNonCanonicalIPv6LegacyFingerprintReplayDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.mu.Lock()
 	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "2001:db8::1"}]
 	st.mu.Unlock()
 	if se == nil || !se.GwLegacyAggregate || !se.Approximate {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("noncanonical-IP series must be marked aggregate + approximate: %+v", se)
 	}
 	// 重放同一观察（压缩形态 IP，同 request ID/完成时间/状态）。
@@ -4026,7 +4024,7 @@ func TestAIGatewayNonCanonicalIPv6LegacyFingerprintReplayDedup(t *testing.T) {
 	}}, now)
 	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("legacy raw-IP fingerprint replay must reconcile via seeded boundary (1, not 2): %+v", res.Rows)
 	}
 }
@@ -4040,7 +4038,7 @@ func TestAIGatewayLegacyClientIPsCanonicalAliasCoalesced(t *testing.T) {
 	now := time.Now()
 	dir := t.TempDir()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	mon := &protocol.AIGatewayMonitor{ClientIPs: []protocol.AIGatewayClientIPStat{
 		{IP: "2001:0db8:0000:0000:0000:0000:0000:0001", Requests: 7},
 		{IP: "2001:db8::1", Requests: 4},
@@ -4051,12 +4049,12 @@ func TestAIGatewayLegacyClientIPsCanonicalAliasCoalesced(t *testing.T) {
 	hw := st.gwHighWater["n1|svc|gw|2001:db8::1"]
 	st.mu.Unlock()
 	if hw.Counts.Requests != 11 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("canonical alias snapshots must coalesce into one high-watermark delta (11, not 7): %+v", hw)
 	}
 	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
 	if res.TotalReqs != 11 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("coalesced aliases must yield lifetime 11 (not 7): %+v", res.Rows)
 	}
 }
@@ -4071,7 +4069,7 @@ func TestAIGatewayFingerprintStatusChangeStableRequestIDDedup(t *testing.T) {
 	tSec := now.Unix() - 60
 	dir := t.TempDir()
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 0, FinishedAtUnix: float64(tSec)},
 	}}, now)
@@ -4080,7 +4078,7 @@ func TestAIGatewayFingerprintStatusChangeStableRequestIDDedup(t *testing.T) {
 	}}, now.Add(30*time.Second))
 	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
 	if res.TotalReqs != 1 {
-		st.Close()
+		_ = st.Close()
 		t.Fatalf("status change with stable request ID must deduplicate (1, not 2): %+v", res.Rows)
 	}
 	// fmt=8 旧格式指纹兼容：盘上为含状态码的旧 V2 哈希，重放同观察去重。
@@ -4092,13 +4090,13 @@ func TestAIGatewayFingerprintStatusChangeStableRequestIDDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 	st2 := newAIIPStatsStore(dir2)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "r9", ClientIP: "10.0.0.9", Status: 200, FinishedAtUnix: float64(tSec)},
 	}}, now)
 	res2 := st2.query(nil, aiIPQueryFilter{IP: "10.0.0.9", Window: "all"}, 0)
 	if res2.TotalReqs != 1 {
-		st2.Close()
+		_ = st2.Close()
 		t.Fatalf("pre-status legacy fingerprint replay must deduplicate via compat set (1, not 2): %+v", res2.Rows)
 	}
 }
@@ -4131,7 +4129,7 @@ func TestAIGatewayPrePR177HardcodedV1FingerprintReplayDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(tSec) + 0.25},
 		{RequestID: "", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(tSec) + 0.25},
@@ -4154,7 +4152,7 @@ func TestAIGatewayLegacyCanonicalIPv6HighWaterSummedOnLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{
 			{IP: exp, Requests: 7},
@@ -4180,7 +4178,7 @@ func TestAIGatewayNonCanonicalIPv6WithExistingBoundarySeedsRemainder(t *testing.
 		t.Fatal(err)
 	}
 	st := newAIIPStatsStore(dir)
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "r1", ClientIP: comp, Status: 200, FinishedAtUnix: float64(tSec + 10)},
 	}}, now)

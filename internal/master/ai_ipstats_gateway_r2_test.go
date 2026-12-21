@@ -31,12 +31,12 @@ func TestAIGatewayAggBoundaryUpgradeReconcile(t *testing.T) {
 	st1 := newAIIPStatsStore(dir)
 	st1.ingestGatewayService("n1", "svc", gw, now)
 	if got := aiAggBoundaryTotal(st1, "n1|svc|gw|10.0.0.1"); got != 8 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("aggregate-only boundary must be 8, got %d", got)
 	}
 	res := st1.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 10 {
-		st1.Close()
+		_ = st1.Close()
 		t.Fatalf("legacy aggregate count: %+v", res.Rows)
 	}
 	if err := st1.Close(); err != nil {
@@ -44,7 +44,7 @@ func TestAIGatewayAggBoundaryUpgradeReconcile(t *testing.T) {
 	}
 	// 版本升级（重启）：边界从盘恢复。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	if got := aiAggBoundaryTotal(st2, "n1|svc|gw|10.0.0.1"); got != 8 {
 		t.Fatalf("boundary must persist across restart, got %d", got)
 	}
@@ -98,7 +98,7 @@ func TestAIGatewayLegacyPollSingleTransaction(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	// 重启后重放同一快照：recent 去重 + 高水位从盘恢复 → 无重计。
 	st2.ingestGatewayService("n1", "svc", gw, now.Add(time.Minute))
 	res := st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
@@ -123,7 +123,7 @@ func TestAIGatewayLegacyPollSingleTransaction(t *testing.T) {
 // 不同完成时间是不同观察，不得坍缩。
 func TestAIGatewayFingerprintSubSecondDistinct(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	base := float64(now.Unix())
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
@@ -140,7 +140,7 @@ func TestAIGatewayFingerprintSubSecondDistinct(t *testing.T) {
 // 重置即使增量全零也递增代际并标脏（重置不静默丢失）。
 func TestAIGatewayLegacyZeroResetBumpsGeneration(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 10, Errors: 2}},
@@ -202,7 +202,7 @@ func aiAggBoundaryTotal(st *aiIPStatsStore, key string) uint64 {
 // 受过期策略与全局上限约束；被裁剪高水位对应的存活序列标记估算不完整。
 func TestAIGatewayHighWaterBoundedExpiryAndApproximate(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.mu.Lock()
 	total := maxAIGatewayHighWater + 50
@@ -253,7 +253,7 @@ func TestAIGatewayHighWaterBoundedExpiryAndApproximate(t *testing.T) {
 // 对应高水位与迁移边界（估计器生命周期绑定序列生命周期）。
 func TestAIGatewaySeriesEvictionDropsEstimator(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.mu.Lock()
 	for i := 0; i < maxAIIPStatsPerService; i++ {

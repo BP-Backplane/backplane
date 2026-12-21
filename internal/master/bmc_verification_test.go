@@ -168,7 +168,7 @@ func TestBMCPowerOperationTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
@@ -197,7 +197,7 @@ func TestBMCPowerOperationVerifiedOn(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	deadline := time.Now().Add(15 * time.Second)
 	var got protocol.BmcOperationInspect
@@ -207,7 +207,7 @@ func TestBMCPowerOperationVerifiedOn(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "verified" {
 			break
 		}
@@ -228,7 +228,7 @@ func TestBMCPowerOperationIndeterminateOnUnknownCommand(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	deadline := time.Now().Add(15 * time.Second)
 	var got protocol.BmcOperationInspect
@@ -238,7 +238,7 @@ func TestBMCPowerOperationIndeterminateOnUnknownCommand(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "indeterminate" {
 			break
 		}
@@ -260,13 +260,13 @@ func TestBMCPowerOperationLockConflict(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	resp2, err := http.Post(ts.URL+"/api/v1/bmc/power", "application/json", byStr(`{"target_ip":"10.0.0.9","operation":"off","confirm":true}`))
 	if err != nil {
 		t.Fatalf("post2: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 for conflicting op, got %d", resp2.StatusCode)
 	}
@@ -285,7 +285,7 @@ func TestBMCPowerOperationGetNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", resp.StatusCode)
 	}
@@ -303,7 +303,7 @@ func TestBMCPowerProbeCarriesCredentials(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -326,7 +326,7 @@ func TestBMCPowerProbeCarriesCredentials(t *testing.T) {
 				t.Fatalf("get op: %v", err)
 			}
 			got := decodeOp(t, gresp)
-			gresp.Body.Close()
+			_ = gresp.Body.Close()
 			if got.VerificationStatus != "verified" {
 				t.Fatalf("expected verified op with credentials, got %+v", got)
 			}
@@ -352,7 +352,7 @@ func TestBMCPowerObservationTargetMismatchRejected(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// Wait long enough for at least two probes, then assert still verifying with no observation.
 	time.Sleep(6 * time.Second)
@@ -361,7 +361,7 @@ func TestBMCPowerObservationTargetMismatchRejected(t *testing.T) {
 		t.Fatalf("get op: %v", err)
 	}
 	got := decodeOp(t, gresp)
-	gresp.Body.Close()
+	_ = gresp.Body.Close()
 	if got.VerificationStatus != "verifying" {
 		t.Fatalf("expected verifying (mismatch rejected), got %+v", got)
 	}
@@ -381,7 +381,7 @@ func TestBMCPowerLegacyUnknownActionChinese(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	deadline := time.Now().Add(10 * time.Second)
 	var got protocol.BmcOperationInspect
@@ -391,7 +391,7 @@ func TestBMCPowerLegacyUnknownActionChinese(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "indeterminate" {
 			return
 		}
@@ -411,7 +411,7 @@ func TestBMCPowerCycleOffThenOn(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	deadline := time.Now().Add(20 * time.Second)
 	var got protocol.BmcOperationInspect
@@ -421,7 +421,7 @@ func TestBMCPowerCycleOffThenOn(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "verified" {
 			break
 		}
@@ -476,7 +476,7 @@ func TestBMCPowerCycleVerifiedWaitsForRecovery(t *testing.T) {
 		t.Fatalf("post cycle: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 等待物理迁移验证完成（Off->On）。
 	deadline := time.Now().Add(20 * time.Second)
@@ -487,7 +487,7 @@ func TestBMCPowerCycleVerifiedWaitsForRecovery(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "verified" {
 			break
 		}
@@ -507,7 +507,7 @@ func TestBMCPowerCycleVerifiedWaitsForRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post2: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 while recovery tracking holds the lock, got %d", resp2.StatusCode)
 	}
@@ -529,7 +529,7 @@ func TestBMCPowerCycleVerifiedWaitsForRecovery(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.AgentRecovery == "recovered" {
 			return
 		}
@@ -600,7 +600,7 @@ func TestBMCPowerStrictSystemBinding(t *testing.T) {
 				t.Fatalf("post: %v", err)
 			}
 			opID := decodeOp(t, resp).OperationID
-			resp.Body.Close()
+			_ = resp.Body.Close()
 
 			time.Sleep(6 * time.Second) // 至少覆盖一轮探测
 			gresp, err := http.Get(ts.URL + "/api/v1/bmc/operations/" + opID)
@@ -608,7 +608,7 @@ func TestBMCPowerStrictSystemBinding(t *testing.T) {
 				t.Fatalf("get op: %v", err)
 			}
 			got := decodeOp(t, gresp)
-			gresp.Body.Close()
+			_ = gresp.Body.Close()
 			if got.VerificationStatus != "verifying" {
 				t.Fatalf("expected verifying (observation rejected), got %+v", got)
 			}
@@ -630,7 +630,7 @@ func TestBMCPowerOperationHistoryPreservedOnEmptyShutdown(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	time.Sleep(1200 * time.Millisecond) // 至少一轮探测落盘
 
 	// 模拟重启：新 Server 加载历史后直接关闭（无任何新 BMC 请求）。
@@ -708,7 +708,7 @@ func TestBMCPowerActiveOpsNotEvictedByRetention(t *testing.T) {
 			t.Fatalf("post %d: %v", i, err)
 		}
 		ops = append(ops, decodeOp(t, resp).OperationID)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	time.Sleep(1200 * time.Millisecond) // 让持久化至少落一轮
 
@@ -719,7 +719,7 @@ func TestBMCPowerActiveOpsNotEvictedByRetention(t *testing.T) {
 			t.Fatalf("get op %d: %v", i, err)
 		}
 		got := decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.OperationID != id {
 			t.Fatalf("active op %d (%s) evicted: %+v", i, id, got)
 		}
@@ -740,7 +740,7 @@ func TestBMCPowerOperationSurvivesRestart(t *testing.T) {
 		t.Fatalf("post: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	time.Sleep(1200 * time.Millisecond) // let at least one probe land
 
 	// Simulate Master restart: fresh server over the same DataDir.
@@ -750,7 +750,7 @@ func TestBMCPowerOperationSurvivesRestart(t *testing.T) {
 		t.Fatalf("get op after restart: %v", err)
 	}
 	got := decodeOp(t, gresp)
-	gresp.Body.Close()
+	_ = gresp.Body.Close()
 	if got.OperationID != opID {
 		t.Fatalf("expected persisted op %s, got %+v", opID, got)
 	}
@@ -802,7 +802,7 @@ func TestBMCPowerAuditRecordedOncePerOperation(t *testing.T) {
 		t.Fatalf("post cycle: %v", err)
 	}
 	opID := decodeOp(t, resp).OperationID
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 等待 verified（恢复追踪 waiting，不落审计）。
 	deadline := time.Now().Add(20 * time.Second)
@@ -813,7 +813,7 @@ func TestBMCPowerAuditRecordedOncePerOperation(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.VerificationStatus == "verified" {
 			break
 		}
@@ -844,7 +844,7 @@ func TestBMCPowerAuditRecordedOncePerOperation(t *testing.T) {
 			t.Fatalf("get op: %v", err)
 		}
 		got = decodeOp(t, gresp)
-		gresp.Body.Close()
+		_ = gresp.Body.Close()
 		if got.AgentRecovery == "recovered" {
 			break
 		}

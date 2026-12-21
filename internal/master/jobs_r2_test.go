@@ -208,7 +208,7 @@ func TestJobStoreRecoveryPersistFailurePublishes(t *testing.T) {
 	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: running, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	_ = st.Close()
 	// 重建存储并注入恢复落盘故障：文档必须发布 interrupted 恢复态，绝不隔离。
 	st2 := &JobStore{
 		dir:          filepath.Join(dir, "jobs"),
@@ -253,7 +253,7 @@ func TestJobStoreRecoveryPersistFailurePublishes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st3.Close()
+	defer func() { _ = st3.Close() }()
 	job3, ok := st3.Get("job_rec")
 	if !ok || job3.Status != JobStatusInterrupted {
 		t.Fatalf("disk must converge to interrupted recovery state: ok=%v status=%q", ok, job3.Status)
@@ -277,7 +277,7 @@ func TestJobStoreRecoveryRetryRevisionAware(t *testing.T) {
 	if err := st.Create(&jobStoreDoc{Version: jobsDocVersion, Job: running, Auth: jobAuthMeta{Actor: "admin"}}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	_ = st.Close()
 	// 恢复落盘失败：陈旧 interrupted 文档（rev 1）登记为待恢复义务。
 	st2 := &JobStore{
 		dir:          filepath.Join(dir, "jobs"),
@@ -322,7 +322,7 @@ func TestJobStoreRecoveryRetryRevisionAware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st3.Close()
+	defer func() { _ = st3.Close() }()
 	job3, ok := st3.Get("job_rrev")
 	if !ok || job3.Status != JobStatusInterrupted {
 		t.Fatalf("newer revision must survive stale recovery retire: ok=%v status=%q", ok, job3.Status)
@@ -337,7 +337,7 @@ func TestJobRetentionOnTerminalTransition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.mu.Lock()
 	st.nowFn = func() time.Time { return now }

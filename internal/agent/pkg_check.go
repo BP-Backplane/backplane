@@ -48,7 +48,7 @@ var pkgCheckRunner = func(ctx context.Context, name string, args []string, extra
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(basePkgCheckEnv(), extraEnv...)
-	var stdout, stderr boundedBuffer = boundedBuffer{max: pkgCheckMaxOutput}, boundedBuffer{max: pkgCheckMaxOutput / 4}
+	var stdout, stderr = boundedBuffer{max: pkgCheckMaxOutput}, boundedBuffer{max: pkgCheckMaxOutput / 4}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	start := time.Now()
@@ -60,7 +60,6 @@ var pkgCheckRunner = func(ctx context.Context, name string, args []string, extra
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		exit = exitErr.ExitCode()
-		err = nil
 	} else if err != nil {
 		return out, errText, -1, durationMs, stdout.overflowed, err
 	}
@@ -381,7 +380,7 @@ func isDnfPkgName(s string) bool {
 		return false
 	}
 	c := s[0]
-	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+	if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
 		return false
 	}
 	for i := 1; i < len(s); i++ {

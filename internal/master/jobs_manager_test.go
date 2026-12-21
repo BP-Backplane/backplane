@@ -140,7 +140,7 @@ func TestJobManagerAsyncLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	got, ok := st2.Get("job_async")
 	if !ok || got.Status != JobStatusSucceeded || len(got.Results) != 1 {
 		t.Fatalf("persistence broken: %+v", got)

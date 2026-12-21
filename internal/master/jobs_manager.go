@@ -1498,12 +1498,3 @@ func (m *JobManager) Shutdown() {
 	_ = m.store.Close()
 	close(m.done)
 }
-
-// nodeOnline 判断节点当前在线且会话存活（派发前即时复核）。
-func nodeOnline(s *Server, nodeID string) bool {
-	rec, ok := s.store.GetNode(nodeID)
-	if !ok || rec.Status != graph.StatusOnline {
-		return false
-	}
-	return s.executor == nil || s.executor.HasSession(nodeID)
-}

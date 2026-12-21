@@ -1080,6 +1080,11 @@ func TestEvaluatorRestartRehydrateRequeuesMissingResolvedDelivery(t *testing.T) 
 	rt := nowReal.Add(-60 * time.Second).Unix()
 	st2.events[0].ResolvedAtUnix = &rt
 	st2.mu.Unlock()
+	// 替换 newTestDispatcher 按 st2 构造的发件箱前先关闭，避免两份发件箱
+	// 先后落盘互相覆盖。
+	if err := d.outbox.Close(); err != nil {
+		t.Fatal(err)
+	}
 	d.outbox = newAlertNotificationOutbox(dir, st2)
 	ev := newAlertEvaluator(ms, st2, d, rec)
 	ev.nowFn = func() time.Time { return nowReal }
@@ -1120,6 +1125,11 @@ func TestEvaluatorRestartRehydrateRequeuesMissingResolvedDelivery(t *testing.T) 
 	ev3 := newAlertEvaluator(ms, st3, d, rec3)
 	ev3.nowFn = func() time.Time { return nowReal }
 	defer func() { _ = ev3.Close() }()
+	// 关闭顺序（defer LIFO，先注册后执行）：queue.close 取消并排空异步投递
+	// worker（否则 worker 仍在向 example.test 投递并在 t.TempDir 清理后回写
+	// 发件箱导致 RemoveAll 竞态），随后发件箱落盘关闭，最后 ev3/ev 关 store。
+	defer func() { _ = d.outbox.Close() }()
+	defer d.queue.close()
 	ev3.mu.Lock()
 	queued3 := len(ev3.pendingResolved)
 	ev3.mu.Unlock()

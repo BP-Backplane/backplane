@@ -583,11 +583,6 @@ func (a *ConsoleAuth) AuthRev() uint64 {
 	return a.authRev
 }
 
-// tokenByIDValid 报告指定 ID 的 PAT 是否仍存在（未撤销）且未过期（任务派发前复核用）。
-func (a *ConsoleAuth) tokenByIDValid(id string) bool {
-	return a.tokenByID(id) != nil
-}
-
 // tokenByID 返回指定 ID 的存活令牌记录（未撤销且未过期）；不存在/已撤销/已过期
 // 返回 nil。任务派发前复核用（P0-02：执行期完整授权复核需读取实时策略）。
 // 返回值是锁内深拷贝快照：调用方在锁外读取 Policy 切片不会与策略变更竞争。
@@ -611,17 +606,6 @@ func (a *ConsoleAuth) tokenByID(id string) *apiToken {
 		}
 	}
 	return nil
-}
-
-// userRole 返回用户的当前角色（任务派发前复核账号存续与角色用）。
-func (a *ConsoleAuth) userRole(username string) (consoleRole, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	account, ok := a.accounts[username]
-	if !ok {
-		return "", false
-	}
-	return account.Role, true
 }
 
 // userAccountID 返回用户的稳定账号生成身份（P0-01：任务派发前复核账号未被

@@ -16,7 +16,7 @@ func gwObs(rid, ip string, ts int64, status int) protocol.AIGatewayIPObservation
 // TestAIGatewayRepeatedSnapshot100Polls 验收：同一快照重复 100 次轮询不放大计数。
 func TestAIGatewayRepeatedSnapshot100Polls(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	gw := &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		gwObs("r1", "10.0.0.1", now.Unix(), 200),
@@ -39,7 +39,7 @@ func TestAIGatewayRepeatedSnapshot100Polls(t *testing.T) {
 // TestAIGatewayQueueRollAddsExactlyOne 验收：队列 [A,B,C] → [B,C,D] 恰好新增 1 条。
 func TestAIGatewayQueueRollAddsExactlyOne(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		gwObs("A", "10.0.0.1", now.Unix()-30, 200),
@@ -66,7 +66,7 @@ func TestAIGatewayQueueRollAddsExactlyOne(t *testing.T) {
 // TestAIGatewayQueueRollBeyondHistory 验收：队列滚出原始内容后历史计数仍保留。
 func TestAIGatewayQueueRollBeyondHistory(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	for i, rid := range []string{"r1", "r2", "r3"} {
 		st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
@@ -88,7 +88,7 @@ func TestAIGatewayQueueRollBeyondHistory(t *testing.T) {
 // （P1-07），节点隔离经 node_id 过滤验证。
 func TestAIGatewayNodeIsolation(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "docker:vllm", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		gwObs("r1", "10.0.0.1", now.Unix(), 200),
@@ -113,7 +113,7 @@ func TestAIGatewayNodeIsolation(t *testing.T) {
 // 聚合不变不虚构。
 func TestAIGatewayLegacyAgentFallback(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	gw := &protocol.AIGatewayMonitor{
 		RecentRequests: []protocol.AIGatewayRequestSample{
@@ -170,7 +170,7 @@ func TestAIGatewayLegacyHighWaterSurvivesRestart(t *testing.T) {
 	}
 	// 重启后重复同一快照：recent 去重 + 高水位从盘恢复 → 计数不变。
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.ingestGatewayService("n1", "svc", gw, now.Add(time.Minute))
 	res := st2.query(nil, aiIPQueryFilter{Window: "all"}, 0)
 	if res.TotalReqs != 10 {
@@ -189,7 +189,7 @@ func TestAIGatewayLegacyHighWaterSurvivesRestart(t *testing.T) {
 // （10 → 8）不发生 uint64 回绕：该字段增量 0，高水位保留旧值。
 func TestAIGatewayLegacyRollingQueueNoUnderflow(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{
@@ -224,7 +224,7 @@ func TestAIGatewayLegacyRollingQueueNoUnderflow(t *testing.T) {
 // 高水位归零，重新填充的聚合整体计为新流量。
 func TestAIGatewayLegacyCounterResetRecounts(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
 		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 10, Errors: 2}},
@@ -264,7 +264,7 @@ func TestAIGatewaySeenTimestampPersisted(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	st2 := newAIIPStatsStore(dir)
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 	st2.mu.Lock()
 	gotTS := st2.gatewaySeen[fp]
 	st2.mu.Unlock()
@@ -276,7 +276,7 @@ func TestAIGatewaySeenTimestampPersisted(t *testing.T) {
 // TestAIGatewayLastSeenMonotonic 验收 P1-06：较旧完成时间的观察不得回拨 LastSeen。
 func TestAIGatewayLastSeenMonotonic(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		gwObs("r1", "10.0.0.1", now.Unix(), 200),
@@ -297,7 +297,7 @@ func TestAIGatewayLastSeenMonotonic(t *testing.T) {
 // best-effort 指纹与完成时间顶替的观察标记 approximate。
 func TestAIGatewayMissingRequestIDApproximate(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix()), Status: 200},                                     // 无 request ID
@@ -318,7 +318,7 @@ func TestAIGatewayMissingRequestIDApproximate(t *testing.T) {
 // 去重的记录不会在首批观察中重计。
 func TestAIGatewayLegacyToPreciseBoundary(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	shared := []protocol.AIGatewayRequestSample{
 		{RequestID: "rr1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(now.Unix() - 5)},
@@ -337,7 +337,7 @@ func TestAIGatewayLegacyToPreciseBoundary(t *testing.T) {
 // TestAIGatewayIgnoresMalformed 验收：非法 IP、负 token、不合理时间戳被忽略。
 func TestAIGatewayIgnoresMalformed(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "m1", ClientIP: "not-an-ip", FinishedAtUnix: float64(now.Unix())},
@@ -355,7 +355,7 @@ func TestAIGatewayIgnoresMalformed(t *testing.T) {
 // TestAIGatewayGatewayErrorTokensRecorded 验收网关错误与 token 计数。
 func TestAIGatewayGatewayErrorTokensRecorded(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now()
 	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
 		{RequestID: "e1", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix()), Status: 503, PromptTokens: 100, CompletionTokens: 0},

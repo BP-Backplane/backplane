@@ -902,13 +902,13 @@ loop:
 			if f.err != nil {
 				t.Fatalf("scoped PAT ws read: %v", f.err)
 			}
-			switch {
-			case f.evt.Type == "node_updated":
+			switch f.evt.Type {
+			case "node_updated":
 				if f.evt.NodeID != "node-a" {
 					t.Fatalf("out-of-scope event leaked to scoped PAT: %+v", f.evt)
 				}
 				gotA = true
-			case f.evt.Type == "appliance_updated":
+			case "appliance_updated":
 				payload, _ := f.evt.Payload.(map[string]any)
 				owner, _ := payload["owner_node_id"].(string)
 				if owner != "node-a" {

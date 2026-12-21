@@ -1502,9 +1502,9 @@ func aiGatewayFingerprint(nodeID, serviceID, ip, requestID string, finishedAt fl
 	rid := strings.TrimSpace(requestID)
 	h := fnv.New64a()
 	if rid == "" {
-		fmt.Fprintf(h, "obs|%s|%s|%s|nf|%g|%d", nodeID, serviceID, ip, finishedAt, status)
+		_, _ = fmt.Fprintf(h, "obs|%s|%s|%s|nf|%g|%d", nodeID, serviceID, ip, finishedAt, status)
 	} else {
-		fmt.Fprintf(h, "obs|%s|%s|%s|%s|%g", nodeID, serviceID, ip, rid, finishedAt)
+		_, _ = fmt.Fprintf(h, "obs|%s|%s|%s|%s|%g", nodeID, serviceID, ip, rid, finishedAt)
 	}
 	return fmt.Sprintf("%016x", h.Sum64())
 }
@@ -1518,7 +1518,7 @@ func aiGatewayFingerprintPreStatus(nodeID, serviceID, ip, requestID string, fini
 		rid = fmt.Sprintf("nf|%g|%d", finishedAt, status)
 	}
 	h := fnv.New64a()
-	fmt.Fprintf(h, "obs|%s|%s|%s|%s|%g|%d", nodeID, serviceID, ip, rid, finishedAt, status)
+	_, _ = fmt.Fprintf(h, "obs|%s|%s|%s|%s|%g|%d", nodeID, serviceID, ip, rid, finishedAt, status)
 	return fmt.Sprintf("%016x", h.Sum64())
 }
 

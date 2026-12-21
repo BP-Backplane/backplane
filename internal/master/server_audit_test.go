@@ -467,7 +467,7 @@ func TestAuditAttributionPATAndTimeRange(t *testing.T) {
 
 	// 时间范围：since_ts 取最早事件（console_login）时间戳（含），until_ts 取当前（含）。
 	now := time.Now().Unix()
-	var minTS int64 = now + 100000
+	var minTS = now + 100000
 	for _, e := range byActor.Events {
 		if e.TimestampUnix < minTS {
 			minTS = e.TimestampUnix

@@ -56,7 +56,7 @@ func TestAIAccelRingSameTimestampDedup(t *testing.T) {
 		t.Fatalf("expected 2 device observations, got %+v", evs)
 	}
 	// index 回退设备证据带正确 Index。
-	var huaweiIdx int = -1
+	var huaweiIdx = -1
 	for _, e := range evs {
 		if e.Vendor == "huawei" {
 			huaweiIdx = e.Index
