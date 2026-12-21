@@ -301,8 +301,10 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		present    bool
 		lastValid  int64
 		// R19-P1-04：当前窗口聚合与分指标最近有效观测时间，恢复证据按规则
-		// 目标指标核对。
+		// 目标指标核对。R20-P1-05：基线窗口聚合同样保留，ttft/tpot/throughput
+		// 规则要求基线窗口存在该指标正观测（可比基线）才可恢复。
 		cur           aiWindowAgg
+		base          aiWindowAgg
 		lastTTFTValid int64
 		lastTPOTValid int64
 		lastGenValid  int64
@@ -325,7 +327,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		}
 		outcomes = append(outcomes, svcOutcome{
 			key: t.key, name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData,
-			present: t.present, lastValid: t.lastValid, cur: cur,
+			present: t.present, lastValid: t.lastValid, cur: cur, base: base,
 			lastTTFTValid: t.lastTTFTValid, lastTPOTValid: t.lastTPOTValid, lastGenValid: t.lastGenValid,
 		})
 	}
@@ -345,7 +347,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		if !o.sufficient || len(o.findings) > 0 || !o.present || o.lastValid <= 0 || nowUnix-o.lastValid > aiAlertServiceFreshSec {
 			continue
 		}
-		if !aiRegressionMetricFreshEvidence(rule.Metric, o.cur, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, nowUnix) {
+		if !aiRegressionMetricFreshEvidence(rule.Metric, o.cur, o.base, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, nowUnix) {
 			continue
 		}
 		healthy = append(healthy, o.key)
@@ -398,26 +400,51 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services, healthy: healthy}
 }
 
-// aiRegressionMetricFreshEvidence R19-P1-04：回归规则恢复的健康证据必须来自
-// 目标指标本身。rule.Metric = ttft/tpot/throughput 时要求当前窗口有该指标的
-// 充足正观测（计数 >0 且窗口均值 >0）且该指标最近一次有效正观测时间戳新鲜；
-// metric = ""（全部）及其他指标时要求三个核心性能指标至少一个有新鲜正观测
-// 证据。requests_running 等无关 Prometheus 指标的 SampleValid 不足以构成证据：
-// 目标指标整体消失（历史存 0）时计数为 0、分指标时间戳停更，不得误恢复。
-func aiRegressionMetricFreshEvidence(ruleMetric string, cur aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, nowUnix int64) bool {
+// aiRegressionMetricFreshEvidence 回归规则恢复的健康证据按规则目标指标核对
+// （R19-P1-04 / R20-P1-04 / R20-P1-05 / R20-P1-06）：
+//   - metric = ttft/tpot/throughput：要求基线窗口存在该指标正观测
+//     （base 计数 >0，可比基线；完全缺失的基线不得凭空恢复），且当前窗口
+//     该指标有正观测（计数 >0、窗口均值 >0）且该指标最近一次有效正观测
+//     时间戳新鲜。
+//   - metric = queue/preemption/cache_hit/telemetry：调用方已核对
+//     sufficient + present + lastValid 新鲜（调用处循环），通用观测即构成
+//     恢复证据，绝不要求无关的 TTFT/TPOT/吞吐正观测（R20-P1-06：仅暴露
+//     requests_waiting 等 Prometheus 计数的服务必须能恢复）。
+//   - metric = ""（全部指标规则）：基线出现过的每个核心指标都必须在当前
+//     窗口有新鲜正观测证据（R20-P1-04：触发指标消失而其余指标健康时不得
+//     恢复）；基线三个核心指标计数全为 0（如 queue-only Prometheus 服务）
+//     时回退通用证据。
+//
+// requests_running 等无关 Prometheus 指标的 SampleValid 不足以构成核心指标
+// 证据：目标指标整体消失（历史存 0）时计数为 0、分指标时间戳停更，不得误恢复。
+func aiRegressionMetricFreshEvidence(ruleMetric string, cur, base aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, nowUnix int64) bool {
 	fresh := func(ts int64) bool { return ts > 0 && nowUnix-ts <= aiAlertServiceFreshSec }
 	ttftOK := cur.ttftCount > 0 && cur.ttftAvg() > 0 && fresh(lastTTFTValid)
 	tpotOK := cur.tpotCount > 0 && cur.tpotAvg() > 0 && fresh(lastTPOTValid)
 	genOK := cur.genCount > 0 && cur.genAvg() > 0 && fresh(lastGenValid)
 	switch ruleMetric {
 	case "ttft":
-		return ttftOK
+		return base.ttftCount > 0 && ttftOK
 	case "tpot":
-		return tpotOK
+		return base.tpotCount > 0 && tpotOK
 	case "throughput":
-		return genOK
+		return base.genCount > 0 && genOK
+	case "queue", "preemption", "cache_hit", "telemetry":
+		return true
 	}
-	return ttftOK || tpotOK || genOK
+	if base.ttftCount == 0 && base.tpotCount == 0 && base.genCount == 0 {
+		return true
+	}
+	if base.ttftCount > 0 && !ttftOK {
+		return false
+	}
+	if base.tpotCount > 0 && !tpotOK {
+		return false
+	}
+	if base.genCount > 0 && !genOK {
+		return false
+	}
+	return true
 }
 
 // ---------------- 展示辅助 ----------------
