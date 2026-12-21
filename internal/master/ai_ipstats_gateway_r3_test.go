@@ -3948,3 +3948,156 @@ func TestAIGatewayLegacyNonCanonicalIPSeriesMerged(t *testing.T) {
 		t.Fatalf("merged series must be queryable by canonical IP (5): %+v", res.Rows)
 	}
 }
+
+// TestAIGatewayStaleHighWaterUnrelatedSeriesFingerprintNoOverAdvance 验收
+// R22-P1-08（R21-P1-07 跨序列变体）：与
+// TestAIGatewayCounterResetEqualAggregateStaleHighWaterNoOverAdvance 同构的
+// fmt=7 文档（重置前聚合 10 + 重置后聚合 10，HW=10 更新于 M+15 == LastSeen，
+// GatewaySeen 原本为空），另加独立网关序列 B 与其一条真正 V2 指纹（收录秒
+// M+20 > hw.UpdatedAt）。旧实现以文档级 maxSeenSecond 判定：B 的晚秒指纹为
+// 序列 A 充当 recent-only 证据，curMin(10) 被吸收，HW 推进到 min(10+10, 20)=20，
+// M+30 聚合 20 重进 Top-32 时增量 20-20=0，lifetime 停在 20（丢重置后增量 10）。
+// 修复后多网关序列文档中晚秒指纹不归属本序列（FNV 哈希无 request ID 不可逐条
+// 归属），curMin 不吸收，聚合增量 10，lifetime 30。
+func TestAIGatewayStaleHighWaterUnrelatedSeriesFingerprintNoOverAdvance(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	m := minuteKey(now.Unix() - 120)
+	fpB := aiGatewayFingerprint("n1", "svc", "10.0.0.2", "b1", float64(m+18), 200)
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":7,"series":[`+
+		`{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.1","requests":20,"approximate":true,"last_seen_unix":%d,"min":{"%d":{"r":10},"%d":{"r":10}}},`+
+		`{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.2","requests":1,"approximate":true,"last_seen_unix":%d,"min":{"%d":{"r":1}}}`+
+		`],"gateway_seen":["%s|%d"],"gw_high_water":[{"k":"n1|svc|gw|10.0.0.1","r":10,"u":%d}]}`,
+		m+15, m-60, m, m+20, m, fpB, m+20, m+15)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.mu.Lock()
+	hw := st.gwHighWater["n1|svc|gw|10.0.0.1"]
+	st.mu.Unlock()
+	if hw.Counts.Requests != 10 {
+		st.Close()
+		t.Fatalf("unrelated series fingerprint must not absorb this series' curMin (10, not 20): %+v", hw)
+	}
+	// M+30 重置后聚合增长到 20：增量 10。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 20}},
+	}, now.Add(time.Minute))
+	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
+	if res.TotalReqs != 30 {
+		st.Close()
+		t.Fatalf("unrelated series fingerprint must not swallow the post-reset delta (30, not 20): %+v", res.Rows)
+	}
+}
+
+// TestAIGatewayNonCanonicalIPv6LegacyFingerprintReplayDedup 验收 R22-P1-09：
+// a5c923f 时代以原始展开 IPv6 串哈希的 fmt=8 文档（单条精确观察 r1，序列键
+// 规范化为 2001:db8::1），升级后重放同一观察：旧持久化指纹 H(展开 IP, r1, T, 200)
+// 与新指纹 H(规范 IP, r1, T, 200) 不匹配，精确-only 序列无聚合对账边界时
+// lifetime 2。修复后加载时非规范 IP 序列标记 GwLegacyAggregate + Approximate
+// 并播种 count-only 对账边界（CreatedAt = LastSeen = T），r1@T 经边界对账
+// （1 -> 0），lifetime 保持 1。
+func TestAIGatewayNonCanonicalIPv6LegacyFingerprintReplayDedup(t *testing.T) {
+	now := time.Now()
+	tSec := now.Unix() - 120
+	dir := t.TempDir()
+	expanded := "2001:0db8:0000:0000:0000:0000:0000:0001"
+	fpRaw := aiGatewayFingerprintPreStatus("n1", "svc", expanded, "r1", float64(tSec)+0.25, 200)
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":8,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"%s","requests":1,"last_seen_unix":%d}],"gateway_seen":["%s|%d"]}`,
+		expanded, tSec, fpRaw, tSec)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.mu.Lock()
+	se := st.data[aiIPSeriesKey{NodeID: "n1", ServiceID: "svc", Source: protocol.AIIPSourceGateway, IP: "2001:db8::1"}]
+	st.mu.Unlock()
+	if se == nil || !se.GwLegacyAggregate || !se.Approximate {
+		st.Close()
+		t.Fatalf("noncanonical-IP series must be marked aggregate + approximate: %+v", se)
+	}
+	// 重放同一观察（压缩形态 IP，同 request ID/完成时间/状态）。
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r1", ClientIP: "2001:db8::1", Status: 200, FinishedAtUnix: float64(tSec) + 0.25},
+	}}, now)
+	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
+	if res.TotalReqs != 1 {
+		st.Close()
+		t.Fatalf("legacy raw-IP fingerprint replay must reconcile via seeded boundary (1, not 2): %+v", res.Rows)
+	}
+}
+
+// TestAIGatewayLegacyClientIPsCanonicalAliasCoalesced 验收 R22-P1-11：同一旧版
+// 快照中规范形态相同的 client_ips 别名（展开/压缩 IPv6）是不相交请求，先按规范
+// IP 合并计数再做高水位增量：7 + 4 同快照增量 11、HW=11、lifetime 11（旧实现
+// 逐条对同一高水位处理：第一条 delta 7 / HW 7，第二条 delta 0 / HW 7，lifetime
+// 停在 7）。重复同一快照不得重计。
+func TestAIGatewayLegacyClientIPsCanonicalAliasCoalesced(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	mon := &protocol.AIGatewayMonitor{ClientIPs: []protocol.AIGatewayClientIPStat{
+		{IP: "2001:0db8:0000:0000:0000:0000:0000:0001", Requests: 7},
+		{IP: "2001:db8::1", Requests: 4},
+	}}
+	st.ingestGatewayService("n1", "svc", mon, now)
+	st.ingestGatewayService("n1", "svc", mon, now.Add(30*time.Second))
+	st.mu.Lock()
+	hw := st.gwHighWater["n1|svc|gw|2001:db8::1"]
+	st.mu.Unlock()
+	if hw.Counts.Requests != 11 {
+		st.Close()
+		t.Fatalf("canonical alias snapshots must coalesce into one high-watermark delta (11, not 7): %+v", hw)
+	}
+	res := st.query(nil, aiIPQueryFilter{IP: "2001:db8::1", Window: "all"}, 0)
+	if res.TotalReqs != 11 {
+		st.Close()
+		t.Fatalf("coalesced aliases must yield lifetime 11 (not 7): %+v", res.Rows)
+	}
+}
+
+// TestAIGatewayFingerprintStatusChangeStableRequestIDDedup 验收 R22-P1-12
+// （spec §2.4 / README 去重契约）：有 request ID 时请求身份 = (节点, 服务,
+// request ID, 完成时间)，状态码不计入指纹。同一 r1@T 先以缺省状态 0、再以
+// 最终状态 200 连续摄取：lifetime 1（旧实现指纹仅因状态码不同，lifetime 2）。
+// 另验收 fmt=8 旧格式指纹（状态码计入哈希）的兼容重放去重。
+func TestAIGatewayFingerprintStatusChangeStableRequestIDDedup(t *testing.T) {
+	now := time.Now()
+	tSec := now.Unix() - 60
+	dir := t.TempDir()
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 0, FinishedAtUnix: float64(tSec)},
+	}}, now)
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(tSec)},
+	}}, now.Add(30*time.Second))
+	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
+	if res.TotalReqs != 1 {
+		st.Close()
+		t.Fatalf("status change with stable request ID must deduplicate (1, not 2): %+v", res.Rows)
+	}
+	// fmt=8 旧格式指纹兼容：盘上为含状态码的旧 V2 哈希，重放同观察去重。
+	dir2 := t.TempDir()
+	fpOld := aiGatewayFingerprintPreStatus("n1", "svc", "10.0.0.9", "r9", float64(tSec), 200)
+	doc2 := fmt.Sprintf(`{"version":2,"gw_seen_fmt":8,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.9","requests":1,"last_seen_unix":%d}],"gateway_seen":["%s|%d"]}`,
+		tSec, fpOld, tSec)
+	if err := os.WriteFile(filepath.Join(dir2, "ai-ip-stats.json"), []byte(doc2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2 := newAIIPStatsStore(dir2)
+	defer st2.Close()
+	st2.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r9", ClientIP: "10.0.0.9", Status: 200, FinishedAtUnix: float64(tSec)},
+	}}, now)
+	res2 := st2.query(nil, aiIPQueryFilter{IP: "10.0.0.9", Window: "all"}, 0)
+	if res2.TotalReqs != 1 {
+		st2.Close()
+		t.Fatalf("pre-status legacy fingerprint replay must deduplicate via compat set (1, not 2): %+v", res2.Rows)
+	}
+}
