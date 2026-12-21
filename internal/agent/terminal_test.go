@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"os/user"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +150,39 @@ func TestBuildUnixTerminalCmdSetsHomeWhenProcessEnvOmitsIt(t *testing.T) {
 	}
 	if m["TERM"] != "xterm-256color" {
 		t.Fatalf("TERM = %q, want xterm-256color", m["TERM"])
+	}
+}
+
+func TestResolveUnixTerminalWorkDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	if got := resolveUnixTerminalWorkDir(tmpDir, os.Stat); got != tmpDir {
+		t.Fatalf("resolveUnixTerminalWorkDir(%q) = %q, want %q", tmpDir, got, tmpDir)
+	}
+	filePath := filepath.Join(tmpDir, "not-a-dir")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	if got := resolveUnixTerminalWorkDir(filePath, os.Stat); got != "" {
+		t.Fatalf("expected empty dir for regular file, got %q", got)
+	}
+	if got := resolveUnixTerminalWorkDir(filepath.Join(tmpDir, "missing"), os.Stat); got != "" {
+		t.Fatalf("expected empty dir for missing path, got %q", got)
+	}
+}
+
+func TestBuildUnixTerminalCmdDefaultsToHomeDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	ident := resolveUnixUserIdentity()
+	wantDir := resolveUnixTerminalWorkDir(ident.homeDir, os.Stat)
+
+	cmd, err := buildUnixTerminalCmd(protocol.TerminalOpenRequest{TargetType: protocol.TargetHost})
+	if err != nil {
+		t.Fatalf("buildUnixTerminalCmd failed: %v", err)
+	}
+	if cmd.Dir != wantDir {
+		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, wantDir)
+	}
+	if wantDir == "" {
+		t.Fatalf("expected existing resolved home directory for current user %+v", ident)
 	}
 }

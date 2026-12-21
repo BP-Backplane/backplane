@@ -123,6 +123,18 @@ func buildUnixHostTerminalEnv(base []string, shell string, ident unixUserIdentit
 	return mergeUnixEnv(base, overrides, defaults)
 }
 
+func resolveUnixTerminalWorkDir(homeDir string, statFn func(string) (os.FileInfo, error)) string {
+	home := strings.TrimSpace(homeDir)
+	if home == "" || statFn == nil {
+		return ""
+	}
+	info, err := statFn(home)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return home
+}
+
 func buildUnixTerminalCmd(req protocol.TerminalOpenRequest) (*exec.Cmd, error) {
 	switch req.TargetType {
 	case protocol.TargetHost:
@@ -134,11 +146,10 @@ func buildUnixTerminalCmd(req protocol.TerminalOpenRequest) (*exec.Cmd, error) {
 		} else {
 			cmd = exec.Command(shell, "-i")
 		}
-		home, _ := os.UserHomeDir()
-		if home != "" {
-			cmd.Dir = home
-		}
 		ident := resolveUnixUserIdentity()
+		if dir := resolveUnixTerminalWorkDir(ident.homeDir, os.Stat); dir != "" {
+			cmd.Dir = dir
+		}
 		cmd.Env = buildUnixHostTerminalEnv(os.Environ(), shell, ident)
 		return cmd, nil
 
