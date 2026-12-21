@@ -521,8 +521,8 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	// R14 反例 I：尾部缺失槽位判定必须相位感知并锚定重复时序证据。尾部 run =
 	// 节奏等于 c = gapCad[n-2] 的最长间隔后缀（runStart 起共 n-1-runStart 个
 	// 间隔），其相位 p = run 内全部样本 (ts[k]-from) mod c 锚定的最小相位（相位
-	// 聚在最小相位起 < c/4 有界完成抖动带内时；散布超出带时回退 c/2 映射下中位
-	// 数回绕到 [0, c)），网格锚
+	// 聚在最小覆盖圆弧内 span <= c/4 有界完成抖动带时，圆弧起点即调度相位；
+	// 散布超出带时回退 c/2 映射下中位数回绕到 [0, c)），网格锚
 	// k = round((lastTS-(from+p))/c)，gridLast = from+p+k×c：
 	//   - 尾部节奏 run 有重复证据（n >= 3 或 run 自身 >= 2 个样本）：重建相位
 	//     网格后对严格落在 (gridLast, to) 内的全部调度槽位逐个累加缺失，跨越
@@ -570,19 +570,33 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 			}
 			sort.Float64s(phases)
 			// 完成时间戳只会延迟（>= 调度时刻，有界完成抖动内不会提前）：run 相位
-			// 聚在最小相位起 < c/4 的有界抖动带内（如 0..3s 完成抖动）时，最小相位
-			// 即调度相位，且该判定与 c/2 回绕边界无关（P1-19 反例 K：26s 相位 13、
-			// 5 个内部 1s 延迟使相位 13/14 对半分，14 是 13 上方 +1 而非回绕 -12，
-			// 旧 c/2 映射下中位取 -12 回绕到 14；多数内部抖动：相位 2×4 + 3×6 时
-			// 下中位取 3，锚定最小相位取 2）。相位散布超出抖动带（如首样本晚完成
-			// 3s 且 run 横跨 c/2）时回退 c/2 映射下中位数。
-			anchor := phases[0]
-			p := anchor
-			for _, ph := range phases {
-				if ph-anchor >= float64(ci)/4 {
-					p = -1
-					break
+			// 聚在最小覆盖圆弧内（span <= c/4，与 <= 1.25×c 段抖动带一致即完成
+			// 延迟 <= c/4）时，圆弧起点即调度相位，且该判定与 c/2 回绕边界无关
+			// （P1-19 反例 K：26s 相位 13、5 个内部 1s 延迟使相位 13/14 对半分，
+			// 14 是 13 上方 +1 而非回绕 -12，旧 c/2 映射下中位取 -12 回绕到 14；
+			// 多数内部抖动：相位 2×4 + 3×6 时下中位取 3，锚定最小相位取 2）。
+			// 相位散布超出抖动带（如首样本晚完成 3s 且 run 横跨 c/2）时回退
+			// c/2 映射下中位数。最大圆间隙法同时处理相位对跨 0/c-1 回绕边界的
+			// 圆弧（P1-19 R17 反例 L1：25s 相位弧 [24, 0]，旧线性 phases[0] 起
+			// 检查 24-0=24 >= 6.25 回退中位数丢槽位 299）与 span 恰为 c/4 的
+			// 边界（反例 L2：c=36 相位 11/20，span=9 = c/4，旧 < c/4 严格口径
+			// 回退中位数）。
+			m := len(phases)
+			maxGap := -1.0
+			maxGapIdx := 0
+			for i := 0; i < m-1; i++ {
+				if g := phases[i+1] - phases[i]; g > maxGap {
+					maxGap = g
+					maxGapIdx = i
 				}
+			}
+			if g := phases[0] + float64(ci) - phases[m-1]; g > maxGap {
+				maxGap = g
+				maxGapIdx = m - 1
+			}
+			p := -1.0
+			if span := float64(ci) - maxGap; span <= float64(ci)/4 {
+				p = phases[(maxGapIdx+1)%m]
 			}
 			if p < 0 {
 				norm := make([]float64, 0, len(phases))
