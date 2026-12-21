@@ -151,6 +151,13 @@ type aiHistorySeries struct {
 	// 不能单独作为恢复证据新鲜度基准；恢复判定用这两个时间戳。
 	LastValidTS   int64 `json:"last_valid_unix,omitempty"`
 	LastGwValidTS int64 `json:"last_gw_valid_unix,omitempty"`
+	// LastTTFTValidTS/LastTPOTValidTS/LastGenValidTS（R19-P1-04）：TTFT/TPOT/
+	// Decode 吞吐（GenToksPerSec）三个指标各自最近一次有效正观测（SampleValid
+	// 且对应值 >0）的时间戳。目标指标整体消失时 LastValidTS 仍会被
+	// requests_running 等无关指标推进，回归告警恢复必须用分指标新鲜证据。
+	LastTTFTValidTS int64 `json:"last_ttft_valid_unix,omitempty"`
+	LastTPOTValidTS int64 `json:"last_tpot_valid_unix,omitempty"`
+	LastGenValidTS  int64 `json:"last_gen_valid_unix,omitempty"`
 	// LastSnapGen（P1-01 R4）：最近一次出现在节点快照时的快照代号
 	// （store.snapGen[nodeID] 单调递增）。在场判定 = LastSnapGen ==
 	// store.snapGen[nodeID]：同一 Unix 秒内的两次快照代号不同，第一次快照
@@ -398,6 +405,17 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 			samp.GatewayValid, samp.GatewayRequests, samp.GatewayErrors = aiGatewaySampleDelta(se, svc.Metrics, nowUnix)
 			if svc.Metrics.SampleValid {
 				se.LastValidTS = nowUnix
+				// R19-P1-04：分指标有效正观测时间戳。目标指标消失（存 0）时不
+				// 推进，回归告警恢复按指标核对新鲜证据。
+				if svc.Metrics.AvgTTFTMs > 0 {
+					se.LastTTFTValidTS = nowUnix
+				}
+				if svc.Metrics.AvgTPOTMs > 0 {
+					se.LastTPOTValidTS = nowUnix
+				}
+				if svc.Metrics.GenToksPerSec > 0 {
+					se.LastGenValidTS = nowUnix
+				}
 			}
 			// R10-P1-01：恢复证据资格与网关聚合的兼容性谓词同口径：新 Agent
 			// 显式 GatewayCountersValid，或旧 Agent 回退 SampleValid + 非零累计

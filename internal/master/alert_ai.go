@@ -143,6 +143,7 @@ func nodeRegressionTargetsFrom(se *aiHistorySeries, lastSnapGen uint64) aiRegres
 	return aiRegressionTarget{
 		key: se.Key, recordID: se.RecordID, node: se.NodeID, name: se.Name,
 		updatedAt: se.UpdatedAt, lastValid: se.LastValidTS,
+		lastTTFTValid: se.LastTTFTValidTS, lastTPOTValid: se.LastTPOTValidTS, lastGenValid: se.LastGenValidTS,
 		present: lastSnapGen != 0 && se.LastSnapGen == lastSnapGen,
 	}
 }
@@ -299,6 +300,12 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		hasData    bool
 		present    bool
 		lastValid  int64
+		// R19-P1-04：当前窗口聚合与分指标最近有效观测时间，恢复证据按规则
+		// 目标指标核对。
+		cur           aiWindowAgg
+		lastTTFTValid int64
+		lastTPOTValid int64
+		lastGenValid  int64
 	}
 	var outcomes []svcOutcome
 	for _, t := range targets {
@@ -316,7 +323,11 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 			}
 			actionable = append(actionable, f)
 		}
-		outcomes = append(outcomes, svcOutcome{key: t.key, name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData, present: t.present, lastValid: t.lastValid})
+		outcomes = append(outcomes, svcOutcome{
+			key: t.key, name: t.name, findings: actionable, sufficient: res.Sufficient, hasData: hasData,
+			present: t.present, lastValid: t.lastValid, cur: cur,
+			lastTTFTValid: t.lastTTFTValid, lastTPOTValid: t.lastTPOTValid, lastGenValid: t.lastGenValid,
+		})
 	}
 
 	var breaching []aiRegressionFinding
@@ -327,11 +338,17 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	// 仅用于 Detail。恢复证据要求：样本充分（Sufficient）且无可行动发现、服务
 	// 出现在最近一次快照（present）、最近一次有效指标观测在 aiAlertServiceFreshSec
 	// 内。证据不足的序列不得充当其他服务超阈期间的健康证据。
+	// R19-P1-04：还要求规则目标指标本身在当前窗口有新鲜正观测证据（仅
+	// requests_running 等无关指标的 SampleValid 不足以恢复）。
 	var healthy []string
 	for _, o := range outcomes {
-		if o.sufficient && len(o.findings) == 0 && o.present && o.lastValid > 0 && nowUnix-o.lastValid <= aiAlertServiceFreshSec {
-			healthy = append(healthy, o.key)
+		if !o.sufficient || len(o.findings) > 0 || !o.present || o.lastValid <= 0 || nowUnix-o.lastValid > aiAlertServiceFreshSec {
+			continue
 		}
+		if !aiRegressionMetricFreshEvidence(rule.Metric, o.cur, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, nowUnix) {
+			continue
+		}
+		healthy = append(healthy, o.key)
 	}
 	if len(breaching) == 0 {
 		// 无当前超阈：即使部分序列证据不足也返回 dataOK=true + healthy（P1-01 R3）：
@@ -379,6 +396,28 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	// 活跃刷新合并（P1-01 R2 case 2）：healthy 同时携带，评估器据此保留尚未
 	// 恢复的既有受影响身份，仅移除本轮已有新鲜健康证据者。
 	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services, healthy: healthy}
+}
+
+// aiRegressionMetricFreshEvidence R19-P1-04：回归规则恢复的健康证据必须来自
+// 目标指标本身。rule.Metric = ttft/tpot/throughput 时要求当前窗口有该指标的
+// 充足正观测（计数 >0 且窗口均值 >0）且该指标最近一次有效正观测时间戳新鲜；
+// metric = ""（全部）及其他指标时要求三个核心性能指标至少一个有新鲜正观测
+// 证据。requests_running 等无关 Prometheus 指标的 SampleValid 不足以构成证据：
+// 目标指标整体消失（历史存 0）时计数为 0、分指标时间戳停更，不得误恢复。
+func aiRegressionMetricFreshEvidence(ruleMetric string, cur aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, nowUnix int64) bool {
+	fresh := func(ts int64) bool { return ts > 0 && nowUnix-ts <= aiAlertServiceFreshSec }
+	ttftOK := cur.ttftCount > 0 && cur.ttftAvg() > 0 && fresh(lastTTFTValid)
+	tpotOK := cur.tpotCount > 0 && cur.tpotAvg() > 0 && fresh(lastTPOTValid)
+	genOK := cur.genCount > 0 && cur.genAvg() > 0 && fresh(lastGenValid)
+	switch ruleMetric {
+	case "ttft":
+		return ttftOK
+	case "tpot":
+		return tpotOK
+	case "throughput":
+		return genOK
+	}
+	return ttftOK || tpotOK || genOK
 }
 
 // ---------------- 展示辅助 ----------------
