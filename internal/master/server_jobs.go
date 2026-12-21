@@ -46,7 +46,13 @@ type jobsIdempotencyEntry struct {
 }
 
 // jobsIdempotencyMaxEntries 是有界保留上限（超出淘汰最旧条目）。
-const jobsIdempotencyMaxEntries = 512
+// R13-P1-02：必须覆盖健康集群可同时保留的 keyed 任务总量——终态保留
+// （jobsRetentionTerminal=500）+ 活跃（jobsMaxActiveJobs=16）+ 排队
+// （jobsQueueCapacity=100）= 616，且这些映射全部受保护（任务文档仍在存储）
+// 绝不淘汰。旧上限 512 < 616：500 个终态 keyed 任务完成后，仅 13 个并发
+// keyed 任务（16 活跃 + 100 排队范围内）即触发容量耗尽 fail-closed 503。
+// 加 512 余量覆盖不可读/审计待决映射的额外占用。
+const jobsIdempotencyMaxEntries = jobsRetentionTerminal + jobsMaxActiveJobs + jobsQueueCapacity + 512
 
 // jobsCanonicalRequest 是规范化请求表示：字段序固定、字符串归一，
 // 语义相同的请求（键序/空白差异）哈希一致。
