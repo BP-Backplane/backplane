@@ -712,8 +712,14 @@ func (s *aiIPStatsStore) loadDoc() {
 		//     计数器归零重置（反例 N1：HW=0 于 T+60、lifetime=50 为重置前历史）
 		//     或普通队列轮转（反例 N2：HW=1、lifetime=20），不对账；
 		//   - se.Minute 存在严格早于 hwMin 的桶（反例 N1'/N2'：重置前/轮转前历史
-		//     与 recent-only 增量共存）：仅以严格晚于 hwMin 的桶贡献推进 HW
-		//     （上限 se lifetime），pre-hwMin 桶不得吸收；
+		//     与 recent-only 增量共存）：仅以 hwMin 及更晚的桶贡献推进 HW
+		//     （上限 se lifetime），pre-hwMin 桶不得吸收。se.LastSeen > hw.UpdatedAt
+		//     时 hwMin 分钟桶（curMin）还包含 hw.UpdatedAt 之后的 recent-only 流量
+		//     （R19 反例 R19-P1-02：pre == HW 证明 HW 在 hw.UpdatedAt 时完全来自
+		//     pre，curMin 全部为 hw.UpdatedAt 之后增量；pre > HW 时 curMin + post
+		//     为未吸收增量上界），curMin 随 post 一并吸收；se.LastSeen ==
+		//     hw.UpdatedAt 时 curMin 已被 HW 更新时吸收（聚合快照覆盖至该时刻），
+		//     不重复吸收；
 		//   - 否则（无早于 hwMin 的桶，lifetime 与 hwMin 分钟桶一致）：以序列
 		//     lifetime 对账（反例 M/M'：recent-only 接受的 a2 与 HW 同秒/同分钟，
 		//     M' 的 se.LastSeen == hw.UpdatedAt 使严格大于判定失效，分钟桶无法区分
@@ -731,16 +737,19 @@ func (s *aiIPStatsStore) loadDoc() {
 						return
 					}
 					hwMin := entry.UpdatedAt - entry.UpdatedAt%60
-					var post aiIPBucketCounts
+					var post, curMin aiIPBucketCounts
 					hasPre := false
 					for m, b := range se.Minute {
-						if m < hwMin {
+						switch {
+						case m < hwMin:
 							hasPre = true
-						} else if m > hwMin {
+						case m > hwMin:
 							post.Requests += b.Requests
 							post.Errors += b.Errors
 							post.PromptTokens += b.PromptTokens
 							post.CompletionTokens += b.CompletionTokens
+						default:
+							curMin = b
 						}
 					}
 					next := entry.Counts
@@ -749,6 +758,17 @@ func (s *aiIPStatsStore) loadDoc() {
 						next.Errors += post.Errors
 						next.PromptTokens += post.PromptTokens
 						next.CompletionTokens += post.CompletionTokens
+						if se.LastSeen > entry.UpdatedAt {
+							// R19-P1-02：hw.UpdatedAt 之后仍有观察（recent-only 接受不
+							// 推进活动高水位），hwMin 分钟桶包含 hw.UpdatedAt 之后的流量：
+							// pre == hw 时 HW 在 hw.UpdatedAt 完全来自 pre，curMin 全部为
+							// 其后增量；pre > hw（计数器归零重置/队列轮转）时 curMin + post
+							// 为未吸收增量上界。统一以 curMin + post 推进，上限 se lifetime。
+							next.Requests += curMin.Requests
+							next.Errors += curMin.Errors
+							next.PromptTokens += curMin.PromptTokens
+							next.CompletionTokens += curMin.CompletionTokens
+						}
 					} else {
 						next.Requests = maxU64(next.Requests, se.Requests)
 						next.Errors = maxU64(next.Errors, se.Errors)
@@ -786,11 +806,14 @@ func (s *aiIPStatsStore) loadDoc() {
 		//   - totalGatewayRequests：文档全部网关序列 lifetime 之和（多服务文档中
 		//     其他服务的 V2 指纹不得为本序列的精确-only 证明背书，反例 Q1）；
 		//   - 非 approximate 序列可证明精确-only（lifetime 全部指纹化），清除标记；
-		//   - approximate 序列仅当 genuineV2Count >= totalGatewayRequests（单序列
-		//     文档即 >= se.Requests）时 lifetime 可证明在 24h 窗口内被全量指纹化，
-		//     清除标记；否则（V2 指纹不足，含 24h 过期后指纹缺席）保留合法聚合
-		//     丢失标记并记录聚合来源，首批精确观察经 count-only 对账预算逐条对账
-		//     （lifetime 100 而非 200）。存在聚合边界的序列不受影响。
+		//   - approximate 序列仅当单网关序列文档（gwSeriesCount == 1）且
+		//     genuineV2Count >= totalGatewayRequests（单序列文档即 >= se.Requests）
+		//     时 lifetime 可证明在 24h 窗口内被全量指纹化，清除标记；否则
+		//     （多网关序列共存时 fmt=6 无逐序列指纹归属，其他序列的指纹——含已
+		//     消费 V1 兼容条目残留的无标记哈希——不能为本序列背书；或 V2 指纹
+		//     不足，含 24h 过期后指纹缺席）保留合法聚合丢失标记并记录聚合来源，
+		//     首批精确观察经 count-only 对账预算逐条对账（lifetime 100 而非
+		//     200）。存在聚合边界的序列不受影响。
 		genuineV2Count := 0
 		for fp, ts := range v2Only {
 			if _, hasTwin := v1TwinAtSecond[ts][fp]; !hasTwin {
@@ -798,9 +821,11 @@ func (s *aiIPStatsStore) loadDoc() {
 			}
 		}
 		var totalGatewayRequests uint64
+		gwSeriesCount := 0
 		for key, se := range s.data {
 			if key.Source == protocol.AIIPSourceGateway {
 				totalGatewayRequests += se.Requests
+				gwSeriesCount++
 			}
 		}
 		if doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix {
@@ -816,7 +841,11 @@ func (s *aiIPStatsStore) loadDoc() {
 					se.GwBaselineLost = false
 					continue
 				}
-				if uint64(genuineV2Count) >= totalGatewayRequests {
+				// R19-P1-01：多网关序列文档中另一序列已消费 V1 残留的无标记哈希与
+				// V2 指纹（反例：服务 B H1(b1)|T + H2(b1)|T+15 使 genuineV2Count(2)
+				// >= totalGatewayRequests(2)）误清服务 A 的标记，重放 A 已计入历史的
+				// 精确观察直接 lifetime+1。仅单序列文档可用全局指纹计数证明精确-only。
+				if gwSeriesCount == 1 && uint64(genuineV2Count) >= totalGatewayRequests {
 					se.GwBaselineLost = false
 				} else {
 					se.GwLegacyAggregate = true
