@@ -4,8 +4,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os/user"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,5 +46,107 @@ func TestRunPlatformTerminalUnblocksOnChildExit(t *testing.T) {
 	buf := make([]byte, 64)
 	if _, err := clientSide.Read(buf); err != io.EOF {
 		t.Fatalf("client side read after stream close = %v, want io.EOF", err)
+	}
+}
+
+func envSliceToMap(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func TestResolveUnixUserIdentityFallback(t *testing.T) {
+	// 1. systemd 启动场景：HOME/LOGNAME 缺失，仅 USER=root
+	ident := resolveUnixUserIdentityWith(
+		func(k string) string {
+			if k == "USER" {
+				return "root"
+			}
+			return ""
+		},
+		func() (*user.User, error) {
+			return &user.User{Username: "root", HomeDir: "/root"}, nil
+		},
+		func() int { return 0 },
+	)
+	if ident.username != "root" || ident.homeDir != "/root" {
+		t.Fatalf("unexpected identity from user.Current fallback: %+v", ident)
+	}
+
+	// 2. user.Current 失败时，euid=0 保底 /root 与 root
+	identRoot := resolveUnixUserIdentityWith(
+		func(string) string { return "" },
+		func() (*user.User, error) { return nil, errors.New("nss unavailable") },
+		func() int { return 0 },
+	)
+	if identRoot.username != "root" || identRoot.homeDir != "/root" {
+		t.Fatalf("unexpected root fallback: %+v", identRoot)
+	}
+
+	// 3. 显式环境变量优先
+	identCustom := resolveUnixUserIdentityWith(
+		func(k string) string {
+			switch k {
+			case "HOME":
+				return "/home/ops"
+			case "USER":
+				return "ops"
+			}
+			return ""
+		},
+		func() (*user.User, error) {
+			return &user.User{Username: "other", HomeDir: "/home/other"}, nil
+		},
+		func() int { return 1000 },
+	)
+	if identCustom.username != "ops" || identCustom.homeDir != "/home/ops" {
+		t.Fatalf("expected explicit env preserved, got %+v", identCustom)
+	}
+}
+
+func TestBuildUnixHostTerminalEnvReplacesMissingOrEmptyHome(t *testing.T) {
+	env := buildUnixHostTerminalEnv(
+		[]string{"PATH=/usr/bin", "HOME=", "TERM=dumb", "USER=alice"},
+		"/bin/bash",
+		unixUserIdentity{username: "alice", homeDir: "/home/alice"},
+	)
+	m := envSliceToMap(env)
+	if m["HOME"] != "/home/alice" {
+		t.Fatalf("HOME = %q, want /home/alice", m["HOME"])
+	}
+	if m["USER"] != "alice" || m["LOGNAME"] != "alice" || m["SHELL"] != "/bin/bash" {
+		t.Fatalf("unexpected user/shell env: %v", m)
+	}
+	if m["TERM"] != "xterm-256color" || m["COLORTERM"] != "truecolor" {
+		t.Fatalf("unexpected TERM/COLORTERM: %v", m)
+	}
+	// Ensure no duplicate HOME entries remain.
+	homeCount := 0
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "HOME=") {
+			homeCount++
+		}
+	}
+	if homeCount != 1 {
+		t.Fatalf("expected single HOME entry, got %d in %v", homeCount, env)
+	}
+}
+
+func TestBuildUnixTerminalCmdSetsHomeWhenProcessEnvOmitsIt(t *testing.T) {
+	t.Setenv("HOME", "")
+	cmd, err := buildUnixTerminalCmd(protocol.TerminalOpenRequest{TargetType: protocol.TargetHost})
+	if err != nil {
+		t.Fatalf("buildUnixTerminalCmd failed: %v", err)
+	}
+	m := envSliceToMap(cmd.Env)
+	if strings.TrimSpace(m["HOME"]) == "" {
+		t.Fatalf("expected non-empty HOME in terminal cmd.Env, got %v", m)
+	}
+	if m["TERM"] != "xterm-256color" {
+		t.Fatalf("TERM = %q, want xterm-256color", m["TERM"])
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -16,6 +18,110 @@ import (
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
+
+type unixUserIdentity struct {
+	username string
+	homeDir  string
+}
+
+// resolveUnixUserIdentityWith resolves effective Unix username and home directory
+// from environment variables, falling back to OS user database (needed when bp-agent
+// runs under systemd without HOME/LOGNAME populated) and UID 0 defaults.
+func resolveUnixUserIdentityWith(
+	getenv func(string) string,
+	currentUser func() (*user.User, error),
+	euid func() int,
+) unixUserIdentity {
+	var cur *user.User
+	loadCur := func() *user.User {
+		if cur == nil && currentUser != nil {
+			if u, err := currentUser(); err == nil {
+				cur = u
+			}
+		}
+		return cur
+	}
+
+	home := strings.TrimSpace(getenv("HOME"))
+	if home == "" {
+		if u := loadCur(); u != nil {
+			home = strings.TrimSpace(u.HomeDir)
+		}
+	}
+	if home == "" && euid != nil && euid() == 0 {
+		home = "/root"
+	}
+
+	username := strings.TrimSpace(getenv("USER"))
+	if username == "" {
+		username = strings.TrimSpace(getenv("LOGNAME"))
+	}
+	if username == "" {
+		if u := loadCur(); u != nil {
+			username = strings.TrimSpace(u.Username)
+		}
+	}
+	if username == "" && euid != nil && euid() == 0 {
+		username = "root"
+	}
+
+	return unixUserIdentity{
+		username: username,
+		homeDir:  home,
+	}
+}
+
+func resolveUnixUserIdentity() unixUserIdentity {
+	return resolveUnixUserIdentityWith(os.Getenv, user.Current, os.Geteuid)
+}
+
+// mergeUnixEnv merges base environment entries with overrides (always set) and
+// defaults (set only when missing or empty in base), avoiding duplicate keys.
+func mergeUnixEnv(base []string, overrides, defaults map[string]string) []string {
+	merged := make(map[string]string, len(base)+len(overrides)+len(defaults))
+	for _, kv := range base {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range defaults {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		if strings.TrimSpace(merged[k]) == "" {
+			merged[k] = v
+		}
+	}
+	for k, v := range overrides {
+		merged[k] = v
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+merged[k])
+	}
+	return out
+}
+
+func buildUnixHostTerminalEnv(base []string, shell string, ident unixUserIdentity) []string {
+	defaults := map[string]string{
+		"HOME":    ident.homeDir,
+		"USER":    ident.username,
+		"LOGNAME": ident.username,
+		"SHELL":   shell,
+	}
+	overrides := map[string]string{
+		"TERM":      "xterm-256color",
+		"COLORTERM": "truecolor",
+	}
+	return mergeUnixEnv(base, overrides, defaults)
+}
 
 func buildUnixTerminalCmd(req protocol.TerminalOpenRequest) (*exec.Cmd, error) {
 	switch req.TargetType {
@@ -32,18 +138,19 @@ func buildUnixTerminalCmd(req protocol.TerminalOpenRequest) (*exec.Cmd, error) {
 		if home != "" {
 			cmd.Dir = home
 		}
-		cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+		ident := resolveUnixUserIdentity()
+		cmd.Env = buildUnixHostTerminalEnv(os.Environ(), shell, ident)
 		return cmd, nil
 
 	case protocol.TargetLXC:
 		if _, err := exec.LookPath("pct"); err == nil {
 			cmd := exec.Command("pct", "enter", strings.TrimSpace(req.TargetID))
-			cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+			cmd.Env = mergeUnixEnv(os.Environ(), map[string]string{"TERM": "xterm-256color"}, nil)
 			return cmd, nil
 		}
 		if _, err := exec.LookPath("lxc-attach"); err == nil {
 			cmd := exec.Command("lxc-attach", "-n", strings.TrimSpace(req.TargetID), "--", "/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash -l || exec sh -i")
-			cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+			cmd.Env = mergeUnixEnv(os.Environ(), map[string]string{"TERM": "xterm-256color"}, nil)
 			return cmd, nil
 		}
 		return nil, fmt.Errorf("本机未检测到 pct 或 lxc-attach 命令")
@@ -54,7 +161,7 @@ func buildUnixTerminalCmd(req protocol.TerminalOpenRequest) (*exec.Cmd, error) {
 			return nil, fmt.Errorf("本机未检测到 %s 命令", tool)
 		}
 		cmd := exec.Command(tool, "exec", "-it", "-e", "TERM=xterm-256color", strings.TrimSpace(req.TargetID), "/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh")
-		cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+		cmd.Env = mergeUnixEnv(os.Environ(), map[string]string{"TERM": "xterm-256color"}, nil)
 		return cmd, nil
 
 	default:
