@@ -7,6 +7,7 @@ package master
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -4099,5 +4100,92 @@ func TestAIGatewayFingerprintStatusChangeStableRequestIDDedup(t *testing.T) {
 	if res2.TotalReqs != 1 {
 		st2.Close()
 		t.Fatalf("pre-status legacy fingerprint replay must deduplicate via compat set (1, not 2): %+v", res2.Rows)
+	}
+}
+
+func TestAIGatewayPrePR177HardcodedV1FingerprintReplayDedup(t *testing.T) {
+	// 1. Pin exact pre-PR-#177 FNV-64a hash literals against aiGatewayFingerprintV1.
+	const fixedTSec int64 = 1760000000
+	if got := aiGatewayFingerprintV1("n1", "svc", "10.0.0.1", "r1", float64(fixedTSec)+0.25, 200); got != "ac6f9e07d88c3e03" {
+		t.Fatalf("R23-P1-06: pre-PR-#177 rid V1 hash mismatch: got %q want %q", got, "ac6f9e07d88c3e03")
+	}
+	if got := aiGatewayFingerprintV1("n1", "svc", "10.0.0.1", "", float64(fixedTSec)+0.25, 200); got != "e27e681def4e40cc" {
+		t.Fatalf("R23-P1-06: pre-PR-#177 empty-rid V1 hash mismatch: got %q want %q", got, "e27e681def4e40cc")
+	}
+
+	// 2. End-to-end gw_seen_fmt=1 load + replay within live 24h retention window.
+	now := time.Now()
+	tSec := now.Unix() - 60
+	histFNV := func(s string) string {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(s))
+		return fmt.Sprintf("%016x", h.Sum64())
+	}
+	realV1RID := histFNV(fmt.Sprintf("obs|n1|svc|10.0.0.1|r1|%d|200", tSec))
+	realV1NF := histFNV(fmt.Sprintf("obs|n1|svc|10.0.0.1|nf|%d|200|%d|200", tSec, tSec))
+
+	dir := t.TempDir()
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":1,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.1","requests":2,"last_seen_unix":%d}],"gateway_seen":["%s|%d","%s|%d"]}`,
+		tSec, realV1RID, tSec, realV1NF, tSec)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r1", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(tSec) + 0.25},
+		{RequestID: "", ClientIP: "10.0.0.1", Status: 200, FinishedAtUnix: float64(tSec) + 0.25},
+	}}, now)
+	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
+	if res.TotalReqs != 2 {
+		t.Fatalf("R23-P1-06: real pre-PR-#177 V1 hashes must deduplicate on replay (2, not 4): %+v", res.Rows)
+	}
+}
+
+func TestAIGatewayLegacyCanonicalIPv6HighWaterSummedOnLoad(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	m := now.Unix() - 120
+	dir := t.TempDir()
+	exp := "2001:0db8:0000:0000:0000:0000:0000:0001"
+	comp := "2001:db8::1"
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":7,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":%q,"requests":7,"last_seen_unix":%d,"minute":{"%d":{"r":1},"%d":{"r":6}}},{"node_id":"n1","service_id":"svc","source":"gateway","ip":%q,"requests":4,"last_seen_unix":%d,"minute":{"%d":{"r":4}}}],"gw_high_water":[{"k":"n1|svc|gw|%s","r":7,"u":%d},{"k":"n1|svc|gw|%s","r":4,"u":%d}]}`,
+		exp, m+10, m-60, m, comp, m+10, m, exp, m+10, comp, m+10)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{
+			{IP: exp, Requests: 7},
+			{IP: comp, Requests: 4},
+		},
+	}, now)
+	res := st.query(nil, aiIPQueryFilter{IP: comp, Window: "all"}, 0)
+	if res.TotalReqs != 11 {
+		t.Fatalf("R23-P1-07: colliding canonical IPv6 HW entries must sum on load (11, not 15/18): %+v", res.Rows)
+	}
+}
+
+func TestAIGatewayNonCanonicalIPv6WithExistingBoundarySeedsRemainder(t *testing.T) {
+	now := time.Now()
+	tSec := now.Unix() - 60
+	dir := t.TempDir()
+	exp := "2001:0db8:0000:0000:0000:0000:0000:0001"
+	comp := "2001:db8::1"
+	fpExp := aiGatewayFingerprint("n1", "svc", exp, "r1", float64(tSec+10), 200)
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":7,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":%q,"requests":2,"last_seen_unix":%d}],"gateway_seen":["%s|%d"],"gw_agg_boundary":[{"k":"n1|svc|gw|%s","c":1,"t":%d}]}`,
+		exp, tSec+10, fpExp, tSec+10, exp, tSec)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer st.Close()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{IPObservations: []protocol.AIGatewayIPObservation{
+		{RequestID: "r1", ClientIP: comp, Status: 200, FinishedAtUnix: float64(tSec + 10)},
+	}}, now)
+	res := st.query(nil, aiIPQueryFilter{IP: comp, Window: "all"}, 0)
+	if res.TotalReqs != 2 {
+		t.Fatalf("R23-P1-08: non-canonical IPv6 with existing agg boundary must still seed remainder for r1@T+10 (2, not 3): %+v", res.Rows)
 	}
 }

@@ -624,8 +624,19 @@ func (s *aiIPStatsStore) loadDoc() {
 				},
 				UpdatedAt: ts,
 			}
-			if existing, ok := s.gwHighWater[k]; ok && existing.UpdatedAt >= ts {
-				continue // 同键重复（规范化碰撞）：保留较新条目。
+			if existing, ok := s.gwHighWater[k]; ok {
+				// R23-P1-07：同一规范 IPv6 键在 fmt<9 文档中可能由不同拼写各自累计，
+				// 加载时按不交集拼写累加计数并取较新更新时间，与 doc.Series 及
+				// ingestGatewayLegacyTx 保持一致。
+				existing.Counts.Requests += entry.Counts.Requests
+				existing.Counts.Errors += entry.Counts.Errors
+				existing.Counts.PromptTokens += entry.Counts.PromptTokens
+				existing.Counts.CompletionTokens += entry.Counts.CompletionTokens
+				if ts > existing.UpdatedAt {
+					existing.UpdatedAt = ts
+				}
+				s.gwHighWater[k] = existing
+				continue
 			}
 			s.gwHighWater[k] = entry
 		}
@@ -645,7 +656,16 @@ func (s *aiIPStatsStore) loadDoc() {
 				},
 				UpdatedAt: ts,
 			}
-			if existing, ok := s.gwEvictedBaseline[k]; ok && existing.UpdatedAt >= ts {
+			if existing, ok := s.gwEvictedBaseline[k]; ok {
+				// R23-P1-07：同上，规范化碰撞时累加淘汰基线计数并取较新时间戳。
+				existing.Counts.Requests += entry.Counts.Requests
+				existing.Counts.Errors += entry.Counts.Errors
+				existing.Counts.PromptTokens += entry.Counts.PromptTokens
+				existing.Counts.CompletionTokens += entry.Counts.CompletionTokens
+				if ts > existing.UpdatedAt {
+					existing.UpdatedAt = ts
+				}
+				s.gwEvictedBaseline[k] = existing
 				continue
 			}
 			s.gwEvictedBaseline[k] = entry
@@ -718,14 +738,20 @@ func (s *aiIPStatsStore) loadDoc() {
 				hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
 				se.GwLegacyAggregate = true
 				se.Approximate = true
-				if len(s.gwAggBoundary[hwKey]) == 0 {
+				// R23-P1-08：即使已有更早的 gwAggBoundary（如 r0@T），仍为未覆盖的
+				// 非规范精确观察（如 r1@T+10）补足到 se.LastSeen 的 count-only 边界。
+				var existingBoundaryCount uint64
+				for _, b := range s.gwAggBoundary[hwKey] {
+					existingBoundaryCount += b.Count
+				}
+				if se.Requests > existingBoundaryCount {
 					createdAt := se.LastSeen
 					if createdAt <= 0 {
 						createdAt = now
 					}
-					s.gwAggBoundary[hwKey] = []aiGatewayAggBoundaryEntry{{
-						Count: se.Requests, CreatedAt: createdAt, LegacyCountOnly: true,
-					}}
+					s.gwAggBoundary[hwKey] = append(s.gwAggBoundary[hwKey], aiGatewayAggBoundaryEntry{
+						Count: se.Requests - existingBoundaryCount, CreatedAt: createdAt, LegacyCountOnly: true,
+					})
 				}
 			}
 		}
@@ -1496,19 +1522,16 @@ func aiGatewayFingerprintPreStatus(nodeID, serviceID, ip, requestID string, fini
 	return fmt.Sprintf("%016x", h.Sum64())
 }
 
-// aiGatewayFingerprintV1 是 PR #177 之前的旧指纹格式（完成时间 %.0f 取整）。
-// R3-P1-02：升级后旧格式指纹在持久化 gateway_seen 中以 "|1" 标记保留，摄取时
-// 同时计算 V1/V2 指纹并对两者去重，旧观察不得因格式变化被重新接受；V1 集合
-// 随 24h 保留期有界淘汰（兼容过渡期）。R22-P1-12：有 request ID 时同样不含
-// 状态码。
+// aiGatewayFingerprintV1 是 PR #177 之前的旧指纹格式（完成时间 %.0f 取整，
+// 含 status；无 request ID 时为 "nf|%.0f|%d" 并再附带 "%.0f|%d"）。
+// R23-P1-06：必须保持与历史上落盘的 V1 哈希逐字节一致，不得随 V2 去掉 status。
 func aiGatewayFingerprintV1(nodeID, serviceID, ip, requestID string, finishedAt float64, status int) string {
 	rid := strings.TrimSpace(requestID)
-	h := fnv.New64a()
 	if rid == "" {
-		fmt.Fprintf(h, "obs|%s|%s|%s|nf|%.0f|%d", nodeID, serviceID, ip, finishedAt, status)
-	} else {
-		fmt.Fprintf(h, "obs|%s|%s|%s|%s|%.0f", nodeID, serviceID, ip, rid, finishedAt)
+		rid = fmt.Sprintf("nf|%.0f|%d", finishedAt, status)
 	}
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "obs|%s|%s|%s|%s|%.0f|%d", nodeID, serviceID, ip, rid, finishedAt, status)
 	return fmt.Sprintf("%016x", h.Sum64())
 }
 
