@@ -506,15 +506,6 @@ func (s *aiIPStatsStore) loadDoc() {
 		}
 		bySecond[fp] = struct{}{}
 	}
-	// R3-P1-02（R17）：全部无标记 V2 指纹的最大收录秒。fmt <= 6 候选来源歧义判定用：
-	// 存在严格晚于候选收录秒的 V2 指纹即视为来源不可逐条重建（候选自身观察的 V2 可能
-	// 被刷新到更晚秒，或无关 V2 同秒/晚秒共存，无原始 request ID 不可区分），保守丢弃。
-	var maxV2Second int64
-	for _, ts := range v2Only {
-		if ts > maxV2Second {
-			maxV2Second = ts
-		}
-	}
 	// R3-P1-02（R9）：按收录秒分组的 "|1" 候选集合（同秒孤立 V2 检查用：秒 T 的
 	// 无标记哈希自身是否也有 "|1" 孪生）。
 	v1TwinAtSecond := make(map[int64]map[string]struct{})
@@ -525,6 +516,22 @@ func (s *aiIPStatsStore) loadDoc() {
 			v1TwinAtSecond[c.ts] = m
 		}
 		m[c.fp] = struct{}{}
+	}
+	// R3-P1-02（R17/R18 反例 F'）：孤立无标记 V2 指纹的最大收录秒。fmt <= 6 候选
+	// 来源歧义判定用：存在严格晚于候选收录秒的孤立 V2 指纹即视为来源不可逐条重建
+	// （候选自身观察的 V2 可能被刷新到更晚秒，或无关 V2 同秒/晚秒共存，无原始
+	// request ID 不可区分），保守丢弃。孤立判定与 orphanSecond 同口径：同秒存在
+	// "|1" 孪生的无标记条目只是 9215ad9 复制的真正 V1 孪生（纯 V1 携带 H|T +
+	// H|T|1），不得计入——否则纯 V1 多轮轮询（T1 < T2）的晚秒孪生误杀早秒候选
+	// （反例 F'：干净序列被标 Approximate，早秒兼容条目被丢弃）。
+	var maxV2Second int64
+	for fp, ts := range v2Only {
+		if _, hasTwin := v1TwinAtSecond[ts][fp]; hasTwin {
+			continue
+		}
+		if ts > maxV2Second {
+			maxV2Second = ts
+		}
 	}
 	// R10-P2-04：同秒孤立 V2 判定按收录秒一次算成（O(N)），该秒全部候选复用，
 	// 不再对每个候选重复扫描同秒无标记哈希。
@@ -694,60 +701,108 @@ func (s *aiIPStatsStore) loadDoc() {
 				se.GwLegacyAggregate = true
 			}
 		}
-		// R2-P1-02（R16 反例 M / R17 反例 N1、N2）：7aa4fa3 的 recent-only 接受不
-		// 推进活动高水位（R15 反例 L 修复前），Top-32 省略期间落盘的 fmt < 8 文档
-		// 可携带陈旧活动高水位（gwHighWater < 序列 lifetime）。加载时仅在 recent-only
-		// 接受严格晚于高水位更新时间（se.LastSeen > hw.UpdatedAt）时才以序列 lifetime
-		// 对账陈旧高水位（无活动高水位时同语义对账淘汰基线，se.LastSeen >
-		// bl.UpdatedAt）：聚合重进 Top-32 时 prev 为对账后值，聚合增量经 covered 扣减
-		// 不重复计入已接受观察（lifetime 3 而非 4）。
-		// hw.UpdatedAt >= se.LastSeen 时不得对账：高水位在序列最后一次观察之后更新，
-		// 差距来自计数器归零重置（反例 N1：gwHighWater=0 于 T+60、lifetime=50 为重置前
-		// 历史，对账到 50 会吞掉重置后聚合 cur<50 的全部增量）或普通队列轮转（反例
-		// N2：gwHighWater=1、lifetime=20，对账到 20 吞掉后续增量 19）。fmt=8 文档由
-		// 修复后代码写出（recent-only 逐条推进高水位），对账为增量 0 的无操作。
+		// R2-P1-02（R16 反例 M/M'、R17 反例 N1/N2、R18 反例 N1'/N2'）：7aa4fa3 的
+		// recent-only 接受不推进活动高水位（R15 反例 L 修复前），Top-32 省略期间
+		// 落盘的 fmt < 8 文档可携带陈旧活动高水位（gwHighWater < 序列 lifetime）。
+		// 加载时对账陈旧高水位（无活动高水位时同语义对账淘汰基线），但只对账
+		// hw.UpdatedAt 所在分钟（hwMin）之后的分钟桶贡献，hwMin 之前的桶来自
+		// 计数器归零重置前历史或队列轮转前历史，整体 lifetime 对账会吞掉重置/
+		// 轮转后的聚合增量：
+		//   - se.LastSeen < hw.UpdatedAt：高水位在序列最后观察之后更新，差距来自
+		//     计数器归零重置（反例 N1：HW=0 于 T+60、lifetime=50 为重置前历史）
+		//     或普通队列轮转（反例 N2：HW=1、lifetime=20），不对账；
+		//   - se.Minute 存在严格早于 hwMin 的桶（反例 N1'/N2'：重置前/轮转前历史
+		//     与 recent-only 增量共存）：仅以严格晚于 hwMin 的桶贡献推进 HW
+		//     （上限 se lifetime），pre-hwMin 桶不得吸收；
+		//   - 否则（无早于 hwMin 的桶，lifetime 与 hwMin 分钟桶一致）：以序列
+		//     lifetime 对账（反例 M/M'：recent-only 接受的 a2 与 HW 同秒/同分钟，
+		//     M' 的 se.LastSeen == hw.UpdatedAt 使严格大于判定失效，分钟桶无法区分
+		//     覆盖，lifetime 即 recent-only 已接受全集）。
+		// fmt=8 文档由修复后代码写出（recent-only 逐条推进高水位），对账为增量 0
+		// 的无操作。
 		if doc.GatewaySeenFmt < aiGatewaySeenFmtCurrent {
 			for key, se := range s.data {
 				if key.Source != protocol.AIIPSourceGateway || se.Requests == 0 {
 					continue
 				}
 				hwKey := aiStatsKey(key.NodeID, key.ServiceID) + "|gw|" + key.IP
+				reconcileStaleEntry := func(entry *aiGatewayHWEntry) {
+					if se.LastSeen < entry.UpdatedAt {
+						return
+					}
+					hwMin := entry.UpdatedAt - entry.UpdatedAt%60
+					var post aiIPBucketCounts
+					hasPre := false
+					for m, b := range se.Minute {
+						if m < hwMin {
+							hasPre = true
+						} else if m > hwMin {
+							post.Requests += b.Requests
+							post.Errors += b.Errors
+							post.PromptTokens += b.PromptTokens
+							post.CompletionTokens += b.CompletionTokens
+						}
+					}
+					next := entry.Counts
+					if hasPre {
+						next.Requests += post.Requests
+						next.Errors += post.Errors
+						next.PromptTokens += post.PromptTokens
+						next.CompletionTokens += post.CompletionTokens
+					} else {
+						next.Requests = maxU64(next.Requests, se.Requests)
+						next.Errors = maxU64(next.Errors, se.Errors)
+						next.PromptTokens = maxU64(next.PromptTokens, se.PromptTokens)
+						next.CompletionTokens = maxU64(next.CompletionTokens, se.CompletionTokens)
+					}
+					next.Requests = minU64(next.Requests, se.Requests)
+					next.Errors = minU64(next.Errors, se.Errors)
+					next.PromptTokens = minU64(next.PromptTokens, se.PromptTokens)
+					next.CompletionTokens = minU64(next.CompletionTokens, se.CompletionTokens)
+					if next == entry.Counts {
+						return
+					}
+					entry.Counts = next
+					entry.UpdatedAt = now
+				}
 				if hw, ok := s.gwHighWater[hwKey]; ok {
-					if se.LastSeen > hw.UpdatedAt &&
-						(hw.Counts.Requests < se.Requests || hw.Counts.Errors < se.Errors ||
-							hw.Counts.PromptTokens < se.PromptTokens || hw.Counts.CompletionTokens < se.CompletionTokens) {
-						hw.Counts.Requests = maxU64(hw.Counts.Requests, se.Requests)
-						hw.Counts.Errors = maxU64(hw.Counts.Errors, se.Errors)
-						hw.Counts.PromptTokens = maxU64(hw.Counts.PromptTokens, se.PromptTokens)
-						hw.Counts.CompletionTokens = maxU64(hw.Counts.CompletionTokens, se.CompletionTokens)
-						hw.UpdatedAt = now
-						s.gwHighWater[hwKey] = hw
-					}
+					reconcileStaleEntry(&hw)
+					s.gwHighWater[hwKey] = hw
 				} else if bl, ok := s.gwEvictedBaseline[hwKey]; ok {
-					if se.LastSeen > bl.UpdatedAt &&
-						(bl.Counts.Requests < se.Requests || bl.Counts.Errors < se.Errors ||
-							bl.Counts.PromptTokens < se.PromptTokens || bl.Counts.CompletionTokens < se.CompletionTokens) {
-						bl.Counts.Requests = maxU64(bl.Counts.Requests, se.Requests)
-						bl.Counts.Errors = maxU64(bl.Counts.Errors, se.Errors)
-						bl.Counts.PromptTokens = maxU64(bl.Counts.PromptTokens, se.PromptTokens)
-						bl.Counts.CompletionTokens = maxU64(bl.Counts.CompletionTokens, se.CompletionTokens)
-						bl.UpdatedAt = now
-						s.gwEvictedBaseline[hwKey] = bl
-					}
+					reconcileStaleEntry(&bl)
+					s.gwEvictedBaseline[hwKey] = bl
 				}
 			}
 		}
-		// R13-P1-01（R15/R16/R17）：73a0e3c 错误状态迁移。Round-14 重复裁剪反例的修复前，
-		// 73a0e3c 对精确-only 序列（lifetime 全部指纹化、聚合边界早已耗尽）的回退
-		// 基线容量裁剪置 GwBaselineLost（当时无 GwPreciseLostBaseline 分类）。
-		// fmt=6 文档（73a0e3c）早于 GwLegacyAggregate 字段，GwLegacyAggregate 缺席
-		// 不能区分错误精确-only 状态与合法聚合丢失（历史聚合序列同样
-		// GwBaselineLost=true、GwLegacyAggregate 缺席、无聚合边界）。结构性判定（R17，
-		// 无 request ID 不可逐指纹归属序列）：文档无标记 V2 指纹总数 >= 序列 lifetime
-		// 时，lifetime 可证明在 24h 窗口内被全量指纹化（精确-only），清除标记；否则
-		// （V2 指纹不足，含 24h 过期后指纹缺席）保留合法聚合丢失标记并记录聚合来源，
-		// 首批精确观察经 count-only 对账预算逐条对账（lifetime 100 而非 200）。存在
-		// 聚合边界的序列不受影响。
+		// R13-P1-01（R15/R16/R17/R18 反例 Q1/Q2）：73a0e3c 错误状态迁移。Round-14
+		// 重复裁剪反例的修复前，73a0e3c 对精确-only 序列（lifetime 全部指纹化、
+		// 聚合边界早已耗尽）的回退基线容量裁剪置 GwBaselineLost（当时无
+		// GwPreciseLostBaseline 分类）。fmt=6 文档（73a0e3c）早于 GwLegacyAggregate
+		// 字段，GwLegacyAggregate 缺席不能区分错误精确-only 状态与合法聚合丢失
+		// （历史聚合序列同样 GwBaselineLost=true、GwLegacyAggregate 缺席、无聚合
+		// 边界）。结构性判定（R18，无 request ID 不可逐指纹归属序列）：
+		//   - genuineV2Count：文档孤立无标记 V2 指纹数（同秒 "|1" 孪生的无标记
+		//     条目只是 9215ad9 复制的真正 V1，反例 Q2 不得计为指纹化证据）；
+		//   - totalGatewayRequests：文档全部网关序列 lifetime 之和（多服务文档中
+		//     其他服务的 V2 指纹不得为本序列的精确-only 证明背书，反例 Q1）；
+		//   - 非 approximate 序列可证明精确-only（lifetime 全部指纹化），清除标记；
+		//   - approximate 序列仅当 genuineV2Count >= totalGatewayRequests（单序列
+		//     文档即 >= se.Requests）时 lifetime 可证明在 24h 窗口内被全量指纹化，
+		//     清除标记；否则（V2 指纹不足，含 24h 过期后指纹缺席）保留合法聚合
+		//     丢失标记并记录聚合来源，首批精确观察经 count-only 对账预算逐条对账
+		//     （lifetime 100 而非 200）。存在聚合边界的序列不受影响。
+		genuineV2Count := 0
+		for fp, ts := range v2Only {
+			if _, hasTwin := v1TwinAtSecond[ts][fp]; !hasTwin {
+				genuineV2Count++
+			}
+		}
+		var totalGatewayRequests uint64
+		for key, se := range s.data {
+			if key.Source == protocol.AIIPSourceGateway {
+				totalGatewayRequests += se.Requests
+			}
+		}
 		if doc.GatewaySeenFmt == aiGatewaySeenFmtLegacySix {
 			for key, se := range s.data {
 				if key.Source != protocol.AIIPSourceGateway || !se.GwBaselineLost {
@@ -757,7 +812,11 @@ func (s *aiIPStatsStore) loadDoc() {
 				if len(s.gwAggBoundary[hwKey]) > 0 {
 					continue
 				}
-				if uint64(len(v2Only)) >= se.Requests {
+				if !se.Approximate {
+					se.GwBaselineLost = false
+					continue
+				}
+				if uint64(genuineV2Count) >= totalGatewayRequests {
 					se.GwBaselineLost = false
 				} else {
 					se.GwLegacyAggregate = true
