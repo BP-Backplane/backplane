@@ -1549,6 +1549,56 @@ func TestAIGatewayCoverage14sDispersedPhaseHalfCadenceRounding(t *testing.T) {
 	}
 }
 
+// 验收（R22-P1-13）：14s 相位 5 渐进迟到，无孤立末条缺口。ts 5,19,...,243 后
+// 末三条 259,275,292 分别晚 2/4/7s（槽位 257/271/285），槽位 299 整体缺失。
+// 末三间隔 16,16,17 全在 c 抖动带内，runStart=0、prevRunStart=-1，走普通尾部
+// run 分支。相位分布 5×18 + 7 + 9 + 12，span=7 > c/4=3.5 散布回退下中位 p=5，
+// (292-5)/14 = 20.5 旧 round 锚 k=21、gridLast=299 > ts[n-1]=292，槽位 299 被
+// 末条迟到完成冒名顶替丢失，分母 max(21.4286, 21) = 21.4286，13/21.4286 =
+// 60.67% 错误越过门槛。floor 锚 gridLast=285，槽位 299 计 1 次缺失 → 22 个
+// 机会：13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。
+func TestAIGatewayCoverage14sGradualLateTrailingRounding(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{5, 19, 33, 47, 61, 75, 89, 103, 117, 131, 145, 159, 173, 187, 201, 215, 229, 243, 259, 275, 292}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"R22-P1-13：13/22 = 59.1% 拒绝", 13},
+		{"R22-P1-13：14/22 = 63.6% 接受", 14},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 22)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 14
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R16 多数内部抖动）：27s 相位 2 且 6 个内部槽位晚 1s 完成、尾部
 // 连丢 2 槽。槽位 2,29,...,299：槽位 83,110,137,164,191,218 各晚 1s 完成
 // （84,111,138,165,192,219），槽位 272/299 整体缺失，归档 10 条
@@ -1699,11 +1749,13 @@ func TestAIGatewayCoverage36sExactQuarterBandAnchor(t *testing.T) {
 	}
 }
 
-// 验收（P1-19 R7 反例 B）：有界抖动分组。20 条完整采样，ts 0,12,27,39,54,66,
-// 81,93,108,120,135,153,168,186,201,219,234,252,267,285，间隔序列 [12,15]×5 +
-// [18,15]×4 + [18]，尾部 15s 余量。锚定分段折算 = 18.1667 < 20，11/18.1667 =
-// 60.55% 错误越过门槛。取下限 max(期望, 采样数) = 20 后：11/20 = 55% 拒绝，
-// 12/20 = 60% 接受。
+// 验收（P1-19 R7 反例 B + R22-P1-13 floor 锚定）：有界抖动分组。20 条完整采样，
+// ts 0,12,27,39,54,66,81,93,108,120,135,153,168,186,201,219,234,252,267,285，
+// 间隔序列 [12,15]×5 + [18,15]×4 + [18]，尾部 15s 余量。锚定分段折算
+// = 18.1667 < 20，取下限 max(18.1667, 20) = 20：11/20 = 55% 拒绝，12/20 =
+// 60% 接受。R22-P1-13 散布相位 floor 锚（p=3，gridLast=273 <= ts[n-1]=285）
+// 后槽位 291 如实计 1 次缺失，分母 21：11/21 = 52.38% 拒绝，12/21 = 57.14%
+// 拒绝，13/21 = 61.90% 接受。
 func TestAIGatewayCoverageJitterBandFloor(t *testing.T) {
 	now := s5Now
 	jitTS := []int64{0, 12, 27, 39, 54, 66, 81, 93, 108, 120, 135, 153, 168, 186, 201, 219, 234, 252, 267, 285}
@@ -1717,8 +1769,9 @@ func TestAIGatewayCoverageJitterBandFloor(t *testing.T) {
 		validN    int
 		wantSpike bool
 	}{
-		{"11/20 = 55% 拒绝", 11, false},
-		{"12/20 = 60% 接受", 12, true},
+		{"11/21 = 52.4% 拒绝", 11, false},
+		{"12/21 = 57.1% 拒绝", 12, false},
+		{"13/21 = 61.9% 接受", 13, true},
 	}
 	for _, c := range cases {
 		st := newAIHistoryStore("")
@@ -1735,7 +1788,7 @@ func TestAIGatewayCoverageJitterBandFloor(t *testing.T) {
 			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
 		}
 		ev := evs[0]
-		wantPct := aiGatewayCoveragePct(c.validN, 20)
+		wantPct := aiGatewayCoveragePct(c.validN, 21)
 		if ev.CoveragePct != wantPct {
 			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
 		}
