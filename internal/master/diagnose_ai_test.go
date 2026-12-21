@@ -1497,6 +1497,58 @@ func TestAIGatewayCoverage14sHalfCadenceRounding(t *testing.T) {
 	}
 }
 
+// 验收（R21-P1-09）：14s 相位 5，槽位 47/61/75 分别晚 2s/4s/2s 完成（49,65,77），
+// 槽位 257/271 晚 1s（258,272），槽位 285 晚 7s（292），槽位 299 整体缺失。窗口
+// [now-300, now) 归档 21 条 ts 5,19,33,49,65,77,89,...,243,258,272,292。末条间隔
+// 20 > 1.25×14 出抖动带，尾部 run 只剩末条孤立迟到（runStart == n-1），前段 14s
+// 抖动带 run（ts 5..272）相位 [5×15, 6×2, 7×2, 9×1] 最小覆盖弧 span=4 > c/4=3.5
+// 散布，回退圆环展开下中位偏移 p=5。(292-5)/14 = 20.5 round 锚 k=21，
+// gridLast=299 > ts[n-1]=292 丢槽位 299，分母 max(21.4286, 21) = 21.4286，
+// 13/21.4286 = 60.67% 错误越过 60% 门槛并触发加速卡关联 warning。末条孤立迟到
+// 一律 floor：gridLast=285 <= 292，槽位 299 计 1 次缺失 → 21+1 = 22 个机会：
+// 13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。
+func TestAIGatewayCoverage14sDispersedPhaseHalfCadenceRounding(t *testing.T) {
+	now := s5Now
+	// 基线窗口 [now-600, now-300)：15s 满采样安静基线（30 请求 0 错误）。
+	baseFine := make([]aiHistSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		baseFine = append(baseFine, aiHistSample{T: now - 600 + int64(i)*15, Valid: true, GatewayValid: true, GatewayRequests: 30, GatewayErrors: 0})
+	}
+	curTS := []int64{5, 19, 33, 49, 65, 77, 89, 103, 117, 131, 145, 159, 173, 187, 201, 215, 229, 243, 258, 272, 292}
+	cases := []struct {
+		name   string
+		validN int
+	}{
+		{"R21-P1-09：13/22 = 59.1% 拒绝", 13},
+		{"R21-P1-09：14/22 = 63.6% 接受", 14},
+	}
+	for _, c := range cases {
+		st := newAIHistoryStore("")
+		curFine := make([]aiHistSample, 0, len(curTS))
+		for i, off := range curTS {
+			curFine = append(curFine, aiHistSample{T: now - 300 + off, Valid: true, GatewayValid: i < c.validN, GatewayRequests: 10, GatewayErrors: 1})
+		}
+		st.data["n1|manual:gw-1"] = &aiHistorySeries{
+			NodeID: "n1", Key: "n1|manual:gw-1", RecordID: "gw-1", Name: "GW", UpdatedAt: now,
+			Fine: append(append([]aiHistSample(nil), baseFine...), curFine...),
+		}
+		evs := st.aiGatewayEvidenceForNode("n1", now)
+		if len(evs) != 1 {
+			t.Fatalf("%s: expected 1 evidence, got %+v", c.name, evs)
+		}
+		ev := evs[0]
+		wantPct := aiGatewayCoveragePct(c.validN, 22)
+		if ev.CoveragePct != wantPct {
+			t.Fatalf("%s: current coverage = %.4f, want %.4f (%+v)", c.name, ev.CoveragePct, wantPct, ev)
+		}
+		spike, _ := aiGatewayErrorSpike(ev, now)
+		wantSpike := c.validN >= 14
+		if spike != wantSpike {
+			t.Fatalf("%s: spike = %v, want %v (%+v)", c.name, spike, wantSpike, ev)
+		}
+	}
+}
+
 // 验收（P1-19 R16 多数内部抖动）：27s 相位 2 且 6 个内部槽位晚 1s 完成、尾部
 // 连丢 2 槽。槽位 2,29,...,299：槽位 83,110,137,164,191,218 各晚 1s 完成
 // （84,111,138,165,192,219），槽位 272/299 整体缺失，归档 10 条

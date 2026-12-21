@@ -398,8 +398,11 @@ const (
 //     会延迟不会提前，相位在 p/p+1 对半分取下中位 p，避免上中位把整条网格
 //     前移 1s 丢掉调度槽位，P1-19 R15 反例 J），网格锚 k：相位紧聚（span <=
 //     c/4）时 floor((lastTS-(from+p))/c) 保证 gridLast <= lastTS（R20-P1-03：
-//     14s 相位 5 末条晚 7s，round 锚到下一槽位 299 > 292 把缺失槽位当作已观测），
-//     相位散布回退下中位偏移时保持 round；gridLast = from+p+k×c），对严格落在
+//     14s 相位 5 末条晚 7s，round 锚到下一槽位 299 > 292 把缺失槽位当作已观测）；
+//     末条孤立迟到（runStart == n-1，前段 run 重建相位）时无论相位是否紧聚一律
+//     floor，ts[n-1] 是 >= 调度槽位的孤立迟到完成，round 前移同样丢槽位
+//     （R21-P1-09：散布相位 round(20.5)=21 锚 299 > 292）；尾部 run 分支相位
+//     散布回退下中位偏移时保持 round；gridLast = from+p+k×c），对严格落在
 //     (gridLast, to) 内的全部调度槽位逐个累加缺失（反例 I：27s 相位 2 尾部
 //     连丢 272/299 两槽，gridLast=245 → 2 次缺失，旧实现 trail >= 1.25×c 时
 //     ceil(53/27)-1=1、trail < 1.25×c 时只计 1 槽）；无 run 的孤立尾部间隔按
@@ -527,7 +530,9 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	// 有界完成抖动带时，圆弧起点即调度相位；散布超出带时回退圆环展开下中位
 	// 偏移，旋转不变不回绕撕裂相位簇），网格锚
 	// k：相位紧聚（span <= c/4）时 floor((lastTS-(from+p))/c) 保证
-	// gridLast <= lastTS（R20-P1-03），散布回退时 round，gridLast = from+p+k×c：
+	// gridLast <= lastTS（R20-P1-03）；末条孤立迟到分支（runStart == n-1，
+	// 前段 run 重建相位）一律 floor；尾部 run 分支散布回退时 round。
+	// gridLast = from+p+k×c：
 	//   - 尾部节奏 run 有重复证据（n >= 3 或 run 自身 >= 2 个样本）：重建相位
 	//     网格后对严格落在 (gridLast, to) 内的全部调度槽位逐个累加缺失，跨越
 	//     多个尾部节奏区间（R14 反例 I：27s 相位 2 归档 ts 2,29,...,218,247，
@@ -546,13 +551,15 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	//     P1-19 R13 反例 H：ts ...,245,274，trail=26 < c=27）。
 	//   - 末条孤立迟到（runStart == n-1 且 n >= 3，前段节奏 c 抖动带 run 有
 	//     >= 2 个样本）：单样本相位集合退化为 ts[n-1] mod c，改由前段 run 重建
-	//     相位并锚定 <= ts[n-1] 的调度槽位（R19-P1-03：26s 相位 13 末条 280 晚
-	//     7s，p=13、gridLast=273、槽位 299 计 1 次缺失 → 12 个机会，
+	//     相位并锚定 <= ts[n-1] 的调度槽位，一律 floor（R19-P1-03：26s 相位 13
+	//     末条 280 晚 7s，p=13、gridLast=273、槽位 299 计 1 次缺失 → 12 个机会，
 	//     7/12 = 58.33% 拒绝；旧单样本 p=20、gridLast=280 丢槽位 299，
 	//     7/11.5385 = 60.67% 错误越过门槛。R20-P1-03：14s 相位 5 末条 292 晚
 	//     7s，(292-5)/14 = 20.5 旧 round 锚 gridLast=299 > 292 丢槽位 299，
 	//     13/21.4286 = 60.67% 错误越过门槛；紧聚相位 floor 锚 gridLast=285，
-	//     槽位 299 计 1 次缺失 → 22 个机会，13/22 = 59.09% 拒绝）。
+	//     槽位 299 计 1 次缺失 → 22 个机会，13/22 = 59.09% 拒绝。R21-P1-09：
+	//     相位散布（span=4 > c/4=3.5）回退下中位 p=5 时 round(20.5)=21 同样锚
+	//     gridLast=299 > 292 丢槽位 299，floor 一律锚 gridLast=285）。
 	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 {
 		c := gapCad[n-2]
 		// run = 节奏等于 c 且自身落在 c 抖动带 [0.75c, 1.25c] 内的最长间隔后缀。
@@ -648,26 +655,25 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 		switch {
 		case prevRunStart >= 0:
 			// 前段节奏 c 抖动带 run 重建相位，锚定 <= ts[n-1] 的调度槽位，逐槽位
-			// 累加 (gridLast, to) 内缺失。R19-P1-03：p=13，k=10，gridLast=273，
-			// 槽位 299 计 1 次缺失 → 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.67%
-			// 接受。R20-P1-03：相位紧聚（span <= c/4，p 即精确调度相位）时网格
-			// 锚定用 floor 保证 gridLast <= ts[n-1]：14s 相位 5 末条晚 7s（ts
-			// 292），(292-5)/14 = 20.5 旧 round 锚到槽位 299 > ts[n-1]，把缺失
-			// 槽位 299 当作已观测，分母 max(21.4286, 21) = 21.4286，13/21.4286 =
-			// 60.67% 错误越过门槛；floor 锚 gridLast=285 <= 292，槽位 299 计 1 次
-			// 缺失 → 22 个机会：13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。相位
-			// 散布回退下中位偏移时保持 round 锚定（如 15s 节奏 [12,15] 交错抖动，
-			// 网格只是近似，round 锚定的下一槽位落在窗口外）。
+			// 累加 (gridLast, to) 内缺失。本分支只在 runStart == n-1（末条孤立
+			// 迟到）时进入：相位全部来自前段 run，ts[n-1] 是 >= 对应调度槽位的
+			// 孤立迟到完成，网格一律 floor 锚定 gridLast <= ts[n-1]，与相位是否
+			// 紧聚无关。R19-P1-03：p=13，k=10，gridLast=273，槽位 299 计 1 次
+			// 缺失 → 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.67% 接受。
+			// R20-P1-03：紧聚相位 floor 锚 gridLast=285 <= 292，槽位 299 计 1 次
+			// 缺失 → 22 个机会：13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。
+			// R21-P1-09：散布相位（span=4 > c/4=3.5，回退下中位 p=5）旧 round
+			// 锚 (292-5)/14 = 20.5 → k=21，gridLast=299 > ts[n-1]=292 丢槽位
+			// 299，分母 max(21.4286, 21) = 21.4286，13/21.4286 = 60.67% 错误越过
+			// 门槛；floor 锚 gridLast=285，槽位 299 计 1 次缺失 → 22 个机会：
+			// 13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。
 			phases := make([]float64, 0, runStart-prevRunStart)
 			for k := prevRunStart; k <= runStart-1; k++ {
 				phases = append(phases, rawPhase(k))
 			}
-			p, tight := anchorPhase(phases)
+			p, _ := anchorPhase(phases)
 			x := (float64(ts[n-1]-from) - p) / float64(ci)
-			k := math.Round(x)
-			if tight {
-				k = math.Floor(x)
-			}
+			k := math.Floor(x)
 			gridLast := float64(from) + p + k*float64(ci)
 			for slot := gridLast + float64(ci); slot < float64(to); slot += float64(ci) {
 				missed++
