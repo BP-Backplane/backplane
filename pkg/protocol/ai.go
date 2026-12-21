@@ -93,6 +93,11 @@ type AIMetricsSnapshot struct {
 	// in this scrape, including measured zero-rate intervals under load. Master's
 	// throughput denominator counts measured-zero intervals; old Agents omit it.
 	GenToksValid bool `json:"gen_toks_valid,omitempty"`
+	// PreemptValid marks that the preemption counter (num_preemptions_total /
+	// num_preemptions) was actually parsed in this scrape, including an observed
+	// zero. Master's preemption regression recovery requires fresh preemption
+	// evidence; a disappearing counter must not resolve an active alert.
+	PreemptValid bool `json:"preempt_valid,omitempty"`
 
 	// Gateway-level request/error totals (e.g. vllm-pjh pd_proxy_requests_total).
 	RequestsTotal      float64 `json:"requests_total,omitempty"`

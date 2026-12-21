@@ -57,13 +57,13 @@ type aiWindowAgg struct {
 	// lifetime 均值回退不计，测得 0 速率的 generation 停滞区间计入。
 	// queueCount（R21-P1-04）：排队 gauge 在场（含观测到 0）的 valid 采样数，
 	// gauge 缺失（存 0）不计，queue 规则恢复据此阻断伪健康证据。
-	ttftCount, tpotCount, genCount, queueCount int
-	ttftSum, tpotSum, e2eSum, qtimeSum         float64
-	genSum, promptSum, kvSum, prefixSum        float64
-	preemptSum                                 float64
-	runSum, waitSum                            int
-	gwValid                                    int
-	gwReq, gwErr                               float64
+	ttftCount, tpotCount, genCount, queueCount, preemptCount int
+	ttftSum, tpotSum, e2eSum, qtimeSum                       float64
+	genSum, promptSum, kvSum, prefixSum                      float64
+	preemptSum                                               float64
+	runSum, waitSum                                          int
+	gwValid                                                  int
+	gwReq, gwErr                                             float64
 }
 
 // 分指标均值一律除以各自正值观测数（R20-P1-05）：TTFT/TPOT 缺失（存 0）的
@@ -90,6 +90,17 @@ func (a aiWindowAgg) genAvg() float64 {
 	return a.genSum / float64(a.genCount)
 }
 
+// queueAvg R22-P1-04：排队均值除以排队 gauge 观测数（queueCount >0），而非
+// 全部样本数 n：gauge 部分缺失（WaitingValid=false 存 0）时按 n 摊薄均值
+// （20×4/30=2.667 vs 20×4/20=4），活跃 queue 告警在窗口滚动前假恢复。
+// queueCount==0（窗口内 gauge 全缺失）回退旧语义按 n。
+func (a aiWindowAgg) queueAvg() float64 {
+	if a.queueCount > 0 {
+		return float64(a.waitSum) / float64(a.queueCount)
+	}
+	return float64(a.waitSum) / float64(max1(a.n))
+}
+
 func (a aiWindowAgg) prefixAvg() float64 {
 	if a.valid == 0 {
 		return 0
@@ -112,6 +123,10 @@ type aiRegressionTarget struct {
 	lastTTFTValid int64
 	lastTPOTValid int64
 	lastGenValid  int64
+	// lastQueueValid/lastPreemptValid（R22-P1-04/R22-P1-07）：排队 gauge /
+	// 抢占计数器各自最近一次在场观测时间戳，queue/preemption 恢复证据新鲜度。
+	lastQueueValid   int64
+	lastPreemptValid int64
 }
 
 // evaluateAIRegressions 构建回归检测响应。allowedNode（非 nil 时）在目标选择阶段
@@ -150,6 +165,7 @@ func (s *Server) evaluateAIRegressions(windowStr string, windowSec int64, nodeID
 			key: k, recordID: se.RecordID, node: se.NodeID, name: se.Name,
 			updatedAt: se.UpdatedAt, lastValid: se.LastValidTS,
 			lastTTFTValid: se.LastTTFTValidTS, lastTPOTValid: se.LastTPOTValidTS, lastGenValid: se.LastGenValidTS,
+			lastQueueValid: se.LastQueueValidTS, lastPreemptValid: se.LastPreemptValidTS,
 			present: s.aiMonitor.history.seriesPresent(se),
 		})
 	}
@@ -220,10 +236,12 @@ func evaluateAIRegressionTarget(t aiRegressionTarget, cur, base aiWindowAgg) aiR
 	checkLatencyRegression(&findings, t, "tpot", "TPOT", cur.tpotAvg(), base.tpotAvg(), curCov, baseCov, 25, 60)
 
 	// 可比负载下吞吐持续下降：gen 均值降 >30% 且运行/排队并发变化 <30%。
+	// R22-P1-06：当前窗口 generation 计数器观测数为 0（计数器整体消失存 0）
+	// 证据不足，不得当作 100% 吞吐下降（0 < 100×0.7 伪回归）。
 	curGen, baseGen := cur.genAvg(), base.genAvg()
 	curLoad := float64(cur.runSum+cur.waitSum) / float64(max1(cur.n))
 	baseLoad := float64(base.runSum+base.waitSum) / float64(max1(base.n))
-	if baseGen > 1 && curGen < baseGen*0.7 && math.Abs(pctChange(curLoad, baseLoad)) < 30 {
+	if baseGen > 1 && cur.genCount > 0 && base.genCount > 0 && curGen < baseGen*0.7 && math.Abs(pctChange(curLoad, baseLoad)) < 30 {
 		findings = append(findings, aiRegressionFinding{
 			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "throughput", Severity: "warn",
 			Current: round1(curGen), Baseline: round1(baseGen), ChangePct: round1(pctChange(curGen, baseGen)),
@@ -233,9 +251,10 @@ func evaluateAIRegressionTarget(t aiRegressionTarget, cur, base aiWindowAgg) aiR
 		})
 	}
 
-	// 队列压力：等待均值 >=2 且较基线升 >50%。
-	curWait := float64(cur.waitSum) / float64(max1(cur.n))
-	baseWait := float64(base.waitSum) / float64(max1(base.n))
+	// 队列压力：等待均值 >=2 且较基线升 >50%。R22-P1-04：均值分母用排队
+	// gauge 观测数（queueAvg），gauge 部分缺失时不按 n 摊薄。
+	curWait := cur.queueAvg()
+	baseWait := base.queueAvg()
 	if curWait >= 2 && curWait > baseWait*1.5 {
 		findings = append(findings, aiRegressionFinding{
 			ServiceID: t.svcID(), ServiceName: t.name, NodeID: t.node, Metric: "queue", Severity: "warn",
@@ -426,17 +445,23 @@ func foldAIBucket(agg *aiWindowAgg, b aiHistBucket) {
 	agg.gwErr += b.SumGwErr
 	// 桶层分指标观测数（R21-P1-02）：新桶携带精确计数；升级前落盘的旧桶
 	//（计数为 0）回退「和 >0 按桶 valid 数近似」的旧语义（缺失指标存 0 不贡献和）。
-	agg.ttftCount += aiFoldBucketMetricCount(b.TTFTCount, b.Valid, b.SumTTFT > 0)
-	agg.tpotCount += aiFoldBucketMetricCount(b.TPOTCount, b.Valid, b.SumTPOT > 0)
-	agg.genCount += aiFoldBucketMetricCount(b.GenCount, b.Valid, b.SumGen > 0)
-	agg.queueCount += aiFoldBucketMetricCount(b.QueueCount, b.Valid, b.WaitSum > 0)
+	// R22-P1-03：ObsVer>0 的新桶绝不回退 Valid（全 idle 桶 TTFTCount=0、
+	// SumTTFT>0 不得被误判为旧桶）。
+	agg.ttftCount += aiFoldBucketMetricCount(b.TTFTCount, b.Valid, b.SumTTFT > 0, b.ObsVer)
+	agg.tpotCount += aiFoldBucketMetricCount(b.TPOTCount, b.Valid, b.SumTPOT > 0, b.ObsVer)
+	agg.genCount += aiFoldBucketMetricCount(b.GenCount, b.Valid, b.SumGen > 0, b.ObsVer)
+	agg.queueCount += aiFoldBucketMetricCount(b.QueueCount, b.Valid, b.WaitSum > 0, b.ObsVer)
+	agg.preemptCount += aiFoldBucketMetricCount(b.PreemptCount, b.Valid, b.SumPre > 0, b.ObsVer)
 }
 
 // aiFoldBucketMetricCount 返回桶折叠进窗口聚合时的分指标观测数：新桶用精确
-// 计数；旧桶（计数 0）在对应和 >0 时按桶 valid 数近似（旧行为）。
-func aiFoldBucketMetricCount(count, valid int, sumPositive bool) int {
+// 计数；旧桶（ObsVer==0 且计数 0）在对应和 >0 时按桶 valid 数近似（旧行为）。
+func aiFoldBucketMetricCount(count, valid int, sumPositive bool, obsVer int) int {
 	if count > 0 {
 		return count
+	}
+	if obsVer > 0 {
+		return 0
 	}
 	if sumPositive {
 		return valid
@@ -468,6 +493,9 @@ func foldAISample(agg *aiWindowAgg, samp aiHistSample) {
 		}
 		if samp.WaitObs || (legacy && samp.Wait > 0) {
 			agg.queueCount++
+		}
+		if samp.PreemptObs || (legacy && samp.Preempt > 0) {
+			agg.preemptCount++
 		}
 	}
 	agg.genSum += samp.Gen
