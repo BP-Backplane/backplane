@@ -54,6 +54,18 @@ type aiHistSample struct {
 	KV      float64 `json:"kv,omitempty"`
 	Prefix  float64 `json:"ph,omitempty"`
 	Preempt float64 `json:"pr,omitempty"`
+	// R21-P1-02/03/04/05：分指标观测标记（ObsVer=1 起归档的采样携带）。
+	// TTFTObs/TPOTObs：该采样是一次新鲜的 TTFT/TPOT 窗口观测（SampleValid、
+	// 对应均值为正，且 Agent 显式窗口计数缺失（legacy 回退）或 >0——显式
+	// count=0 的 idle 窗口只报 lifetime 均值回退，不构成新观测）。
+	// GenObs：generation 吞吐在本窗口有测量源（计数器在场，含测得 0 速率的
+	// 停滞区间）。WaitObs：排队 gauge 本轮在场（含观测到 0）。
+	// ObsVer==0（升级前落盘的旧采样）查询层回退旧语义：正值即观测。
+	ObsVer  int  `json:"ov,omitempty"`
+	TTFTObs bool `json:"tfo,omitempty"`
+	TPOTObs bool `json:"tpo,omitempty"`
+	GenObs  bool `json:"gfo,omitempty"`
+	WaitObs bool `json:"wfo,omitempty"`
 	// S1 网关累计计数器窗口增量：GatewayValid=false 表示该采样无可用网关观测
 	//（计数器缺失/复位间隔/不一致区间），与指标 valid 独立。
 	GatewayValid    bool    `json:"gwv,omitempty"`
@@ -90,6 +102,13 @@ type aiHistBucket struct {
 	SumPrefix  float64 `json:"sf,omitempty"`
 	RunSum     int     `json:"sr,omitempty"`
 	WaitSum    int     `json:"sw,omitempty"`
+	// R21-P1-02：分指标有效观测数（折叠时按采样的分指标观测标记精确累计）。
+	// 查询层（foldAIBucket）优先用它们做分指标均值分母；升级前落盘的旧桶
+	// （计数为 0）回退「和 >0 按 Valid 近似」的旧语义。
+	TTFTCount  int `json:"tfc,omitempty"`
+	TPOTCount  int `json:"tpc,omitempty"`
+	GenCount   int `json:"gc,omitempty"`
+	QueueCount int `json:"qc,omitempty"`
 	// S1 网关请求/错误窗口增量聚合：GwValid 为网关有效采样数，
 	// SumGwReq/SumGwErr 为窗口内请求/错误增量之和。
 	GwValid  int     `json:"gwv,omitempty"`
@@ -124,6 +143,19 @@ func (b *aiHistBucket) fold(s aiHistSample) {
 	b.SumPrefix += s.Prefix
 	b.RunSum += s.Run
 	b.WaitSum += s.Wait
+	// R21-P1-02：分指标观测数按采样标记精确累计（gap 采样已提前返回）。
+	if s.TTFTObs {
+		b.TTFTCount++
+	}
+	if s.TPOTObs {
+		b.TPOTCount++
+	}
+	if s.GenObs {
+		b.GenCount++
+	}
+	if s.WaitObs {
+		b.QueueCount++
+	}
 	if s.GatewayValid {
 		b.GwValid++
 		b.SumGwReq += s.GatewayRequests
@@ -306,6 +338,10 @@ func mergeAIBuckets(dst *aiHistBucket, src aiHistBucket) {
 	dst.SumPrefix += src.SumPrefix
 	dst.RunSum += src.RunSum
 	dst.WaitSum += src.WaitSum
+	dst.TTFTCount += src.TTFTCount
+	dst.TPOTCount += src.TPOTCount
+	dst.GenCount += src.GenCount
+	dst.QueueCount += src.QueueCount
 	dst.GwValid += src.GwValid
 	dst.SumGwReq += src.SumGwReq
 	dst.SumGwErr += src.SumGwErr
@@ -342,7 +378,7 @@ func aiSampleFromMetrics(ts int64, m *protocol.AIMetricsSnapshot) aiHistSample {
 	if m == nil {
 		return aiHistSample{T: ts}
 	}
-	return aiHistSample{
+	s := aiHistSample{
 		T:       ts,
 		Valid:   m.SampleValid,
 		Gen:     m.GenToksPerSec,
@@ -359,7 +395,20 @@ func aiSampleFromMetrics(ts int64, m *protocol.AIMetricsSnapshot) aiHistSample {
 		Preempt: m.PreemptionTotal,
 		ReqT:    m.RequestsTotal,
 		ErrT:    m.RequestErrorsTotal,
+		ObsVer:  1,
 	}
+	// R21-P1-03：显式窗口计数为 0 的 idle 采样（Agent 报 lifetime 均值回退）
+	// 不构成新鲜 TTFT/TPOT 观测；计数缺失（legacy nil）或 >0 且均值为正才是。
+	if m.SampleValid {
+		s.TTFTObs = m.AvgTTFTMs > 0 && (m.TTFTSampleCount == nil || *m.TTFTSampleCount > 0)
+		s.TPOTObs = m.AvgTPOTMs > 0 && (m.TPOTSampleCount == nil || *m.TPOTSampleCount > 0)
+		// R21-P1-05：generation 计数器在场（GenToksValid）即有测量源，测得
+		// 0 速率的停滞区间同样计入；legacy Agent 回退正值观测。
+		s.GenObs = m.GenToksValid || m.GenToksPerSec > 0
+		// R21-P1-04：排队 gauge 在场（WaitingValid，含观测到 0）或正值。
+		s.WaitObs = m.WaitingValid || m.RequestsWaiting > 0
+	}
+	return s
 }
 
 // recordSnapshot 归档一次节点轮询结果：出现的服务落采样，上轮出现但本轮缺失的服务落 gap 采样。
@@ -405,15 +454,17 @@ func (s *aiHistoryStore) recordSnapshot(nodeID string, svcs []protocol.AIService
 			samp.GatewayValid, samp.GatewayRequests, samp.GatewayErrors = aiGatewaySampleDelta(se, svc.Metrics, nowUnix)
 			if svc.Metrics.SampleValid {
 				se.LastValidTS = nowUnix
-				// R19-P1-04：分指标有效正观测时间戳。目标指标消失（存 0）时不
-				// 推进，回归告警恢复按指标核对新鲜证据。
-				if svc.Metrics.AvgTTFTMs > 0 {
+				// R19-P1-04 / R21-P1-03 / R21-P1-05：分指标有效观测时间戳。
+				// 目标指标消失（存 0）或 idle 窗口（显式窗口计数 0，仅 lifetime
+				// 均值回退）时不推进，回归告警恢复按指标核对新鲜证据；
+				// generation 计数器在场的测得 0 速率区间同样推进（R21-P1-05）。
+				if samp.TTFTObs {
 					se.LastTTFTValidTS = nowUnix
 				}
-				if svc.Metrics.AvgTPOTMs > 0 {
+				if samp.TPOTObs {
 					se.LastTPOTValidTS = nowUnix
 				}
-				if svc.Metrics.GenToksPerSec > 0 {
+				if samp.GenObs {
 					se.LastGenValidTS = nowUnix
 				}
 			}
@@ -1052,6 +1103,11 @@ func aiHistBucketScale(eff aiHistBucket, kept int) aiHistBucket {
 	out.SumPrefix = max0f(eff.SumPrefix * frac)
 	out.RunSum = max0i(int(float64(eff.RunSum)*frac + 0.5))
 	out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
+	// R21-P1-02：分指标观测数按同一 cum 确定性划分缩放（与 Valid/GwValid 同语义）。
+	out.TTFTCount = aiHistScaleMetricCount(cumCnt(kept, eff.TTFTCount, eff.N), kept)
+	out.TPOTCount = aiHistScaleMetricCount(cumCnt(kept, eff.TPOTCount, eff.N), kept)
+	out.GenCount = aiHistScaleMetricCount(cumCnt(kept, eff.GenCount, eff.N), kept)
+	out.QueueCount = aiHistScaleMetricCount(cumCnt(kept, eff.QueueCount, eff.N), kept)
 	// 网关有效采样数按同一 cum 确定性划分缩放（与 Valid/Gaps 同语义）。
 	keptGwValid := cumCnt(kept, eff.GwValid, eff.N)
 	if keptGwValid > kept {
@@ -1165,6 +1221,10 @@ func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
 	eff.SumPrefix = max0f(b.SumPrefix - sub.SumPrefix)
 	eff.RunSum = max0i(b.RunSum - sub.RunSum)
 	eff.WaitSum = max0i(b.WaitSum - sub.WaitSum)
+	eff.TTFTCount = max0i(b.TTFTCount - sub.TTFTCount)
+	eff.TPOTCount = max0i(b.TPOTCount - sub.TPOTCount)
+	eff.GenCount = max0i(b.GenCount - sub.GenCount)
+	eff.QueueCount = max0i(b.QueueCount - sub.QueueCount)
 	eff.GwValid = max0i(b.GwValid - sub.GwValid)
 	eff.SumGwReq = max0f(b.SumGwReq - sub.SumGwReq)
 	eff.SumGwErr = max0f(b.SumGwErr - sub.SumGwErr)
@@ -1174,6 +1234,17 @@ func aiHistBucketSubtract(b, sub aiHistBucket) aiHistBucket {
 func max0i(v int) int {
 	if v < 0 {
 		return 0
+	}
+	return v
+}
+
+// aiHistScaleMetricCount clamp 缩放后的分指标观测数到 [0, kept]。
+func aiHistScaleMetricCount(v, kept int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > kept {
+		return kept
 	}
 	return v
 }

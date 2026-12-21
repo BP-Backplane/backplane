@@ -68,6 +68,11 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 		GenerationTokensTotal: raw.GenTokens,
 		HasPrometheusMetrics:  true,
 		SampleValid:           true,
+		// R21-P1-04/05：指标在场标记随快照上报——waiting 计数 gauge 解析到（含 0）
+		// 即 WaitingValid；generation 累计计数器解析到（含常量 0 速率区间）即
+		// GenToksValid。Master 据此区分「观测到 0」与「指标缺失存 0」。
+		WaitingValid: raw.RequestsWaitingParsed,
+		GenToksValid: raw.GenTokensParsed,
 	}
 	if raw.KVCacheCount > 0 {
 		snap.KVCacheUsagePct = raw.KVCacheSum / float64(raw.KVCacheCount)
@@ -280,6 +285,7 @@ func enrichAIServiceFromHTTP(ctx context.Context, svc *protocol.AIServiceRecord,
 					RequestsWaiting: pending,
 					QueueRunning:    running,
 					QueuePending:    pending,
+					WaitingValid:    true,
 				}
 			}
 		} else if svc.Source == "manual" {

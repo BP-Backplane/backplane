@@ -283,6 +283,19 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	if hist == nil {
 		return alertCheckResult{}
 	}
+	// R21-P1-01：活跃事件的触发指标身份（事件 AIMetricTriggers，触发/活跃刷新
+	// 持久化，rehydrate 还原）。rule.Metric=="" 时恢复证据必须覆盖每个曾经触发
+	// 的指标——基线滚动后触发指标从基线消失（base 计数 0）不得丢失该要求。
+	var activeTriggers map[string][]string
+	if p.alerts != nil {
+		if evs, _ := p.alerts.ListEvents(AlertStatusFiring); len(evs) > 0 {
+			for _, e := range evs {
+				if e.NodeID == nodeID && e.RuleID == rule.ID && len(e.AIMetricTriggers) > 0 {
+					activeTriggers = e.AIMetricTriggers
+				}
+			}
+		}
+	}
 	// P1-02：只把「比较窗口内仍有观测」的序列当作当前监控集。历史保留期内已
 	// 退役（最后观测早于基线窗口起点）的无关服务不参与充分性判定，否则其
 	// 数据不足会永久阻塞当前健康服务的恢复。既有活跃事件的受影响服务身份
@@ -347,7 +360,7 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		if !o.sufficient || len(o.findings) > 0 || !o.present || o.lastValid <= 0 || nowUnix-o.lastValid > aiAlertServiceFreshSec {
 			continue
 		}
-		if !aiRegressionMetricFreshEvidence(rule.Metric, o.cur, o.base, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, nowUnix) {
+		if !aiRegressionMetricFreshEvidence(rule.Metric, activeTriggers[o.key], o.cur, o.base, o.lastTTFTValid, o.lastTPOTValid, o.lastGenValid, nowUnix) {
 			continue
 		}
 		healthy = append(healthy, o.key)
@@ -357,6 +370,32 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 		// 评估器据此把已有新鲜健康证据的身份从受影响集合增量移除并持久化，
 		// 不再要求全部先前受影响服务同时健康才允许部分恢复。
 		return alertCheckResult{dataOK: true, sampleTS: nowUnix, healthy: healthy}
+	}
+
+	// R21-P1-01：全指标规则（Metric==""）记录每个超阈服务的触发指标（发现
+	// 指标去重，evaluateAIRegressionTarget 的追加顺序确定性），随事件持久化
+	// 供后续 tick 的恢复证据核对。
+	var metricTriggers map[string][]string
+	if rule.Metric == "" {
+		for _, o := range outcomes {
+			if len(o.findings) == 0 {
+				continue
+			}
+			seen := make(map[string]bool, len(o.findings))
+			var ms []string
+			for _, f := range o.findings {
+				if !seen[f.Metric] {
+					seen[f.Metric] = true
+					ms = append(ms, f.Metric)
+				}
+			}
+			if len(ms) > 0 {
+				if metricTriggers == nil {
+					metricTriggers = make(map[string][]string, len(outcomes))
+				}
+				metricTriggers[o.key] = ms
+			}
+		}
 	}
 
 	// 确定性选取最严重观测：严重度降序，变化幅度降序，名称升序。
@@ -397,51 +436,77 @@ func (p *aiAlertEvaluator) evalRegression(rule AlertRule, nodeID string, now tim
 	}
 	// 活跃刷新合并（P1-01 R2 case 2）：healthy 同时携带，评估器据此保留尚未
 	// 恢复的既有受影响身份，仅移除本轮已有新鲜健康证据者。
-	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services, healthy: healthy}
+	return alertCheckResult{dataOK: true, breach: true, sampleTS: nowUnix, detail: detail, services: services, healthy: healthy, metricTriggers: metricTriggers}
 }
 
 // aiRegressionMetricFreshEvidence 回归规则恢复的健康证据按规则目标指标核对
-// （R19-P1-04 / R20-P1-04 / R20-P1-05 / R20-P1-06）：
+// （R19-P1-04 / R20-P1-04 / R20-P1-05 / R20-P1-06 / R21-P1-01 / R21-P1-04）：
 //   - metric = ttft/tpot/throughput：要求基线窗口存在该指标正观测
 //     （base 计数 >0，可比基线；完全缺失的基线不得凭空恢复），且当前窗口
 //     该指标有正观测（计数 >0、窗口均值 >0）且该指标最近一次有效正观测
 //     时间戳新鲜。
-//   - metric = queue/preemption/cache_hit/telemetry：调用方已核对
-//     sufficient + present + lastValid 新鲜（调用处循环），通用观测即构成
-//     恢复证据，绝不要求无关的 TTFT/TPOT/吞吐正观测（R20-P1-06：仅暴露
-//     requests_waiting 等 Prometheus 计数的服务必须能恢复）。
-//   - metric = ""（全部指标规则）：基线出现过的每个核心指标都必须在当前
-//     窗口有新鲜正观测证据（R20-P1-04：触发指标消失而其余指标健康时不得
-//     恢复）；基线三个核心指标计数全为 0（如 queue-only Prometheus 服务）
-//     时回退通用证据。
+//   - metric = queue：要求当前窗口排队 gauge 在场（queueCount >0，含观测到
+//     0 的 gauge）；gauge 缺失（存 0）不构成恢复证据（R21-P1-04）。
+//   - metric = preemption/cache_hit/telemetry：调用方已核对 sufficient +
+//     present + lastValid 新鲜（调用处循环），通用观测即构成恢复证据，
+//     绝不要求无关的 TTFT/TPOT/吞吐正观测（R20-P1-06）。
+//   - metric = ""（全部指标规则）：先要求每个触发指标（triggers，事件
+//     AIMetricTriggers 持久化）在当前窗口有新鲜有效证据（R21-P1-01：基线
+//     滚动后触发指标从基线消失不得丢失该要求）；再要求基线出现过的每个
+//     核心指标（含排队 gauge）都在当前窗口有新鲜正观测证据（R20-P1-04）；
+//     基线核心指标计数全为 0（如 queue-only Prometheus 服务）时回退通用证据。
 //
 // requests_running 等无关 Prometheus 指标的 SampleValid 不足以构成核心指标
 // 证据：目标指标整体消失（历史存 0）时计数为 0、分指标时间戳停更，不得误恢复。
-func aiRegressionMetricFreshEvidence(ruleMetric string, cur, base aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, nowUnix int64) bool {
+func aiRegressionMetricFreshEvidence(ruleMetric string, triggers []string, cur, base aiWindowAgg, lastTTFTValid, lastTPOTValid, lastGenValid, nowUnix int64) bool {
 	fresh := func(ts int64) bool { return ts > 0 && nowUnix-ts <= aiAlertServiceFreshSec }
-	ttftOK := cur.ttftCount > 0 && cur.ttftAvg() > 0 && fresh(lastTTFTValid)
-	tpotOK := cur.tpotCount > 0 && cur.tpotAvg() > 0 && fresh(lastTPOTValid)
-	genOK := cur.genCount > 0 && cur.genAvg() > 0 && fresh(lastGenValid)
+	metricOK := func(metric string) bool {
+		switch metric {
+		case "ttft":
+			return cur.ttftCount > 0 && cur.ttftAvg() > 0 && fresh(lastTTFTValid)
+		case "tpot":
+			return cur.tpotCount > 0 && cur.tpotAvg() > 0 && fresh(lastTPOTValid)
+		case "throughput":
+			return cur.genCount > 0 && cur.genAvg() > 0 && fresh(lastGenValid)
+		case "queue":
+			return cur.queueCount > 0
+		default:
+			// preemption/cache_hit/telemetry 等：通用有效观测即证据。
+			return cur.valid > 0
+		}
+	}
 	switch ruleMetric {
 	case "ttft":
-		return base.ttftCount > 0 && ttftOK
+		return base.ttftCount > 0 && metricOK("ttft")
 	case "tpot":
-		return base.tpotCount > 0 && tpotOK
+		return base.tpotCount > 0 && metricOK("tpot")
 	case "throughput":
-		return base.genCount > 0 && genOK
-	case "queue", "preemption", "cache_hit", "telemetry":
+		return base.genCount > 0 && metricOK("throughput")
+	case "queue":
+		return cur.queueCount > 0
+	case "preemption", "cache_hit", "telemetry":
 		return true
 	}
-	if base.ttftCount == 0 && base.tpotCount == 0 && base.genCount == 0 {
+	// R21-P1-01：触发指标优先——基线滚动后触发指标可能从基线消失（base 计数
+	// 0），事件持久化的触发身份仍要求当前窗口新鲜有效证据。
+	for _, m := range triggers {
+		if !metricOK(m) {
+			return false
+		}
+	}
+	if base.ttftCount == 0 && base.tpotCount == 0 && base.genCount == 0 && base.queueCount == 0 {
 		return true
 	}
-	if base.ttftCount > 0 && !ttftOK {
+	if base.ttftCount > 0 && !metricOK("ttft") {
 		return false
 	}
-	if base.tpotCount > 0 && !tpotOK {
+	if base.tpotCount > 0 && !metricOK("tpot") {
 		return false
 	}
-	if base.genCount > 0 && !genOK {
+	if base.genCount > 0 && !metricOK("throughput") {
+		return false
+	}
+	if base.queueCount > 0 && !metricOK("queue") {
 		return false
 	}
 	return true

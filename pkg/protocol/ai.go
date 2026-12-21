@@ -82,6 +82,17 @@ type AIMetricsSnapshot struct {
 	// scrapes (engine restart / counter reset). Deltas for reset counters are taken
 	// from the new value alone so no negative throughput or artificial spikes appear.
 	CounterResetDetected bool `json:"counter_reset_detected,omitempty"`
+	// WaitingValid marks that the queue-waiting gauge (num_requests_waiting /
+	// num_queue_reqs / requests_deferred, or an equivalently parsed engine queue
+	// count) was actually present in this scrape, including an observed zero.
+	// Absent gauge leaves RequestsWaiting at an unverifiable default 0; Master's
+	// queue regression recovery requires an observable gauge (old Agents omit it).
+	WaitingValid bool `json:"waiting_valid,omitempty"`
+	// GenToksValid marks that a generation-throughput measurement source (the
+	// cumulative generation-token counter or an engine rate metric) was available
+	// in this scrape, including measured zero-rate intervals under load. Master's
+	// throughput denominator counts measured-zero intervals; old Agents omit it.
+	GenToksValid bool `json:"gen_toks_valid,omitempty"`
 
 	// Gateway-level request/error totals (e.g. vllm-pjh pd_proxy_requests_total).
 	RequestsTotal      float64 `json:"requests_total,omitempty"`

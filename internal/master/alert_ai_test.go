@@ -1902,3 +1902,254 @@ func TestAIAlertRegressionQueueOnlyRecovery(t *testing.T) {
 		t.Fatalf("恢复后事件应 resolved: %+v", events)
 	}
 }
+
+func TestAIAlertRegressionAllMetricsRolloverKeepsTriggerMetric(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = ""
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min int, ttft, tpot float64) {
+		m := &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			AvgTPOTMs: tpot,
+		}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 100, 20)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 200, 20)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected initial TTFT fire, got %d", rec.count("alert_triggered"))
+	}
+	// W2 and W3: TTFT vanishes completely while TPOT=20 remains healthy.
+	for m := 60; m <= 120; m++ {
+		recSample(m, 0, 20)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	now3 := base.Add(121 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now3)
+	ev.nowFn = func() time.Time { return now3 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R21-P1-01: active TTFT-triggered all-metric alert must NOT resolve after baseline rollover without TTFT recovery: resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+func TestAIAlertRegressionMixedMinuteBucketsPreserveTTFTDenominator(t *testing.T) {
+	base := time.Unix(1700000040, 0).Truncate(time.Minute)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "1h"
+	rule.Metric = "ttft"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recAt := func(sec int, ttft float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(sec)*time.Second))
+	}
+	for i := 0; i < 120; i++ {
+		recAt(i*30, 100)
+	}
+	for i := 0; i < 30; i++ {
+		recAt(3600+i*30, 138)
+	}
+	for m := 0; m < 12; m++ {
+		recAt(4500+m*60, 138)
+		recAt(4500+m*60+30, 0)
+	}
+	for i := 0; i < 66; i++ {
+		recAt(5220+i*30, 138)
+	}
+	now1 := base.Add(105 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected fire at 105m, got %d", rec.count("alert_triggered"))
+	}
+	now2 := base.Add(120 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R21-P1-02: mixed minute buckets must preserve exact TTFT observation count (138ms, +38%%): resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+func TestAIAlertRegressionIdleHistogramZeroCountNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "ttft"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	one := 1
+	zero := 0
+	recSample := func(min int, ttft float64, cnt *int) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			AvgTTFTMs: ttft, TTFTSampleCount: cnt,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 100, &one)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 200, &one)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected fire at W1, got %d", rec.count("alert_triggered"))
+	}
+	for m := 60; m <= 90; m++ {
+		recSample(m, 150, &zero)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R21-P1-03: idle histogram (*TTFTSampleCount==0) lifetime fallback must NOT recover alert: resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+func TestAIAlertRegressionMissingQueueGaugeNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "queue"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min, wait int, waitValid bool) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			RequestsWaiting: wait, WaitingValid: waitValid,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 1, true)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 4, true)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected queue fire at W1, got %d", rec.count("alert_triggered"))
+	}
+	// W2: waiting gauge disappears (WaitingValid=false), running gauge stays 1.
+	for m := 60; m <= 90; m++ {
+		recSample(m, 0, false)
+	}
+	now2 := base.Add(91 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R21-P1-04: missing queue gauge (WaitingValid=false) must NOT recover queue alert: resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+func TestAIAlertRegressionZeroRateThroughputDeclineFires(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "throughput"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min int, tps float64) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1, RequestsWaiting: 0,
+			GenToksPerSec: tps, GenToksValid: true,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 100)
+	}
+	for m := 30; m < 60; m++ {
+		if m%2 == 0 {
+			recSample(m, 0)
+		} else {
+			recSample(m, 100)
+		}
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("R21-P1-05: 50%% measured throughput decline (15x100 + 15x0 = 50 tok/s) must trigger: triggered=%d", rec.count("alert_triggered"))
+	}
+}
