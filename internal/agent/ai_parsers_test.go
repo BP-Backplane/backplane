@@ -253,8 +253,13 @@ func TestParseVLLMPJHGatewayGenTokensParsed(t *testing.T) {
 	aiPromMu.Lock()
 	aiPromState = make(map[string]promSampleState)
 	aiPromMu.Unlock()
-	snap := computeAIMetricsFromProm("svc-gw-gen", raw, time.Now())
-	if snap == nil || !snap.GenToksValid {
-		t.Fatalf("gateway-only snapshot must carry GenToksValid: %+v", snap)
+	t0 := time.Now()
+	snap := computeAIMetricsFromProm("svc-gw-gen", raw, t0)
+	if snap == nil || snap.GenToksValid {
+		t.Fatalf("first gateway-only snapshot without delta must not flag GenToksValid: %+v", snap)
+	}
+	snap2 := computeAIMetricsFromProm("svc-gw-gen", raw, t0.Add(60*time.Second))
+	if snap2 == nil || !snap2.GenToksValid {
+		t.Fatalf("second gateway-only snapshot with valid delta interval must carry GenToksValid: %+v", snap2)
 	}
 }

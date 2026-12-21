@@ -2491,3 +2491,164 @@ func TestAIRegressionMissingGenCounterNoFalseThroughputRegression(t *testing.T) 
 		t.Fatal("R22-P1-06: real 50% throughput decline must still fire")
 	}
 }
+
+func TestAIAlertRegressionSubtractedBoundaryRemainderPreservesTTFT(t *testing.T) {
+	base := time.Unix(1700000040, 0).Truncate(time.Minute)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = "ttft"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recAt := func(sec int, ttft float64) {
+		m := &protocol.AIMetricsSnapshot{SampleValid: true, RequestsRunning: 1}
+		if ttft > 0 {
+			m.AvgTTFTMs = ttft
+		}
+		svc.Metrics = m
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(sec)*time.Second))
+	}
+	for sec := 0; sec < 3600; sec += 30 {
+		recAt(sec, 0)
+	}
+	recAt(3600, 100)
+	for sec := 3630; sec <= 5430; sec += 30 {
+		recAt(sec, 200)
+	}
+	now := base.Add(5430 * time.Second)
+	setAISnapshotFresh(mon, "n1", now)
+	ev.nowFn = func() time.Time { return now }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("R23-P1-01: subtracted boundary remainder at 60m00s must preserve 100ms TTFT baseline and fire 200ms critical regression: triggered=%d", rec.count("alert_triggered"))
+	}
+}
+
+func TestAIAlertRegressionPartialQueueBucketSplitScalesWaitSum(t *testing.T) {
+	base := time.Unix(1700000040, 0).Truncate(time.Minute)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "1h"
+	rule.Metric = "queue"
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recAt := func(sec, wait int, waitValid bool) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			RequestsWaiting: wait, WaitingValid: waitValid,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(sec)*time.Second))
+	}
+	for sec := 0; sec < 3600; sec += 30 {
+		recAt(sec, 2, true)
+	}
+	recAt(3600, 0, false)
+	recAt(3630, 4, true)
+	for sec := 3660; sec < 7200; sec += 30 {
+		recAt(sec, 0, false)
+	}
+	recAt(7200, 4, true)
+	now1 := base.Add(7200 * time.Second)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected queue fire at 120m00s, got %d", rec.count("alert_triggered"))
+	}
+	now2 := base.Add(7230 * time.Second)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R23-P1-02: partial queue bucket split must keep curWait=4.0 (not 3.0) and remain firing: resolved=%d", rec.count("alert_resolved"))
+	}
+}
+
+func TestAIAlertRegressionPreUpgradePreemptNoTriggersNoRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	ev, ms, rec, mon, hist := newAIAlertTestEnv(t, base)
+	defer func() { _ = ev.Close() }()
+	st := ev.alerts
+	aiDisableOthers(t, st, "ar_ai_regression")
+	rule := onlyRule(st, AlertTypeAIRegression)
+	rule.Enabled = true
+	rule.Window = "30m"
+	rule.Metric = ""
+	rule.DurationSec = 0
+	if _, err := st.UpsertRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	ms.addNode(onlineNode("n1"))
+	svc := protocol.AIServiceRecord{ID: "svc-p", NodeID: "n1", Name: "svc-p", ContainerID: "csp"}
+	recSample := func(min int, tpot, preTotal, preDelta float64, preValid bool) {
+		svc.Metrics = &protocol.AIMetricsSnapshot{
+			SampleValid: true, RequestsRunning: 1,
+			AvgTPOTMs: tpot, PreemptionTotal: preTotal, PreemptionsDelta: preDelta, PreemptValid: preValid,
+		}
+		hist.recordSnapshot("n1", []protocol.AIServiceRecord{svc}, base.Add(time.Duration(min)*time.Minute))
+	}
+	for m := 0; m < 30; m++ {
+		recSample(m, 20, 100, 0, true)
+	}
+	for m := 30; m < 60; m++ {
+		recSample(m, 20, float64(100+(m-29)), 1, true)
+	}
+	now1 := base.Add(60 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now1)
+	ev.nowFn = func() time.Time { return now1 }
+	evalOnce(ev)
+	if rec.count("alert_triggered") != 1 {
+		t.Fatalf("expected fire at W1, got %d", rec.count("alert_triggered"))
+	}
+	// Simulate pre-upgrade event without AIMetricTriggers and pre-upgrade history without LastPreemptValidTS.
+	events, _ := st.ListEvents("")
+	events[0].AIMetricTriggers = nil
+	st.mu.Lock()
+	st.events = events
+	st.mu.Unlock()
+	ev.mu.Lock()
+	ev.state["n1"][rule.ID].affectedMetrics = nil
+	ev.mu.Unlock()
+	hist.mu.Lock()
+	if hist.path == "" {
+		hist.path = t.TempDir() + "/ai-history.json"
+	}
+	for _, se := range hist.data {
+		se.LastPreemptValidTS = 0
+		se.LastQueueValidTS = 0
+	}
+	hist.dirty = true
+	hist.mu.Unlock()
+	hist.Flush()
+	hist.mu.Lock()
+	hist.data = make(map[string]*aiHistorySeries)
+	hist.mu.Unlock()
+	hist.load()
+
+	for m := 60; m <= 120; m++ {
+		recSample(m, 20, 0, 0, false)
+	}
+	now2 := base.Add(121 * time.Minute)
+	setAISnapshotFresh(mon, "n1", now2)
+	ev.nowFn = func() time.Time { return now2 }
+	evalOnce(ev)
+	if rec.count("alert_resolved") != 0 {
+		t.Fatalf("R23-P1-05: pre-upgrade preemption event without AIMetricTriggers must NOT resolve when preemption disappears: resolved=%d", rec.count("alert_resolved"))
+	}
+}

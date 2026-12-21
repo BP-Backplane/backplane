@@ -69,12 +69,9 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 		HasPrometheusMetrics:  true,
 		SampleValid:           true,
 		// R21-P1-04/05：指标在场标记随快照上报——waiting 计数 gauge 解析到（含 0）
-		// 即 WaitingValid；generation 累计计数器解析到（含常量 0 速率区间）即
-		// GenToksValid。Master 据此区分「观测到 0」与「指标缺失存 0」。
+		// 即 WaitingValid；GenToksValid 与 PreemptValid 仅当完成合法窗口增量计算时
+		// 置位（R23-P1-03/04：首轮、缺失 scrape 或超时窗口不得置 true）。
 		WaitingValid: raw.RequestsWaitingParsed,
-		GenToksValid: raw.GenTokensParsed,
-		// R22-P1-07：抢占计数器在场标记随快照上报（含观测到 0）。
-		PreemptValid: raw.PreemptionsParsed,
 	}
 	if raw.KVCacheCount > 0 {
 		snap.KVCacheUsagePct = raw.KVCacheSum / float64(raw.KVCacheCount)
@@ -115,11 +112,21 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 
 	aiPromMu.Lock()
 	prev, hadPrev := aiPromState[serviceKey]
-	aiPromState[serviceKey] = promSampleState{at: now, raw: raw}
+	nextRaw := raw
+	if hadPrev {
+		// R22-P1-06 / R23-P1-04：单次 scrape 缺失累计计数器时保留上一轮累计值，
+		// 但各自 *Parsed 标记保持 false，下一次计数器回归时不计算跨缺失增量，
+		// 避免把历史累计当成单周期增量尖刺。
+		if !nextRaw.GenTokensParsed && prev.raw.GenTokensParsed {
+			nextRaw.GenTokens = prev.raw.GenTokens
+		}
+		if !nextRaw.PreemptionsParsed && prev.raw.PreemptionsParsed {
+			nextRaw.Preemptions = prev.raw.Preemptions
+		}
+	}
+	aiPromState[serviceKey] = promSampleState{at: now, raw: nextRaw}
 	aiPromMu.Unlock()
 
-	// R22-P1-06：本轮 scrape 缺失 generation 累计计数器时保留上一轮累计值，
-	// 绝不用 0 覆盖（下一次计数器回归时 (276000-0)/60=4600 tok/s 的人为尖刺）。
 	if !raw.GenTokensParsed && hadPrev {
 		snap.GenerationTokensTotal = prev.raw.GenTokens
 	}
@@ -127,12 +134,12 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	if hadPrev {
 		dt := now.Sub(prev.at).Seconds()
 		if dt >= 1.0 && dt <= 300.0 {
-			// R22-P1-06：仅当前后两次 scrape 的 generation 计数器都在场才计算
-			// 速率区间：上一轮缺失（存 0）时本轮回归计数器会产生人为尖刺，
-			// 缺失区间不构成有效吞吐观测（GenToksValid=false 已排除分母）。
+			// R22-P1-06 / R23-P1-03：仅当前后两次 scrape 都实际解析到 generation
+			// 计数器且间隔合法时才计算速率区间并置位 GenToksValid=true。
 			if raw.GenTokensParsed && prev.raw.GenTokensParsed {
 				dGen, genReset := aiPromCounterDelta(raw.GenTokens, prev.raw.GenTokens)
 				snap.GenToksPerSec = dGen / dt
+				snap.GenToksValid = true
 				if genReset {
 					snap.CounterResetDetected = true
 				}
@@ -142,12 +149,14 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 			if promptReset {
 				snap.CounterResetDetected = true
 			}
-			// 抢占窗口增量：常量累计计数器 -> 0 新增抢占；计数器复位 -> 取新值，
-			// 不产生负增量或人为尖刺。
-			dPre, preReset := aiPromCounterDelta(raw.Preemptions, prev.raw.Preemptions)
-			snap.PreemptionsDelta = dPre
-			if preReset {
-				snap.CounterResetDetected = true
+			// R23-P1-04：抢占增量同样要求前后两次 scrape 都解析到 num_preemptions_total。
+			if raw.PreemptionsParsed && prev.raw.PreemptionsParsed {
+				dPre, preReset := aiPromCounterDelta(raw.Preemptions, prev.raw.Preemptions)
+				snap.PreemptionsDelta = dPre
+				snap.PreemptValid = true
+				if preReset {
+					snap.CounterResetDetected = true
+				}
 			}
 			// 当前窗口观测标记（P1-09a）：histogram 计数器可用时，无论窗口内是否有
 			// 新增请求都显式报告窗口计数（0 新增 = idle，Master 加权均值剔除该服务，

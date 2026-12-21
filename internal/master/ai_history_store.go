@@ -299,6 +299,43 @@ func (s *aiHistoryStore) load() {
 		}
 		se.Key = k
 		normalizeLoadedSeries(se)
+		// R23-P1-05：升级前文件可能缺失 LastQueueValidTS / LastPreemptValidTS：
+		// 若历史采样或桶中存在正排队/正抢占记录，加载时回填各自最近观测时间，
+		// 避免空触发列表的升级前全指标告警在指标消失后误恢复。
+		if se.LastQueueValidTS == 0 {
+			for i := len(se.Fine) - 1; i >= 0 && se.LastQueueValidTS == 0; i-- {
+				if se.Fine[i].Wait > 0 || se.Fine[i].WaitObs {
+					se.LastQueueValidTS = se.Fine[i].T
+				}
+			}
+			for i := len(se.Minute) - 1; i >= 0 && se.LastQueueValidTS == 0; i-- {
+				if se.Minute[i].WaitSum > 0 || se.Minute[i].QueueCount > 0 {
+					se.LastQueueValidTS = se.Minute[i].T
+				}
+			}
+			for i := len(se.Coarse) - 1; i >= 0 && se.LastQueueValidTS == 0; i-- {
+				if se.Coarse[i].WaitSum > 0 || se.Coarse[i].QueueCount > 0 {
+					se.LastQueueValidTS = se.Coarse[i].T
+				}
+			}
+		}
+		if se.LastPreemptValidTS == 0 {
+			for i := len(se.Fine) - 1; i >= 0 && se.LastPreemptValidTS == 0; i-- {
+				if se.Fine[i].Preempt > 0 || se.Fine[i].PreemptObs {
+					se.LastPreemptValidTS = se.Fine[i].T
+				}
+			}
+			for i := len(se.Minute) - 1; i >= 0 && se.LastPreemptValidTS == 0; i-- {
+				if se.Minute[i].SumPre > 0 || se.Minute[i].PreemptCount > 0 {
+					se.LastPreemptValidTS = se.Minute[i].T
+				}
+			}
+			for i := len(se.Coarse) - 1; i >= 0 && se.LastPreemptValidTS == 0; i-- {
+				if se.Coarse[i].SumPre > 0 || se.Coarse[i].PreemptCount > 0 {
+					se.LastPreemptValidTS = se.Coarse[i].T
+				}
+			}
+		}
 		s.data[k] = se
 		// P1-01（R4）：以持久化的 LastSnapGen 最大值播种节点快照代号，重启后
 		// 新快照代号严格大于所有已落盘序列的代号，避免与重启前同代号序列
@@ -983,11 +1020,6 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 	bEnd := bT + dur
 	var kept int
 	var sLo, sHi int64
-	// slotApprox 用窗口在桶内的时间占比近似采样槽位区间 [sLo, sHi)（无
-	// FirstTS/LastTS 的旧数据回退路径）。
-	slotApprox := func() (int64, int64) {
-		return int64(eff.N) * (from - bT) / dur, int64(eff.N) * (to - bT) / dur
-	}
 	if eff.FirstTS != 0 && eff.LastTS != 0 && eff.FirstTS <= eff.LastTS {
 		// cum 精确划分：eff（未覆盖 remainder）中 T < x 的计数。整桶保留（无
 		// subtract 扣减）时 FirstTS/LastTS 与样本集精确一致：N 条采样均匀占据
@@ -1094,7 +1126,14 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 				kept = eff.N
 			}
 		}
-		sLo, sHi = slotApprox()
+		// R23-P1-01：被细层/分钟层减除后的边界剩余（FirstTS==0）禁止使用 slotApprox()
+		// 按 bT 整段比例截断——直接从 kept 与有效窗口侧推导槽位区间，避免整数除法
+		// 把剩余采样数截成 0 进而清零分指标计数与和。
+		if bT < from {
+			sLo, sHi = int64(eff.N-kept), int64(eff.N)
+		} else {
+			sLo, sHi = 0, int64(kept)
+		}
 	}
 	out := aiHistBucketScale(eff, kept, sLo, sHi)
 	return out
@@ -1204,11 +1243,19 @@ func aiHistBucketScale(eff aiHistBucket, kept int, sLo, sHi int64) aiHistBucket 
 	out.SumKV = max0f(eff.SumKV * frac)
 	out.SumPrefix = max0f(eff.SumPrefix * frac)
 	out.RunSum = max0i(int(float64(eff.RunSum)*frac + 0.5))
-	out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
+	// R23-P1-02：ObsVer>0 桶的 WaitSum 按 QueueCount 槽位比例缩放，确保与
+	// out.QueueCount 一致（仅旧版 ObsVer==0 桶回退 frac）。
+	if eff.ObsVer > 0 {
+		qN, qSum := scaleMetric(eff.QueueCount, float64(eff.WaitSum))
+		out.QueueCount = qN
+		out.WaitSum = max0i(int(qSum + 0.5))
+	} else {
+		out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
+		out.QueueCount = slotCnt(eff.QueueCount)
+	}
 	out.TTFTCount = ttftN
 	out.TPOTCount = tpotN
 	out.GenCount = genN
-	out.QueueCount = slotCnt(eff.QueueCount)
 	out.PreemptCount = preN
 	// 网关有效采样数按同一 cum 确定性划分缩放（与 Valid/Gaps 同语义）。
 	keptGwValid := cumCnt(kept, eff.GwValid, eff.N)
