@@ -252,7 +252,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "分组名超过 128 字节上限")
 		return
 	}
-	if denied, reason := jobsAuthDeny(user.Role, jobType, scope, cred); denied {
+	if denied, reason := jobsAuthDeny(user.Role, jobType, cred); denied {
 		writeJSONError(w, http.StatusForbidden, reason)
 		return
 	}
@@ -468,7 +468,7 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 		Results:       results,
 	}
 	recomputeJobProgress(&job)
-	auth := jobsAuthFromRequest(user, cred, scope)
+	auth := jobsAuthFromRequest(user, cred)
 	if err := s.jobManager.Submit(job, auth); err != nil {
 		if idemKey != "" {
 			// 提交失败：仅当仍持有该预留（令牌匹配）时释放，允许同键重试。

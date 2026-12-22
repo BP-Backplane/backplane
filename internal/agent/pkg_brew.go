@@ -258,18 +258,17 @@ func (b *brewPkgBackend) collectSnapshotWithEnv(_ context.Context, env brewEnv) 
 	return snap
 }
 
-func parseBrewEnvLine(line string) (key, val string, hasExport, ok bool) {
+func parseBrewEnvLine(line string) (key, val string, ok bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return "", "", false, false
+		return "", "", false
 	}
 	if strings.HasPrefix(trimmed, "export ") {
-		hasExport = true
 		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "export "))
 	}
 	k, v, hasEq := strings.Cut(trimmed, "=")
 	if !hasEq {
-		return "", "", hasExport, false
+		return "", "", false
 	}
 	key = strings.TrimSpace(k)
 	val = strings.TrimSpace(v)
@@ -277,14 +276,14 @@ func parseBrewEnvLine(line string) (key, val string, hasExport, ok bool) {
 	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
 		val = val[1 : len(val)-1]
 	}
-	return key, val, hasExport, key != ""
+	return key, val, key != ""
 }
 
 // ParseBrewEnvContent parses Homebrew brew.env lines into structured PkgSourceEntry items.
 func ParseBrewEnvContent(content string) []PkgSourceEntry {
 	entries := []PkgSourceEntry{}
 	for idx, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
-		key, val, _, ok := parseBrewEnvLine(rawLine)
+		key, val, ok := parseBrewEnvLine(rawLine)
 		if !ok {
 			continue
 		}
@@ -316,7 +315,7 @@ func ValidateBrewEnvContent(content string) []PkgDiagnostic {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		key, val, _, ok := parseBrewEnvLine(rawLine)
+		key, val, ok := parseBrewEnvLine(rawLine)
 		if !ok {
 			diags = append(diags, PkgDiagnostic{
 				Line:     lineNo,
@@ -440,7 +439,7 @@ func RewriteBrewEnvContent(before string, desired map[string]string) string {
 	var out []string
 	written := make(map[string]bool)
 	for _, line := range rawLines {
-		key, _, _, ok := parseBrewEnvLine(line)
+		key, _, ok := parseBrewEnvLine(line)
 		if !ok || !managedSet[key] {
 			out = append(out, line)
 			continue

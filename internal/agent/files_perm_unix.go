@@ -228,7 +228,7 @@ func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetTy
 	}
 
 	count := 0
-	walkErr := walkRootDir(ctx, root, rel, func(childRel string, d fs.DirEntry) error {
+	walkErr := walkRootDir(root, rel, func(childRel string, d fs.DirEntry) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -244,7 +244,7 @@ func applyUnixPermAndOwner(ctx context.Context, targetType protocol.ExecTargetTy
 
 // walkRootDir 在受限根内递归遍历 rel，回调使用根内相对路径：
 // 容器目标相对 rootfs 根（root.base），宿主机目标即绝对路径本身。
-func walkRootDir(ctx context.Context, root *fsRoot, rel string, fn func(childRel string, d fs.DirEntry) error) error {
+func walkRootDir(root *fsRoot, rel string, fn func(childRel string, d fs.DirEntry) error) error {
 	hostPath := root.abs(rel)
 	base := root.base
 	return filepath.WalkDir(hostPath, func(p string, d fs.DirEntry, wErr error) error {

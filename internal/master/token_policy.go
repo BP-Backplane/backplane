@@ -302,7 +302,6 @@ var patRoutePermissions = map[string]string{
 	"POST /api/v1/system/update/master":                        patRouteDenied,
 	"POST /api/v1/system/update/agents":                        patRouteDenied,
 	"POST /api/v1/system/db/test":                              patRouteDenied,
-	"POST /api/v1/system/db/migrate":                           patRouteDenied,
 }
 
 // patRoutePermission 返回路由 pattern 映射的 PAT 权限；第二返回值 false 表示

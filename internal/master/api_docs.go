@@ -118,8 +118,8 @@ func oaBoolProp(desc string) map[string]any {
 	return map[string]any{"type": "boolean", "description": desc}
 }
 
-func oaQueryParam(name string, schema map[string]any, desc string, required bool) map[string]any {
-	return map[string]any{"name": name, "in": "query", "required": required, "schema": schema, "description": desc}
+func oaQueryParam(name string, schema map[string]any, desc string) map[string]any {
+	return map[string]any{"name": name, "in": "query", "required": false, "schema": schema, "description": desc}
 }
 
 func oaPathParam(name, desc string) map[string]any {
@@ -362,7 +362,7 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 			summary: "节点历史指标采样（CPU/内存/磁盘/网络/传感器）", opID: "getNodeMetricsHistory",
 			params: []map[string]any{
 				oaPathParam("id", "节点 ID"),
-				oaQueryParam("since_ts", oaIntProp("Unix 秒下限"), "仅返回该时间之后的采样", false),
+				oaQueryParam("since_ts", oaIntProp("Unix 秒下限"), "仅返回该时间之后的采样"),
 			},
 			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404},
 		},
@@ -372,7 +372,7 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 			summary: "已持久化的内核日志（dmesg）", opID: "getNodeKernelLogs",
 			params: []map[string]any{
 				oaPathParam("id", "节点 ID"),
-				oaQueryParam("since_idx", oaIntProp("采样索引下限"), "仅返回增量条目", false),
+				oaQueryParam("since_idx", oaIntProp("采样索引下限"), "仅返回增量条目"),
 			},
 			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404},
 		},
@@ -493,7 +493,7 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 			summary: "导出任务（format=json|csv，默认 json；均为附件流；可见性同任务详情）", opID: "exportJob",
 			params: []map[string]any{
 				oaPathParam("id", "作业 ID"),
-				oaQueryParam("format", oaEnum("json", "csv"), "导出格式，默认 json", false),
+				oaQueryParam("format", oaEnum("json", "csv"), "导出格式，默认 json"),
 			},
 			success: "200", successDesc: "附件流（format=json → application/json 信封；format=csv → text/csv，encoding/csv 转义并中和公式前缀）",
 			successContent: map[string]any{
@@ -535,7 +535,7 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	add("/api/v1/nodes/{id}/ai", map[string]oaOpSpec{
 		"get": {
 			summary: "节点级 AI 服务详情", opID: "getNodeAI",
-			params:  []map[string]any{oaPathParam("id", "节点 ID"), oaQueryParam("refresh", oaStringProp("1"), "传 1 强制刷新", false)},
+			params:  []map[string]any{oaPathParam("id", "节点 ID"), oaQueryParam("refresh", oaStringProp("1"), "传 1 强制刷新")},
 			success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{404},
 		},
 	})
@@ -550,13 +550,13 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		"get": {
 			summary: "AI 服务客户端 IP 统计（代理/网关来源区分 + 滚动窗口；受限 PAT 需 ai.read 且按节点作用域过滤）", opID: "getAIIPStats",
 			params: []map[string]any{
-				oaQueryParam("node_id", oaType("string"), "按节点限定统计键过滤", false),
-				oaQueryParam("service_id", oaType("string"), "精确服务或手工端点身份", false),
-				oaQueryParam("ip", oaType("string"), "精确归一化 IPv4/IPv6 地址", false),
-				oaQueryParam("source", oaEnum("proxy", "gateway"), "来源过滤；缺省双来源", false),
-				oaQueryParam("window", oaEnum("30m", "1h", "24h", "7d", "all"), "滚动窗口，默认 all（lifetime）", false),
-				oaQueryParam("group_by", oaEnum("ip", "ip_source"), "聚合维度，默认 ip", false),
-				oaQueryParam("limit", oaIntProp("结果上限 1-10000"), "默认 10000", false),
+				oaQueryParam("node_id", oaType("string"), "按节点限定统计键过滤"),
+				oaQueryParam("service_id", oaType("string"), "精确服务或手工端点身份"),
+				oaQueryParam("ip", oaType("string"), "精确归一化 IPv4/IPv6 地址"),
+				oaQueryParam("source", oaEnum("proxy", "gateway"), "来源过滤；缺省双来源"),
+				oaQueryParam("window", oaEnum("30m", "1h", "24h", "7d", "all"), "滚动窗口，默认 all（lifetime）"),
+				oaQueryParam("group_by", oaEnum("ip", "ip_source"), "聚合维度，默认 ip"),
+				oaQueryParam("limit", oaIntProp("结果上限 1-10000"), "默认 10000"),
 			},
 			success: "200", successDesc: "OK", successSchema: oaRef("AIIPStatsResponse"), errors: []int{400, 403},
 		},
@@ -565,10 +565,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		"get": {
 			summary: "AI 每服务历史时序（受限 PAT 需 ai.read；Master 按最大 2016 点可能上调 step）", opID: "getAIHistory",
 			params: []map[string]any{
-				oaQueryParam("node_id", oaType("string"), "按节点精确过滤", false),
-				oaQueryParam("service_id", oaType("string"), "按服务精确过滤", false),
-				oaQueryParam("range", oaEnum("30m", "1h", "6h", "24h", "7d", "30d"), "查询范围，默认 1h", false),
-				oaQueryParam("step", oaIntProp("步长秒（正整数）"), "缺省按范围自适应（约 180 点）", false),
+				oaQueryParam("node_id", oaType("string"), "按节点精确过滤"),
+				oaQueryParam("service_id", oaType("string"), "按服务精确过滤"),
+				oaQueryParam("range", oaEnum("30m", "1h", "6h", "24h", "7d", "30d"), "查询范围，默认 1h"),
+				oaQueryParam("step", oaIntProp("步长秒（正整数）"), "缺省按范围自适应（约 180 点）"),
 			},
 			success: "200", successDesc: "OK", successSchema: oaRef("AIHistoryResponse"), errors: []int{400, 403},
 		},
@@ -577,10 +577,10 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		"get": {
 			summary: "AI 回归检测（当前窗口 vs 前一等长窗口；样本不足返回 insufficient_data，属成功查询）", opID: "getAIRegressions",
 			params: []map[string]any{
-				oaQueryParam("node_id", oaType("string"), "按节点精确过滤", false),
-				oaQueryParam("service_id", oaType("string"), "按服务精确过滤", false),
-				oaQueryParam("window", oaEnum("30m", "1h", "6h", "24h", "7d"), "当前窗口，默认 1h", false),
-				oaQueryParam("baseline", oaEnum("previous"), "基线，仅支持 previous（默认）", false),
+				oaQueryParam("node_id", oaType("string"), "按节点精确过滤"),
+				oaQueryParam("service_id", oaType("string"), "按服务精确过滤"),
+				oaQueryParam("window", oaEnum("30m", "1h", "6h", "24h", "7d"), "当前窗口，默认 1h"),
+				oaQueryParam("baseline", oaEnum("previous"), "基线，仅支持 previous（默认）"),
 			},
 			success: "200", successDesc: "OK", successSchema: oaRef("AIRegressionsResponse"), errors: []int{400, 403},
 		},
@@ -612,8 +612,8 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		"get": {
 			summary: "告警事件历史", opID: "listAlertEvents",
 			params: []map[string]any{
-				oaQueryParam("status", oaEnum("firing", "resolved", "acked"), "按状态过滤", false),
-				oaQueryParam("limit", oaIntProp("返回条数上限"), "默认 50", false),
+				oaQueryParam("status", oaEnum("firing", "resolved", "acked"), "按状态过滤"),
+				oaQueryParam("limit", oaIntProp("返回条数上限"), "默认 50"),
 			},
 			success: "200", successDesc: "OK", successSchema: map[string]any{
 				"type": "object",
@@ -698,12 +698,12 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 		"get": {
 			summary: "审计事件六维过滤查询", opID: "listAuditEvents",
 			params: []map[string]any{
-				oaQueryParam("category", oaType("string"), "按分类过滤", false),
-				oaQueryParam("node_id", oaType("string"), "按节点过滤", false),
-				oaQueryParam("status", oaEnum("success", "failed"), "按状态过滤", false),
-				oaQueryParam("q", oaType("string"), "关键词", false),
-				oaQueryParam("limit", oaIntProp("条数上限"), "默认 50", false),
-				oaQueryParam("offset", oaIntProp("偏移"), "默认 0", false),
+				oaQueryParam("category", oaType("string"), "按分类过滤"),
+				oaQueryParam("node_id", oaType("string"), "按节点过滤"),
+				oaQueryParam("status", oaEnum("success", "failed"), "按状态过滤"),
+				oaQueryParam("q", oaType("string"), "关键词"),
+				oaQueryParam("limit", oaIntProp("条数上限"), "默认 50"),
+				oaQueryParam("offset", oaIntProp("偏移"), "默认 0"),
 			},
 			success: "200", successDesc: "OK", successSchema: oaType("object"),
 		},
@@ -732,9 +732,6 @@ func (s *Server) buildOpenAPIPaths() map[string]any {
 	})
 	add("/api/v1/system/db/test", map[string]oaOpSpec{
 		"post": {summary: "测试数据库连接", opID: "testDBConnection", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{502}},
-	})
-	add("/api/v1/system/db/migrate", map[string]oaOpSpec{
-		"post": {summary: "执行数据库迁移", opID: "migrateDB", success: "200", successDesc: "OK", successSchema: oaType("object"), errors: []int{500}},
 	})
 
 	return paths

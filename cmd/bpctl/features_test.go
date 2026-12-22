@@ -249,26 +249,13 @@ func TestInspectDuplicateNode(t *testing.T) {
 	}
 }
 
-func TestCmdSchemaFallbackLabel(t *testing.T) {
+func TestCmdSchemaNotFoundFails(t *testing.T) {
 	_, url := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	})
-	code, out, _ := runBpctl(t, url, `--json cmd schema`)
-	if code != 0 {
-		t.Fatalf("exit=%d", code)
-	}
-	var doc struct {
-		Fallback bool     `json:"fallback"`
-		Actions  []string `json:"actions"`
-	}
-	if err := json.Unmarshal([]byte(out), &doc); err != nil {
-		t.Fatalf("decode: %v: %s", err, out)
-	}
-	if !doc.Fallback {
-		t.Errorf("fallback not labeled: %+v", doc)
-	}
-	if len(doc.Actions) == 0 {
-		t.Errorf("no actions in fallback")
+	code, _, _ := runBpctl(t, url, `--json cmd schema`)
+	if code != 1 {
+		t.Fatalf("exit=%d want 1 (non-2xx must fail, static fallback removed)", code)
 	}
 }
 

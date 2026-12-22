@@ -138,7 +138,7 @@ func TestHandlePerfDeepSnapshotCancelledContext(t *testing.T) {
 }
 
 func TestPerfScanProcessesReadsRealProcfs(t *testing.T) {
-	snaps, _ := perfScanProcesses(time.Now())
+	snaps, _ := perfScanProcesses()
 	if len(snaps) == 0 {
 		t.Fatal("expected at least PID 1 on a live Linux host")
 	}

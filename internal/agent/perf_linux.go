@@ -111,8 +111,7 @@ func perfTakeRawSample() perfRawSample {
 	if raw, ok := readPerfFile("/proc/diskstats"); ok && len(s.blockKinds) > 0 {
 		s.disk = ParseProcDiskstats(raw, s.blockKinds)
 	}
-	now := time.Now()
-	s.proc, s.hasPhys = perfScanProcesses(now)
+	s.proc, s.hasPhys = perfScanProcesses()
 	return s
 }
 
@@ -281,7 +280,7 @@ func perfProcessCPUPct(prev, cur map[int]perfPIDSnapshot, sysTotalDelta uint64, 
 // perfScanProcesses reads /proc/<pid>/{stat,io,statm,cmdline,status,wchan} for
 // every process and returns the parsed snapshots plus whether a physical NIC
 // exists (the check piggybacks here to avoid a second /sys walk).
-func perfScanProcesses(now time.Time) (map[int]perfPIDSnapshot, bool) {
+func perfScanProcesses() (map[int]perfPIDSnapshot, bool) {
 	snapshots := make(map[int]perfPIDSnapshot, 256)
 	entries, err := os.ReadDir("/proc")
 	if err != nil {

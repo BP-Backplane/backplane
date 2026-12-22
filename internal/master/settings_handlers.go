@@ -345,39 +345,6 @@ func (s *Server) handleTestDBConnection(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleMigrateDB(w http.ResponseWriter, r *http.Request) {
-	var dbCfg DatabaseSettingsConfig
-	if err := json.NewDecoder(r.Body).Decode(&dbCfg); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的数据库配置: "+err.Error())
-		return
-	}
-	merged, err := s.mergeDraftDBConfig(dbCfg)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
-	sum, err := s.MigrateToSQLDatabase(ctx, merged)
-	if err != nil {
-		// R6-C（P1-03）：迁移失败/被取消时不落盘任何配置（本 handler 本就不写
-		// settings，仅透传错误），server 关闭中/取消/超时统一 503。
-		writeJSONError(w, migrationErrorStatus(err), err.Error())
-		return
-	}
-	s.recordAuditBestEffort(r, AuditEvent{
-		Category: AuditCategoryNodeMeta,
-		Action:   "db_migrate",
-		Target:   merged.Driver,
-		Status:   AuditStatusSuccess,
-		Summary:  fmt.Sprintf("已初始化 %s 表结构并迁移数据（%d 节点 / %d 审计 / %d 告警事件）", sum.Driver, sum.Nodes, sum.AuditEvents, sum.AlertEvents),
-	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"summary": sum,
-	})
-}
-
 // recordAuditBestEffort emits an audit entry via Server.auditRecord (populating Actor, ClientIP, and lock-safe store access).
 func (s *Server) recordAuditBestEffort(r *http.Request, ev AuditEvent) {
 	s.auditRecord(r, ev.Category, ev.Action, ev.NodeID, ev.Target, ev.Status, ev.Summary, ev.Detail)

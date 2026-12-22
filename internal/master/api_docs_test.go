@@ -190,7 +190,6 @@ func TestOpenAPISpecShape(t *testing.T) {
 		"/api/v1/system/update/master",
 		"/api/v1/system/update/agents",
 		"/api/v1/system/db/test",
-		"/api/v1/system/db/migrate",
 		"/api/v1/tokens",
 		"/api/v1/auth/tokens",
 		"/api/v1/auth/tokens/{id}",

@@ -297,7 +297,7 @@ func TestDownloadAssetVerifiedRequiresSHA(t *testing.T) {
 	}))
 	t.Cleanup(fake.Close)
 	dest := filepath.Join(t.TempDir(), "out.bin")
-	_, err := downloadAssetVerified(context.Background(), fake.Client(), "", fake.URL, "", dest, 0o755)
+	_, err := downloadAssetVerified(context.Background(), fake.Client(), "", fake.URL, "", dest)
 	if err == nil {
 		t.Fatal("expected missing-sha error")
 	}

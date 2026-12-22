@@ -416,7 +416,7 @@ func validUpdateAssetName(name string) bool {
 
 // downloadAssetVerified 下载资产到临时文件，强制校验 SHA-256 后原子落盘。
 // expectedSHA 缺失或非法直接报错（fail closed），不做未校验放行。
-func downloadAssetVerified(ctx context.Context, client *http.Client, token, url, expectedSHA, destPath string, mode os.FileMode) (string, error) {
+func downloadAssetVerified(ctx context.Context, client *http.Client, token, url, expectedSHA, destPath string) (string, error) {
 	if strings.TrimSpace(expectedSHA) == "" {
 		return "", fmt.Errorf("缺少 SHA-256 校验值，拒绝应用未校验的更新: %s", filepath.Base(destPath))
 	}
@@ -457,7 +457,7 @@ func downloadAssetVerified(ctx context.Context, client *http.Client, token, url,
 		_ = tmp.Close()
 		return "", err
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if err := tmp.Chmod(0o755); err != nil {
 		_ = tmp.Close()
 		return "", err
 	}
@@ -565,7 +565,7 @@ func (s *Server) ApplyMasterUpdate(ctx context.Context, channelOverride string) 
 			_ = os.Remove(tmpName)
 			return nil, err
 		}
-		if _, dErr := downloadAssetVerified(ctx, client, token, a.BrowserDownloadURL, sum, tmpName, 0o755); dErr != nil {
+		if _, dErr := downloadAssetVerified(ctx, client, token, a.BrowserDownloadURL, sum, tmpName); dErr != nil {
 			_ = os.Remove(tmpName)
 			return nil, fmt.Errorf("下载并校验 %s 失败: %w", a.Name, dErr)
 		}

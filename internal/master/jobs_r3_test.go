@@ -1544,7 +1544,7 @@ func TestJobPendingSaveRetiredBySupersededCommitAndRetention(t *testing.T) {
 	term.Status = JobStatusSucceeded
 	term.FinishedAtUnix = time.Now().Unix()
 	recomputeJobProgress(&term)
-	if err := m.saveRunLocked(run, term, 2, auth, ""); err != nil {
+	if err := m.saveRunLocked(term, 2, auth, ""); err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
@@ -1654,7 +1654,7 @@ func TestJobRecoveryDetachedObligationHoldsAdmission(t *testing.T) {
 	term.Status = JobStatusSucceeded
 	term.FinishedAtUnix = time.Now().Unix()
 	recomputeJobProgress(&term)
-	if err := m.saveRunLocked(runB, term, 2, auth, ""); err != nil {
+	if err := m.saveRunLocked(term, 2, auth, ""); err != nil {
 		t.Fatal(err)
 	}
 	// R9-P1-01：pendingSaves 已排空（A 在分离在途），准入绝不在 A 未解决时恢复。

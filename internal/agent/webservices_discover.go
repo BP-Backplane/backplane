@@ -113,7 +113,7 @@ func discoverWebServicesLinux(ctx context.Context) []protocol.WebSvcDiscovery {
 		if kind == "" {
 			continue
 		}
-		name := webSvcNameFromCmdline(kind, comm, cmdline)
+		name := webSvcNameFromCmdline(kind, comm)
 		a := getAcc(kind, name)
 		pidKey := "pid:" + strconv.Itoa(pid)
 		if !a.set[pidKey] {
@@ -167,8 +167,9 @@ func webSvcKindRank(kind string) int {
 	return len(webSvcKnownKinds())
 }
 
-// webSvcNameFromCmdline derives a display name per kind.
-func webSvcNameFromCmdline(kind, comm, cmdline string) string {
+// webSvcNameFromCmdline derives a display name per kind (cmdline currently
+// unused, kept as caller context — name comes from comm or kind).
+func webSvcNameFromCmdline(kind, comm string) string {
 	if kind == protocol.WebSvcKindTomcat {
 		return "tomcat"
 	}

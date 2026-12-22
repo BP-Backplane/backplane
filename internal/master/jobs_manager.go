@@ -543,7 +543,7 @@ func (m *JobManager) Cancel(jobID string) (BatchJob, error) {
 		run.rev++
 		saved := cloneBatchJob(run.job)
 		run.cancel()
-		saveErr := m.saveRunLocked(run, saved, run.rev, auth, "")
+		saveErr := m.saveRunLocked(saved, run.rev, auth, "")
 		run.mu.Unlock()
 		if saveErr != nil {
 			return saved, saveErr
@@ -574,7 +574,7 @@ func (m *JobManager) Cancel(jobID string) (BatchJob, error) {
 	recomputeJobProgress(&run.job)
 	run.rev++
 	saved := cloneBatchJob(run.job)
-	saveErr := m.saveRunLocked(run, saved, run.rev, auth, "任务排队中取消，节点未启动")
+	saveErr := m.saveRunLocked(saved, run.rev, auth, "任务排队中取消，节点未启动")
 	run.mu.Unlock()
 	// P1-12：生命周期计量在每条取消出口都收敛（落盘失败也归还 wg 名额，
 	// Shutdown 绝不无限等待）；终态审计随落盘成功补记，失败时由恢复队列补记。
@@ -593,7 +593,7 @@ func (m *JobManager) Cancel(jobID string) (BatchJob, error) {
 // （admissionHeld），调用方无需（也不应）自行置位。
 // P1-09(B)：被更新修订取代的陈旧快照（errJobStaleRevision）干净返回——更新
 // 修订已提交，绝不重试、绝不入待恢复队列、绝不挂起准入。
-func (m *JobManager) saveRunLocked(run *jobRunState, job BatchJob, rev int64, auth jobAuthMeta, finalAudit string) error {
+func (m *JobManager) saveRunLocked(job BatchJob, rev int64, auth jobAuthMeta, finalAudit string) error {
 	var err error
 	for attempt := 0; attempt < jobsSaveRetries; attempt++ {
 		if err = m.store.Save(job, rev); err == nil {
@@ -626,7 +626,7 @@ func (m *JobManager) mutateRun(run *jobRunState, auth jobAuthMeta, fn func(job *
 	run.rev++
 	recomputeJobProgress(&run.job)
 	saved := cloneBatchJob(run.job)
-	return m.saveRunLocked(run, saved, run.rev, auth, "") == nil
+	return m.saveRunLocked(saved, run.rev, auth, "") == nil
 }
 
 func (m *JobManager) runJob(ctx context.Context, jobID string) {
@@ -669,7 +669,7 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 	// 临界区读取 run.rev（并发取消会递增修订号）。
 	runningRev := run.rev
 	run.mu.Unlock()
-	_ = m.saveRunLocked(run, running, runningRev, auth, "")
+	_ = m.saveRunLocked(running, runningRev, auth, "")
 
 	// P1-10：固定 worker 池（worker 数 = concurrency）从索引通道领取节点，
 	// 绝不逐目标创建 goroutine。
@@ -733,7 +733,7 @@ func (m *JobManager) runJob(ctx context.Context, jobID string) {
 	recomputeJobProgress(&run.job)
 	final := cloneBatchJob(run.job)
 	finalRev := run.rev
-	saveErr := m.saveRunLocked(run, final, finalRev, auth, "")
+	saveErr := m.saveRunLocked(final, finalRev, auth, "")
 	if saveErr != nil {
 		run.persistFailed = true
 		// P1-09：终态落盘失败时终态审计延后到恢复队列重试成功后补记。
@@ -828,7 +828,7 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 	// 节点快照重读（含 nodeMetaRev）在同一决策内完成，并以 authRev 线性化
 	// 凭据观测；任一修订变化（含 ABA 转换）即重跑完整决策（有界重试），
 	// 目标复核使用与凭据复核同轮的最新快照，绝不放行混合快照。
-	nodeRec, nodeOK, tok, nodeRev, authRev, err := m.jobsAuthCoherentDecision(auth, running.Type, job, target, m.authGateMain)
+	snap, err := m.jobsAuthCoherentDecision(auth, running.Type, target, m.authGateMain)
 	if err != nil {
 		code := "credential_revoked"
 		if errors.Is(err, errJobsAuthSnapshotUnstable) {
@@ -838,7 +838,7 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 	}
 	// 主派发路径：分组/作用域复核先行（离线分类由下方 offline 判定保持既有
 	// 错误码）；在线资格强制在 revalidate 回调与准入复核路径（requireOnline）。
-	if err := m.server.jobsRevalidateTarget(auth, job, target, nodeRec, nodeOK, tok, false); err != nil {
+	if err := m.server.jobsRevalidateTarget(auth, job, snap.rec, snap.ok, snap.tok, false); err != nil {
 		return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), "target_ineligible")
 	}
 	if ctx.Err() != nil {
@@ -848,7 +848,7 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 	// 查找/终界复核期间其他 worker 可能已挂起准入；服务变更在真正进入执行器
 	// 前最后一次复查。等 m.mu 期间节点/授权修订变化时释放锁重跑一致授权决策。
 	if running.Type == JobServiceControl {
-		nodeRec, nodeOK, tok, _, _, err = m.serviceControlAdmissionRecheck(auth, running.Type, job, target, nodeRec, nodeOK, tok, nodeRev, authRev, m.authGateMain)
+		snap, err = m.serviceControlAdmissionRecheck(auth, running.Type, snap, target, m.authGateMain)
 		if err != nil {
 			code := "credential_revoked"
 			if errors.Is(err, errJobsAuthSnapshotUnstable) {
@@ -859,11 +859,11 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 			}
 			return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), code)
 		}
-		if err := m.server.jobsRevalidateTarget(auth, job, target, nodeRec, nodeOK, tok, false); err != nil {
+		if err := m.server.jobsRevalidateTarget(auth, job, snap.rec, snap.ok, snap.tok, false); err != nil {
 			return m.failNodeWorker(run, auth, running, idx, JobNodeFailed, err.Error(), "target_ineligible")
 		}
 	}
-	if !nodeOK || nodeRec.Status != graph.StatusOnline || !sessionOK {
+	if !snap.ok || snap.rec.Status != graph.StatusOnline || !sessionOK {
 		return m.failNodeWorker(run, auth, running, idx, JobNodeOffline, "Agent not connected", "offline")
 	}
 	// P0-02/R9：类型专属准备（AI 采集）完成后的 revalidate 回调重跑同一完整
@@ -872,31 +872,31 @@ func (m *JobManager) runNodeWorker(ctx context.Context, run *jobRunState, auth j
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rec, ok, tok, nRev, aRev, err := m.jobsAuthCoherentDecision(auth, running.Type, job, target, m.authGateRevalidate)
+		resnap, err := m.jobsAuthCoherentDecision(auth, running.Type, target, m.authGateRevalidate)
 		if err != nil {
 			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
 		}
 		// R11-P1-01：AI 采集回调强制在线资格（采集期间节点可能已离线）。
-		if err := m.server.jobsRevalidateTarget(auth, job, target, rec, ok, tok, true); err != nil {
+		if err := m.server.jobsRevalidateTarget(auth, job, resnap.rec, resnap.ok, resnap.tok, true); err != nil {
 			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
 		}
 		// P0-02/R11：AI 采集阻塞准备完成后复核 PAT 自然过期期限（采集期间
 		// 期限可能已跨越；修订线性化覆盖不到墙钟期限）。
-		if jobsTokenExpired(tok) {
+		if jobsTokenExpired(resnap.tok) {
 			return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, errJobsCredentialExpired)
 		}
 		if running.Type == JobServiceControl {
-			rec, ok, tok, _, _, err = m.serviceControlAdmissionRecheck(auth, running.Type, job, target, rec, ok, tok, nRev, aRev, m.authGateRevalidate)
+			resnap, err = m.serviceControlAdmissionRecheck(auth, running.Type, resnap, target, m.authGateRevalidate)
 			if err != nil {
 				return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
 			}
-			if err := m.server.jobsRevalidateTarget(auth, job, target, rec, ok, tok, true); err != nil {
+			if err := m.server.jobsRevalidateTarget(auth, job, resnap.rec, resnap.ok, resnap.tok, true); err != nil {
 				return fmt.Errorf("%w: %v", errJobsDispatchRevalidate, err)
 			}
 		}
 		return nil
 	}
-	res := m.runNode(ctx, job, target, nodeRec, sessionOK, revalidate)
+	res := m.runNode(ctx, job, target, snap.rec, sessionOK, revalidate)
 	// P1-12：关停驱动的取消一律记 interrupted（执行结果未知）。
 	if res.Status == JobNodeCancelled && m.isShutdown() {
 		res.Status = JobNodeInterrupted
@@ -971,6 +971,17 @@ func (g *jobsAuthGate) waitSecond() {
 	<-g.gate2
 }
 
+// jobsAuthSnapshot 是派发终界一致授权决策的快照（P0-02/R9/R10）：节点记录、
+// 节点存续标志、存活凭据与两个线性化修订计数（nodeRev/authRev）在同一轮
+// 决策内固化，供目标复核与准入复核立即使用（其后无任何阻塞操作）。
+type jobsAuthSnapshot struct {
+	rec     NodeRecord
+	ok      bool
+	tok     *apiToken
+	nodeRev uint64
+	authRev uint64
+}
+
 // jobsAuthCoherentDecision 是派发终界的一致授权决策（P0-02/R9/R10）：节点快照
 // 预读、凭据复核与节点快照重读在同一决策内完成，并以两个严格单调修订计数
 // 线性化（P0-02/R10）：
@@ -986,7 +997,7 @@ func (g *jobsAuthGate) waitSecond() {
 // PAT 自然过期期限（P0-02/R11：墙钟期限不被修订线性化覆盖）。返回的快照与
 // 凭据复核同轮，供 jobsRevalidateTarget 立即使用（其后无任何阻塞操作）。
 // gate 为测试确定性门（生产为 nil）。
-func (m *JobManager) jobsAuthCoherentDecision(auth jobAuthMeta, jobType string, job BatchJob, target JobNodeResult, gate *jobsAuthGate) (NodeRecord, bool, *apiToken, uint64, uint64, error) {
+func (m *JobManager) jobsAuthCoherentDecision(auth jobAuthMeta, jobType string, target JobNodeResult, gate *jobsAuthGate) (jobsAuthSnapshot, error) {
 	for attempt := 0; attempt < jobsAuthCoherentAttempts; attempt++ {
 		before, nodeRev1, beforeOK := m.server.store.GetNodeWithRev(target.NodeID)
 		authRev1 := m.server.jobsAuthRev()
@@ -995,7 +1006,7 @@ func (m *JobManager) jobsAuthCoherentDecision(auth jobAuthMeta, jobType string, 
 		}
 		tok, err := m.server.jobsRevalidateCredential(auth, jobType)
 		if err != nil {
-			return NodeRecord{}, false, nil, nodeRev1, authRev1, err
+			return jobsAuthSnapshot{nodeRev: nodeRev1, authRev: authRev1}, err
 		}
 		if gate != nil {
 			gate.waitSecond()
@@ -1006,24 +1017,24 @@ func (m *JobManager) jobsAuthCoherentDecision(auth jobAuthMeta, jobType string, 
 			// P0-02/R11：自然过期是墙钟期限，修订相等不能证明凭据仍存活；
 			// 阻塞窗口（凭据复核/第二次节点重读）结束后接受快照前复核期限。
 			if jobsTokenExpired(tok) {
-				return NodeRecord{}, false, nil, nodeRev1, authRev1, errJobsCredentialExpired
+				return jobsAuthSnapshot{tok: tok, nodeRev: nodeRev1, authRev: authRev1}, errJobsCredentialExpired
 			}
 			var rec NodeRecord
 			if beforeOK {
 				rec = *before
 			}
-			return rec, beforeOK, tok, nodeRev1, authRev1, nil
+			return jobsAuthSnapshot{rec: rec, ok: beforeOK, tok: tok, nodeRev: nodeRev1, authRev: authRev1}, nil
 		}
 		// 凭据复核窗口内节点修订或授权修订已变化（含 ABA 转换）：重跑完整决策。
 	}
-	return NodeRecord{}, false, nil, 0, 0, errJobsAuthSnapshotUnstable
+	return jobsAuthSnapshot{}, errJobsAuthSnapshotUnstable
 }
 
 // serviceControlAdmissionRecheck 是服务变更在 m.mu 准入锁上的最终复核
 // （P0-02/R10）：一致终界授权决策之后、进入执行器之前获取 m.mu 复查
 // admissionHeld；等锁期间节点修订或授权修订变化时释放 m.mu 并重跑一致授权
 // 决策（有界重试），admission 挂起时返回 errJobsAdmissionHeld。
-func (m *JobManager) serviceControlAdmissionRecheck(auth jobAuthMeta, jobType string, job BatchJob, target JobNodeResult, nodeRec NodeRecord, nodeOK bool, tok *apiToken, nodeRev, authRev uint64, gate *jobsAuthGate) (NodeRecord, bool, *apiToken, uint64, uint64, error) {
+func (m *JobManager) serviceControlAdmissionRecheck(auth jobAuthMeta, jobType string, snap jobsAuthSnapshot, target JobNodeResult, gate *jobsAuthGate) (jobsAuthSnapshot, error) {
 	var err error
 	for attempt := 0; attempt < jobsAuthCoherentAttempts; attempt++ {
 		if m.admissionGate != nil {
@@ -1037,25 +1048,25 @@ func (m *JobManager) serviceControlAdmissionRecheck(auth jobAuthMeta, jobType st
 		held := m.admissionHeld
 		m.mu.Unlock()
 		if held {
-			return nodeRec, nodeOK, tok, nodeRev, authRev, errJobsAdmissionHeld
+			return snap, errJobsAdmissionHeld
 		}
 		_, curNodeRev, _ := m.server.store.GetNodeWithRev(target.NodeID)
 		curAuthRev := m.server.jobsAuthRev()
-		if curNodeRev == nodeRev && curAuthRev == authRev {
+		if curNodeRev == snap.nodeRev && curAuthRev == snap.authRev {
 			// P0-02/R11：等准入锁可能跨过 PAT 自然过期期限；修订相等时
 			// 接受快照前复核凭据期限。
-			if jobsTokenExpired(tok) {
-				return nodeRec, nodeOK, tok, nodeRev, authRev, errJobsCredentialExpired
+			if jobsTokenExpired(snap.tok) {
+				return snap, errJobsCredentialExpired
 			}
-			return nodeRec, nodeOK, tok, nodeRev, authRev, nil
+			return snap, nil
 		}
 		// 等 m.mu 期间节点/授权状态已变化：重跑一致授权决策后再复查。
-		nodeRec, nodeOK, tok, nodeRev, authRev, err = m.jobsAuthCoherentDecision(auth, jobType, job, target, gate)
+		snap, err = m.jobsAuthCoherentDecision(auth, jobType, target, gate)
 		if err != nil {
-			return nodeRec, nodeOK, tok, nodeRev, authRev, err
+			return snap, err
 		}
 	}
-	return nodeRec, nodeOK, tok, nodeRev, authRev, errJobsAuthSnapshotUnstable
+	return snap, errJobsAuthSnapshotUnstable
 }
 
 // idleNodeWorker 结束未派发节点（取消/关停中断路径）并记变更审计。
@@ -1107,7 +1118,7 @@ func (m *JobManager) finishJobAuthFailure(run *jobRunState, auth jobAuthMeta, er
 	recomputeJobProgress(&run.job)
 	saved := cloneBatchJob(run.job)
 	finalRev := run.rev
-	saveErr := m.saveRunLocked(run, saved, finalRev, auth, "任务派发复核失败："+err.Error())
+	saveErr := m.saveRunLocked(saved, finalRev, auth, "任务派发复核失败："+err.Error())
 	if saveErr != nil {
 		run.persistFailed = true
 	}

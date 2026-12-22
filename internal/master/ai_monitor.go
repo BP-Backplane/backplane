@@ -1199,22 +1199,6 @@ func validateManualEndpoint(ep protocol.ManualAIEndpoint) error {
 	return nil
 }
 
-func (s *Server) handleAIOverview(w http.ResponseWriter, r *http.Request) {
-	refresh := r.URL.Query().Get("refresh")
-	if refresh == "1" || strings.EqualFold(refresh, "true") {
-		s.aiMonitor.RefreshAll(r.Context())
-	} else {
-		// If cache is completely empty on first page open, populate once immediately.
-		s.aiMonitor.mu.RLock()
-		empty := len(s.aiMonitor.snapshots) == 0 && len(s.aiMonitor.clusterTrends) == 0
-		s.aiMonitor.mu.RUnlock()
-		if empty {
-			s.aiMonitor.RefreshAll(r.Context())
-		}
-	}
-	writeJSON(w, http.StatusOK, s.aiMonitor.Overview())
-}
-
 func (s *Server) handleNodeAI(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
 	node, ok := s.store.GetNode(nodeID)
@@ -1242,69 +1226,4 @@ func (s *Server) handleListManualAIEndpoints(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{
 		"endpoints": eps,
 	})
-}
-
-func (s *Server) handleUpsertManualAIEndpoint(w http.ResponseWriter, r *http.Request) {
-	var ep protocol.ManualAIEndpoint
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&ep); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "端点配置格式无效")
-		return
-	}
-	ep.NodeID = strings.TrimSpace(ep.NodeID)
-	ep.Name = strings.TrimSpace(ep.Name)
-	ep.Engine = strings.TrimSpace(ep.Engine)
-	ep.URL = strings.TrimRight(strings.TrimSpace(ep.URL), "/")
-	if ep.Engine == "" {
-		ep.Engine = "openai"
-	}
-	if err := validateManualEndpoint(ep); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if _, ok := s.store.GetNode(ep.NodeID); !ok {
-		writeJSONError(w, http.StatusNotFound, "所属节点不存在")
-		return
-	}
-	saved, err := s.store.UpsertManualAIEndpoint(ep)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存端点失败: %v", err))
-		return
-	}
-
-	// Probe the target node synchronously (bounded) so newly registered endpoint appears right away.
-	probeCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
-	s.aiMonitor.PollNode(probeCtx, saved.NodeID)
-
-	masked := saved
-	masked.HasKey = saved.APIKey != ""
-	masked.APIKey = ""
-	writeJSON(w, http.StatusOK, map[string]any{
-		"endpoint": masked,
-	})
-}
-
-func (s *Server) handleDeleteManualAIEndpoint(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeJSONError(w, http.StatusBadRequest, "缺少端点 ID")
-		return
-	}
-	existing, exists := s.store.GetManualAIEndpoint(id)
-	if !exists {
-		writeJSONError(w, http.StatusNotFound, "未找到指定的 AI 端点")
-		return
-	}
-	if err := s.store.DeleteManualAIEndpoint(id); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing.NodeID != "" {
-		go func(nodeID string) {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			s.aiMonitor.PollNode(bgCtx, nodeID)
-		}(existing.NodeID)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }
