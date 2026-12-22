@@ -139,52 +139,6 @@ func ParseProcStatCPU(content string) (rawCPUStat, bool) {
 	return rawCPUStat{}, false
 }
 
-func readProcMemStats() (usedBytes, totalBytes uint64, usedPct float64) {
-	if !procMetricsSupported() {
-		return 0, 0, 0
-	}
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, 0, 0
-	}
-	var availKB, freeKB, buffersKB, cachedKB uint64
-	var hasAvail bool
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		valKB := parseUint64Safe(fields[1])
-		switch fields[0] {
-		case "MemTotal:":
-			totalBytes = valKB * 1024
-		case "MemAvailable:":
-			availKB = valKB
-			hasAvail = true
-		case "MemFree:":
-			freeKB = valKB
-		case "Buffers:":
-			buffersKB = valKB
-		case "Cached:":
-			cachedKB = valKB
-		}
-	}
-	if totalBytes == 0 {
-		return 0, 0, 0
-	}
-	var freeBytes uint64
-	if hasAvail {
-		freeBytes = availKB * 1024
-	} else {
-		freeBytes = (freeKB + buffersKB + cachedKB) * 1024
-	}
-	if totalBytes > freeBytes {
-		usedBytes = totalBytes - freeBytes
-	}
-	usedPct = (float64(usedBytes) / float64(totalBytes)) * 100
-	return usedBytes, totalBytes, usedPct
-}
-
 func listMonitoredBlockDevices() map[string]string {
 	devs := make(map[string]string)
 	if !procMetricsSupported() {

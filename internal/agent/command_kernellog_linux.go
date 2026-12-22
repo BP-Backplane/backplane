@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
@@ -13,6 +14,7 @@ import (
 func init() {
 	registerCommand("dmesg_logs", handleDmesgLogs)
 	registerCommand("dmesg_errors", handleDmesgErrors)
+	registerTimeout("dmesg_logs", 30*time.Second)
 }
 
 // journalKernelFallback runs `journalctl -k --no-pager -o short-iso` and returns

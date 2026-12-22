@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
 func init() {
+	registerTimeout("apt_update", 120*time.Second)
+	registerTimeout("apt_mirror_apply", 120*time.Second)
+	registerTimeout("apt_sources_save", 120*time.Second)
 	registerCommand("apt_sources_list", handleAptSourcesList)
 	registerCommand("apt_sources_save", handleAptSourcesSave)
 	registerCommand("apt_sources_delete", handleAptSourcesDelete)

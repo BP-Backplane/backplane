@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -29,22 +28,6 @@ func containerRootBase(ctx context.Context, targetType protocol.ExecTargetType, 
 		return "", fmt.Errorf("访问容器 rootfs 失败 (%s): %v", rootBase, statErr)
 	}
 	return rootBase, nil
-}
-
-func resolveContainerFSPath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (string, string, error) {
-	rootBase, err := containerRootBase(ctx, targetType, targetID)
-	if err != nil {
-		return "", "", err
-	}
-	p := strings.TrimSpace(rawPath)
-	if p == "" {
-		p = "/"
-	}
-	vPath := path.Clean("/" + strings.ReplaceAll(p, "\\", "/"))
-	if vPath == "/" {
-		return "/", rootBase, nil
-	}
-	return vPath, rootBase + vPath, nil
 }
 
 func lookupLXCPIDLinux(ctx context.Context, targetID string) int {

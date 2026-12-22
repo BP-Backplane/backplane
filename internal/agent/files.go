@@ -8,7 +8,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -72,17 +71,9 @@ func listWindowsDrives() []string {
 	return drives
 }
 
-// resolveFSPath 把原始路径解析成虚拟路径与宿主机绝对路径。
-// 宿主机严格使用 filepath（Windows 盘符/UNC 原样保留），容器目标严格使用 path。
-// Windows 宿主机返回 ("/", "") 表示虚拟盘符选择器根，空路径则缺省为用户主目录。
-func resolveFSPath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (virtualPath string, realPath string, err error) {
-	if err := validateTargetID(targetType, targetID); err != nil {
-		return "", "", err
-	}
-	if targetType != protocol.TargetHost {
-		return resolveContainerFSPath(ctx, targetType, targetID, rawPath)
-	}
-
+// resolveHostFSPath 规整宿主机原始路径，严格使用 filepath（Windows 盘符/UNC 原样保留）。
+// Windows 返回 "/" 表示虚拟盘符选择器根，空路径则缺省为用户主目录。
+func resolveHostFSPath(rawPath string) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if runtime.GOOS == "windows" {
 		if p == "" {
@@ -90,13 +81,13 @@ func resolveFSPath(ctx context.Context, targetType protocol.ExecTargetType, targ
 			p = defaultWindowsFSPath(home, os.Getenv("WINDIR"))
 		}
 		if p == "/" || p == `\` {
-			return "/", "", nil // virtual drive root
+			return "/", nil // virtual drive root
 		}
 		cleaned := filepath.Clean(p)
 		if len(cleaned) == 2 && cleaned[1] == ':' {
 			cleaned += `\`
 		}
-		return cleaned, cleaned, nil
+		return cleaned, nil
 	}
 
 	if p == "" {
@@ -110,7 +101,7 @@ func resolveFSPath(ctx context.Context, targetType protocol.ExecTargetType, targ
 	if !strings.HasPrefix(cleaned, "/") {
 		cleaned = "/" + cleaned
 	}
-	return cleaned, cleaned, nil
+	return cleaned, nil
 }
 
 func virtualParentPath(targetType protocol.ExecTargetType, virtualPath string) string {
@@ -309,7 +300,7 @@ func handleFSRead(ctx context.Context, req protocol.CommandRequest, _ *CommandCo
 	content := ""
 	if !isBinary {
 		if truncated && !utf8.Valid(data) {
-			for len(data) > 0 && !utf8.Valid(data[len(data)-minInt(4, len(data)):]) {
+			for len(data) > 0 && !utf8.Valid(data[len(data)-min(4, len(data)):]) {
 				data = data[:len(data)-1]
 			}
 		}
@@ -456,12 +447,6 @@ func isFilesystemRoot(targetType protocol.ExecTargetType, vPath, rPath string) b
 	return vPath == "/"
 }
 
-var windowsVolumeRootRe = regexp.MustCompile(`^(\\\\[?.]\\)?[A-Za-z]:[\\]*$`)
-
-func isWindowsVolumeRoot(p string) bool {
-	return windowsVolumeRootRe.MatchString(p)
-}
-
 // isWindowsFilesystemRoot 在 Windows 上判断文件系统根：虚拟盘符选择器 "/"、当前卷根 "\"、
 // 盘符根（C:\、C:）与 UNC 共享根（\\server\share、\\?\UNC\server\share）都算根。
 func isWindowsFilesystemRoot(p string) bool {
@@ -572,11 +557,4 @@ func handleFSIdentities(ctx context.Context, req protocol.CommandRequest, _ *Com
 			"groups": groups,
 		},
 	}
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

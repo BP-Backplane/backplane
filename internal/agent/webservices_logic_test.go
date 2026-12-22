@@ -156,7 +156,7 @@ func TestWebSvcKindRank(t *testing.T) {
 	}
 }
 
-func TestWebSvcNameFromCmdline(t *testing.T) {
+func TestWebSvcDisplayName(t *testing.T) {
 	for _, tc := range []struct {
 		kind, comm, want string
 	}{
@@ -164,8 +164,8 @@ func TestWebSvcNameFromCmdline(t *testing.T) {
 		{kind: protocol.WebSvcKindNginx, comm: "nginx", want: "nginx"},
 		{kind: protocol.WebSvcKindMySQL, comm: "", want: protocol.WebSvcKindMySQL},
 	} {
-		if got := webSvcNameFromCmdline(tc.kind, tc.comm); got != tc.want {
-			t.Errorf("nameFromCmdline(%q,%q) = %q, want %q", tc.kind, tc.comm, got, tc.want)
+		if got := webSvcDisplayName(tc.kind, tc.comm); got != tc.want {
+			t.Errorf("displayName(%q,%q) = %q, want %q", tc.kind, tc.comm, got, tc.want)
 		}
 	}
 }

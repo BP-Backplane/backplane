@@ -54,7 +54,7 @@ func resolveFSRoot(ctx context.Context, targetType protocol.ExecTargetType, targ
 		vPath := path.Clean("/" + strings.ReplaceAll(p, "\\", "/"))
 		return root, vPath, vPath, nil
 	}
-	vPath, _, err := resolveFSPath(ctx, targetType, targetID, rawPath)
+	vPath, err := resolveHostFSPath(rawPath)
 	if err != nil {
 		return nil, "", "", err
 	}
