@@ -55,6 +55,14 @@ func aiPromCounterDelta(cur, prev float64) (delta float64, reset bool) {
 	return cur, true
 }
 
+func aiPromParsedCounterDelta(cur, prev float64, curParsed, prevParsed bool) (delta float64, valid, reset bool) {
+	if !curParsed || !prevParsed {
+		return 0, false, false
+	}
+	delta, reset = aiPromCounterDelta(cur, prev)
+	return delta, true, reset
+}
+
 // computeAIMetricsFromProm translates a Prometheus scrape into an AIMetricsSnapshot,
 // deriving live tok/s and average TTFT/E2E latency from counter deltas since the prior scrape.
 func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Time) *protocol.AIMetricsSnapshot {
@@ -130,14 +138,14 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 	if !raw.GenTokensParsed && hadPrev {
 		snap.GenerationTokensTotal = prev.raw.GenTokens
 	}
+	if !raw.PreemptionsParsed && hadPrev && prev.raw.Preemptions > 0 {
+		snap.PreemptionTotal = prev.raw.Preemptions
+	}
 
 	if hadPrev {
 		dt := now.Sub(prev.at).Seconds()
 		if dt >= 1.0 && dt <= 300.0 {
-			// R22-P1-06 / R23-P1-03：仅当前后两次 scrape 都实际解析到 generation
-			// 计数器且间隔合法时才计算速率区间并置位 GenToksValid=true。
-			if raw.GenTokensParsed && prev.raw.GenTokensParsed {
-				dGen, genReset := aiPromCounterDelta(raw.GenTokens, prev.raw.GenTokens)
+			if dGen, genValid, genReset := aiPromParsedCounterDelta(raw.GenTokens, prev.raw.GenTokens, raw.GenTokensParsed, prev.raw.GenTokensParsed); genValid {
 				snap.GenToksPerSec = dGen / dt
 				snap.GenToksValid = true
 				if genReset {
@@ -149,9 +157,7 @@ func computeAIMetricsFromProm(serviceKey string, raw PromRawMetrics, now time.Ti
 			if promptReset {
 				snap.CounterResetDetected = true
 			}
-			// R23-P1-04：抢占增量同样要求前后两次 scrape 都解析到 num_preemptions_total。
-			if raw.PreemptionsParsed && prev.raw.PreemptionsParsed {
-				dPre, preReset := aiPromCounterDelta(raw.Preemptions, prev.raw.Preemptions)
+			if dPre, preValid, preReset := aiPromParsedCounterDelta(raw.Preemptions, prev.raw.Preemptions, raw.PreemptionsParsed, prev.raw.PreemptionsParsed); preValid {
 				snap.PreemptionsDelta = dPre
 				snap.PreemptValid = true
 				if preReset {

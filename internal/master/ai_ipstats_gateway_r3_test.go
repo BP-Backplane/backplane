@@ -4187,3 +4187,23 @@ func TestAIGatewayNonCanonicalIPv6WithExistingBoundarySeedsRemainder(t *testing.
 		t.Fatalf("R23-P1-08: non-canonical IPv6 with existing agg boundary must still seed remainder for r1@T+10 (2, not 3): %+v", res.Rows)
 	}
 }
+
+func TestAIGatewayDuplicateRawKeyHighWaterLatestWins(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	m := now.Unix() - 120
+	dir := t.TempDir()
+	doc := fmt.Sprintf(`{"version":2,"gw_seen_fmt":9,"series":[{"node_id":"n1","service_id":"svc","source":"gateway","ip":"10.0.0.1","requests":7,"last_seen_unix":%d,"minute":{"%d":{"r":7}}}],"gw_high_water":[{"k":"n1|svc|gw|10.0.0.1","r":7,"u":%d},{"k":"n1|svc|gw|10.0.0.1","r":7,"u":%d}]}`,
+		m+10, m, m+10, m+20)
+	if err := os.WriteFile(filepath.Join(dir, "ai-ip-stats.json"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newAIIPStatsStore(dir)
+	defer func() { _ = st.Close() }()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{
+		ClientIPs: []protocol.AIGatewayClientIPStat{{IP: "10.0.0.1", Requests: 10}},
+	}, now)
+	res := st.query(nil, aiIPQueryFilter{IP: "10.0.0.1", Window: "all"}, 0)
+	if res.TotalReqs != 10 {
+		t.Fatalf("R24-P2-02: exact duplicate raw gw_high_water key must use latest-wins (HW=7, next=10 -> 10, not 7): %+v", res.Rows)
+	}
+}
