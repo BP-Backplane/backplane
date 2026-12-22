@@ -767,6 +767,86 @@ func ValidateAptSourcePath(aptDir, rawPath string, allowMain bool) (cleanPath, f
 	return p, "list", nil
 }
 
+// validateDeb822Stanza validates one parsed DEB822 stanza and appends diagnostics.
+// Order is load-bearing and preserved exactly: (1) missing-colon checks on every
+// non-comment, non-continuation line, (2) Types / URIs / Suites field checks in the
+// stanza's field order, (3) missing required-field errors (Types, URIs, Suites).
+func validateDeb822Stanza(st deb822Stanza) []AptDiagnostic {
+	var diags []AptDiagnostic
+
+	if len(st.Fields) == 0 {
+		// Pure comment stanza is fine, check if any non-comment lines lack ':'.
+		for idx, raw := range st.Lines {
+			t := strings.TrimSpace(raw)
+			if t != "" && !strings.HasPrefix(t, "#") {
+				diags = append(diags, AptDiagnostic{
+					Line:     st.StartLine + idx,
+					Severity: "error",
+					Message:  "DEB822 配置行缺少冒号分隔符 (Key: Value)",
+				})
+			}
+		}
+		return diags
+	}
+
+	// Check every non-comment, non-continuation line in stanza has ':'
+	for idx, raw := range st.Lines {
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t") {
+			continue
+		}
+		if !strings.Contains(raw, ":") {
+			diags = append(diags, AptDiagnostic{
+				Line:     st.StartLine + idx,
+				Severity: "error",
+				Message:  "DEB822 配置行缺少冒号分隔符 (Key: Value)",
+			})
+		}
+	}
+	var hasTypes, hasURIs, hasSuites bool
+	for _, f := range st.Fields {
+		switch strings.ToLower(f.Key) {
+		case "types":
+			types := strings.Fields(f.Value)
+			if len(types) == 0 {
+				diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "Types 字段不能为空"})
+			}
+			for _, tp := range types {
+				if tp != "deb" && tp != "deb-src" {
+					diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: fmt.Sprintf("不支持的包类型 %q（仅支持 deb / deb-src）", tp)})
+				}
+			}
+			hasTypes = true
+		case "uris":
+			uris := strings.Fields(f.Value)
+			if len(uris) == 0 {
+				diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "URIs 字段不能为空"})
+			}
+			for _, u := range uris {
+				if !isValidAptURI(u) {
+					diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: fmt.Sprintf("无效的源地址 URI: %s", u)})
+				}
+			}
+			hasURIs = true
+		case "suites":
+			if len(strings.Fields(f.Value)) == 0 {
+				diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "Suites 字段不能为空"})
+			}
+			hasSuites = true
+		}
+	}
+	if !hasTypes {
+		diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 Types 字段"})
+	}
+	if !hasURIs {
+		diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 URIs 字段"})
+	}
+	if !hasSuites {
+		diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 Suites 字段"})
+	}
+	return diags
+}
+
 // ValidateAptSourceContent checks syntax of .list or .sources file contents and returns line-level diagnostics.
 func ValidateAptSourceContent(format, content string) []AptDiagnostic {
 	var diags []AptDiagnostic
@@ -774,75 +854,7 @@ func ValidateAptSourceContent(format, content string) []AptDiagnostic {
 	if format == "sources" {
 		stanzas, _ := splitDeb822Stanzas(normalized)
 		for _, st := range stanzas {
-			if len(st.Fields) == 0 {
-				// Pure comment stanza is fine, check if any non-comment lines lack ':'.
-				for idx, raw := range st.Lines {
-					t := strings.TrimSpace(raw)
-					if t != "" && !strings.HasPrefix(t, "#") {
-						diags = append(diags, AptDiagnostic{
-							Line:     st.StartLine + idx,
-							Severity: "error",
-							Message:  "DEB822 配置行缺少冒号分隔符 (Key: Value)",
-						})
-					}
-				}
-				continue
-			}
-			// Check every non-comment, non-continuation line in stanza has ':'
-			for idx, raw := range st.Lines {
-				t := strings.TrimSpace(raw)
-				if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t") {
-					continue
-				}
-				if !strings.Contains(raw, ":") {
-					diags = append(diags, AptDiagnostic{
-						Line:     st.StartLine + idx,
-						Severity: "error",
-						Message:  "DEB822 配置行缺少冒号分隔符 (Key: Value)",
-					})
-				}
-			}
-			var hasTypes, hasURIs, hasSuites bool
-			for _, f := range st.Fields {
-				switch strings.ToLower(f.Key) {
-				case "types":
-					types := strings.Fields(f.Value)
-					if len(types) == 0 {
-						diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "Types 字段不能为空"})
-					}
-					for _, tp := range types {
-						if tp != "deb" && tp != "deb-src" {
-							diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: fmt.Sprintf("不支持的包类型 %q（仅支持 deb / deb-src）", tp)})
-						}
-					}
-					hasTypes = true
-				case "uris":
-					uris := strings.Fields(f.Value)
-					if len(uris) == 0 {
-						diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "URIs 字段不能为空"})
-					}
-					for _, u := range uris {
-						if !isValidAptURI(u) {
-							diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: fmt.Sprintf("无效的源地址 URI: %s", u)})
-						}
-					}
-					hasURIs = true
-				case "suites":
-					if len(strings.Fields(f.Value)) == 0 {
-						diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "Suites 字段不能为空"})
-					}
-					hasSuites = true
-				}
-			}
-			if !hasTypes {
-				diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 Types 字段"})
-			}
-			if !hasURIs {
-				diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 URIs 字段"})
-			}
-			if !hasSuites {
-				diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 Suites 字段"})
-			}
+			diags = append(diags, validateDeb822Stanza(st)...)
 		}
 		return diags
 	}
@@ -1067,123 +1079,6 @@ func resolveMirrorTargets(osInfo AptOSInfo, req AptMirrorRequest) (mirrorTargets
 		pveNoSub:       pveNoSub,
 		supportsPVE:    supportsPVE,
 	}, nil
-}
-
-type repoClass int
-
-const (
-	repoOther repoClass = iota
-	repoDebianMain
-	repoDebianSecurity
-	repoUbuntuMain
-	repoUbuntuSecurity
-	repoPVENoSub
-	repoPVEEnterprise
-)
-
-func classifyDistroURI(rawURI string, suites []string, filePath string) repoClass {
-	u, err := url.Parse(strings.TrimSpace(rawURI))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return repoOther
-	}
-	host := strings.ToLower(u.Hostname())
-	cleanPath := strings.TrimRight(strings.ToLower(u.Path), "/")
-
-	if host == "enterprise.proxmox.com" {
-		return repoPVEEnterprise
-	}
-	if host == "download.proxmox.com" && strings.HasPrefix(cleanPath, "/debian/pve") {
-		return repoPVENoSub
-	}
-	if strings.Contains(cleanPath, "/proxmox/debian/pve") {
-		return repoPVENoSub
-	}
-
-	isSecuritySuite := false
-	for _, s := range suites {
-		sl := strings.ToLower(s)
-		if strings.HasSuffix(sl, "-security") || strings.HasSuffix(sl, "/updates") {
-			isSecuritySuite = true
-			break
-		}
-	}
-
-	if host == "security.debian.org" || (strings.HasSuffix(host, ".debian.org") && strings.Contains(cleanPath, "debian-security")) {
-		return repoDebianSecurity
-	}
-	if host == "deb.debian.org" || (strings.HasPrefix(host, "ftp.") && strings.HasSuffix(host, ".debian.org")) || host == "archive.debian.org" {
-		if strings.Contains(cleanPath, "debian-security") || isSecuritySuite {
-			return repoDebianSecurity
-		}
-		return repoDebianMain
-	}
-
-	if host == "security.ubuntu.com" {
-		return repoUbuntuSecurity
-	}
-	if host == "archive.ubuntu.com" || strings.HasSuffix(host, ".archive.ubuntu.com") || host == "ports.ubuntu.com" || host == "old-releases.ubuntu.com" {
-		if isSecuritySuite {
-			return repoUbuntuSecurity
-		}
-		return repoUbuntuMain
-	}
-
-	isMainOrStdFile := strings.HasSuffix(filePath, "/sources.list") ||
-		strings.HasSuffix(filePath, "/ubuntu.sources") ||
-		strings.HasSuffix(filePath, "/debian.sources") ||
-		knownMirrorHosts[host]
-
-	if isMainOrStdFile {
-		switch {
-		case strings.HasSuffix(cleanPath, "/debian-security"):
-			return repoDebianSecurity
-		case strings.HasSuffix(cleanPath, "/debian"):
-			if isSecuritySuite {
-				return repoDebianSecurity
-			}
-			return repoDebianMain
-		case strings.HasSuffix(cleanPath, "/ubuntu-ports") || strings.HasSuffix(cleanPath, "/ubuntu"):
-			if isSecuritySuite {
-				return repoUbuntuSecurity
-			}
-			return repoUbuntuMain
-		}
-	}
-
-	return repoOther
-}
-
-func targetURIForClass(cls repoClass, targets mirrorTargets, origURI string) (string, bool) {
-	hadSlash := strings.HasSuffix(strings.TrimSpace(origURI), "/")
-	formatOut := func(base string) string {
-		if hadSlash && !strings.HasSuffix(base, "/") {
-			return base + "/"
-		}
-		return base
-	}
-	switch cls {
-	case repoDebianMain:
-		if targets.debianMain != "" {
-			return formatOut(targets.debianMain), true
-		}
-	case repoDebianSecurity:
-		if targets.debianSecurity != "" {
-			return formatOut(targets.debianSecurity), true
-		}
-	case repoUbuntuMain:
-		if targets.ubuntuMain != "" {
-			return formatOut(targets.ubuntuMain), true
-		}
-	case repoUbuntuSecurity:
-		if targets.ubuntuSecurity != "" {
-			return formatOut(targets.ubuntuSecurity), true
-		}
-	case repoPVENoSub:
-		if targets.supportsPVE && targets.pveNoSub != "" {
-			return formatOut(targets.pveNoSub), true
-		}
-	}
-	return origURI, false
 }
 
 // BuildMirrorPlan computes the exact set of file updates for a mirror switch request without writing disk.
@@ -1495,158 +1390,6 @@ func replaceFirstTokenOccurrence(line, oldVal, newVal string) string {
 		return line
 	}
 	return line[:idx] + newVal + line[idx+len(oldVal):]
-}
-
-func rewriteDeb822File(content, filePath string, targets mirrorTargets, req AptMirrorRequest) (after string, changed bool, matchedDistro int) {
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	stanzas, gaps := splitDeb822Stanzas(normalized)
-	if len(stanzas) == 0 {
-		return content, false, 0
-	}
-
-	var b strings.Builder
-	for i, st := range stanzas {
-		if i < len(gaps) && len(gaps[i]) > 0 {
-			b.WriteString(strings.Join(gaps[i], "\n"))
-			b.WriteByte('\n')
-		}
-
-		var uris, suites, types []string
-		enabled := true
-		for _, f := range st.Fields {
-			switch strings.ToLower(f.Key) {
-			case "uris":
-				uris = strings.Fields(f.Value)
-			case "suites":
-				suites = strings.Fields(f.Value)
-			case "types":
-				types = strings.Fields(f.Value)
-			case "enabled":
-				low := strings.ToLower(strings.TrimSpace(f.Value))
-				if low == "no" || low == "false" || low == "0" {
-					enabled = false
-				}
-			}
-		}
-
-		if len(uris) == 0 {
-			b.WriteString(strings.Join(st.Lines, "\n"))
-			if i < len(stanzas)-1 {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-
-		cls := repoOther
-		for _, u := range uris {
-			if c := classifyDistroURI(u, suites, filePath); c != repoOther {
-				cls = c
-				break
-			}
-		}
-
-		if cls == repoOther {
-			b.WriteString(strings.Join(st.Lines, "\n"))
-			if i < len(stanzas)-1 {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-
-		if cls == repoPVEEnterprise {
-			if req.DisableEnterprise && enabled {
-				stLines := setDeb822Field(st.Lines, "Enabled", "no")
-				b.WriteString(strings.Join(stLines, "\n"))
-				changed = true
-			} else {
-				b.WriteString(strings.Join(st.Lines, "\n"))
-			}
-			if i < len(stanzas)-1 {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-
-		if enabled && cls != repoPVENoSub {
-			matchedDistro++
-		}
-
-		stLines := append([]string(nil), st.Lines...)
-		var newURIs []string
-		uriChanged := false
-		for _, u := range uris {
-			c := classifyDistroURI(u, suites, filePath)
-			if c == repoOther {
-				c = cls
-			}
-			nu, rep := targetURIForClass(c, targets, u)
-			if rep && nu != u {
-				uriChanged = true
-			}
-			newURIs = append(newURIs, nu)
-		}
-		if uriChanged {
-			stLines = setDeb822Field(stLines, "URIs", strings.Join(newURIs, " "))
-			changed = true
-		}
-
-		// Update Types for deb / deb-src only on active OS distro stanzas (not PVE).
-		if enabled && cls != repoPVENoSub && len(types) > 0 {
-			wantTypes := "deb"
-			if req.IncludeDebSrc {
-				wantTypes = "deb deb-src"
-			}
-			curTypes := strings.Join(types, " ")
-			if curTypes != wantTypes {
-				stLines = setDeb822Field(stLines, "Types", wantTypes)
-				changed = true
-			}
-		}
-
-		b.WriteString(strings.Join(stLines, "\n"))
-		if i < len(stanzas)-1 {
-			b.WriteByte('\n')
-		}
-	}
-
-	if len(stanzas) < len(gaps) && len(gaps[len(stanzas)]) > 0 {
-		b.WriteByte('\n')
-		b.WriteString(strings.Join(gaps[len(stanzas)], "\n"))
-	}
-
-	res := b.String()
-	if strings.HasSuffix(normalized, "\n") && !strings.HasSuffix(res, "\n") {
-		res += "\n"
-	}
-	return res, changed, matchedDistro
-}
-
-func setDeb822Field(lines []string, key, newVal string) []string {
-	var out []string
-	replaced := false
-	skippingContinuation := false
-	for _, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if skippingContinuation {
-			if strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t") {
-				continue
-			}
-			skippingContinuation = false
-		}
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
-			if k, _, ok := strings.Cut(raw, ":"); ok && strings.EqualFold(strings.TrimSpace(k), key) {
-				out = append(out, fmt.Sprintf("%s: %s", strings.TrimSpace(k), newVal))
-				replaced = true
-				skippingContinuation = true
-				continue
-			}
-		}
-		out = append(out, raw)
-	}
-	if !replaced {
-		out = append(out, fmt.Sprintf("%s: %s", key, newVal))
-	}
-	return out
 }
 
 type fileBackup struct {
