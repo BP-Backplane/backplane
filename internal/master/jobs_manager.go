@@ -467,7 +467,10 @@ func (m *JobManager) Submit(job BatchJob, auth jobAuthMeta) error {
 		m.mu.Unlock()
 		return errors.New("任务队列已满")
 	}
-	m.wg.Add(1)
+	// Track both the in-flight Submit call (so Shutdown's wg.Wait waits for
+	// store.Create before MarkInterruptedActive/store.Close) and the queued run.
+	m.wg.Add(2)
+	defer m.wg.Done()
 	jobCtx, cancel := context.WithCancel(m.rootCtx)
 	stored := cloneBatchJob(job)
 	run := &jobRunState{job: cloneBatchJob(job), ctx: jobCtx, cancel: cancel, rev: 1}
