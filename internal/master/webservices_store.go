@@ -100,18 +100,6 @@ func (st *webservicesTargetStore) enabledByNode(nodeID string) []protocol.WebSvc
 	return out
 }
 
-// hasTarget 判断 nodeID 下是否已存在指定 targetID。
-func (st *webservicesTargetStore) hasTarget(nodeID, targetID string) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	for _, t := range st.targets[nodeID] {
-		if t.ID == targetID {
-			return true
-		}
-	}
-	return false
-}
-
 // upsert 新增或更新一条目标配置（调用方须先完成 Kind/Name 等校验）：
 //   - 请求未带 ID 时生成稳定唯一 ID（wst_ 前缀 + 随机后缀）；
 //   - 更新已有 ID 时 Password/APIKey 为空串则保留已存值（留空不覆盖语义，与前端一致）。

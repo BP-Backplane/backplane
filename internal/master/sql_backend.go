@@ -868,7 +868,7 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 		s.mem.metricHistory[nodeID] = samples[start:]
 	}
 
-	sSince := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.SensorHours, 24)) * time.Hour).Unix()
+	sSince := time.Now().UTC().Add(-time.Duration(max(s.retention.SensorHours, 24)) * time.Hour).Unix()
 	sRows, err := s.repo.db.QueryContext(ctx, s.repo.rebind("SELECT node_id, tier, snapshot_json FROM "+s.repo.qid(s.repo.tbl("sensor_samples"))+" WHERE ts >= ? ORDER BY ts ASC"), sSince)
 	if err != nil {
 		return fmt.Errorf("加载 SQL sensor_samples 失败: %w", err)
@@ -915,13 +915,6 @@ func (s *SQLStore) hydrateFromSQL(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func maxIntVal(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // deepCopy returns an immutable snapshot of the record: every slice field is
@@ -1275,7 +1268,7 @@ func (s *SQLStore) flushNodeSensorsToSQL(nodeID string) {
 	_ = s.repo.upsertSensorSamples(ctx, s.repo.db, nodeID, "recent", recent)
 	_ = s.repo.upsertSensorSamples(ctx, s.repo.db, nodeID, "archive", archive)
 
-	cutoff := time.Now().UTC().Add(-time.Duration(maxIntVal(s.retention.SensorHours, 24)) * time.Hour).Unix()
+	cutoff := time.Now().UTC().Add(-time.Duration(max(s.retention.SensorHours, 24)) * time.Hour).Unix()
 	_, _ = s.repo.db.ExecContext(ctx, s.repo.rebind("DELETE FROM "+s.repo.qid(s.repo.tbl("sensor_samples"))+" WHERE node_id = ? AND ts < ?"), nodeID, cutoff)
 }
 

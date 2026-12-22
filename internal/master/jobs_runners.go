@@ -63,16 +63,6 @@ func validateJobParams(jobType string, params JobParams) error {
 	return nil
 }
 
-// runJobNode 执行单节点任务并返回终态结果（自行解析节点与会话）。
-func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeResult) JobNodeResult {
-	node, ok := s.store.GetNode(target.NodeID)
-	if !ok {
-		return JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeOffline, Error: "节点不存在", ErrorCode: "node_missing"}
-	}
-	sessionOK := s.executor != nil && s.executor.HasSession(node.ID)
-	return s.runJobNodeWith(ctx, job, target, *node, sessionOK, nil)
-}
-
 // runJobNodeWith 是派发终界已解析节点/会话后的执行入口（P0-02：绝不重复
 // store.GetNode / executor.HasSession 阻塞查找）。revalidate 在类型专属阻塞
 // 准备完成后、Agent 执行器调用前重跑完整终界授权复核（AI 采集用，可为 nil）。

@@ -13,6 +13,18 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
+// hasTarget 判断 nodeID 下是否已存在指定 targetID。仅测试使用。
+func (st *webservicesTargetStore) hasTarget(nodeID, targetID string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, t := range st.targets[nodeID] {
+		if t.ID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
 // TestStorePersistFailureRollback 红线：persist() 失败必须回滚内存，
 // 绝不允许「落盘失败但内存留存新数据」。通过目录占位与文件路径阻断制造 uid 无关的确定性落盘失败。
 func TestStorePersistFailureRollback(t *testing.T) {
@@ -32,9 +44,6 @@ func TestStorePersistFailureRollback(t *testing.T) {
 		Kind: protocol.WebSvcKindNginx, Name: "目标A", Password: "pw-a", Enabled: true,
 	}); err == nil {
 		t.Fatal("expected upsert error when persist fails")
-	}
-	if st.hasTarget("n1", "") {
-		_ = st.hasTarget("n1", "")
 	}
 	if list := st.listByNode("n1"); len(list) != 0 {
 		t.Fatalf("memory polluted after failed upsert: %+v", list)

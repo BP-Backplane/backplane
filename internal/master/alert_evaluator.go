@@ -746,11 +746,6 @@ func (ev *AlertEvaluator) checkRule(rule AlertRule, node NodeRecord, nowTS int64
 		return ev.checkRAIDDegraded(rule, node, nowTS)
 	case AlertTypeKernelAlert:
 		return ev.checkKernelAlert(rule, node, nowTS)
-	case AlertTypeSMARTBadSector, AlertTypeDiskTempHigh, AlertTypeKernelMCE, AlertTypeKernelPCIEAER:
-		if node.Status != graph.StatusOnline {
-			return alertCheckResult{}
-		}
-		return checkHardwareAlert(rule, ev.hardware[node.ID], nowTS)
 	case AlertTypeDiskIOSaturation:
 		// 磁盘 IO 饱和判定采用 DiskIOPS（IOPS 是饱和的直接度量；bps 受条带/块大小影响，
 		// 无设备级基准阈值可参照）。
@@ -769,6 +764,13 @@ func (ev *AlertEvaluator) checkRule(rule AlertRule, node NodeRecord, nowTS int64
 		}
 		return res
 	default:
+		// 硬件类告警（SMART/磁盘温度/MCE/PCIE AER）共用同一判定路径。
+		if isHardwareAlertRule(rule.Type) {
+			if node.Status != graph.StatusOnline {
+				return alertCheckResult{}
+			}
+			return checkHardwareAlert(rule, ev.hardware[node.ID], nowTS)
+		}
 		return alertCheckResult{}
 	}
 }

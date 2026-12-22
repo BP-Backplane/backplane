@@ -608,18 +608,6 @@ func (a *ConsoleAuth) tokenByID(id string) *apiToken {
 	return nil
 }
 
-// userAccountID 返回用户的稳定账号生成身份（P0-01：任务派发前复核账号未被
-// 删除重建用；旧记录无 ID 时返回空串，调用方按用户名回退）。
-func (a *ConsoleAuth) userAccountID(username string) (string, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	account, ok := a.accounts[username]
-	if !ok {
-		return "", false
-	}
-	return account.AccountID, true
-}
-
 // userRoleAndAccountID 在单一临界区内返回用户的当前角色与稳定账号生成身份
 // （P0-02：任务派发复核必须观察到一致的角色/账号快照——分两次锁获取时，两次
 // 读取之间的降级/删除重建会拼出「旧角色 + 新账号」的混合快照）。
