@@ -16,20 +16,12 @@ import type {
   NodeRecord,
 } from "../../types/backplane";
 import { CustomSelect } from "../CustomSelect";
+import { formatBytesCompact } from "./aiFormat";
 
 // ===========================================================================
 // AI 服务独立弹窗（Benchmark / Logs / Ollama 模型管理 / 自定义端点添加），
 // 自 AIServicesView 拆出，行为与 Props 签名 100% 不变。
-// formatBytesCompact 为 Ollama 模型体积展示所用（其余格式化器留在主视图）。
 // ===========================================================================
-
-function formatBytesCompact(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "-";
-  const gib = bytes / (1024 * 1024 * 1024);
-  if (gib >= 1) return `${gib.toFixed(1)} GiB`;
-  const mib = bytes / (1024 * 1024);
-  return `${mib.toFixed(0)} MiB`;
-}
 
 export function BenchmarkModal({
   service,
