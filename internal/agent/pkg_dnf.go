@@ -479,13 +479,14 @@ func ParseDnfRepoContent(content string) []PkgSourceEntry {
 	return entries
 }
 
-// ValidateDnfRepoContent validates .repo INI syntax and returns line-level diagnostics.
-func ValidateDnfRepoContent(content string) []PkgDiagnostic {
+// validateDnfRepoEntry validates the key=value body lines of one .repo section
+// (lines[0] is the section header and is skipped, mirroring the original loop) and
+// returns line-level diagnostics. It does not emit section-header diagnostics; those
+// stay in ValidateDnfRepoContent. The pending-baseurl (empty baseurl) rule and the
+// isValidDnfRepoURL gate are preserved exactly, including evaluation order.
+func validateDnfRepoEntry(startLine int, lines []string) []PkgDiagnostic {
 	var diags []PkgDiagnostic
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
 
-	inSection := false
 	lastKey := ""
 	pendingBaseurlLine := 0
 	pendingBaseurlHasVal := false
@@ -502,8 +503,10 @@ func ValidateDnfRepoContent(content string) []PkgDiagnostic {
 		pendingBaseurlHasVal = false
 	}
 
-	for idx, raw := range lines {
-		lineNum := idx + 1
+	lineNumAt := func(i int) int { return startLine + 1 + i }
+
+	for i, raw := range lines[1:] {
+		lineNum := lineNumAt(i)
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			flushPendingBaseurl()
@@ -511,49 +514,6 @@ func ValidateDnfRepoContent(content string) []PkgDiagnostic {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
-			continue
-		}
-
-		if strings.HasPrefix(trimmed, "[") {
-			flushPendingBaseurl()
-			lastKey = ""
-			closeIdx := strings.IndexByte(trimmed, ']')
-			if closeIdx < 0 {
-				diags = append(diags, PkgDiagnostic{
-					Line:     lineNum,
-					Severity: "error",
-					Message:  "section 头缺少闭合括号 ']'",
-				})
-				continue
-			}
-			secName := strings.TrimSpace(trimmed[1:closeIdx])
-			if secName == "" {
-				diags = append(diags, PkgDiagnostic{
-					Line:     lineNum,
-					Severity: "error",
-					Message:  "section 名称不能为空",
-				})
-				continue
-			}
-			trailing := strings.TrimSpace(trimmed[closeIdx+1:])
-			if trailing != "" && !strings.HasPrefix(trailing, "#") && !strings.HasPrefix(trailing, ";") {
-				diags = append(diags, PkgDiagnostic{
-					Line:     lineNum,
-					Severity: "error",
-					Message:  "section 头 ']' 后存在无效字符",
-				})
-				continue
-			}
-			inSection = true
-			continue
-		}
-
-		if !inSection {
-			diags = append(diags, PkgDiagnostic{
-				Line:     lineNum,
-				Severity: "error",
-				Message:  "配置项必须位于 [section] 段落之后",
-			})
 			continue
 		}
 
@@ -652,6 +612,115 @@ func ValidateDnfRepoContent(content string) []PkgDiagnostic {
 	return diags
 }
 
+// ValidateDnfRepoContent validates .repo INI syntax and returns line-level diagnostics.
+//
+// Structure: the outer loop handles section headers (including malformed ones, which
+// only splitDnfSections would reject) and pre-section body lines; each valid section's
+// key=value body is delegated to validateDnfRepoEntry. Diagnostic order is preserved:
+// a section's body diagnostics are flushed (including the trailing empty-baseurl check)
+// before the next header's diagnostics are emitted, matching the original single-pass
+// loop.
+func ValidateDnfRepoContent(content string) []PkgDiagnostic {
+	var diags []PkgDiagnostic
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	inSection := false
+	curStart := 0
+	var curLines []string
+
+	flushSection := func() {
+		if curLines != nil {
+			diags = append(diags, validateDnfRepoEntry(curStart, curLines)...)
+			curLines = nil
+		}
+	}
+
+	for idx, raw := range lines {
+		lineNum := idx + 1
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			if inSection {
+				curLines = append(curLines, raw)
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			if inSection {
+				curLines = append(curLines, raw)
+			}
+			continue
+		}
+
+		if strings.HasPrefix(trimmed, "[") {
+			wasInSection := inSection
+			flushSection()
+			closeIdx := strings.IndexByte(trimmed, ']')
+			if closeIdx < 0 {
+				diags = append(diags, PkgDiagnostic{
+					Line:     lineNum,
+					Severity: "error",
+					Message:  "section 头缺少闭合括号 ']'",
+				})
+				// Malformed header mid-file: keep consuming body lines (lastKey reset),
+				// mirroring the original single-pass loop.
+				if wasInSection {
+					inSection = true
+					curStart = lineNum
+					curLines = []string{raw}
+				}
+				continue
+			}
+			secName := strings.TrimSpace(trimmed[1:closeIdx])
+			if secName == "" {
+				diags = append(diags, PkgDiagnostic{
+					Line:     lineNum,
+					Severity: "error",
+					Message:  "section 名称不能为空",
+				})
+				if wasInSection {
+					inSection = true
+					curStart = lineNum
+					curLines = []string{raw}
+				}
+				continue
+			}
+			trailing := strings.TrimSpace(trimmed[closeIdx+1:])
+			if trailing != "" && !strings.HasPrefix(trailing, "#") && !strings.HasPrefix(trailing, ";") {
+				diags = append(diags, PkgDiagnostic{
+					Line:     lineNum,
+					Severity: "error",
+					Message:  "section 头 ']' 后存在无效字符",
+				})
+				if wasInSection {
+					inSection = true
+					curStart = lineNum
+					curLines = []string{raw}
+				}
+				continue
+			}
+			inSection = true
+			curStart = lineNum
+			curLines = []string{raw}
+			continue
+		}
+
+		if !inSection {
+			diags = append(diags, PkgDiagnostic{
+				Line:     lineNum,
+				Severity: "error",
+				Message:  "配置项必须位于 [section] 段落之后",
+			})
+			continue
+		}
+
+		curLines = append(curLines, raw)
+	}
+
+	flushSection()
+	return diags
+}
+
 func isValidDnfRepoURL(raw string) bool {
 	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
 		return false
@@ -670,236 +739,6 @@ func isValidDnfRepoURL(raw string) bool {
 	default:
 		return false
 	}
-}
-
-type dnfRepoClass int
-
-const (
-	dnfRepoOther dnfRepoClass = iota
-	dnfRepoRocky
-	dnfRepoAlma
-	dnfRepoCentOSStream
-	dnfRepoCentOS
-	dnfRepoCentOSVault
-	dnfRepoFedora
-	dnfRepoEPEL
-	dnfRepoOpenEuler
-	dnfRepoAnolis
-)
-
-var thirdPartyDnfHosts = map[string]bool{
-	"download.docker.com":        true,
-	"pkgs.k8s.io":                true,
-	"packages.cloud.google.com":  true,
-	"packages.microsoft.com":     true,
-	"nvidia.github.io":           true,
-	"rpm.nodesource.com":         true,
-	"copr.fedorainfracloud.org":  true,
-	"mirrors.rpmfusion.org":      true,
-	"download1.rpmfusion.org":    true,
-	"repo.mysql.com":             true,
-	"yum.postgresql.org":         true,
-	"dl.google.com":              true,
-	"pkg.jenkins.io":             true,
-	"repos.influxdata.com":       true,
-	"artifacts.elastic.co":       true,
-	"packages.grafana.com":       true,
-	"rpm.releases.hashicorp.com": true,
-	"codecs.fedoraproject.org":   true,
-	"ciscobinary.openh264.org":   true,
-	"download.opensuse.org":      true,
-	"packages.gitlab.com":        true,
-	"repo.zabbix.com":            true,
-	"nginx.org":                  true,
-	"mariadb.org":                true,
-	"mirrors.mariadb.org":        true,
-}
-
-func isThirdPartyDnfHost(host string) bool {
-	if thirdPartyDnfHosts[host] {
-		return true
-	}
-	for suffix := range thirdPartyDnfHosts {
-		if strings.HasSuffix(host, "."+suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func stripMirrorRootPrefixes(path string) string {
-	for _, pfx := range []string{"/pub/", "/mirrors/", "/mirror/"} {
-		if len(path) >= len(pfx) && strings.EqualFold(path[:len(pfx)], pfx) {
-			return path[len(pfx)-1:] // keep leading '/'
-		}
-	}
-	return path
-}
-
-func extractSubpathAfterPrefix(rawPath string, prefixes ...string) (string, bool) {
-	p := rawPath
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	candidates := []string{p}
-	if stripped := stripMirrorRootPrefixes(p); stripped != p {
-		candidates = append(candidates, stripped)
-	}
-	for _, cand := range candidates {
-		low := strings.ToLower(cand)
-		for _, pfx := range prefixes {
-			if strings.HasPrefix(low, pfx) {
-				sub := strings.TrimLeft(cand[len(pfx):], "/")
-				return sub, true
-			}
-		}
-	}
-	return "", false
-}
-
-func classifyDnfURL(rawURL string) (dnfRepoClass, string) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return dnfRepoOther, ""
-	}
-	sanitized := dnfVarPattern.ReplaceAllString(trimmed, "DNFVAR")
-	u, err := url.Parse(sanitized)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return dnfRepoOther, ""
-	}
-	host := strings.ToLower(u.Hostname())
-	if isThirdPartyDnfHost(host) {
-		return dnfRepoOther, ""
-	}
-
-	// Recover original path & query from rawURL after scheme://host[:port].
-	origPath, origQuery := splitRawPathAndQuery(trimmed)
-	lowPath := strings.ToLower(origPath)
-	lowQuery := strings.ToLower(origQuery)
-
-	//nolint:staticcheck // QF1002: case 含 || 复合条件，tagged switch 需重复分支体，保持可读性
-	switch {
-	case host == "dl.rockylinux.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/pub/rocky/", "/rocky/", "/$contentdir/"); ok && sub != "" {
-			return dnfRepoRocky, sub
-		}
-		return dnfRepoRocky, strings.TrimLeft(origPath, "/")
-	case host == "mirrors.rockylinux.org":
-		return dnfRepoRocky, ""
-
-	case host == "repo.almalinux.org" || host == "vault.almalinux.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/almalinux/"); ok && sub != "" {
-			return dnfRepoAlma, sub
-		}
-		return dnfRepoAlma, strings.TrimLeft(origPath, "/")
-	case host == "mirrors.almalinux.org":
-		return dnfRepoAlma, ""
-
-	case host == "mirror.stream.centos.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/centos-stream/"); ok && sub != "" {
-			return dnfRepoCentOSStream, sub
-		}
-		return dnfRepoCentOSStream, strings.TrimLeft(origPath, "/")
-
-	case host == "mirror.centos.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/centos/"); ok && sub != "" {
-			return dnfRepoCentOS, sub
-		}
-		return dnfRepoCentOS, strings.TrimLeft(origPath, "/")
-
-	case host == "vault.centos.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/centos-vault/", "/centos/"); ok && sub != "" {
-			return dnfRepoCentOSVault, sub
-		}
-		return dnfRepoCentOSVault, strings.TrimLeft(origPath, "/")
-
-	case host == "mirrorlist.centos.org":
-		return dnfRepoCentOS, ""
-
-	case host == "mirrors.centos.org":
-		if strings.Contains(lowQuery, "stream") || strings.Contains(lowPath, "centos-stream") {
-			return dnfRepoCentOSStream, ""
-		}
-		return dnfRepoCentOS, ""
-
-	case host == "download.fedoraproject.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/pub/epel/", "/epel/"); ok {
-			return dnfRepoEPEL, sub
-		}
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/pub/fedora/linux/", "/pub/fedora/", "/fedora/linux/", "/fedora/"); ok {
-			return dnfRepoFedora, sub
-		}
-		return dnfRepoOther, ""
-
-	case host == "mirrors.fedoraproject.org":
-		if strings.Contains(lowQuery, "repo=epel") || strings.Contains(lowPath, "epel") {
-			return dnfRepoEPEL, ""
-		}
-		return dnfRepoFedora, ""
-
-	case host == "repo.openeuler.org":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/openeuler/"); ok && sub != "" {
-			return dnfRepoOpenEuler, sub
-		}
-		return dnfRepoOpenEuler, strings.TrimLeft(origPath, "/")
-
-	case host == "mirrors.openanolis.cn":
-		if sub, ok := extractSubpathAfterPrefix(origPath, "/anolis/"); ok && sub != "" {
-			return dnfRepoAnolis, sub
-		}
-		return dnfRepoAnolis, strings.TrimLeft(origPath, "/")
-	}
-
-	// Match mirror-hosted or custom-hosted distro paths (only at top-level or under /pub/, /mirrors/, /mirror/).
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/rocky/"); ok {
-		return dnfRepoRocky, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/almalinux/"); ok {
-		return dnfRepoAlma, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/centos-stream/"); ok {
-		return dnfRepoCentOSStream, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/centos-vault/"); ok {
-		return dnfRepoCentOSVault, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/centos/"); ok {
-		return dnfRepoCentOS, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/epel/"); ok {
-		return dnfRepoEPEL, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/fedora/linux/", "/fedora/"); ok {
-		return dnfRepoFedora, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/openeuler/"); ok {
-		return dnfRepoOpenEuler, sub
-	}
-	if sub, ok := extractSubpathAfterPrefix(origPath, "/anolis/"); ok {
-		return dnfRepoAnolis, sub
-	}
-
-	return dnfRepoOther, ""
-}
-
-func splitRawPathAndQuery(rawURL string) (string, string) {
-	idx := strings.Index(rawURL, "://")
-	if idx < 0 {
-		return rawURL, ""
-	}
-	rest := rawURL[idx+3:]
-	slash := strings.IndexByte(rest, '/')
-	if slash < 0 {
-		if q := strings.IndexByte(rest, '?'); q >= 0 {
-			return "/", rest[q+1:]
-		}
-		return "/", ""
-	}
-	pq := rest[slash:]
-	if q := strings.IndexByte(pq, '?'); q >= 0 {
-		return pq[:q], pq[q+1:]
-	}
-	return pq, ""
 }
 
 func resolveDnfMirrorRoot(req PkgMirrorRequest) (rootURL string, isOfficial bool, err error) {
@@ -935,222 +774,6 @@ func resolveDnfMirrorRoot(req PkgMirrorRequest) (rootURL string, isOfficial bool
 		}
 	}
 	return "", false, fmt.Errorf("未知的镜像源预设: %s", presetID)
-}
-
-func targetDnfURL(cls dnfRepoClass, subpath, mirrorRoot string, isOfficial bool, proto string) (string, bool) {
-	sub := strings.TrimLeft(subpath, "/")
-	if sub == "" {
-		return "", false
-	}
-	if isOfficial {
-		switch cls {
-		case dnfRepoRocky:
-			return fmt.Sprintf("%s://dl.rockylinux.org/pub/rocky/%s", proto, sub), true
-		case dnfRepoAlma:
-			return fmt.Sprintf("%s://repo.almalinux.org/almalinux/%s", proto, sub), true
-		case dnfRepoCentOSStream:
-			return fmt.Sprintf("%s://mirror.stream.centos.org/%s", proto, sub), true
-		case dnfRepoCentOS:
-			return fmt.Sprintf("%s://mirror.centos.org/centos/%s", proto, sub), true
-		case dnfRepoCentOSVault:
-			return fmt.Sprintf("%s://vault.centos.org/%s", proto, sub), true
-		case dnfRepoFedora:
-			return fmt.Sprintf("%s://download.fedoraproject.org/pub/fedora/linux/%s", proto, sub), true
-		case dnfRepoEPEL:
-			return fmt.Sprintf("%s://download.fedoraproject.org/pub/epel/%s", proto, sub), true
-		case dnfRepoOpenEuler:
-			return fmt.Sprintf("%s://repo.openeuler.org/%s", proto, sub), true
-		case dnfRepoAnolis:
-			return fmt.Sprintf("%s://mirrors.openanolis.cn/anolis/%s", proto, sub), true
-		}
-		return "", false
-	}
-
-	switch cls {
-	case dnfRepoRocky:
-		return mirrorRoot + "/rocky/" + sub, true
-	case dnfRepoAlma:
-		return mirrorRoot + "/almalinux/" + sub, true
-	case dnfRepoCentOSStream:
-		return mirrorRoot + "/centos-stream/" + sub, true
-	case dnfRepoCentOS:
-		return mirrorRoot + "/centos/" + sub, true
-	case dnfRepoCentOSVault:
-		return mirrorRoot + "/centos-vault/" + sub, true
-	case dnfRepoFedora:
-		return mirrorRoot + "/fedora/" + sub, true
-	case dnfRepoEPEL:
-		return mirrorRoot + "/epel/" + sub, true
-	case dnfRepoOpenEuler:
-		return mirrorRoot + "/openeuler/" + sub, true
-	case dnfRepoAnolis:
-		return mirrorRoot + "/anolis/" + sub, true
-	}
-	return "", false
-}
-
-func inferSubpathFromMirrorlist(cls dnfRepoClass, rawURL, sectionName string) string {
-	_, q := splitRawPathAndQuery(rawURL)
-	p, _ := splitRawPathAndQuery(rawURL)
-	params, _ := url.ParseQuery(dnfVarPattern.ReplaceAllString(q, "DNFVAR"))
-	repoParam := ""
-	if origRepo := extractRawQueryParam(q, "repo"); origRepo != "" {
-		repoParam = origRepo
-	} else {
-		repoParam = params.Get("repo")
-	}
-	lowRepo := strings.ToLower(repoParam)
-	lowSec := strings.ToLower(sectionName)
-
-	switch cls {
-	case dnfRepoRocky:
-		comp := rockyComponentFromName(lowRepo)
-		if comp == "" {
-			comp = rockyComponentFromName(lowSec)
-		}
-		if comp == "" {
-			return ""
-		}
-		if strings.Contains(lowRepo, "-source") || strings.Contains(lowSec, "-source") {
-			return fmt.Sprintf("$releasever/%s/source/tree/", comp)
-		}
-		if strings.Contains(lowRepo, "-debug") || strings.Contains(lowSec, "-debug") {
-			return fmt.Sprintf("$releasever/%s/$basearch/debug/tree/", comp)
-		}
-		return fmt.Sprintf("$releasever/%s/$basearch/os/", comp)
-
-	case dnfRepoAlma:
-		lastSeg := ""
-		if parts := strings.Split(strings.TrimRight(p, "/"), "/"); len(parts) > 0 {
-			lastSeg = strings.ToLower(parts[len(parts)-1])
-		}
-		comp := rockyComponentFromName(lastSeg)
-		if comp == "" {
-			comp = rockyComponentFromName(lowSec)
-		}
-		if comp == "" {
-			return ""
-		}
-		if strings.Contains(lastSeg, "-source") || strings.Contains(lowSec, "-source") {
-			return fmt.Sprintf("$releasever/%s/Source/Packages/", comp)
-		}
-		if strings.Contains(lastSeg, "-debuginfo") || strings.Contains(lowSec, "-debuginfo") {
-			return fmt.Sprintf("$releasever/%s/debug/$basearch/", comp)
-		}
-		return fmt.Sprintf("$releasever/%s/$basearch/os/", comp)
-
-	case dnfRepoCentOSStream:
-		switch {
-		case strings.Contains(lowRepo, "extras") || strings.Contains(lowSec, "extras"):
-			return "SIGs/$stream/extras/$basearch/extras-common/"
-		case strings.Contains(lowRepo, "baseos") || lowSec == "baseos":
-			return "$stream/BaseOS/$basearch/os/"
-		case strings.Contains(lowRepo, "appstream") || lowSec == "appstream":
-			return "$stream/AppStream/$basearch/os/"
-		case strings.Contains(lowRepo, "crb") || lowSec == "crb":
-			return "$stream/CRB/$basearch/os/"
-		case strings.Contains(lowRepo, "highavailability") || lowSec == "highavailability":
-			return "$stream/HighAvailability/$basearch/os/"
-		case strings.Contains(lowRepo, "resilientstorage") || lowSec == "resilientstorage":
-			return "$stream/ResilientStorage/$basearch/os/"
-		case strings.Contains(lowRepo, "nfv") || lowSec == "nfv":
-			return "$stream/NFV/$basearch/os/"
-		case strings.Contains(lowRepo, "rt") || lowSec == "rt":
-			return "$stream/RT/$basearch/os/"
-		}
-		return ""
-
-	case dnfRepoCentOS:
-		switch {
-		case lowRepo == "os" || lowSec == "base":
-			return "$releasever/os/$basearch/"
-		case lowRepo == "updates" || lowSec == "updates":
-			return "$releasever/updates/$basearch/"
-		case lowRepo == "extras" || lowSec == "extras":
-			return "$releasever/extras/$basearch/"
-		case lowRepo == "centosplus" || lowSec == "centosplus":
-			return "$releasever/centosplus/$basearch/"
-		case lowRepo == "baseos" || lowSec == "baseos":
-			return "$releasever/BaseOS/$basearch/os/"
-		case lowRepo == "appstream" || lowSec == "appstream":
-			return "$releasever/AppStream/$basearch/os/"
-		case lowRepo == "powertools" || lowSec == "powertools":
-			return "$releasever/PowerTools/$basearch/os/"
-		case lowRepo == "crb" || lowSec == "crb":
-			return "$releasever/CRB/$basearch/os/"
-		}
-		return ""
-
-	case dnfRepoEPEL:
-		switch {
-		case lowRepo == "epel-7" || strings.Contains(lowSec, "epel-7"):
-			return "7/$basearch/"
-		case strings.Contains(lowRepo, "epel-next-testing") || strings.Contains(lowSec, "epel-next-testing"):
-			return "next/testing/$releasever/Everything/$basearch/"
-		case strings.Contains(lowRepo, "epel-next") || strings.Contains(lowSec, "epel-next"):
-			return "next/$releasever/Everything/$basearch/"
-		case strings.Contains(lowRepo, "epel-testing") || strings.Contains(lowSec, "epel-testing"):
-			return "testing/$releasever/Everything/$basearch/"
-		default:
-			return "$releasever/Everything/$basearch/"
-		}
-
-	case dnfRepoFedora:
-		switch {
-		case strings.Contains(lowRepo, "rawhide") || strings.Contains(lowSec, "rawhide"):
-			return "development/rawhide/Everything/$basearch/os/"
-		case strings.Contains(lowRepo, "updates-testing-modular"):
-			return "updates/testing/$releasever/Modular/$basearch/"
-		case strings.Contains(lowRepo, "updates-released-modular"):
-			return "updates/$releasever/Modular/$basearch/"
-		case strings.Contains(lowRepo, "fedora-modular"):
-			return "releases/$releasever/Modular/$basearch/os/"
-		case strings.Contains(lowRepo, "updates-testing") || strings.Contains(lowSec, "updates-testing"):
-			return "updates/testing/$releasever/Everything/$basearch/"
-		case strings.Contains(lowRepo, "updates-released") || lowSec == "updates":
-			return "updates/$releasever/Everything/$basearch/"
-		default:
-			return "releases/$releasever/Everything/$basearch/os/"
-		}
-	}
-	return ""
-}
-
-func extractRawQueryParam(rawQuery, key string) string {
-	for _, part := range strings.Split(rawQuery, "&") {
-		k, v, ok := strings.Cut(part, "=")
-		if ok && strings.EqualFold(k, key) {
-			return v
-		}
-	}
-	return ""
-}
-
-func rockyComponentFromName(name string) string {
-	candidates := []struct {
-		substr string
-		comp   string
-	}{
-		{"highavailability", "HighAvailability"},
-		{"resilientstorage", "ResilientStorage"},
-		{"powertools", "PowerTools"},
-		{"appstream", "AppStream"},
-		{"baseos", "BaseOS"},
-		{"extras", "extras"},
-		{"saphana", "SAPHANA"},
-		{"devel", "devel"},
-		{"plus", "plus"},
-		{"crb", "CRB"},
-		{"nfv", "NFV"},
-		{"sap", "SAP"},
-		{"rt", "RT"},
-	}
-	for _, c := range candidates {
-		if strings.Contains(name, c.substr) {
-			return c.comp
-		}
-	}
-	return ""
 }
 
 func parseCommentedKeyVal(raw string) (prefixHashes, key, val string, ok bool) {
@@ -1264,99 +887,20 @@ func parseDnfSectionLines(lines []string) []dnfSecLine {
 
 func rewriteDnfSection(sec dnfSection, mirrorRoot string, isOfficial bool, proto string) ([]string, bool, bool) {
 	items := parseDnfSectionLines(sec.Lines)
-
-	var activeBaseurls []string
-	var commentedBaseurls []string
-	var activeMirrorURLs []string
-	var commentedMirrorURLs []string
-
-	for _, it := range items {
-		switch it.key {
-		case "baseurl":
-			if it.commented {
-				commentedBaseurls = append(commentedBaseurls, splitDnfListValues(it.val)...)
-			} else if it.hasActive {
-				activeBaseurls = append(activeBaseurls, splitDnfListValues(it.val)...)
-			}
-		case "mirrorlist", "metalink":
-			if it.commented {
-				commentedMirrorURLs = append(commentedMirrorURLs, splitDnfListValues(it.val)...)
-			} else if it.hasActive {
-				activeMirrorURLs = append(activeMirrorURLs, splitDnfListValues(it.val)...)
-			}
-		}
-	}
-
-	// Determine distro class & subpath from active or commented URLs.
-	cls := dnfRepoOther
-	subpath := ""
-	for _, list := range [][]string{activeBaseurls, commentedBaseurls, activeMirrorURLs, commentedMirrorURLs} {
-		for _, u := range list {
-			c, sub := classifyDnfURL(u)
-			if c != dnfRepoOther {
-				if cls == dnfRepoOther {
-					cls = c
-				}
-				if subpath == "" && sub != "" && !strings.Contains(strings.ToLower(u), "download.example") {
-					subpath = sub
-				} else if subpath == "" && sub != "" {
-					subpath = sub
-				}
-			}
-		}
-	}
-	// Handle Fedora/EPEL download.example placeholder when paired with mirrors.fedoraproject.org.
-	if cls == dnfRepoFedora || cls == dnfRepoEPEL {
-		for _, list := range [][]string{activeBaseurls, commentedBaseurls} {
-			for _, u := range list {
-				if strings.Contains(strings.ToLower(u), "download.example") {
-					_, qSub := splitRawPathAndQuery(u)
-					_ = qSub
-					origPath, _ := splitRawPathAndQuery(u)
-					if cls == dnfRepoEPEL {
-						if sub, ok := extractSubpathAfterPrefix(origPath, "/pub/epel/", "/epel/"); ok && sub != "" {
-							subpath = sub
-						}
-					} else {
-						if sub, ok := extractSubpathAfterPrefix(origPath, "/pub/fedora/linux/", "/pub/fedora/", "/fedora/linux/", "/fedora/"); ok && sub != "" {
-							subpath = sub
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if cls == dnfRepoOther {
+	plan := planDnfSectionRewrite(sec, items, mirrorRoot, isOfficial, proto)
+	if plan.skip {
 		return sec.Lines, false, false
 	}
 
-	if subpath == "" {
-		for _, list := range [][]string{activeMirrorURLs, commentedMirrorURLs} {
-			for _, u := range list {
-				if inf := inferSubpathFromMirrorlist(cls, u, sec.Name); inf != "" {
-					subpath = inf
-					break
-				}
-			}
-			if subpath != "" {
-				break
-			}
-		}
-	}
-
-	hasAnyMirrorDirective := len(activeMirrorURLs) > 0 || len(commentedMirrorURLs) > 0
-	newBaseURL, canBuildBaseURL := targetDnfURL(cls, subpath, mirrorRoot, isOfficial, proto)
-
-	if !isOfficial && !canBuildBaseURL {
-		// Cannot determine target baseurl for this section; leave untouched.
-		return sec.Lines, false, false
-	}
+	activeBaseurls := plan.activeBaseurls
+	newBaseURL := plan.newBaseURL
+	canBuildBaseURL := plan.canBuildBaseURL
+	hasAnyMirrorDirective := plan.hasAnyMirrorDirective
+	hasBaseurlLine := plan.hasBaseurlLine
 
 	var out []string
 	changed := false
 	wroteActiveBaseurl := false
-	hasBaseurlLine := len(activeBaseurls) > 0 || len(commentedBaseurls) > 0
 
 	for i := 0; i < len(items); i++ {
 		it := items[i]
