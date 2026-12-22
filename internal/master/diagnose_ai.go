@@ -219,113 +219,113 @@ func diagnoseAIGatewayCorrelation(input DiagnoseInput) []protocol.DiagFinding {
 		if len(hits) < diagAIAccelMinReadings {
 			continue
 		}
-		sort.SliceStable(hits, func(i, j int) bool { return hits[i].timestamp < hits[j].timestamp })
-
-		hasVRAM, hasTemp := false, false
-		for _, h := range hits {
-			if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct {
-				hasVRAM = true
-			}
-			if h.hot {
-				hasTemp = true
-			}
-		}
-		// 按时间序确定每设备展示标签（取该设备最早命中读数的标签，index 变化不影响
-		// 设备身份），并按设备身份去重输出证据行（显存 + 温度各一行，最多 4 行）。
-		devLabel := make(map[string]string, len(hits))
-		var devLabels []string
-		labelSeen := make(map[string]bool)
-		for _, h := range hits {
-			if _, ok := devLabel[h.devKey]; !ok {
-				devLabel[h.devKey] = h.label
-				if !labelSeen[h.label] {
-					labelSeen[h.label] = true
-					devLabels = append(devLabels, h.label)
-				}
-			}
-		}
-		var devEvidence []string
-		shown := make(map[string]bool)
-		for _, h := range hits {
-			label := devLabel[h.devKey]
-			if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct && !shown["v:"+h.devKey] {
-				shown["v:"+h.devKey] = true
-				devEvidence = append(devEvidence, fmt.Sprintf("%s 显存 %d/%d MiB（%.1f%%）", label, h.memUsedMB, h.memTotalMB, h.vramPct))
-			}
-			if h.hot && !shown["t:"+h.devKey] {
-				shown["t:"+h.devKey] = true
-				devEvidence = append(devEvidence, fmt.Sprintf("%s 温度 %.1f°C", label, h.tempC))
-			}
-			if len(devEvidence) >= 4 {
-				break
-			}
-		}
-
-		// 告警事件佐证：仅 temp_high 且同期确有加速卡实测高温读数时才引用；
-		// 通用 CPU/主板温度事件绝不单独确立加速卡过热。
-		var alertEvidence []string
-		if hasTemp {
-			for _, e := range input.RecentAlertEvents {
-				if e.NodeID != "" && e.NodeID != input.NodeID {
-					continue
-				}
-				if e.RuleType != AlertTypeTempHigh {
-					continue
-				}
-				recent := e.Status == AlertStatusFiring || e.Status == AlertStatusAcked ||
-					(e.ResolvedAtUnix != nil && *e.ResolvedAtUnix >= ev.FromUnix-diagAIAccelProximitySec)
-				if !recent {
-					continue
-				}
-				alertEvidence = append(alertEvidence, fmt.Sprintf("告警事件 %s（%s）佐证同期加速卡高温", e.ID, e.Title))
-				if len(alertEvidence) >= 2 {
-					break
-				}
-			}
-		}
-
-		severity := "warning"
-		curRate := 100 * float64(ev.CurrentErrors) / float64(ev.CurrentRequests)
-		if hasVRAM && hasTemp && curRate >= diagAIGatewaySevereRatePct {
-			severity = "critical"
-		}
-		svcName := ev.ServiceName
-		if svcName == "" {
-			svcName = ev.ServiceID
-		}
-		condText := []string{}
-		if hasVRAM {
-			condText = append(condText, "显存压力")
-		}
-		if hasTemp {
-			condText = append(condText, "高温")
-		}
-		summary := fmt.Sprintf("最近 5 分钟 %s %s；同期同节点 %s 出现%s。节点级时间关联（无服务-卡映射），不必然因果。",
-			svcName, spikeDetail, strings.Join(devLabels, "、"), strings.Join(condText, "与"))
-
-		evidence := []string{
-			fmt.Sprintf("当前窗口 %d/%d 次请求失败（错误率 %.1f%%，覆盖率 %.0f%%）",
-				ev.CurrentErrors, ev.CurrentRequests, curRate, ev.CoveragePct),
-			fmt.Sprintf("基线窗口 %d/%d 次请求失败（错误率 %.1f%%）",
-				ev.BaselineErrors, ev.BaselineRequests, 100*float64(ev.BaselineErrors)/float64(ev.BaselineRequests)),
-		}
-		evidence = append(evidence, devEvidence...)
-		evidence = append(evidence, "节点级关联：无服务到加速卡映射，仅同节点时间窗口重叠")
-		evidence = append(evidence, alertEvidence...)
-
-		culprits := []string{svcName}
-		culprits = append(culprits, devLabels...)
-
-		f := baseFindingWithAdvice("ai_gateway_accelerator_pressure:"+ev.ServiceID, "ai", severity,
-			"AI 网关错误率骤升与加速卡资源压力同时出现", summary, evidence, culprits,
-			[]string{
-				"检查推理实例并发量、KV Cache 配置与显存余量",
-				"检查 Decode 后端健康和网关失败请求",
-				"检查加速卡散热及温度变化趋势",
-			})
+		f := aiGatewayCoverageFinding(ev, spikeDetail, hits, input.NodeID, input.RecentAlertEvents)
 		out = append(out, f)
 	}
 	return out
+}
+
+func aiGatewayCoverageFinding(ev aiGatewayEvidence, spikeDetail string, hits []aiAccelHit, nodeID string, recentAlerts []AlertEvent) protocol.DiagFinding {
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].timestamp < hits[j].timestamp })
+
+	hasVRAM, hasTemp := false, false
+	for _, h := range hits {
+		if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct {
+			hasVRAM = true
+		}
+		if h.hot {
+			hasTemp = true
+		}
+	}
+	devLabel := make(map[string]string, len(hits))
+	var devLabels []string
+	labelSeen := make(map[string]bool)
+	for _, h := range hits {
+		if _, ok := devLabel[h.devKey]; !ok {
+			devLabel[h.devKey] = h.label
+			if !labelSeen[h.label] {
+				labelSeen[h.label] = true
+				devLabels = append(devLabels, h.label)
+			}
+		}
+	}
+	var devEvidence []string
+	shown := make(map[string]bool)
+	for _, h := range hits {
+		label := devLabel[h.devKey]
+		if h.hasVRAM && h.vramPct >= diagAIAccelVRAMPressurePct && !shown["v:"+h.devKey] {
+			shown["v:"+h.devKey] = true
+			devEvidence = append(devEvidence, fmt.Sprintf("%s 显存 %d/%d MiB（%.1f%%）", label, h.memUsedMB, h.memTotalMB, h.vramPct))
+		}
+		if h.hot && !shown["t:"+h.devKey] {
+			shown["t:"+h.devKey] = true
+			devEvidence = append(devEvidence, fmt.Sprintf("%s 温度 %.1f°C", label, h.tempC))
+		}
+		if len(devEvidence) >= 4 {
+			break
+		}
+	}
+
+	var alertEvidence []string
+	if hasTemp {
+		for _, e := range recentAlerts {
+			if e.NodeID != "" && e.NodeID != nodeID {
+				continue
+			}
+			if e.RuleType != AlertTypeTempHigh {
+				continue
+			}
+			recent := e.Status == AlertStatusFiring || e.Status == AlertStatusAcked ||
+				(e.ResolvedAtUnix != nil && *e.ResolvedAtUnix >= ev.FromUnix-diagAIAccelProximitySec)
+			if !recent {
+				continue
+			}
+			alertEvidence = append(alertEvidence, fmt.Sprintf("告警事件 %s（%s）佐证同期加速卡高温", e.ID, e.Title))
+			if len(alertEvidence) >= 2 {
+				break
+			}
+		}
+	}
+
+	severity := "warning"
+	curRate := 100 * float64(ev.CurrentErrors) / float64(ev.CurrentRequests)
+	if hasVRAM && hasTemp && curRate >= diagAIGatewaySevereRatePct {
+		severity = "critical"
+	}
+	svcName := ev.ServiceName
+	if svcName == "" {
+		svcName = ev.ServiceID
+	}
+	var condText []string
+	if hasVRAM {
+		condText = append(condText, "显存压力")
+	}
+	if hasTemp {
+		condText = append(condText, "高温")
+	}
+	summary := fmt.Sprintf("最近 5 分钟 %s %s；同期同节点 %s 出现%s。节点级时间关联（无服务-卡映射），不必然因果。",
+		svcName, spikeDetail, strings.Join(devLabels, "、"), strings.Join(condText, "与"))
+
+	evidence := []string{
+		fmt.Sprintf("当前窗口 %d/%d 次请求失败（错误率 %.1f%%，覆盖率 %.0f%%）",
+			ev.CurrentErrors, ev.CurrentRequests, curRate, ev.CoveragePct),
+		fmt.Sprintf("基线窗口 %d/%d 次请求失败（错误率 %.1f%%）",
+			ev.BaselineErrors, ev.BaselineRequests, 100*float64(ev.BaselineErrors)/float64(ev.BaselineRequests)),
+	}
+	evidence = append(evidence, devEvidence...)
+	evidence = append(evidence, "节点级关联：无服务到加速卡映射，仅同节点时间窗口重叠")
+	evidence = append(evidence, alertEvidence...)
+
+	culprits := []string{svcName}
+	culprits = append(culprits, devLabels...)
+
+	return baseFindingWithAdvice("ai_gateway_accelerator_pressure:"+ev.ServiceID, "ai", severity,
+		"AI 网关错误率骤升与加速卡资源压力同时出现", summary, evidence, culprits,
+		[]string{
+			"检查推理实例并发量、KV Cache 配置与显存余量",
+			"检查 Decode 后端健康和网关失败请求",
+			"检查加速卡散热及温度变化趋势",
+		})
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +577,9 @@ func aiTrailingRunBounds(n int, gaps, gapCad []float64, c float64) (runStart, pr
 	return runStart, prevRunStart
 }
 
+// aiCountTrailingMissedPolls counts discrete missed poll slots in (ts[n-1], to)
+// using phase-aware floor anchoring (R19-P1-03 / R20-P1-03 / R21-P1-09 / R22-P1-13)
+// so delayed completions never claim future slots.
 func aiCountTrailingMissedPolls(ts []int64, gaps, gapCad []float64, from, to int64) float64 {
 	n := len(ts)
 	trail := float64(to - ts[n-1])
