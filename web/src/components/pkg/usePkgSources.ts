@@ -571,5 +571,3 @@ export function usePkgSources(node: NodeRecord) {
     handleCreateDropIn,
   };
 }
-
-export type PkgSourcesController = ReturnType<typeof usePkgSources>;

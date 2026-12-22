@@ -35,11 +35,6 @@ export function resolveAcceleratorHeatsinkGlbAssetPath(
   return DEFAULT_NON_PCIE_HEATSINK_GLB;
 }
 
-export interface MappedDriveSlot {
-  bayIndex: number;
-  drive?: GraphNode;
-}
-
 export interface MappedGPUSlot {
   slotIndex: number;
   gpuNode?: GraphNode;

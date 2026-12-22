@@ -1,10 +1,4 @@
-import type {
-  ExecTargetType,
-  FileEntry,
-  FileReadResult,
-  WindowsACE,
-  WindowsFileAttributes,
-} from "../../types/backplane";
+import type { ExecTargetType, FileEntry, FileReadResult } from "../../types/backplane";
 
 /** 执行目标身份：节点 + 执行目标（类型、ID）。文件操作上下文变化即视为不同身份。 */
 export interface ExecIdentity {
@@ -66,21 +60,6 @@ export type RunFSCommand = (action: string, params: Record<string, unknown>) => 
 export interface Identities {
   users: Array<{ id: number; name: string; sid?: string }>;
   groups: Array<{ id: number; name: string; sid?: string }>;
-}
-
-export interface PermSubmitPayload {
-  mode: string;
-  owner: string;
-  group: string;
-  recursive: boolean;
-}
-
-export interface WinPermSubmitPayload {
-  owner?: string;
-  inherit_acl?: boolean;
-  attributes: WindowsFileAttributes;
-  entries?: WindowsACE[];
-  recursive: boolean;
 }
 
 export interface EditorState {

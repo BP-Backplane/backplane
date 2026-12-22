@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import clsx from "clsx";
-import { AlertTriangle, ArrowRight, Loader2, TrendingDown } from "lucide-react";
+import { ArrowRight, Loader2, TrendingDown } from "lucide-react";
 import { isAbortError } from "../../utils/api";
 import { usePolling } from "../../utils/usePolling";
 import type { AIRegressionFinding, AIRegressionsResponse } from "../../types/backplane";
@@ -175,16 +175,6 @@ export function AIRegressionPanel({
           </ul>
         </>
       )}
-    </div>
-  );
-}
-
-export function AIRegressionBanner({ count }: { count: number }) {
-  if (count <= 0) return null;
-  return (
-    <div className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300">
-      <AlertTriangle className="h-3 w-3" />
-      {count} 条回归告警
     </div>
   );
 }

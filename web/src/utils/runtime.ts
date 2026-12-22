@@ -35,7 +35,6 @@ export interface RuntimeControlRequest {
 
 // 与 Go runtimeDefaultLogsTail / runtimeMaxLogsTail 对齐
 export const RUNTIME_LOGS_TAIL_DEFAULT = 100;
-export const RUNTIME_LOGS_TAIL_MIN = 1;
 export const RUNTIME_LOGS_TAIL_MAX = 500;
 
 /** 日志抽屉 tail 档位（UI 快选按钮）。 */
@@ -43,9 +42,6 @@ export const RUNTIME_TAIL_OPTIONS = [100, 200, 500] as const;
 
 /** 运行时引擎 5 枚举白名单（Go: RuntimeEngine* 常量，大小写敏感）。 */
 export const RUNTIME_ENGINES: RuntimeEngine[] = ["docker", "podman", "virsh", "qm", "pct"];
-
-/** 仅 docker/podman 有容器日志语义（Go: ValidateRuntimeLogsRequest）。 */
-export const RUNTIME_LOG_ENGINES: RuntimeEngine[] = ["docker", "podman"];
 
 /** 控制动作 3 枚举（Go: RuntimeOp* 常量；rm/destroy/exec 等永不入列）。 */
 export const RUNTIME_OPS: RuntimeOp[] = ["start", "stop", "restart"];
