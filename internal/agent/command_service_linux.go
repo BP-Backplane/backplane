@@ -272,7 +272,7 @@ func serviceControlOpenRC(ctx context.Context, req protocol.CommandRequest) prot
 			// systemctl --no-block restart) so the command response returns
 			// before rc-service finishes. P1-14：显式过渡态供 Master 分类为
 			// 异步接受（仅异步接受，绝非确认）。
-			if err := openrcAsyncRestart(ctx, name); err != nil {
+			if err := openrcAsyncRestart(name); err != nil {
 				return protocol.CommandResponse{OK: false, Error: fmt.Sprintf("触发重启 %s 失败: %v", name, err)}
 			}
 			return protocol.CommandResponse{
@@ -296,7 +296,7 @@ func serviceControlOpenRC(ctx context.Context, req protocol.CommandRequest) prot
 // openrcAsyncRestart defers the core-agent restart via a detached rc-service
 // invocation (new session) so the command response returns immediately — the
 // OpenRC counterpart of systemd --no-block restart.
-func openrcAsyncRestart(ctx context.Context, name string) error {
+func openrcAsyncRestart(name string) error {
 	cmd := exec.CommandContext(context.Background(), "rc-service", name, "restart")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd.Start()
@@ -524,7 +524,7 @@ func handleServiceUnitVerify(ctx context.Context, req protocol.CommandRequest, _
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
 	content, _ := req.Params["content"].(string)
-	diags, _, err := verifyServiceUnitDraft(ctx, unit, content)
+	diags, _, err := verifyServiceUnitDraft(unit, content)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}

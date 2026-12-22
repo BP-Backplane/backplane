@@ -152,7 +152,7 @@ bpctl --json tokens create --name ai-monitor --role viewer --permissions nodes.r
 ## 远程指令（经 master 代理到节点 agent）
 
 ```bash
-bpctl --json cmd schema                       # 可用动作清单（master 无 /api/v1/commands/schema 时回退本地静态清单，输出带 fallback:true）
+bpctl --json cmd schema                       # 可用动作清单（master 侧 /api/v1/commands/schema）
 bpctl --json cmd run <node-id> <action> [--param k=v ...] [--params-json '<json>']
 # 示例：
 bpctl --json cmd run <node-id> service_control --param unit=nginx --param operation=restart

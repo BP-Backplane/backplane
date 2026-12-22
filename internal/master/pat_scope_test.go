@@ -179,7 +179,7 @@ var patProtectedPatterns = []string{
 	"GET /api/v1/system/info", "GET /api/v1/system/settings", "PUT /api/v1/system/settings",
 	"POST /api/v1/system/intervals/broadcast", "POST /api/v1/system/restart",
 	"GET /api/v1/system/update/check", "POST /api/v1/system/update/master", "POST /api/v1/system/update/agents",
-	"POST /api/v1/system/db/test", "POST /api/v1/system/db/migrate",
+	"POST /api/v1/system/db/test",
 }
 
 func TestPATScopeRouteCoverage(t *testing.T) {

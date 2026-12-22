@@ -139,7 +139,6 @@ func printUsage(w io.Writer) {
   bmc power              BMC 电源控制（--target-ip --operation on|off|cycle [--confirm] [--wait]）
   bmc operation <id>     BMC 电源操作验证进度查询（可恢复中断的 --wait 巡检）
   audit list             审计事件查询
-  docs                   打印本文档
   version                版本信息
 
 全局 flags:
@@ -157,13 +156,6 @@ func printUsage(w io.Writer) {
   3 操作完成但结果未通过验证（未确认/终态失败/CI fail-on 命中）
   4 客户端等待超时（--wait 预算耗尽或 Ctrl+C 取消）
 `)
-}
-
-func usageForDocs() string {
-	var sb strings.Builder
-	sb.WriteString("bpctl — Backplane control plane CLI\n\n")
-	sb.WriteString("见 `bpctl` 无参数输出或 help。\n")
-	return sb.String()
 }
 
 // dispatch routes positional args to the subcommand handlers.
@@ -192,9 +184,6 @@ func (c *cli) dispatch(args []string) int {
 		return c.cmdSummary()
 	case "inspect":
 		return c.cmdInspect(pos)
-	case "docs":
-		_, _ = fmt.Fprint(c.stdout, usageForDocs())
-		return 0
 	case "version":
 		return c.cmdVersion()
 	case "nodes":

@@ -24,9 +24,9 @@ func init() {
 	registerCommand("pkg_update", handlePkgUpdate)
 }
 
-func resolvePkgBackendForReq(ctx context.Context, req protocol.CommandRequest) (PkgManagerBackend, []string, error) {
+func resolvePkgBackendForReq(req protocol.CommandRequest) (PkgManagerBackend, []string, error) {
 	mgr, _ := req.Params["manager"].(string)
-	b, available, err := ResolvePkgManager(ctx, mgr)
+	b, available, err := ResolvePkgManager(context.Background(), mgr)
 	if err != nil {
 		return nil, available, err
 	}
@@ -51,7 +51,7 @@ func handlePkgSourcesList(ctx context.Context, req protocol.CommandRequest, _ *C
 }
 
 func handlePkgSourcesSave(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
-	b, _, err := resolvePkgBackendForReq(ctx, req)
+	b, _, err := resolvePkgBackendForReq(req)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
@@ -78,7 +78,7 @@ func handlePkgSourcesSave(ctx context.Context, req protocol.CommandRequest, _ *C
 }
 
 func handlePkgSourcesDelete(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
-	b, _, err := resolvePkgBackendForReq(ctx, req)
+	b, _, err := resolvePkgBackendForReq(req)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
@@ -95,7 +95,7 @@ func handlePkgSourcesDelete(ctx context.Context, req protocol.CommandRequest, _ 
 }
 
 func handlePkgMirrorPreview(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
-	b, _, err := resolvePkgBackendForReq(ctx, req)
+	b, _, err := resolvePkgBackendForReq(req)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
@@ -115,7 +115,7 @@ func handlePkgMirrorPreview(ctx context.Context, req protocol.CommandRequest, _ 
 }
 
 func handlePkgMirrorApply(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
-	b, _, err := resolvePkgBackendForReq(ctx, req)
+	b, _, err := resolvePkgBackendForReq(req)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}
@@ -139,7 +139,7 @@ func handlePkgMirrorApply(ctx context.Context, req protocol.CommandRequest, _ *C
 }
 
 func handlePkgUpdate(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {
-	b, _, err := resolvePkgBackendForReq(ctx, req)
+	b, _, err := resolvePkgBackendForReq(req)
 	if err != nil {
 		return protocol.CommandResponse{OK: false, Error: err.Error()}
 	}

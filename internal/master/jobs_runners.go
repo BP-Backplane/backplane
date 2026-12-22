@@ -96,7 +96,7 @@ func (s *Server) runJobNodeWith(ctx context.Context, job BatchJob, target JobNod
 	case JobHardwareSnapshot:
 		err = s.runJobHardwareSnapshot(nodeCtx, node, sessionOK, &res)
 	case JobAISnapshot:
-		err = s.runJobAISnapshot(nodeCtx, job, node, revalidate, &res)
+		err = s.runJobAISnapshot(nodeCtx, node, revalidate, &res)
 	case JobPackageCheck:
 		err = s.runJobPackageCheck(nodeCtx, job, &res)
 	}
@@ -322,7 +322,7 @@ func (s *Server) runJobHardwareSnapshot(ctx context.Context, node NodeRecord, se
 // runJobAISnapshot 执行 AI 快照采集。P0-02：CollectNode 的全部阻塞准备
 // （采集锁/节点查找/会话查找/手工端点注入）完成后、Agent 执行器调用前，通过
 // revalidate 回调重跑完整终界授权复核。
-func (s *Server) runJobAISnapshot(ctx context.Context, job BatchJob, node NodeRecord, revalidate func() error, res *JobNodeResult) error {
+func (s *Server) runJobAISnapshot(ctx context.Context, node NodeRecord, revalidate func() error, res *JobNodeResult) error {
 	if s.aiMonitor == nil {
 		return errors.New("AI 监控未初始化")
 	}

@@ -213,8 +213,8 @@ func checkUnitSaveContentPolicy(unit, mode, content string) error {
 	return nil
 }
 
-func verifyServiceUnitDraft(ctx context.Context, unit, content string) ([]UnitDiagnostic, string, error) {
-	fragmentPath, _ := resolveUnitPaths(ctx, unit)
+func verifyServiceUnitDraft(unit, content string) ([]UnitDiagnostic, string, error) {
+	fragmentPath, _ := resolveUnitPaths(context.Background(), unit)
 	mode, _ := DetermineUnitEditTarget(unit, fragmentPath)
 
 	tmpDir, err := os.MkdirTemp("", "bp-verify-*")
@@ -258,7 +258,7 @@ func verifyServiceUnitDraft(ctx context.Context, unit, content string) ([]UnitDi
 		}}, "", nil
 	}
 
-	verifyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	verifyCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(verifyCtx, "systemd-analyze", "verify", "--man=no", verifyTarget).CombinedOutput()
 	outStr := string(out)
@@ -417,7 +417,7 @@ func saveServiceUnitFile(ctx context.Context, unit, content string, restart bool
 		return nil, err
 	}
 
-	diags, _, verifyErr := verifyServiceUnitDraft(ctx, unit, content)
+	diags, _, verifyErr := verifyServiceUnitDraft(unit, content)
 	if verifyErr != nil {
 		return nil, verifyErr
 	}

@@ -240,17 +240,7 @@ func TestDBConnectionAndMigrateErrorPaths(t *testing.T) {
 		t.Fatalf("db/test local result unexpected: %+v err=%v", res, err)
 	}
 
-	// 迁移路径同样校验输入。
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/system/db/migrate", strings.NewReader("{bad"))
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("db/migrate invalid JSON expected 400, got %d", rec.Code)
-	}
-	rec = doJSON(t, srv, http.MethodPost, "/api/v1/system/db/migrate", bad)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("db/migrate bad driver expected 400, got %d", rec.Code)
-	}
+	// 迁移输入校验已随 POST /api/v1/system/db/migrate 端点下线一并移除。
 }
 
 func TestBroadcastIntervalsHandler(t *testing.T) {

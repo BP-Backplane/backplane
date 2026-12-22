@@ -95,7 +95,7 @@ a { color: #0969da; }
 <tr><td class="method">GET/PUT</td><td>/api/v1/system/settings</td><td>系统设置（GET /api/v1/system/info）</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/system/restart</td><td>重启 Master</td></tr>
 <tr><td class="method">GET/POST</td><td>/api/v1/system/update/check、/update/master、/update/agents</td><td>更新检查与升级</td></tr>
-<tr><td class="method">POST</td><td>/api/v1/system/db/test、/db/migrate</td><td>数据库测试 / 迁移</td></tr>
+<tr><td class="method">POST</td><td>/api/v1/system/db/test</td><td>数据库测试</td></tr>
 <tr><td class="method">GET</td><td>/install-agent.sh、/install-agent.ps1、/downloads/{filename}</td><td>Agent 安装与下载（免认证）</td></tr>
 </table>
 <h2>标准错误</h2>

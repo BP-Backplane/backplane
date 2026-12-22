@@ -381,7 +381,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/system/update/master", s.handleUpdateMaster)
 	s.mux.HandleFunc("POST /api/v1/system/update/agents", s.handleBatchUpdateAgents)
 	s.mux.HandleFunc("POST /api/v1/system/db/test", s.handleTestDBConnection)
-	s.mux.HandleFunc("POST /api/v1/system/db/migrate", s.handleMigrateDB)
 
 	if s.cfg.WebFS != nil {
 		s.mux.Handle("/", s.handleSPA(s.cfg.WebFS))

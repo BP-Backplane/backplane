@@ -69,7 +69,7 @@ func jobsPATRequiredPerms(jobType string) []string {
 }
 
 // jobsAuthDeny 创建任务时的集中授权判定：角色 RBAC ∩ PAT 策略。
-func jobsAuthDeny(role consoleRole, jobType string, scope tokenPolicyScope, cred *apiToken) (bool, string) {
+func jobsAuthDeny(role consoleRole, jobType string, cred *apiToken) (bool, string) {
 	minRole := jobsTypeMinRole(jobType)
 	if !roleAllows(role, minRole) {
 		return true, fmt.Sprintf("当前角色无权创建 %s 任务（最低 %s）", jobType, minRole)
@@ -200,7 +200,7 @@ func (s *Server) jobsRevalidateCredential(auth jobAuthMeta, jobType string) (*ap
 // 阻塞窗口内离线（心跳收割/恢复 ABA）时绝不放行；主派发路径与准入复核置假，
 // 离线分类保持既有 offline 错误码（分组/作用域复核先行，离线由显式 offline
 // 判定兜底）。
-func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, target JobNodeResult, node NodeRecord, nodeOK bool, tok *apiToken, requireOnline bool) error {
+func (s *Server) jobsRevalidateTarget(auth jobAuthMeta, job BatchJob, node NodeRecord, nodeOK bool, tok *apiToken, requireOnline bool) error {
 	if !nodeOK {
 		return fmt.Errorf("目标节点已不存在")
 	}
@@ -256,7 +256,7 @@ func jobsFilterResultsByScope(job *BatchJob, scope tokenPolicyScope, s *Server) 
 }
 
 // jobsAuthFromRequest 构造任务落盘的私有授权元数据（绝不存 bearer 秘密/会话 Cookie）。
-func jobsAuthFromRequest(user consoleUser, cred *apiToken, scope tokenPolicyScope) jobAuthMeta {
+func jobsAuthFromRequest(user consoleUser, cred *apiToken) jobAuthMeta {
 	meta := jobAuthMeta{Actor: user.Username, AccountID: user.AccountID, Role: string(user.Role)}
 	if cred != nil {
 		meta.AuthMethod = "pat"
