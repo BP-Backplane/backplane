@@ -432,38 +432,66 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 	for i := 0; i < n-1; i++ {
 		gaps[i] = float64(ts[i+1] - ts[i])
 	}
-	// 每个间隔的局部节奏：与段锚定（段首）节奏相差 ±25% 以内的连续间隔构成
-	// 节奏段（重复证据），段节奏为段内间隔中位数；孤立间隔回退相邻间隔中位数
-	// （无邻居时回退默认节奏）。完整 2× 节奏台阶（15s→30s）超出抖动带必须分段，
-	// 锚定比较阻止传递性渐进漂移合并不同节奏（P1-19 R6）。
-	gapCad := make([]float64, n-1)
-	for i := 0; i < n-1; {
+	gapCad := aiSegmentGapCadences(gaps)
+
+	expected := 0.0
+	for i := range gaps {
+		expected += gaps[i] / gapCad[i]
+	}
+	if lead := float64(ts[0] - from); lead > 0 {
+		expected += lead / gapCad[0]
+	}
+	if trail := float64(to - ts[n-1]); trail > 0 {
+		expected += trail / gapCad[n-2]
+	}
+	// Every archived sample represents a real poll opportunity; also account for
+	// discrete missed polls across interior, leading, and trailing intervals.
+	if obsFloor := float64(n); expected < obsFloor {
+		expected = obsFloor
+	}
+	missed := aiCountInteriorMissedPolls(gaps, gapCad)
+	if lead := float64(ts[0] - from); lead > 0 && gapCad[0] > 0 && lead >= gapCad[0] {
+		missed += math.Floor(lead / gapCad[0])
+	}
+	missed += aiCountTrailingMissedPolls(ts, gaps, gapCad, from, to)
+	if opp := float64(n) + missed; expected < opp {
+		expected = opp
+	}
+	return expected
+}
+
+// aiSegmentGapCadences estimates per-gap cadence by grouping consecutive gaps
+// within ±25% of each segment's anchor (preventing gradual drift from merging
+// step changes) and taking the segment median; isolated gaps fall back to
+// adjacent-gap medians or the default cadence.
+func aiSegmentGapCadences(gaps []float64) []float64 {
+	m := len(gaps)
+	gapCad := make([]float64, m)
+	for i := 0; i < m; {
 		j := i
 		anchor := gaps[i]
-		for j+1 < n-1 &&
+		for j+1 < m &&
 			gaps[j+1] >= anchor*diagAIGatewayCadenceJitterLo &&
 			gaps[j+1] <= anchor*diagAIGatewayCadenceJitterHi {
 			j++
 		}
 		if i == j {
-			// 孤立间隔：无重复节奏证据。
 			nb := make([]float64, 0, 2)
 			if i > 0 {
 				nb = append(nb, gaps[i-1])
 			}
-			if i < n-2 {
+			if i < m-1 {
 				nb = append(nb, gaps[i+1])
 			}
 			if len(nb) == 0 {
 				gapCad[i] = diagAIGatewayDefaultCadenceSec
-				i++
-				continue
-			}
-			sort.Float64s(nb)
-			if c := nb[len(nb)/2]; c > 0 {
-				gapCad[i] = c
 			} else {
-				gapCad[i] = 1
+				sort.Float64s(nb)
+				if c := nb[len(nb)/2]; c > 0 {
+					gapCad[i] = c
+				} else {
+					gapCad[i] = 1
+				}
 			}
 			i++
 			continue
@@ -479,248 +507,134 @@ func aiWindowExpectedSamples(samples []aiHistSample, from, to int64) float64 {
 		}
 		i = j + 1
 	}
-	expected := 0.0
-	for i := range gaps {
-		expected += gaps[i] / gapCad[i]
-	}
-	if lead := float64(ts[0] - from); lead > 0 {
-		expected += lead / gapCad[0]
-	}
-	if trail := float64(to - ts[n-1]); trail > 0 {
-		expected += trail / gapCad[n-2]
-	}
-	// P1-19 R7：期望采样数下限 = 窗口内归档采样数。每条归档采样都是一次真实
-	// 轮询机会，分段折算（含抖动带内 g/c<1 的间隔与首尾折算）总和可以低于
-	// 采样数；不取 max 会把分母压小、虚增覆盖率（如 12 采样折成 11.5、20 采样
-	// 折成 18.1667），使 7/11.5=60.87%、11/18.1667=60.55% 错误越过 60% 门槛。
-	if obsFloor := float64(n); expected < obsFloor {
-		expected = obsFloor
-	}
-	// P1-19 R8（反例 C）：期望采样数下限 = 离散轮询机会数 = 归档采样数 +
-	// 缺失轮询数。孤立内部缺口（如 30s 节奏中的一次 60s 中断，缺失 1 次轮询）
-	// 的分段折算总和可以低于真实机会数（11 条归档 + 1 次缺失内部轮询折成
-	// 11.5 < 12），7/11.5=60.87% 越过 60% 门槛；离散机会数取 max 后为 12，
-	// 7/12=58.33% 正确拒绝、8/12=66.7% 接受。内部间隔按本段节奏折算缺失数，
-	// 窗口首/尾缺口按边界节奏折算（floor 向下取整，与分段折算同口径）。
+	return gapCad
+}
+
+func aiCountInteriorMissedPolls(gaps, gapCad []float64) float64 {
 	missed := 0.0
-	for i := range gaps {
+	for i, g := range gaps {
 		c := gapCad[i]
-		if c <= 0 {
-			continue
-		}
-		if gaps[i] > c*diagAIGatewayCadenceJitterHi {
-			missed += math.Max(0, math.Round(gaps[i]/c)-1)
+		if c > 0 && g > c*diagAIGatewayCadenceJitterHi {
+			missed += math.Max(0, math.Round(g/c)-1)
 		}
 	}
-	// P1-19 反例 D：窗口 [from, to) 半开，from 本身是含首的轮询槽位。首条观测
-	// 在 from+lead 且 lead >= 边界节奏 c 时，from 槽位已完整错过，前导缺失轮询
-	// 数 = floor(lead/c)（lead 恰为 c 时缺 1 次，如 [0,300) 首观测 15s：槽位
-	// 0,15,...,285 共 20 个，15..285 只有 19 条采样）。旧的 1.25×c 抖动带上界
-	// 检查（15 >= 18.75 为 false）漏掉整一个节奏的前导缺口，7/11.5=60.87% 错误
-	// 越过门槛；离散机会数 floor(15/15)=1 后为 12，7/12=58.33% 正确拒绝。
-	if lead := float64(ts[0] - from); lead > 0 && gapCad[0] > 0 &&
-		lead >= gapCad[0] {
-		missed += math.Floor(lead / gapCad[0])
-	}
-	// 尾部缺口是半开区间 (ts[n-1], to)。P1-19 R10 反例 E + 反例 F + R12 反例 G +
-	// R14 反例 I：尾部缺失槽位判定必须相位感知并锚定重复时序证据。尾部 run =
-	// 节奏等于 c = gapCad[n-2] 且自身落在 c 抖动带 [0.75c, 1.25c] 内的最长间隔
-	// 后缀（runStart 起共 n-1-runStart 个间隔），其相位 p = run 内全部样本
-	// (ts[k]-from) mod c 锚定的最小相位（相位聚在最小覆盖圆弧内 span <= c/4
-	// 有界完成抖动带时，圆弧起点即调度相位；散布超出带时回退圆环展开下中位
-	// 偏移，旋转不变不回绕撕裂相位簇），网格锚
-	// k：floor((lastTS-(from+p))/c) 保证 gridLast <= lastTS（R20-P1-03、
-	// R22-P1-13），散布回退同样 floor。
-	// gridLast = from+p+k×c：
-	//   - 尾部节奏 run 有重复证据（n >= 3 或 run 自身 >= 2 个样本）：重建相位
-	//     网格后对严格落在 (gridLast, to) 内的全部调度槽位逐个累加缺失，跨越
-	//     多个尾部节奏区间（R14 反例 I：27s 相位 2 归档 ts 2,29,...,218,247，
-	//     槽位 245 晚 2s 完成、272/299 整体缺失。trail=53 >= 1.25×27，旧实现
-	//     ceil(53/27)-1 = 1 次缺失、分母 11.1111，7/11.1111 = 63.0% 错误越过
-	//     门槛；相位中位 2（9 个样本相位 2、末样本相位 4），k=round((247-2)/27)
-	//     =9，gridLast=245，槽位 272、299 均在窗口内 → 2 次缺失 → 12 个机会：
-	//     7/12 = 58.33% 拒绝，8/12 = 66.7% 接受）。旧实现 trail < 1.25×c 时
-	//     也只计下一槽位 1 次缺失，同样改为逐槽位累加（相位 0/1/2 网格下一槽位
-	//     phase+297 只产生 1 次缺失，行为不变）。
-	//   - 无 run（孤立尾部间隔，n == 2 且前后节奏不一致）：trail >= 1.25×c 相位
-	//     无关按 ceil(trail/c)-1 折算（与 floor(lead/c) 的左闭区间口径相差一个
-	//     边界采样点，30s 节奏尾部 180s 缺口为 5 次缺失而非 6 次）；
-	//     0.75×c <= trail < 1.25×c 用单样本相位网格，下一槽位严格落入窗口即计
-	//     1 次缺失（有界完成抖动 ±25% 可把末条观测时间戳推到节奏阈值两侧，
-	//     P1-19 R13 反例 H：ts ...,245,274，trail=26 < c=27）。
-	//   - 末条孤立迟到（runStart == n-1 且 n >= 3，前段节奏 c 抖动带 run 有
-	//     >= 2 个样本）：单样本相位集合退化为 ts[n-1] mod c，改由前段 run 重建
-	//     相位并锚定 <= ts[n-1] 的调度槽位，一律 floor（R19-P1-03：26s 相位 13
-	//     末条 280 晚 7s，p=13、gridLast=273、槽位 299 计 1 次缺失 → 12 个机会，
-	//     7/12 = 58.33% 拒绝；旧单样本 p=20、gridLast=280 丢槽位 299，
-	//     7/11.5385 = 60.67% 错误越过门槛。R20-P1-03：14s 相位 5 末条 292 晚
-	//     7s，(292-5)/14 = 20.5 旧 round 锚 gridLast=299 > 292 丢槽位 299，
-	//     13/21.4286 = 60.67% 错误越过门槛；紧聚相位 floor 锚 gridLast=285，
-	//     槽位 299 计 1 次缺失 → 22 个机会，13/22 = 59.09% 拒绝。R21-P1-09：
-	//     相位散布（span=4 > c/4=3.5）回退下中位 p=5 时 round(20.5)=21 同样锚
-	//     gridLast=299 > 292 丢槽位 299，floor 一律锚 gridLast=285）。
-	if trail := float64(to - ts[n-1]); trail > 0 && gapCad[n-2] > 0 {
-		c := gapCad[n-2]
-		// run = 节奏等于 c 且自身落在 c 抖动带 [0.75c, 1.25c] 内的最长间隔后缀。
-		// gapCad 对孤立间隔回退为相邻中位数（如 26s run 前的孤立 19s 缺口
-		// gapCad=26），只比较 gapCad==c 会把孤立缺口连同其样本拉进 run；
-		// 追加抖动带检查让 runStart 停在非抖动缺口处（P1-19 R18 反例 L3：
-		// ts[0]=20 孤立 +7s 迟到，gaps[0]=19 < 0.75×26=19.5，runStart 停在 1，
-		// phases=[13×5,14×4]，span=1 <= c/4，p=13，槽位 299 不再丢失）。
-		runStart := n - 1
-		for runStart > 0 && gapCad[runStart-1] == c &&
-			float64(gaps[runStart-1]) >= c*diagAIGatewayCadenceJitterLo &&
-			float64(gaps[runStart-1]) <= c*diagAIGatewayCadenceJitterHi {
-			runStart--
-		}
-		ci := int64(math.Round(c))
-		if ci < 1 {
-			ci = 1
-		}
-		half := float64(ci) / 2
-		rawPhase := func(idx int) float64 {
-			return float64((ts[idx] - from) % ci)
-		}
-		medianPhase := func(idx int) float64 {
-			ph := rawPhase(idx)
-			if ph > half {
-				ph -= float64(ci)
-			}
-			return ph
-		}
-		// 相位锚定：完成时间戳只会延迟（>= 调度时刻，有界完成抖动内不会提前）：
-		// 相位聚在最小覆盖圆弧内（span <= c/4，与 <= 1.25×c 段抖动带一致即完成
-		// 延迟 <= c/4）时，圆弧起点即调度相位，且该判定与 c/2 回绕边界无关
-		// （P1-19 反例 K：26s 相位 13、5 个内部 1s 延迟使相位 13/14 对半分，
-		// 14 是 13 上方 +1 而非回绕 -12，旧 c/2 映射下中位取 -12 回绕到 14；
-		// 多数内部抖动：相位 2×4 + 3×6 时下中位取 3，锚定最小相位取 2）。相位
-		// 散布超出抖动带（如首样本晚完成 3s 且 run 横跨 c/2）时回退圆环展开下
-		// 中位偏移：以最大圆间隙后的相位 arcStart 为圆弧起点，把全部相位映射到
-		// [0, c) 的偏移量，取偏移的下中位再回加 arcStart。该口径对 Z/cZ 旋转不
-		// 变，绝不会像旧 c/2 映射那样把相邻相位（如 13 与 14）撕到 norm 两端：
-		// 旧实现下中位取到回绕侧相位，网格前移丢调度槽位（P1-19 R18 反例 L3：
-		// phases=[13×5,14×4,20] 旧 p=20 丢槽位 299，7/11.5385=60.67% 错误越过
-		// 门槛）。最大圆间隙法同时处理相位跨 0/c-1 回绕边界的圆弧（P1-19 R17
-		// 反例 L1：25s 相位弧 [24, 0]，旧线性 phases[0] 起检查 24-0=24 >= 6.25
-		// 回退中位数丢槽位 299）与 span 恰为 c/4 的边界（反例 L2：c=36 相位
-		// 11/20，span=9 = c/4，旧 < c/4 严格口径回退中位数）。下中位数保留反例
-		// J 语义（相位对半分时真实调度相位是较小者）。
-		// anchorPhase 返回相位 p 与相位是否紧聚（span <= c/4，p 即精确调度相位）。
-		anchorPhase := func(phases []float64) (float64, bool) {
-			sort.Float64s(phases)
-			m := len(phases)
-			maxGap := -1.0
-			maxGapIdx := 0
-			for i := 0; i < m-1; i++ {
-				if g := phases[i+1] - phases[i]; g > maxGap {
-					maxGap = g
-					maxGapIdx = i
-				}
-			}
-			if g := phases[0] + float64(ci) - phases[m-1]; g > maxGap {
-				maxGap = g
-				maxGapIdx = m - 1
-			}
-			if span := float64(ci) - maxGap; span <= float64(ci)/4 {
-				return phases[(maxGapIdx+1)%m], true
-			}
-			arcStart := phases[(maxGapIdx+1)%m]
-			unwrapped := make([]float64, 0, m)
-			for _, ph := range phases {
-				off := math.Mod(ph-arcStart+float64(ci), float64(ci))
-				unwrapped = append(unwrapped, off)
-			}
-			sort.Float64s(unwrapped)
-			medOff := unwrapped[(len(unwrapped)-1)/2]
-			return math.Mod(arcStart+medOff, float64(ci)), false
-		}
-		// R19-P1-03：末条采样孤立迟到时尾部 run 只剩 1 个样本（runStart == n-1），
-		// 单样本相位集合退化为 ts[n-1] mod c（280 mod 26 = 20），gridLast=280，
-		// 丢失真实槽位 299，分母 11.5385，7/11.5385 = 60.67% 错误越过门槛。前段
-		// 节奏 c 抖动带 run（ts[prevRunStart..runStart-1]）有 >= 2 个样本时由其
-		// 重建相位，网格锚定到 <= ts[n-1] 的调度槽位。
-		prevRunStart := -1
-		if runStart == n-1 && n >= 3 && gapCad[runStart-1] == c {
-			j := runStart - 2
-			for j >= 0 && gapCad[j] == c &&
-				float64(gaps[j]) >= c*diagAIGatewayCadenceJitterLo &&
-				float64(gaps[j]) <= c*diagAIGatewayCadenceJitterHi {
-				j--
-			}
-			if runStart-1-j >= 2 {
-				prevRunStart = j + 1
-			}
-		}
-		switch {
-		case prevRunStart >= 0:
-			// 前段节奏 c 抖动带 run 重建相位，锚定 <= ts[n-1] 的调度槽位，逐槽位
-			// 累加 (gridLast, to) 内缺失。本分支只在 runStart == n-1（末条孤立
-			// 迟到）时进入：相位全部来自前段 run，ts[n-1] 是 >= 对应调度槽位的
-			// 孤立迟到完成，网格一律 floor 锚定 gridLast <= ts[n-1]，与相位是否
-			// 紧聚无关。R19-P1-03：p=13，k=10，gridLast=273，槽位 299 计 1 次
-			// 缺失 → 12 个机会：7/12 = 58.33% 拒绝，8/12 = 66.67% 接受。
-			// R20-P1-03：紧聚相位 floor 锚 gridLast=285 <= 292，槽位 299 计 1 次
-			// 缺失 → 22 个机会：13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。
-			// R21-P1-09：散布相位（span=4 > c/4=3.5，回退下中位 p=5）旧 round
-			// 锚 (292-5)/14 = 20.5 → k=21，gridLast=299 > ts[n-1]=292 丢槽位
-			// 299，分母 max(21.4286, 21) = 21.4286，13/21.4286 = 60.67% 错误越过
-			// 门槛；floor 锚 gridLast=285，槽位 299 计 1 次缺失 → 22 个机会：
-			// 13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。
-			phases := make([]float64, 0, runStart-prevRunStart)
-			for k := prevRunStart; k <= runStart-1; k++ {
-				phases = append(phases, rawPhase(k))
-			}
-			p, _ := anchorPhase(phases)
-			x := (float64(ts[n-1]-from) - p) / float64(ci)
-			k := math.Floor(x)
-			gridLast := float64(from) + p + k*float64(ci)
-			for slot := gridLast + float64(ci); slot < float64(to); slot += float64(ci) {
-				missed++
-			}
-		case n >= 3 || n-runStart >= 2:
-			// 尾部节奏 run：相位锚定网格，逐槽位累加 (gridLast, to) 内缺失。
-			// 完成时间戳只会延迟，网格一律 floor 锚定 gridLast <= ts[n-1]
-			// （R20-P1-03 紧聚、R21-P1-09 前段 run 散布之外，本分支散布相位
-			// 同样 floor：R22-P1-13 14s 相位 5 渐进迟到（末三段晚 2/4/7s），
-			// 散布（span=7 > c/4）回退下中位 p=5 时 (292-5)/14 = 20.5 旧 round
-			// 锚 gridLast=299 > ts[n-1]=292，槽位 299 被末条迟到完成冒名顶替
-			// 丢失，分母 max(21.4286, 21) = 21.4286，13/21.4286 = 60.67% 错误
-			// 越过门槛；floor 锚 gridLast=285，槽位 299 计 1 次缺失 → 22 个
-			// 机会：13/22 = 59.09% 拒绝，14/22 = 63.64% 接受。round 锚仅在
-			// 越界槽位恰落窗外时侥幸无失（如 18s 抖动带 ts[n-1]=285、p=3，
-			// round gridLast=291 后下一槽 309 出窗），floor 后槽位 291 如实
-			// 计缺失，分母 21。
-			phases := make([]float64, 0, n-runStart)
-			for k := runStart; k <= n-1; k++ {
-				phases = append(phases, rawPhase(k))
-			}
-			p, _ := anchorPhase(phases)
-			x := (float64(ts[n-1]-from) - p) / float64(ci)
-			k := math.Floor(x)
-			gridLast := float64(from) + p + k*float64(ci)
-			for slot := gridLast + float64(ci); slot < float64(to); slot += float64(ci) {
-				missed++
-			}
-		case trail >= c*diagAIGatewayCadenceJitterHi:
-			missed += math.Max(0, math.Ceil(trail/c)-1)
-		case trail >= c*diagAIGatewayCadenceJitterLo:
-			// n == 2 且尾部间隔孤立：单样本相位网格，下一槽位严格 < to 计 1 次。
-			ph := medianPhase(n - 1)
-			p := math.Mod(ph, float64(ci))
-			if p < 0 {
-				p += float64(ci)
-			}
-			k := math.Round((float64(ts[n-1]-from) - p) / float64(ci))
-			gridLast := float64(from) + p + k*float64(ci)
-			if gridLast+float64(ci) < float64(to) {
-				missed++
-			}
+	return missed
+}
+
+// aiAnchorCircularPhase reconstructs the scheduled phase on Z/ciZ from observed
+// completion phases. When phases cluster within ci/4 (bounded completion
+// delay), the circular arc start is the exact scheduled phase (tight=true);
+// otherwise it falls back to the circular-unwrapped lower median.
+func aiAnchorCircularPhase(phases []float64, ci int64) (float64, bool) {
+	sort.Float64s(phases)
+	m := len(phases)
+	cf := float64(ci)
+	maxGap := -1.0
+	maxGapIdx := 0
+	for i := 0; i < m-1; i++ {
+		if g := phases[i+1] - phases[i]; g > maxGap {
+			maxGap = g
+			maxGapIdx = i
 		}
 	}
-	if opp := float64(n) + missed; expected < opp {
-		expected = opp
+	if g := phases[0] + cf - phases[m-1]; g > maxGap {
+		maxGap = g
+		maxGapIdx = m - 1
 	}
-	return expected
+	arcStart := phases[(maxGapIdx+1)%m]
+	if cf-maxGap <= cf/4 {
+		return arcStart, true
+	}
+	unwrapped := make([]float64, 0, m)
+	for _, ph := range phases {
+		unwrapped = append(unwrapped, math.Mod(ph-arcStart+cf, cf))
+	}
+	sort.Float64s(unwrapped)
+	medOff := unwrapped[(len(unwrapped)-1)/2]
+	return math.Mod(arcStart+medOff, cf), false
+}
+
+func aiTrailingRunBounds(n int, gaps, gapCad []float64, c float64) (runStart, prevRunStart int) {
+	inBand := func(idx int) bool {
+		return gapCad[idx] == c &&
+			gaps[idx] >= c*diagAIGatewayCadenceJitterLo &&
+			gaps[idx] <= c*diagAIGatewayCadenceJitterHi
+	}
+	runStart = n - 1
+	for runStart > 0 && inBand(runStart-1) {
+		runStart--
+	}
+	prevRunStart = -1
+	if runStart == n-1 && n >= 3 && gapCad[runStart-1] == c {
+		j := runStart - 2
+		for j >= 0 && inBand(j) {
+			j--
+		}
+		if runStart-1-j >= 2 {
+			prevRunStart = j + 1
+		}
+	}
+	return runStart, prevRunStart
+}
+
+func aiCountTrailingMissedPolls(ts []int64, gaps, gapCad []float64, from, to int64) float64 {
+	n := len(ts)
+	trail := float64(to - ts[n-1])
+	c := gapCad[n-2]
+	if trail <= 0 || c <= 0 {
+		return 0
+	}
+	ci := int64(math.Round(c))
+	if ci < 1 {
+		ci = 1
+	}
+	cf := float64(ci)
+	rawPhase := func(idx int) float64 {
+		return float64((ts[idx] - from) % ci)
+	}
+	countGridSlotsAfter := func(p float64) float64 {
+		k := math.Floor((float64(ts[n-1]-from) - p) / cf)
+		gridLast := float64(from) + p + k*cf
+		missed := 0.0
+		for slot := gridLast + cf; slot < float64(to); slot += cf {
+			missed++
+		}
+		return missed
+	}
+
+	runStart, prevRunStart := aiTrailingRunBounds(n, gaps, gapCad, c)
+	switch {
+	case prevRunStart >= 0:
+		phases := make([]float64, 0, runStart-prevRunStart)
+		for k := prevRunStart; k <= runStart-1; k++ {
+			phases = append(phases, rawPhase(k))
+		}
+		p, _ := aiAnchorCircularPhase(phases, ci)
+		return countGridSlotsAfter(p)
+	case n >= 3 || n-runStart >= 2:
+		phases := make([]float64, 0, n-runStart)
+		for k := runStart; k <= n-1; k++ {
+			phases = append(phases, rawPhase(k))
+		}
+		p, _ := aiAnchorCircularPhase(phases, ci)
+		return countGridSlotsAfter(p)
+	case trail >= c*diagAIGatewayCadenceJitterHi:
+		return math.Max(0, math.Ceil(trail/c)-1)
+	case trail >= c*diagAIGatewayCadenceJitterLo:
+		ph := rawPhase(n - 1)
+		if ph > cf/2 {
+			ph -= cf
+		}
+		p := math.Mod(ph, cf)
+		if p < 0 {
+			p += cf
+		}
+		k := math.Round((float64(ts[n-1]-from) - p) / cf)
+		if float64(from)+p+(k+1)*cf < float64(to) {
+			return 1
+		}
+	}
+	return 0
 }
 
 // aiGatewayEvidenceForNode 为节点上所有上报过网关累计计数的服务构造当前/基线

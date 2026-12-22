@@ -154,8 +154,8 @@ func TestComputeAIMetricsFromPromPreemptValid(t *testing.T) {
 	}
 	raw2 := ParseAIPrometheusMetrics("vllm:num_requests_running 1\n")
 	snap2 := computeAIMetricsFromProm("svc-preempt-valid", raw2, t0.Add(120*time.Second))
-	if snap2 == nil || snap2.PreemptValid {
-		t.Fatalf("missing preemption counter must not flag PreemptValid: %+v", snap2)
+	if snap2 == nil || snap2.PreemptValid || snap2.PreemptionTotal != 100 {
+		t.Fatalf("missing preemption counter must backfill PreemptionTotal=100 without PreemptValid: %+v", snap2)
 	}
 	raw3 := ParseAIPrometheusMetrics("vllm:num_preemptions_total 100\nvllm:num_requests_running 1\n")
 	snap3 := computeAIMetricsFromProm("svc-preempt-valid", raw3, t0.Add(180*time.Second))

@@ -1139,6 +1139,67 @@ func aiHistBucketProportionalOutside(eff aiHistBucket, bT, dur, fLo, fHi, from, 
 	return out
 }
 
+type aiHistSlotPartition struct {
+	kept, total int
+	sa, sb      int64
+	frac        float64
+}
+
+func newAIHistSlotPartition(kept, total int, sLo, sHi int64) aiHistSlotPartition {
+	clampSlot := func(v int64) int64 {
+		if v < 0 {
+			return 0
+		}
+		if v > int64(total) {
+			return int64(total)
+		}
+		return v
+	}
+	return aiHistSlotPartition{
+		kept:  kept,
+		total: total,
+		sa:    clampSlot(sLo),
+		sb:    clampSlot(sHi),
+		frac:  float64(kept) / float64(total),
+	}
+}
+
+func (p aiHistSlotPartition) cumCount(m int) int {
+	if m <= 0 || p.total <= 0 {
+		return 0
+	}
+	return int((int64(p.kept)*int64(m) + int64(p.total)/2) / int64(p.total))
+}
+
+func (p aiHistSlotPartition) slotCount(cnt int) int {
+	if cnt <= 0 {
+		return 0
+	}
+	if cnt > p.total {
+		cnt = p.total
+	}
+	lo := int64(p.total) - int64(cnt)
+	if p.sa > lo {
+		lo = p.sa
+	}
+	v := p.sb - lo
+	if v < 0 {
+		return 0
+	}
+	if v > int64(cnt) {
+		return cnt
+	}
+	return int(v)
+}
+
+func (p aiHistSlotPartition) scaleMetric(cnt int, sum float64) (int, float64) {
+	n := p.slotCount(cnt)
+	if cnt > 0 {
+		return n, sum * float64(n) / float64(cnt)
+	}
+	return n, sum * p.frac
+}
+
 // aiHistBucketScale 把桶 eff 按 kept/eff.N 的比例精确缩放到 kept 条采样：N 取
 // kept，各计数/加权和按 frac = kept/N 缩放（N==0 时全零）。sLo/sHi 是窗口覆盖
 // 的采样槽位区间 [sLo, sHi)（aiHistBucketProportionalOutside 的 cum 划分结果）。
@@ -1148,30 +1209,16 @@ func aiHistBucketScale(eff aiHistBucket, kept int, sLo, sHi int64) aiHistBucket 
 		out.T = eff.T
 		return out
 	}
-	frac := float64(kept) / float64(eff.N)
+	p := newAIHistSlotPartition(kept, eff.N, sLo, sHi)
 	out.T = eff.T
 	out.N = kept
 	out.ObsVer = eff.ObsVer
-	// Valid/Gaps 按 kept/eff.N 比例用同一 cum 确定性划分（round(k*V/N) 语义），
-	// 不再对两侧独立四舍五入（旧版各取 round(V*frac)，2 样本桶可两侧各得
-	// 1 valid + 1 gap → 合计超出 b.Valid/b.Gaps）。round 无偏，AGG 层面
-	// left+right 的 valid 合计精确守恒；keptValid+keptGaps <= kept 由 clamp 保证。
-	// cumCnt(k, m, n) = round(k*m/n)：把 k/kept 比例的 m 个取整到 n 分母。
-	cumCnt := func(k, m, n int) int {
-		if m <= 0 || n <= 0 {
-			return 0
-		}
-		return int((int64(k)*int64(m) + int64(n)/2) / int64(n))
-	}
-	keptValid := cumCnt(kept, eff.Valid, eff.N)
+
+	keptValid := p.cumCount(eff.Valid)
 	if keptValid > kept {
 		keptValid = kept
 	}
-	// Gaps 用同一 round 划分语义但基于非 valid 计数（Gaps + invalid，即 eff.N -
-	// eff.Valid，subtract clamp 后 eff.Gaps 可能低估）：keptNonValid =
-	// round(kept*(N-Valid)/N)；keptGaps = keptNonValid - (eff.Valid - keptValid)
-	// （eff 中非 valid = Gaps + invalid；keptGaps 即窗口内的 gap 数）。
-	keptNonValid := cumCnt(kept, eff.N-eff.Valid, eff.N)
+	keptNonValid := p.cumCount(eff.N - eff.Valid)
 	keptGaps := keptNonValid - (eff.Valid - keptValid)
 	if keptGaps < 0 {
 		keptGaps = 0
@@ -1186,85 +1233,42 @@ func aiHistBucketScale(eff aiHistBucket, kept int, sLo, sHi int64) aiHistBucket 
 	out.Gaps = keptGaps
 	out.MaxTTFT = eff.MaxTTFT
 	out.MaxGen = eff.MaxGen
-	// R22-P1-02：分指标观测数用确定性槽位划分：观测视为占据桶尾部 eff.<m>Count
-	// 个采样槽位（槽位 i 均匀占据 [FirstTS, LastTS]），窗口取 [sLo, sHi) 内的
-	// 槽位。相邻窗口在同一边界拆分同一桶时计数严格守恒（left+right == eff 计数，
-	// 不再两侧独立 round 把 1 条观测双计成 2 条分母贡献），对应和按观测数占比
-	// 分配（sumW = sum × nW/cnt，cnt==0 时按 frac 比例）。
-	clampSlot := func(v int64) int64 {
-		if v < 0 {
-			return 0
-		}
-		if v > int64(eff.N) {
-			return int64(eff.N)
-		}
-		return v
-	}
-	sa, sb := clampSlot(sLo), clampSlot(sHi)
-	slotCnt := func(cnt int) int {
-		if cnt <= 0 {
-			return 0
-		}
-		if cnt > eff.N {
-			cnt = eff.N
-		}
-		lo := int64(eff.N) - int64(cnt)
-		if sa > lo {
-			lo = sa
-		}
-		v := sb - lo
-		if v < 0 {
-			v = 0
-		}
-		if v > int64(cnt) {
-			v = int64(cnt)
-		}
-		return int(v)
-	}
-	scaleMetric := func(cnt int, sum float64) (int, float64) {
-		n := slotCnt(cnt)
-		if cnt > 0 {
-			return n, sum * float64(n) / float64(cnt)
-		}
-		return n, sum * frac
-	}
-	ttftN, ttftSum := scaleMetric(eff.TTFTCount, eff.SumTTFT)
-	tpotN, tpotSum := scaleMetric(eff.TPOTCount, eff.SumTPOT)
-	genN, genSum := scaleMetric(eff.GenCount, eff.SumGen)
-	preN, preSum := scaleMetric(eff.PreemptCount, eff.SumPre)
+
+	ttftN, ttftSum := p.scaleMetric(eff.TTFTCount, eff.SumTTFT)
+	tpotN, tpotSum := p.scaleMetric(eff.TPOTCount, eff.SumTPOT)
+	genN, genSum := p.scaleMetric(eff.GenCount, eff.SumGen)
+	preN, preSum := p.scaleMetric(eff.PreemptCount, eff.SumPre)
 	out.SumGen = max0f(genSum)
-	out.SumPrompt = max0f(eff.SumPrompt * frac)
+	out.SumPrompt = max0f(eff.SumPrompt * p.frac)
 	out.SumTTFT = max0f(ttftSum)
 	out.SumTPOT = max0f(tpotSum)
-	out.SumE2E = max0f(eff.SumE2E * frac)
-	out.SumQTime = max0f(eff.SumQTime * frac)
+	out.SumE2E = max0f(eff.SumE2E * p.frac)
+	out.SumQTime = max0f(eff.SumQTime * p.frac)
 	out.SumPre = max0f(preSum)
-	out.SumPrefill = max0f(eff.SumPrefill * frac)
-	out.SumKV = max0f(eff.SumKV * frac)
-	out.SumPrefix = max0f(eff.SumPrefix * frac)
-	out.RunSum = max0i(int(float64(eff.RunSum)*frac + 0.5))
-	// R23-P1-02：ObsVer>0 桶的 WaitSum 按 QueueCount 槽位比例缩放，确保与
-	// out.QueueCount 一致（仅旧版 ObsVer==0 桶回退 frac）。
+	out.SumPrefill = max0f(eff.SumPrefill * p.frac)
+	out.SumKV = max0f(eff.SumKV * p.frac)
+	out.SumPrefix = max0f(eff.SumPrefix * p.frac)
+	out.RunSum = max0i(int(float64(eff.RunSum)*p.frac + 0.5))
 	if eff.ObsVer > 0 {
-		qN, qSum := scaleMetric(eff.QueueCount, float64(eff.WaitSum))
+		qN, qSum := p.scaleMetric(eff.QueueCount, float64(eff.WaitSum))
 		out.QueueCount = qN
 		out.WaitSum = max0i(int(qSum + 0.5))
 	} else {
-		out.WaitSum = max0i(int(float64(eff.WaitSum)*frac + 0.5))
-		out.QueueCount = slotCnt(eff.QueueCount)
+		out.WaitSum = max0i(int(float64(eff.WaitSum)*p.frac + 0.5))
+		out.QueueCount = p.slotCount(eff.QueueCount)
 	}
 	out.TTFTCount = ttftN
 	out.TPOTCount = tpotN
 	out.GenCount = genN
 	out.PreemptCount = preN
-	// 网关有效采样数按同一 cum 确定性划分缩放（与 Valid/Gaps 同语义）。
-	keptGwValid := cumCnt(kept, eff.GwValid, eff.N)
+
+	keptGwValid := p.cumCount(eff.GwValid)
 	if keptGwValid > kept {
 		keptGwValid = kept
 	}
 	out.GwValid = keptGwValid
-	out.SumGwReq = max0f(eff.SumGwReq * frac)
-	out.SumGwErr = max0f(eff.SumGwErr * frac)
+	out.SumGwReq = max0f(eff.SumGwReq * p.frac)
+	out.SumGwErr = max0f(eff.SumGwErr * p.frac)
 	return out
 }
 
