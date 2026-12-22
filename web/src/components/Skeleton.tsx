@@ -111,18 +111,3 @@ export function ChartSkeleton({
     </div>
   );
 }
-
-/** 通用整面板加载占位：固定高度（默认约 200px），带居中呼吸条。 */
-export function PanelSkeleton({ className, heightClass = "min-h-[200px]" }: { className?: string; heightClass?: string }) {
-  return (
-    <div
-      className={clsx(
-        "flex items-center justify-center rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-6",
-        heightClass,
-        className
-      )}
-    >
-      <SkeletonBlock className="h-4 w-48 rounded-full" />
-    </div>
-  );
-}

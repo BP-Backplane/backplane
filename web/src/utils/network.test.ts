@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  NET_ERROR_KINDS,
   NET_PROBE_MODES,
   NET_PROBE_TIMEOUT_MAX,
   NET_PROBE_TIMEOUT_MIN,
@@ -21,6 +20,7 @@ import {
   validateProbePath,
   type FirewallEngine,
 } from "./network";
+import type { NetErrorKind } from "../types/backplane";
 import type { NetFirewallStatus, PortBinding } from "../types/backplane";
 
 // ---------------------------------------------------------------------------
@@ -244,6 +244,8 @@ describe("buildProbeParams", () => {
 // ---------------------------------------------------------------------------
 
 describe("netErrorKind helpers", () => {
+  const NET_ERROR_KINDS: NetErrorKind[] = ["dns", "timeout", "refused", "tls", "http", "invalid", "other"];
+
   it("every kind has an exact chinese label", () => {
     const expected: Record<string, string> = {
       dns: "DNS 解析失败",

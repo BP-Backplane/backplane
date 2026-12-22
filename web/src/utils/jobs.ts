@@ -1,5 +1,5 @@
 // S3 任务中心纯函数：状态标签、活跃判定、进度汇总、创建请求体构造与预览统计。
-import type { BatchJob, JobNodeResult, JobStatus, JobType, NodeRecord } from "../types/backplane";
+import type { BatchJob, JobStatus, JobType, NodeRecord } from "../types/backplane";
 
 export const JOB_TYPES: { value: JobType; label: string }[] = [
   { value: "service_control", label: "服务启停/重启" },
@@ -58,13 +58,6 @@ export function formatDurationMs(ms: number): string {
 export function formatUnix(sec?: number): string {
   if (!sec) return "—";
   return new Date(sec * 1000).toLocaleString();
-}
-
-/** 节点结果摘要行（详情表用）。 */
-export function jobNodeSummary(result: JobNodeResult): string {
-  if (result.error) return result.error;
-  if (result.output) return result.output.split("\n")[0];
-  return JOB_NODE_STATUS_LABELS[result.status] ?? result.status;
 }
 
 export interface JobCreateFormState {

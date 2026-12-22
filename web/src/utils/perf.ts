@@ -320,23 +320,6 @@ export function formatSoftirqRate(perSec: number | undefined): string {
   return `${v.toFixed(1)}/s`;
 }
 
-/** 软中断核心对比表行构造：提取 4 个关键类型速率。 */
-export function softirqKeyRates(core: SoftirqCoreStat): {
-  net_rx: number;
-  net_tx: number;
-  block: number;
-  timer: number;
-  total: number;
-} {
-  return {
-    net_rx: core.net_rx_per_sec ?? 0,
-    net_tx: core.net_tx_per_sec ?? 0,
-    block: core.block_per_sec ?? 0,
-    timer: core.timer_per_sec ?? 0,
-    total: core.total_per_sec ?? 0,
-  };
-}
-
 /** softirq 每核速率行按 total 降序（供核间对比表）。 */
 export function rankSoftirqCores(perCore: SoftirqCoreStat[]): SoftirqCoreStat[] {
   return perCore.slice().sort((a, b) => (b.total_per_sec ?? 0) - (a.total_per_sec ?? 0));

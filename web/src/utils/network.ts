@@ -269,8 +269,6 @@ const ERROR_KIND_LABELS: Record<NetErrorKind, string> = {
   other: "未知错误",
 };
 
-export const NET_ERROR_KINDS: NetErrorKind[] = ["dns", "timeout", "refused", "tls", "http", "invalid", "other"];
-
 /** error_kind 中文短标签；未知/缺省回落 "other"。 */
 export function netErrorKindText(kind?: string | null): string {
   const k = (kind ?? "").toLowerCase().trim() as NetErrorKind;

@@ -505,13 +505,6 @@ export type BmcOperationVerificationStatus =
   | "timed_out"
   | "indeterminate";
 
-/** POST /api/v1/bmc/power 成功响应中追加的操作追踪字段。 */
-export interface BmcPowerOperationTracking {
-  operation_id: string;
-  dispatch_status: string;
-  verification_status: BmcOperationVerificationStatus;
-}
-
 /** GET /api/v1/bmc/operations/{id} 响应契约。 */
 export interface BmcOperationInspect {
   operation_id: string;
@@ -831,7 +824,6 @@ export interface AIGatewayMonitor {
 
 export type AIIPStatSource = "proxy" | "gateway";
 export type AIIPStatsWindow = "30m" | "1h" | "24h" | "7d" | "all";
-export type AIIPStatsGroupBy = "ip" | "ip_source";
 
 export interface AIIPStat {
   ip: string;
@@ -1496,19 +1488,6 @@ export interface AlertSilencePreviewNode {
 }
 
 export type WebhookKind = "generic" | "feishu" | "dingtalk" | "slack" | "wecom" | "email";
-
-// 内部持久化形态（含 secret）：仅 Store/内部逻辑使用，HTTP 层严禁直接序列化
-export interface WebhookTarget {
-  id: string;
-  name: string;
-  kind: WebhookKind;
-  url: string;
-  email?: string;
-  enabled: boolean;
-  events?: string[];
-  secret?: string;
-  signing_secret?: string;
-}
 
 // API 返回给前端的脱敏视图：无 secret 字段，仅 has_secret / has_signing_secret 标记
 export interface WebhookTargetView {

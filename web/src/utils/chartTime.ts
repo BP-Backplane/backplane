@@ -27,15 +27,6 @@ export function formatChartClock(ts: number, showDate: boolean, withSeconds: boo
   return `${mon}-${day} ${t}`;
 }
 
-export function formatCollectedSpan(spanSec: number): string {
-  if (spanSec < 60) return `已采集 ${Math.max(0, Math.round(spanSec))} 秒`;
-  const mins = Math.floor(spanSec / 60);
-  if (mins < 60) return `已采集 ${mins} 分钟`;
-  const hrs = Math.floor(mins / 60);
-  const remM = mins % 60;
-  return remM > 0 ? `已采集 ${hrs} 小时 ${remM} 分` : `已采集 ${hrs} 小时`;
-}
-
 export function computeTimeDomain(
   latestTS: number,
   preset: ChartRangePreset | null,
