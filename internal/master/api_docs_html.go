@@ -11,7 +11,7 @@ const docsHTMLBody = `<!DOCTYPE html>
 :root { color-scheme: light dark; }
 body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0 auto; max-width: 960px; padding: 24px 16px 64px; line-height: 1.5; }
 h1 { font-size: 1.6rem; } h2 { margin-top: 2rem; font-size: 1.2rem; border-bottom: 1px solid rgba(128,128,128,.3); padding-bottom: 4px; }
-code, code { font-family: ui-monospace, monospace; }
+code { font-family: ui-monospace, monospace; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: .75rem; border: 1px solid rgba(128,128,128,.4); margin-left: 6px; }
 table { border-collapse: collapse; width: 100%; font-size: .9rem; }
 th, td { border: 1px solid rgba(128,128,128,.3); padding: 6px 8px; text-align: left; vertical-align: top; }
@@ -57,7 +57,6 @@ a { color: #0969da; }
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/blueprint</td><td>节点蓝图</td></tr>
 <tr><td class="method">GET/PUT</td><td>/api/v1/nodes/{id}/webservices-targets</td><td>采集目标列表 / 保存（DELETE .../{targetId}）</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/nodes/{id}/webservices-metrics</td><td>采集指标</td></tr>
-<tr><td class="method">GET</td><td>/api/v1/nodes/{id}/perf-analysis</td><td>性能诊断</td></tr>
 <tr><td class="method">GET</td><td>/api/v1/webservices/overview</td><td>Webservices 总览</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/inspections</td><td>分组巡检（NDJSON，findings/severity；opt-in 健康类别 raid/smart/network/firmware/pressure 输出 health[] coverage：healthy|degraded|unavailable|unsupported）</td></tr>
 <tr><td class="method">POST</td><td>/api/v1/jobs</td><td>创建分组批量任务（service_control/hardware_snapshot/ai_snapshot/package_check；202 异步；stop/restart 需 confirm；类型级授权：最低角色前三种 operator、package_check admin；受限 PAT：service_control/package_check 403，hardware_snapshot 需 inspections.run+nodes.read+topology.read+metrics.read，ai_snapshot 需 inspections.run+ai.read+nodes.read；保留 30 天/500 条终态；重启后运行中任务标 interrupted，变更不自动重放；老 Agent package_check 记 unsupported）</td></tr>

@@ -23,6 +23,19 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
+// userAccountID 返回用户的稳定账号生成身份（P0-01：任务派发前复核账号未被
+// 删除重建用；旧记录无 ID 时返回空串，调用方按用户名回退）。仅测试使用：
+// 生产路径经 userRoleAndAccountID 单临界区取一致快照。
+func (a *ConsoleAuth) userAccountID(username string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	account, ok := a.accounts[username]
+	if !ok {
+		return "", false
+	}
+	return account.AccountID, true
+}
+
 // setRecoveryInterval 在生命周期锁内设置恢复队列周期并立即唤醒恢复循环（测试注入）。
 func setRecoveryInterval(m *JobManager, d time.Duration) {
 	m.mu.Lock()

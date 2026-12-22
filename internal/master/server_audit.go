@@ -565,13 +565,12 @@ func (s *Server) auditNetProbe(r *http.Request, nodeID string, params map[string
 	s.auditRecord(r, AuditCategoryNetProbe, protocol.ActionNetProbe, nodeID, host, status, summary, detail)
 }
 
-// ---------------- AI 端点审计包装 handler ----------------
-// ai_monitor.go 为禁改文件：以下两个包装 handler 复刻原 handleUpsertManualAIEndpoint /
-// handleDeleteManualAIEndpoint 的校验+store 调用+PollNode 逻辑（不调用原 handler），
-// 成功后记审计（仅 name/engine/has_key，禁记 api_key），失败时记 failed。
-// registerRoutes 已把 POST /api/v1/ai/endpoints 与 DELETE /api/v1/ai/endpoints/{id} 指向此处。
+// ---------------- AI 手工端点审计 handler ----------------
+// AI 手工端点的写入路径内建审计：校验 + store 写入 + PollNode 后记审计
+// （仅 name/engine/has_key，禁记 api_key），失败时记 failed。
+// server.go 已把 POST /api/v1/ai/endpoints 与 DELETE /api/v1/ai/endpoints/{id} 指向此处。
 
-// handleUpsertManualAIEndpointAudit POST /api/v1/ai/endpoints（审计包装版）。
+// handleUpsertManualAIEndpointAudit POST /api/v1/ai/endpoints（含审计）。
 func (s *Server) handleUpsertManualAIEndpointAudit(w http.ResponseWriter, r *http.Request) {
 	var ep protocol.ManualAIEndpoint
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&ep); err != nil {
@@ -603,7 +602,7 @@ func (s *Server) handleUpsertManualAIEndpointAudit(w http.ResponseWriter, r *htt
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("保存端点失败: %v", err))
 		return
 	}
-	// 同步探测目标节点（有界），保证新注册端点立即可见（与原 handler 语义一致）。
+	// 同步探测目标节点（有界），保证新注册端点立即可见。
 	probeCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	s.aiMonitor.PollNode(probeCtx, saved.NodeID)
@@ -625,7 +624,7 @@ func (s *Server) handleUpsertManualAIEndpointAudit(w http.ResponseWriter, r *htt
 	})
 }
 
-// handleDeleteManualAIEndpointAudit DELETE /api/v1/ai/endpoints/{id}（审计包装版）。
+// handleDeleteManualAIEndpointAudit DELETE /api/v1/ai/endpoints/{id}（含审计）。
 // 删除前先取已有端点的 name/engine 快照（删后不可再取），审计仅记 name/engine/has_key。
 func (s *Server) handleDeleteManualAIEndpointAudit(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))

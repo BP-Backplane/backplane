@@ -11,6 +11,17 @@ import (
 	"git.itouc.cn/Backplane/backplane/pkg/protocol"
 )
 
+// runJobNode 执行单节点任务并返回终态结果（自行解析节点与会话）。仅测试使用：
+// 生产路径经派发终界解析节点后走 runJobNodeWith。
+func (s *Server) runJobNode(ctx context.Context, job BatchJob, target JobNodeResult) JobNodeResult {
+	node, ok := s.store.GetNode(target.NodeID)
+	if !ok {
+		return JobNodeResult{NodeID: target.NodeID, Hostname: target.Hostname, Status: JobNodeOffline, Error: "节点不存在", ErrorCode: "node_missing"}
+	}
+	sessionOK := s.executor != nil && s.executor.HasSession(node.ID)
+	return s.runJobNodeWith(ctx, job, target, *node, sessionOK, nil)
+}
+
 func TestRunJobNodeServiceControlSuccess(t *testing.T) {
 	exec := newJobTestExecutor()
 	// 真实 Linux Agent 形态：Data 嵌套 service（systemctl show 解析结果）。

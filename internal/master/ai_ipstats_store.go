@@ -1779,8 +1779,8 @@ func (s *aiIPStatsStore) writeSnapshot(gen uint64) {
 	s.mu.Unlock()
 }
 
-// persist 强制同步落盘（测试与 Close 路径使用）：触发一次异步写并等待其完成，
-// 返回时磁盘内容必为当前内存快照。
+// persist 强制同步落盘（仅测试使用；生产 Close/Flush 路径不经过此方法）：触发
+// 一次异步写并等待其完成，返回时磁盘内容必为当前内存快照。
 func (s *aiIPStatsStore) persist() {
 	if s == nil {
 		return
