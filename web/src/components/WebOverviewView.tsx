@@ -17,6 +17,7 @@ import {
 import type { WebOverviewResponse, WebOverviewService } from "../types/backplane";
 import { isAbortError } from "../utils/api";
 import { SkeletonBlock, SkeletonStatCard, TableSkeleton } from "./Skeleton";
+import { KpiCard } from "./ai/KpiCard";
 import { formatCollectedAt, webSvcStatusBadge, webSvcStatusSourceBadge } from "../utils/webservices";
 import { usePolling } from "../utils/usePolling";
 import {
@@ -452,42 +453,5 @@ function ServiceRow({ svc, onOpen }: { svc: WebOverviewService; onOpen: (nodeId:
         </button>
       </td>
     </tr>
-  );
-}
-
-function KpiCard({
-  icon,
-  label,
-  value,
-  sub,
-  badge,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: string;
-  sub: string;
-  badge?: { text: string; tone: "emerald" | "rose" };
-}) {
-  return (
-    <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
-          {icon}
-          {label}
-        </span>
-        {badge && (
-          <span
-            className={clsx(
-              "rounded-full px-1.5 py-0.5 text-xs font-medium",
-              badge.tone === "emerald" ? "bg-emerald-500/15 text-emerald-300" : "bg-rose-500/15 text-rose-300"
-            )}
-          >
-            {badge.text}
-          </span>
-        )}
-      </div>
-      <div className="mt-2 text-xl font-semibold tracking-tight text-zinc-100 tabular-nums">{value}</div>
-      <div className="mt-1.5 truncate text-[13px] tabular-nums text-zinc-400">{sub}</div>
-    </div>
   );
 }

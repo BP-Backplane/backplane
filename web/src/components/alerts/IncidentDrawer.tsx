@@ -205,8 +205,8 @@ export function IncidentDrawer({ event, events, onClose }: IncidentDrawerProps) 
                 <StatCard label="CPU 均值" value={`${stats.cpuAvg}%`} />
                 <StatCard label="内存峰值" value={`${stats.memMax}%`} />
                 <StatCard label="内存均值" value={`${stats.memAvg}%`} />
-                <StatCard label="磁盘读峰值" value={formatBytes(stats.diskReadMax)} />
-                <StatCard label="磁盘写峰值" value={formatBytes(stats.diskWriteMax)} />
+                <StatCard label="磁盘读峰值" value={formatRate(stats.diskReadMax)} />
+                <StatCard label="磁盘写峰值" value={formatRate(stats.diskWriteMax)} />
                 <StatCard label="磁盘 IOPS 峰值" value={`${stats.iopsMax}`} />
                 <StatCard label="采样点数" value={`${stats.count}`} />
               </div>
@@ -302,7 +302,7 @@ function StatCard({ label, value }: { label: string; value: string }) {
   );
 }
 
-function formatBytes(n: number): string {
+function formatRate(n: number): string {
   if (n <= 0) return "0 B/s";
   const units = ["B/s", "KB/s", "KB/s", "MB/s", "MB/s"];
   let v = n;
