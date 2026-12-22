@@ -352,6 +352,24 @@ func TestAIGatewayIgnoresMalformed(t *testing.T) {
 	}
 }
 
+func TestAIGatewayLegacyIgnoresMalformed(t *testing.T) {
+	st := newAIIPStatsStore(t.TempDir())
+	defer func() { _ = st.Close() }()
+	now := time.Now()
+	st.ingestGatewayService("n1", "svc", &protocol.AIGatewayMonitor{RecentRequests: []protocol.AIGatewayRequestSample{
+		{RequestID: "m1", ClientIP: "not-an-ip", FinishedAtUnix: float64(now.Unix())},
+		{RequestID: "m2", ClientIP: "10.0.0.1", FinishedAtUnix: 0},
+		{RequestID: "m3", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix() + 3600)},
+		{RequestID: "m4", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix() - 1), Status: 200, PromptTokens: -5},
+		{RequestID: "m5", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix() - 1), Status: 200, CompletionTokens: -2},
+		{RequestID: "ok1", ClientIP: "10.0.0.1", FinishedAtUnix: float64(now.Unix() - 2), Status: 200},
+	}}, now)
+	res := st.query(nil, aiIPQueryFilter{Window: "all"}, 0)
+	if res.TotalReqs != 1 {
+		t.Fatalf("malformed legacy recent requests must be ignored: %+v", res.Rows)
+	}
+}
+
 // TestAIGatewayGatewayErrorTokensRecorded 验收网关错误与 token 计数。
 func TestAIGatewayGatewayErrorTokensRecorded(t *testing.T) {
 	st := newAIIPStatsStore(t.TempDir())

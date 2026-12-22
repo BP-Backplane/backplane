@@ -1529,8 +1529,11 @@ func (s *aiIPStatsStore) ingestGatewayLegacyTx(nodeID, serviceID string, gw *pro
 			continue
 		}
 		finished := int64(rr.FinishedAtUnix)
-		if finished <= 0 {
-			finished = now.Unix()
+		if finished <= 0 || finished > now.Unix()+300 {
+			continue
+		}
+		if rr.PromptTokens < 0 || rr.CompletionTokens < 0 {
+			continue
 		}
 		recents = append(recents, aiGatewayLegacyRecentItem{
 			ip:    ip,
