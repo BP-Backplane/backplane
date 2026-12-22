@@ -123,18 +123,15 @@ func init() {
 	// Long-running actions get generous timeouts (identical to the legacy switch values).
 	registerTimeout("probe_redfish", 70*time.Second)
 	registerTimeout("probe_snmp", 70*time.Second)
-	registerTimeout("dmesg_logs", 30*time.Second)
-	registerTimeout("apt_update", 120*time.Second)
-	registerTimeout("apt_mirror_apply", 120*time.Second)
-	registerTimeout("apt_sources_save", 120*time.Second)
 
 	registerCommand("chassis_identify", handleChassisIdentify)
 	registerCommand("self_refresh", handleSelfRefresh)
 	registerCommand("probe_redfish", handleProbeRedfish)
 	registerCommand("probe_snmp", handleProbeSNMP)
 	registerCommand("disk_smart", handleDiskSmart)
-	// NOTE: service_* handlers live in command_service_linux.go / command_service_other.go,
-	// dmesg_* in command_kernellog_linux.go / command_kernellog_other.go, and apt_* in command_apt.go.
+	// NOTE: service_* handlers live in command_service_linux.go / command_service_darwin.go /
+	// command_service_windows.go, dmesg_* in command_kernellog_linux.go / command_kernellog_darwin.go /
+	// command_kernellog_windows.go, and apt_* (incl. apt_* timeouts) in command_apt.go.
 }
 
 func handleChassisIdentify(ctx context.Context, req protocol.CommandRequest, _ *CommandContext) protocol.CommandResponse {

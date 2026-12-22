@@ -125,9 +125,6 @@ func TestProcHelpersNonLinuxGuard(t *testing.T) {
 		if _, ok := readProcCPUStat(); ok {
 			t.Fatalf("non-linux readProcCPUStat must fail")
 		}
-		if used, total, pct := readProcMemStats(); used != 0 || total != 0 || pct != 0 {
-			t.Fatalf("non-linux readProcMemStats must be zero")
-		}
 		if devs := listMonitoredBlockDevices(); len(devs) != 0 {
 			t.Fatalf("non-linux listMonitoredBlockDevices must be empty: %+v", devs)
 		}

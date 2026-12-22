@@ -7,11 +7,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -144,43 +142,29 @@ type PkgManagerBackend interface {
 }
 
 var (
-	pkgManagersMu sync.RWMutex
-	pkgManagers   = map[string]PkgManagerBackend{}
-	pkgOrder      = []string{"apt", "dnf", "pacman", "apk", "zypper", "brew"}
+	pkgManagers = map[string]PkgManagerBackend{}
+	pkgOrder    = []string{"apt", "dnf", "pacman", "apk", "zypper", "brew"}
 )
 
+// registerPkgManager is only called from package init(): all 6 backends are
+// registered before main runs, so later Detect/get reads need no lock.
 func registerPkgManager(b PkgManagerBackend) {
-	pkgManagersMu.Lock()
-	defer pkgManagersMu.Unlock()
 	pkgManagers[b.ID()] = b
 }
 
 func getPkgManager(id string) (PkgManagerBackend, bool) {
-	pkgManagersMu.RLock()
-	defer pkgManagersMu.RUnlock()
 	b, ok := pkgManagers[strings.ToLower(strings.TrimSpace(id))]
 	return b, ok
 }
 
 func detectAvailablePkgManagers(ctx context.Context) []string {
-	pkgManagersMu.RLock()
-	defer pkgManagersMu.RUnlock()
 	var available []string
-	seen := make(map[string]bool)
 	for _, id := range pkgOrder {
 		if b, ok := pkgManagers[id]; ok && b.Detect(ctx) {
 			available = append(available, id)
-			seen[id] = true
 		}
 	}
-	var extra []string
-	for id, b := range pkgManagers {
-		if !seen[id] && b.Detect(ctx) {
-			extra = append(extra, id)
-		}
-	}
-	sort.Strings(extra)
-	return append(available, extra...)
+	return available
 }
 
 func preferredManagerForOS(osInfo PkgOSInfo, available []string) string {
@@ -692,6 +676,3 @@ func (a *aptPkgBackend) withAvailable(ctx context.Context, snap PkgSourcesSnapsh
 	snap.AvailableManagers = detectAvailablePkgManagers(ctx)
 	return snap
 }
-
-// Unused import guard for filepath in case future shared helpers need it.
-var _ = filepath.Clean

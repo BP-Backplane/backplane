@@ -73,12 +73,27 @@ func readPasswdOrGroup(filePath string) []identityEntry {
 	return list
 }
 
+// resolveIdentityFilePath 通过受限根解析身份文件（/etc/passwd、/etc/group）的宿主机绝对路径：
+// 宿主机目标即路径本身；容器目标为 rootfs 内受限解析结果。
+func resolveIdentityFilePath(ctx context.Context, targetType protocol.ExecTargetType, targetID, rawPath string) (string, error) {
+	root, _, rel, err := resolveFSRoot(ctx, targetType, targetID, rawPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if root.root != nil {
+			_ = root.root.Close()
+		}
+	}()
+	return root.abs(rel), nil
+}
+
 func listTargetIdentities(ctx context.Context, targetType protocol.ExecTargetType, targetID string) ([]identityEntry, []identityEntry, error) {
-	_, passwdPath, err := resolveFSPath(ctx, targetType, targetID, "/etc/passwd")
+	passwdPath, err := resolveIdentityFilePath(ctx, targetType, targetID, "/etc/passwd")
 	if err != nil {
 		return nil, nil, err
 	}
-	_, groupPath, err := resolveFSPath(ctx, targetType, targetID, "/etc/group")
+	groupPath, err := resolveIdentityFilePath(ctx, targetType, targetID, "/etc/group")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -95,7 +110,7 @@ func resolveTargetUID(ctx context.Context, targetType protocol.ExecTargetType, t
 	if uid, err := strconv.Atoi(spec); err == nil && uid >= 0 {
 		return uid, nil
 	}
-	_, passwdPath, err := resolveFSPath(ctx, targetType, targetID, "/etc/passwd")
+	passwdPath, err := resolveIdentityFilePath(ctx, targetType, targetID, "/etc/passwd")
 	if err == nil {
 		for _, u := range readPasswdOrGroup(passwdPath) {
 			if u.Name == spec {
@@ -121,7 +136,7 @@ func resolveTargetGID(ctx context.Context, targetType protocol.ExecTargetType, t
 	if gid, err := strconv.Atoi(spec); err == nil && gid >= 0 {
 		return gid, nil
 	}
-	_, groupPath, err := resolveFSPath(ctx, targetType, targetID, "/etc/group")
+	groupPath, err := resolveIdentityFilePath(ctx, targetType, targetID, "/etc/group")
 	if err == nil {
 		for _, g := range readPasswdOrGroup(groupPath) {
 			if g.Name == spec {

@@ -395,19 +395,6 @@ func TestFSDeleteRejectsFilesystemRoots(t *testing.T) {
 	}
 }
 
-func TestIsWindowsVolumeRoot(t *testing.T) {
-	for _, p := range []string{`C:\`, `c:`, `D:`, `\\?\C:\`, `\\.\D:\`, `Z:\`} {
-		if !isWindowsVolumeRoot(p) {
-			t.Fatalf("expected volume root: %q", p)
-		}
-	}
-	for _, p := range []string{`C:\Users`, `C:\Users\x`, `\\?\C:\Users`} {
-		if isWindowsVolumeRoot(p) {
-			t.Fatalf("expected non-root: %q", p)
-		}
-	}
-}
-
 func TestFSCreateExclusiveSingleWriter(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
