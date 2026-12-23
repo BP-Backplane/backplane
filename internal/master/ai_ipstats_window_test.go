@@ -153,11 +153,12 @@ func TestAIIPStatsRestartPreservesCountsAndDedup(t *testing.T) {
 func TestAIIPStatsFailedWriteRetried(t *testing.T) {
 	dir := t.TempDir()
 	st := newAIIPStatsStore(dir)
-	st.record("n1|svc", "10.0.0.1", time.Now())
-	// 在目标路径放置目录使 rename 失败（EISDIR）。
+	defer func() { _ = st.Close() }()
+	// 在目标路径放置目录使 rename 失败（EISDIR）；必须在 record 触发异步落盘前创建。
 	if err := os.MkdirAll(filepath.Join(dir, "ai-ip-stats.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	st.record("n1|svc", "10.0.0.1", time.Now())
 	if err := st.Flush(); err == nil {
 		t.Fatal("expected flush failure while path is a directory")
 	}
@@ -176,7 +177,6 @@ func TestAIIPStatsFailedWriteRetried(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "ai-ip-stats.json")); err != nil {
 		t.Fatalf("file missing after retry: %v", err)
 	}
-	_ = st.Close()
 }
 
 // TestAIIPStatsStartupReadFailurePreservesHistory 验收 R12-P1-01：启动加载既有

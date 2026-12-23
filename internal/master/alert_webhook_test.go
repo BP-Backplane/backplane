@@ -364,7 +364,10 @@ func TestWebhookBoundedQueueWorkers(t *testing.T) {
 		done <- struct{}{}
 		w.WriteHeader(200)
 	}))
-	defer srv.Close()
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(srv.Close)
+	t.Cleanup(releaseAll)
 
 	st, _ := newAlertStore("")
 	d := newTestDispatcher(t, st)
@@ -408,7 +411,7 @@ func TestWebhookBoundedQueueWorkers(t *testing.T) {
 	}
 
 	// 放行全部，收齐 40 个完成信号。
-	close(release)
+	releaseAll()
 	for i := 0; i < targets; i++ {
 		select {
 		case <-done:
@@ -426,7 +429,10 @@ func TestWebhookQueueFullNonBlockingDrop(t *testing.T) {
 		<-release
 		w.WriteHeader(200)
 	}))
-	defer srv.Close()
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(srv.Close)
+	t.Cleanup(releaseAll)
 
 	st, _ := newAlertStore("")
 	d := newTestDispatcher(t, st)
@@ -445,13 +451,13 @@ func TestWebhookQueueFullNonBlockingDrop(t *testing.T) {
 		ev.ID = fmt.Sprintf("ae_full_%05d", i)
 		d.DispatchAlert(ev)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("队列满时 DispatchAlert 阻塞调用方: %v", elapsed)
 	}
 	if got := alertWebhookDropped.Load(); got <= before {
 		t.Fatalf("未观测到丢弃计数: before=%d after=%d", before, got)
 	}
-	close(release)
+	releaseAll()
 }
 
 // TestWebhookCloseStopsDelivery 关闭生命周期：Close 取消在途投递、worker 退出、

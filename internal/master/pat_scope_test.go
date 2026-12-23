@@ -867,11 +867,27 @@ func TestPATScopeWSEventsScoped(t *testing.T) {
 		return out
 	}
 
+	waitSubscribers := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			srv.events.mu.RLock()
+			n := len(srv.events.clients)
+			srv.events.mu.RUnlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d ws event subscriber(s)", want)
+	}
+
 	// 受限令牌订阅：node-a 事件放行，node-b 事件与集群级事件丢弃。
 	// P1-01：appliance 事件按目标 BMC 归属节点（payload.owner_node_id）判定——
 	// owner=node-a 放行（即使代理节点是 scope 外的 node-proxy-x），owner=node-b
 	// 与无归属（owner 缺省）一律丢弃。
 	conn := dial(scoped)
+	waitSubscribers(1)
 	frames := patWSRead(conn)
 	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 1})
 	srv.events.Publish("cluster_reset", "", nil)
@@ -953,6 +969,7 @@ loop:
 
 	// 无限制 Cookie 会话：全量透传（含集群级事件）。携带 admin 会话 Cookie。
 	cookieConn := dialCookie(admin)
+	waitSubscribers(2)
 	cookieFrames := patWSRead(cookieConn)
 	srv.events.Publish("node_updated", "node-b", map[string]any{"x": 3})
 	srv.events.Publish("cluster_reset", "", nil)
