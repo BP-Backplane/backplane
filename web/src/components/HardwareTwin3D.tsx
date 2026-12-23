@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { GPUDynamicMetric, GraphNode, NodeRecord, NodeTopologyResponse } from "../types/backplane";
+import type { GraphNode } from "../types/backplane";
 import type { BlueprintMatchResponse, HardwareBlueprint3D } from "../types/blueprint";
 import { isAppleSocTopology } from "../utils/layout";
 import { GpuMetricsInspectorCard } from "./GpuMetricsInspectorCard";
@@ -54,144 +54,21 @@ import {
 } from "../utils/server3DTextures";
 import { formatBytes, heatToColor } from "../utils/thermal";
 import { useConsoleRole } from "./ConsoleAuth";
-
-type LidMode = "xray" | "open" | "closed";
-type CameraPreset = "iso" | "front" | "rear" | "top" | "left" | "right";
-
-interface InspectablePayload {
-  id: string;
-  kind: string;
-  title: string;
-  subtitle?: string;
-  accent?: string;
-  graphNode?: GraphNode;
-  gpuMetric?: GPUDynamicMetric;
-}
-
-interface HardwareTwin3DProps {
-  node: NodeRecord;
-  topo: NodeTopologyResponse;
-  showHeatmap: boolean;
-  showPeerLinks: boolean;
-  uidActive?: boolean;
-  onToggleHeatmap: () => void;
-  onTogglePeerLinks: () => void;
-  onOpenIssueModal?: () => void;
-  onSwitchTo2D?: () => void;
-}
-
-/** 展示类开关快照：用于判断哪些子组/材质需要增量更新。 */
-interface DisplayToggles {
-  lidMode: LidMode;
-  showSilkscreen: boolean;
-  showHeatmap: boolean;
-  showPeerLinks: boolean;
-  showAccHeatsink: boolean;
-  uidActive: boolean;
-}
-
-/**
- * 场景创建 effect 暴露的增量更新句柄：展示开关与实时指标只触碰对应
- * 材质/可见性/子组，避免重建 WebGLRenderer、环境贴图与动画循环。
- */
-interface TwinSceneHandles {
-  syncGpuVisuals: () => void;
-  syncFanSubtitles: () => void;
-  rebuildLid: () => void;
-  rebuildFans: () => void;
-  regenSilkscreenTextures: () => void;
-  rebuildPsus: () => void;
-  rebuildRisers: () => void;
-  rebuildRearIo: () => void;
-  rebuildPeerLinks: () => void;
-  applyAccHeatsinkGeometry: () => void;
-  applyUid: () => void;
-}
-
-/** GPU 温度/利用率/功率的轻量签名：仅 GPU 指标变化时才重绘导风罩贴图。 */
-function twinGpuLiveSig(topo: NodeTopologyResponse): string {
-  return (topo.gpu_metrics ?? [])
-    .map((m) => `${m.index}|${m.name}|${m.temp_c}|${m.util_gpu_pct}|${m.power_w}`)
-    .join(";");
-}
-
-/** 风扇转速签名：变化时只需刷新悬停卡副标题，无需触碰 GPU 贴图。 */
-function twinFanLiveSig(topo: NodeTopologyResponse): string {
-  return (topo.sensors ?? [])
-    .filter((s) => s.kind === "fan")
-    .map((s) => `${s.name}|${s.value}|${s.unit}`)
-    .join(";");
-}
+import { presetCoordinates } from "./hardwareTwin3d/camera";
+import { clearGlbBufferCache, fetchGlbArrayBuffer } from "./hardwareTwin3d/glbCache";
+import { twinFanLiveSig, twinGpuLiveSig } from "./hardwareTwin3d/liveSig";
+import { collectObjectTextures, disposeObject3D } from "./hardwareTwin3d/object3d";
+import type {
+  CameraPreset,
+  DisplayToggles,
+  HardwareTwin3DProps,
+  InspectablePayload,
+  LidMode,
+  TwinSceneHandles,
+} from "./hardwareTwin3d/types";
 
 // Vertical offset (scene units) between an SXM2 card model and its heatsink model.
 const ACC_HEATSINK_LIFT = 3.15;
-
-const glbBufferCache = new Map<string, Promise<ArrayBuffer>>();
-
-function fetchGlbArrayBuffer(url: string): Promise<ArrayBuffer> {
-  const cached = glbBufferCache.get(url);
-  if (cached) return cached;
-  const pending = fetch(url).then((res) => {
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    return res.arrayBuffer();
-  });
-  pending.catch(() => {
-    glbBufferCache.delete(url);
-  });
-  glbBufferCache.set(url, pending);
-  return pending;
-}
-
-function collectObjectTextures(root: THREE.Object3D, out: Set<THREE.Texture>) {
-  root.traverse((obj) => {
-    const mat = (obj as THREE.Mesh).material;
-    const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
-    for (const m of mats) {
-      for (const val of Object.values(m)) {
-        if (val && typeof val === "object" && (val as THREE.Texture).isTexture) {
-          out.add(val as THREE.Texture);
-        }
-      }
-    }
-  });
-}
-
-function disposeObject3D(root: THREE.Object3D) {
-  root.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (mesh.geometry) {
-      mesh.geometry.dispose();
-    }
-    const mat = mesh.material;
-    if (Array.isArray(mat)) {
-      mat.forEach((m) => m.dispose());
-    } else if (mat) {
-      mat.dispose();
-    }
-  });
-}
-
-function presetCoordinates(preset: CameraPreset, bp: HardwareBlueprint3D): [number, number, number] {
-  const span = Math.max(bp.chassis.width_mm, bp.chassis.depth_mm) * MM_TO_UNIT;
-  const dist = span * 1.12;
-  switch (preset) {
-    case "front":
-      return [0, bp.chassis.height_mm * MM_TO_UNIT * 0.55, dist];
-    case "rear":
-      return [0, bp.chassis.height_mm * MM_TO_UNIT * 0.55, -dist];
-    case "top":
-      return [0, dist * 1.08, 0.08];
-    case "left":
-      return [-dist, bp.chassis.height_mm * MM_TO_UNIT * 0.78, 0];
-    case "right":
-      return [dist, bp.chassis.height_mm * MM_TO_UNIT * 0.78, 0];
-    case "iso":
-    default:
-      return [dist * 0.66, dist * 0.54, dist * 0.72];
-  }
-}
 
 export function HardwareTwin3D({
   node,
@@ -346,7 +223,7 @@ export function HardwareTwin3D({
         return;
       }
       toast.success(`已同步蓝图库（共 ${data.entry_count ?? 0} 款机型）`);
-      glbBufferCache.clear();
+      clearGlbBufferCache();
       await fetchBlueprint();
     } catch (err) {
       toast.error(`蓝图库同步异常: ${String(err)}`);
