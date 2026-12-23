@@ -1,0 +1,592 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// CollectAptSourcesSnapshot reads /etc/apt/sources.list and /etc/apt/sources.list.d/*.{list,sources}.
+func CollectAptSourcesSnapshot(ctx context.Context) AptSourcesSnapshot {
+	return collectAptSourcesSnapshotWithEnv(ctx, defaultAptEnv())
+}
+
+func collectAptSourcesSnapshotWithEnv(_ context.Context, env aptEnv) AptSourcesSnapshot {
+	osInfo := detectAptOS(env)
+	snap := AptSourcesSnapshot{
+		OS:            osInfo,
+		Files:         []AptSourceFile{},
+		ActiveMirrors: []string{},
+		Presets:       BuiltinMirrorPresets(),
+	}
+
+	if env.goos != "linux" {
+		snap.Supported = false
+		snap.UnsupportedMsg = fmt.Sprintf("当前节点操作系统为 %s，仅 Linux APT 发行版支持软件源设置", env.goos)
+		return snap
+	}
+
+	aptSt, aptErr := os.Stat(env.aptDir)
+	if aptErr != nil || !aptSt.IsDir() {
+		snap.Supported = false
+		snap.UnsupportedMsg = "未检测到 /etc/apt 目录，当前系统可能不是 Debian/Ubuntu 系发行版"
+		return snap
+	}
+
+	if !env.hasAptGet {
+		snap.Supported = false
+		snap.UnsupportedMsg = "系统未安装 apt-get 命令，无法管理 APT 软件源"
+		return snap
+	}
+
+	snap.Supported = true
+
+	mainPath := filepath.Join(env.aptDir, "sources.list")
+	if raw, err := os.ReadFile(mainPath); err == nil {
+		content := string(raw)
+		snap.Files = append(snap.Files, AptSourceFile{
+			Path:    mainPath,
+			Name:    "sources.list",
+			Format:  "list",
+			IsMain:  true,
+			Exists:  true,
+			Content: content,
+			Entries: ParseAptListContent(content),
+		})
+	} else if errors.Is(err, os.ErrNotExist) {
+		snap.Files = append(snap.Files, AptSourceFile{
+			Path:    mainPath,
+			Name:    "sources.list",
+			Format:  "list",
+			IsMain:  true,
+			Exists:  false,
+			Content: "",
+			Entries: []AptSourceEntry{},
+		})
+	}
+
+	dropDir := filepath.Join(env.aptDir, "sources.list.d")
+	if dirEntries, err := os.ReadDir(dropDir); err == nil {
+		var names []string
+		for _, de := range dirEntries {
+			if de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			if strings.HasSuffix(name, ".list") || strings.HasSuffix(name, ".sources") {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fullPath := filepath.Join(dropDir, name)
+			raw, rErr := os.ReadFile(fullPath)
+			if rErr != nil {
+				continue
+			}
+			content := string(raw)
+			format := "list"
+			var parsed []AptSourceEntry
+			if strings.HasSuffix(name, ".sources") {
+				format = "sources"
+				parsed = ParseDeb822SourcesContent(content)
+			} else {
+				parsed = ParseAptListContent(content)
+			}
+			snap.Files = append(snap.Files, AptSourceFile{
+				Path:    fullPath,
+				Name:    name,
+				Format:  format,
+				IsMain:  false,
+				Exists:  true,
+				Content: content,
+				Entries: parsed,
+			})
+		}
+	}
+
+	mirrorSeen := make(map[string]struct{})
+	for _, f := range snap.Files {
+		for _, e := range f.Entries {
+			if !e.Enabled {
+				continue
+			}
+			for _, u := range e.URIs {
+				if parsed, err := url.Parse(u); err == nil && parsed.Host != "" {
+					if _, ok := mirrorSeen[parsed.Host]; !ok {
+						mirrorSeen[parsed.Host] = struct{}{}
+						snap.ActiveMirrors = append(snap.ActiveMirrors, parsed.Host)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(snap.ActiveMirrors)
+
+	return snap
+}
+
+// ParseAptListContent parses traditional one-line .list entries (including commented-out deb/deb-src lines).
+func ParseAptListContent(content string) []AptSourceEntry {
+	var entries []AptSourceEntry
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	for idx, raw := range lines {
+		lineNum := idx + 1
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		enabled := true
+		body := trimmed
+		if strings.HasPrefix(body, "#") {
+			candidate := strings.TrimSpace(strings.TrimLeft(body, "#"))
+			if !startsWithDebKeyword(candidate) {
+				continue
+			}
+			enabled = false
+			body = candidate
+		}
+		entry, ok := parseSingleListLine(body, lineNum, enabled, raw)
+		if ok {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+func startsWithDebKeyword(s string) bool {
+	return strings.HasPrefix(s, "deb ") || strings.HasPrefix(s, "deb\t") ||
+		strings.HasPrefix(s, "deb-src ") || strings.HasPrefix(s, "deb-src\t")
+}
+
+func parseSingleListLine(body string, lineNum int, enabled bool, raw string) (AptSourceEntry, bool) {
+	// Strip inline trailing comment outside brackets.
+	clean := stripInlineComment(body)
+	if clean == "" {
+		return AptSourceEntry{}, false
+	}
+
+	// Tokenize respecting [...] option block.
+	typ, rest, ok := cutFirstToken(clean)
+	if !ok || (typ != "deb" && typ != "deb-src") {
+		return AptSourceEntry{}, false
+	}
+
+	var opts string
+	if strings.HasPrefix(rest, "[") {
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx <= 0 {
+			return AptSourceEntry{}, false
+		}
+		opts = strings.TrimSpace(rest[1:closeIdx])
+		rest = strings.TrimSpace(rest[closeIdx+1:])
+	}
+
+	fields := strings.Fields(rest)
+	if len(fields) < 2 {
+		return AptSourceEntry{}, false
+	}
+	uri := fields[0]
+	suite := fields[1]
+	var comps []string
+	if len(fields) > 2 {
+		comps = fields[2:]
+	}
+
+	signedBy := ""
+	if opts != "" {
+		for _, opt := range strings.Fields(opts) {
+			if k, v, hasEq := strings.Cut(opt, "="); hasEq && strings.EqualFold(k, "signed-by") {
+				signedBy = v
+			}
+		}
+	}
+
+	return AptSourceEntry{
+		Line:       lineNum,
+		Format:     "list",
+		Enabled:    enabled,
+		Types:      []string{typ},
+		Options:    opts,
+		URIs:       []string{uri},
+		Suites:     []string{suite},
+		Components: comps,
+		SignedBy:   signedBy,
+		Raw:        raw,
+	}, true
+}
+
+func stripInlineComment(s string) string {
+	inBrackets := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			inBrackets = true
+		case ']':
+			inBrackets = false
+		case '#':
+			if !inBrackets && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func cutFirstToken(s string) (token, rest string, ok bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' {
+			return s[:i], strings.TrimSpace(s[i+1:]), true
+		}
+	}
+	return s, "", true
+}
+
+type deb822Field struct {
+	Key       string
+	Value     string
+	RawLines  []string
+	StartLine int
+}
+
+type deb822Stanza struct {
+	StartLine int
+	EndLine   int
+	Lines     []string // original lines in this stanza (without trailing empty separator)
+	Fields    []deb822Field
+}
+
+func splitDeb822Stanzas(content string) ([]deb822Stanza, [][]string) {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	var stanzas []deb822Stanza
+	var gaps [][]string
+
+	var curLines []string
+	curStart := 1
+	flush := func(endLine int) {
+		if len(curLines) == 0 {
+			return
+		}
+		fields := parseDeb822Fields(curLines, curStart)
+		stanzas = append(stanzas, deb822Stanza{
+			StartLine: curStart,
+			EndLine:   endLine,
+			Lines:     curLines,
+			Fields:    fields,
+		})
+		curLines = nil
+	}
+
+	var curGap []string
+	for i, line := range lines {
+		lineNum := i + 1
+		if strings.TrimSpace(line) == "" {
+			if len(curLines) > 0 {
+				flush(lineNum - 1)
+				curGap = []string{line}
+			} else {
+				curGap = append(curGap, line)
+			}
+			continue
+		}
+		if len(curLines) == 0 {
+			gaps = append(gaps, curGap)
+			curGap = nil
+			curStart = lineNum
+		}
+		curLines = append(curLines, line)
+	}
+	if len(curLines) > 0 {
+		flush(len(lines))
+	}
+	gaps = append(gaps, curGap)
+	return stanzas, gaps
+}
+
+func parseDeb822Fields(lines []string, startLine int) []deb822Field {
+	var fields []deb822Field
+	for idx, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if (strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")) && len(fields) > 0 {
+			last := &fields[len(fields)-1]
+			last.RawLines = append(last.RawLines, raw)
+			if last.Value != "" {
+				last.Value += " " + trimmed
+			} else {
+				last.Value = trimmed
+			}
+			continue
+		}
+		if k, v, ok := strings.Cut(raw, ":"); ok {
+			fields = append(fields, deb822Field{
+				Key:       strings.TrimSpace(k),
+				Value:     strings.TrimSpace(v),
+				RawLines:  []string{raw},
+				StartLine: startLine + idx,
+			})
+		}
+	}
+	return fields
+}
+
+// ParseDeb822SourcesContent parses DEB822 .sources stanzas into structured AptSourceEntry items.
+func ParseDeb822SourcesContent(content string) []AptSourceEntry {
+	stanzas, _ := splitDeb822Stanzas(content)
+	var entries []AptSourceEntry
+	for _, st := range stanzas {
+		if len(st.Fields) == 0 {
+			continue
+		}
+		entry := AptSourceEntry{
+			Line:    st.StartLine,
+			Format:  "sources",
+			Enabled: true,
+			Raw:     strings.Join(st.Lines, "\n"),
+		}
+		for _, f := range st.Fields {
+			switch strings.ToLower(f.Key) {
+			case "types":
+				entry.Types = strings.Fields(f.Value)
+			case "uris":
+				entry.URIs = strings.Fields(f.Value)
+			case "suites":
+				entry.Suites = strings.Fields(f.Value)
+			case "components":
+				entry.Components = strings.Fields(f.Value)
+			case "signed-by":
+				entry.SignedBy = f.Value
+			case "enabled":
+				low := strings.ToLower(strings.TrimSpace(f.Value))
+				if low == "no" || low == "false" || low == "0" {
+					entry.Enabled = false
+				}
+			}
+		}
+		if len(entry.Types) > 0 || len(entry.URIs) > 0 {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// ValidateAptSourcePath verifies that rawPath targets /etc/apt/sources.list or /etc/apt/sources.list.d/*.{list,sources}.
+func ValidateAptSourcePath(aptDir, rawPath string, allowMain bool) (cleanPath, format string, err error) {
+	p := filepath.Clean(strings.TrimSpace(rawPath))
+	if p == "" || p == "." {
+		return "", "", fmt.Errorf("请指定 APT 源文件路径")
+	}
+	mainPath := filepath.Clean(filepath.Join(aptDir, "sources.list"))
+	if p == mainPath {
+		if !allowMain {
+			return "", "", fmt.Errorf("不允许删除主源文件 %s", mainPath)
+		}
+		return p, "list", nil
+	}
+
+	dropDir := filepath.Clean(filepath.Join(aptDir, "sources.list.d"))
+	if filepath.Dir(p) != dropDir {
+		return "", "", fmt.Errorf("仅允许操作 %s 或 %s 目录下的 .list / .sources 文件", mainPath, dropDir)
+	}
+	base := filepath.Base(p)
+	if !validAptDropInName.MatchString(base) {
+		return "", "", fmt.Errorf("文件名 %q 无效，仅允许字母、数字、点、下划线和连字符，且必须以 .list 或 .sources 结尾", base)
+	}
+	if strings.HasSuffix(base, ".sources") {
+		return p, "sources", nil
+	}
+	return p, "list", nil
+}
+
+// validateDeb822Stanza validates one parsed DEB822 stanza and appends diagnostics.
+// Order is load-bearing and preserved exactly: (1) missing-colon checks on every
+// non-comment, non-continuation line, (2) Types / URIs / Suites field checks in the
+// stanza's field order, (3) missing required-field errors (Types, URIs, Suites).
+func validateDeb822Stanza(st deb822Stanza) []AptDiagnostic {
+	var diags []AptDiagnostic
+
+	if len(st.Fields) == 0 {
+		// Pure comment stanza is fine, check if any non-comment lines lack ':'.
+		for idx, raw := range st.Lines {
+			t := strings.TrimSpace(raw)
+			if t != "" && !strings.HasPrefix(t, "#") {
+				diags = append(diags, AptDiagnostic{
+					Line:     st.StartLine + idx,
+					Severity: "error",
+					Message:  "DEB822 配置行缺少冒号分隔符 (Key: Value)",
+				})
+			}
+		}
+		return diags
+	}
+
+	// Check every non-comment, non-continuation line in stanza has ':'
+	for idx, raw := range st.Lines {
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t") {
+			continue
+		}
+		if !strings.Contains(raw, ":") {
+			diags = append(diags, AptDiagnostic{
+				Line:     st.StartLine + idx,
+				Severity: "error",
+				Message:  "DEB822 配置行缺少冒号分隔符 (Key: Value)",
+			})
+		}
+	}
+	var hasTypes, hasURIs, hasSuites bool
+	for _, f := range st.Fields {
+		switch strings.ToLower(f.Key) {
+		case "types":
+			types := strings.Fields(f.Value)
+			if len(types) == 0 {
+				diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "Types 字段不能为空"})
+			}
+			for _, tp := range types {
+				if tp != "deb" && tp != "deb-src" {
+					diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: fmt.Sprintf("不支持的包类型 %q（仅支持 deb / deb-src）", tp)})
+				}
+			}
+			hasTypes = true
+		case "uris":
+			uris := strings.Fields(f.Value)
+			if len(uris) == 0 {
+				diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "URIs 字段不能为空"})
+			}
+			for _, u := range uris {
+				if !isValidAptURI(u) {
+					diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: fmt.Sprintf("无效的源地址 URI: %s", u)})
+				}
+			}
+			hasURIs = true
+		case "suites":
+			if len(strings.Fields(f.Value)) == 0 {
+				diags = append(diags, AptDiagnostic{Line: f.StartLine, Severity: "error", Message: "Suites 字段不能为空"})
+			}
+			hasSuites = true
+		}
+	}
+	if !hasTypes {
+		diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 Types 字段"})
+	}
+	if !hasURIs {
+		diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 URIs 字段"})
+	}
+	if !hasSuites {
+		diags = append(diags, AptDiagnostic{Line: st.StartLine, Severity: "error", Message: "DEB822 段落缺少 Suites 字段"})
+	}
+	return diags
+}
+
+// ValidateAptSourceContent checks syntax of .list or .sources file contents and returns line-level diagnostics.
+func ValidateAptSourceContent(format, content string) []AptDiagnostic {
+	var diags []AptDiagnostic
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	if format == "sources" {
+		stanzas, _ := splitDeb822Stanzas(normalized)
+		for _, st := range stanzas {
+			diags = append(diags, validateDeb822Stanza(st)...)
+		}
+		return diags
+	}
+
+	// .list validation
+	for idx, raw := range strings.Split(normalized, "\n") {
+		lineNum := idx + 1
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		clean := stripInlineComment(trimmed)
+		if clean == "" {
+			continue
+		}
+		typ, rest, ok := cutFirstToken(clean)
+		if !ok || (typ != "deb" && typ != "deb-src") {
+			diags = append(diags, AptDiagnostic{
+				Line:     lineNum,
+				Severity: "error",
+				Message:  "每行有效配置必须以 deb 或 deb-src 开头",
+			})
+			continue
+		}
+		if strings.HasPrefix(rest, "[") {
+			closeIdx := strings.IndexByte(rest, ']')
+			if closeIdx <= 0 {
+				diags = append(diags, AptDiagnostic{
+					Line:     lineNum,
+					Severity: "error",
+					Message:  "选项方括号 [...] 未正确闭合",
+				})
+				continue
+			}
+			rest = strings.TrimSpace(rest[closeIdx+1:])
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 2 {
+			diags = append(diags, AptDiagnostic{
+				Line:     lineNum,
+				Severity: "error",
+				Message:  "配置行格式不完整，至少需要 URI 和 Suite（例如 deb https://... bookworm main）",
+			})
+			continue
+		}
+		if !isValidAptURI(fields[0]) {
+			diags = append(diags, AptDiagnostic{
+				Line:     lineNum,
+				Severity: "error",
+				Message:  fmt.Sprintf("无效的源地址 URI: %s", fields[0]),
+			})
+		}
+	}
+	return diags
+}
+
+func isValidAptURI(raw string) bool {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return false
+	}
+	if strings.HasPrefix(raw, "cdrom:") || strings.HasPrefix(raw, "file:/") || strings.HasPrefix(raw, "copy:/") {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme == "" {
+		return false
+	}
+	switch u.Scheme {
+	case "http", "https", "ftp":
+		return u.Host != ""
+	default:
+		// Allow mirror+http / tor+https etc.
+		return strings.Contains(u.Scheme, "+") && u.Host != ""
+	}
+}
+
+func validateCustomBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("请输入自定义镜像地址")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", fmt.Errorf("自定义镜像地址不能包含空白字符")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("自定义镜像地址必须是有效的 http:// 或 https:// URL")
+	}
+	return strings.TrimRight(trimmed, "/"), nil
+}
