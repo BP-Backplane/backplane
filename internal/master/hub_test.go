@@ -66,6 +66,16 @@ func TestHubReaperReplacementSurvivesReaper(t *testing.T) {
 		// bump gen, mirroring hub.ServeSession's reconnect path. ServeSession
 		// also closes the stale session it replaces.
 		go hub.ServeSession(nodeID, freshSess)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			hub.mu.RLock()
+			registered := hub.sessions[nodeID] == freshSess
+			hub.mu.RUnlock()
+			if registered {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
 		_ = staleSess.Close()
 	}
 

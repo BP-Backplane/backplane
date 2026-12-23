@@ -16,6 +16,7 @@ import (
 func TestAIHistoryOpenBucketSurvivesFlushAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	st := newAIHistoryStore(dir)
+	defer st.Flush()
 	// 两条采样落在同一分钟内，第三条进入下一分钟：flush 后开放桶必须随盘保留。
 	base := time.Now().Add(-5 * time.Minute).Truncate(time.Minute)
 	svc := protocol.AIServiceRecord{
@@ -47,6 +48,7 @@ func TestAIHistoryOpenBucketSurvivesFlushAndRestart(t *testing.T) {
 
 	// 重启后开放桶继续累计，且不与已收口桶产生重复时间戳。
 	st2 := newAIHistoryStore(dir)
+	defer st2.Flush()
 	se2 := st2.data["n1|docker:cid1"]
 	if se2 == nil || se2.MinOpen == nil {
 		t.Fatal("open bucket lost across restart")
@@ -110,6 +112,7 @@ func TestAIHistoryRetentionCapsAndUniqueTimestamps(t *testing.T) {
 func TestAIHistoryPersistFailureKeepsDirty(t *testing.T) {
 	dir := t.TempDir()
 	st := newAIHistoryStore(dir)
+	defer st.Flush()
 	// blocker 是普通文件，MkdirAll(dir/blocker) 必然失败 → 落盘报错。
 	blocker := filepath.Join(dir, "blocker")
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {

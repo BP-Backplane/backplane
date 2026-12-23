@@ -808,6 +808,8 @@ func TestAIMonitorTrendDeepInferenceFields(t *testing.T) {
 	}
 	hub := NewHub(store, nil)
 	srv := NewServerWithExecutor(Config{DataDir: dir}, store, hub, exec, nil)
+	defer func() { _ = srv.Close() }()
+	defer func() { _ = store.Close() }()
 	srv.AIMonitor().PollAll(context.Background())
 
 	ovReq := httptest.NewRequest(http.MethodGet, "/api/v1/ai/overview", nil)
